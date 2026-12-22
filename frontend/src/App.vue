@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted } from "vue";
 import { api } from "./api.js";
+import { enumLabel, t } from "./i18n.js";
 import {
   NAV_ITEMS,
   dismissToast,
@@ -9,6 +10,7 @@ import {
   routeName,
   store,
 } from "./store.js";
+import LanguageSwitcher from "./components/LanguageSwitcher.vue";
 import LoginView from "./views/LoginView.vue";
 import InviteView from "./views/InviteView.vue";
 import DashboardView from "./views/DashboardView.vue";
@@ -47,9 +49,10 @@ const effectiveRoute = computed(() => {
   return VIEWS[route.value] ? route.value : "dashboard";
 });
 const currentView = computed(() => VIEWS[effectiveRoute.value] || DashboardView);
-const activeLabel = computed(
-  () => NAV_ITEMS.find((i) => i.name === effectiveRoute.value)?.label || "Dashboard",
-);
+const activeLabel = computed(() => {
+  const item = NAV_ITEMS.find((i) => i.name === effectiveRoute.value);
+  return item ? t(item.labelKey) : t("nav.dashboard");
+});
 const visibleNav = computed(() => NAV_ITEMS.filter((i) => (i.admin ? admin.value : true)));
 
 function go(item) {
@@ -90,7 +93,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div v-if="!store.ready" class="loading">Loading…</div>
+  <div v-if="!store.ready" class="loading">{{ t("app.loading") }}</div>
   <InviteView v-else-if="showInvite" />
   <LoginView v-else-if="showLogin" @logged-in="onLoggedIn" />
   <div v-else class="layout">
@@ -104,23 +107,24 @@ onMounted(async () => {
           type="button"
           @click="go(item)"
         >
-          <span class="icon">{{ item.icon }}</span><span class="label">{{ item.label }}</span>
+          <span class="icon">{{ item.icon }}</span><span class="label">{{ t(item.labelKey) }}</span>
         </button>
       </nav>
       <div class="sidebar-foot">
         <div class="sidebar-user">
           <strong>{{ store.user.username }}</strong>
-          <span class="badge neutral">{{ store.user.role }}</span>
+          <span class="badge neutral">{{ enumLabel("role", store.user.role) }}</span>
         </div>
-        <button class="btn small" type="button" @click="logout">Sign out</button>
+        <button class="btn small" type="button" @click="logout">{{ t("app.signOut") }}</button>
       </div>
     </aside>
     <div class="main">
       <header class="topbar">
         <h1>{{ activeLabel }}</h1>
         <div class="topbar-right">
-          <span>signed in as</span>
+          <span>{{ t("app.signedInAs") }}</span>
           <strong>{{ store.user.username }}</strong>
+          <LanguageSwitcher />
         </div>
       </header>
       <main class="content">

@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, ref } from "vue";
 import { api, fmtTime, statusClass } from "../api.js";
+import { enumLabel, t } from "../i18n.js";
 import { toast } from "../store.js";
 
 const plugins = ref([]);
@@ -26,29 +27,26 @@ onMounted(load);
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Plugins</h2>
-          <div class="card-sub">
-            Native plugins loaded at startup with ABI v1 negotiation, capability grants and per-hook timeouts. Capability
-            grants are not a security sandbox.
-          </div>
+          <h2>{{ t("plugins.title") }}</h2>
+          <div class="card-sub">{{ t("plugins.subtitle") }}</div>
         </div>
-        <button class="btn small" :disabled="loading" @click="load">Refresh</button>
+        <button class="btn small" :disabled="loading" @click="load">{{ t("common.refresh") }}</button>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Plugin</th>
-              <th>Status</th>
-              <th>Fail policy</th>
-              <th>Requested capabilities</th>
-              <th>Granted capabilities</th>
-              <th class="num">Hook calls</th>
-              <th class="num">Errors</th>
-              <th class="num">Slow</th>
-              <th class="num">Active</th>
-              <th>Loaded at</th>
-              <th>Error</th>
+              <th>{{ t("plugins.plugin") }}</th>
+              <th>{{ t("common.status") }}</th>
+              <th>{{ t("plugins.failPolicy") }}</th>
+              <th>{{ t("plugins.requestedCaps") }}</th>
+              <th>{{ t("plugins.grantedCaps") }}</th>
+              <th class="num">{{ t("plugins.hookCalls") }}</th>
+              <th class="num">{{ t("plugins.errors") }}</th>
+              <th class="num">{{ t("plugins.slow") }}</th>
+              <th class="num">{{ t("plugins.active") }}</th>
+              <th>{{ t("plugins.loadedAt") }}</th>
+              <th>{{ t("common.error") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -58,8 +56,12 @@ onMounted(load);
                 <div class="muted small mono">{{ p.id }} v{{ p.version }}</div>
                 <div class="muted small mono">{{ p.path }}</div>
               </td>
-              <td><span :class="statusClass(p.status === 'loaded' ? 'active' : 'failed')">{{ p.status }}</span></td>
-              <td>{{ p.fail_policy || "-" }}</td>
+              <td>
+                <span :class="statusClass(p.status === 'loaded' ? 'active' : 'failed')">
+                  {{ enumLabel("status", p.status) }}
+                </span>
+              </td>
+              <td>{{ enumLabel("failPolicy", p.fail_policy) }}</td>
               <td class="mono small">{{ (p.requested_capabilities || []).join(", ") || "-" }}</td>
               <td class="mono small">{{ (p.granted_capabilities || []).join(", ") || "-" }}</td>
               <td class="num">{{ p.hook_calls }}</td>
@@ -70,18 +72,15 @@ onMounted(load);
               <td class="small">{{ p.error || "-" }}</td>
             </tr>
             <tr v-if="!plugins.length">
-              <td colspan="11" class="empty">
-                No plugins loaded. Enable plugins in the gateway config and place signed plugin libraries in the
-                configured paths.
-              </td>
+              <td colspan="11" class="empty">{{ t("plugins.empty") }}</td>
             </tr>
           </tbody>
         </table>
       </div>
     </div>
     <div class="card">
-      <h2>Plugin details</h2>
-      <div class="card-sub">Raw runtime state, metrics and error information for each configured plugin.</div>
+      <h2>{{ t("plugins.details") }}</h2>
+      <div class="card-sub">{{ t("plugins.detailsSubtitle") }}</div>
       <pre class="inline-json" style="margin-top: 10px">{{ JSON.stringify(plugins, null, 2) }}</pre>
     </div>
   </div>

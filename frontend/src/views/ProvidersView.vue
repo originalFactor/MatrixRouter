@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, reactive, ref } from "vue";
 import { api, fmtMicros, fmtTime, parseJsonText, protocolLabel, statusClass } from "../api.js";
+import { enumLabel, t } from "../i18n.js";
 import { toast } from "../store.js";
 
 const templates = ref([]);
@@ -35,12 +36,12 @@ const keyForm = reactive({ name: "default", secret: "", weight: 1 });
 
 async function load() {
   try {
-    const [t, a] = await Promise.all([
+    const [tplRes, acctRes] = await Promise.all([
       api("/admin/api/provider-templates"),
       api("/admin/api/provider-accounts"),
     ]);
-    templates.value = t.templates || [];
-    accounts.value = a.accounts || [];
+    templates.value = tplRes.templates || [];
+    accounts.value = acctRes.accounts || [];
     if (!accountForm.template_id && templates.value.length) {
       accountForm.template_id = templates.value[0].id;
     }
@@ -87,16 +88,16 @@ function resetTemplateForm() {
   });
 }
 
-function editTemplate(t) {
+function editTemplate(tpl) {
   Object.assign(tplForm, {
-    id: t.id,
-    name: t.name,
-    protocol: t.protocol,
-    base_url: t.base_url,
-    auth_style: t.auth_style || "bearer",
-    model_mapping: JSON.stringify(t.model_mapping || {}, null, 2),
-    capabilities: JSON.stringify(t.capabilities || {}, null, 2),
-    nonsecret_headers: JSON.stringify(t.nonsecret_headers || {}, null, 2),
+    id: tpl.id,
+    name: tpl.name,
+    protocol: tpl.protocol,
+    base_url: tpl.base_url,
+    auth_style: tpl.auth_style || "bearer",
+    model_mapping: JSON.stringify(tpl.model_mapping || {}, null, 2),
+    capabilities: JSON.stringify(tpl.capabilities || {}, null, 2),
+    nonsecret_headers: JSON.stringify(tpl.nonsecret_headers || {}, null, 2),
   });
 }
 
@@ -112,13 +113,13 @@ async function saveTemplate() {
       capabilities: parseJsonText(tplForm.capabilities, {}),
       nonsecret_headers: parseJsonText(tplForm.nonsecret_headers, {}),
     };
-    if (!body.name || !body.base_url) throw new Error("Name and base URL are required");
+    if (!body.name || !body.base_url) throw new Error(t("providers.templateRequired"));
     if (tplForm.id) {
       await api(`/admin/api/provider-templates/${tplForm.id}`, { method: "PATCH", body });
-      toast("Provider template updated", "success");
+      toast(t("providers.templateUpdated"), "success");
     } else {
       await api("/admin/api/provider-templates", { method: "POST", body });
-      toast("Provider template created", "success");
+      toast(t("providers.templateCreated"), "success");
     }
     resetTemplateForm();
     await load();
@@ -129,12 +130,12 @@ async function saveTemplate() {
   }
 }
 
-async function deleteTemplate(t) {
-  if (!window.confirm(`Delete provider template "${t.name}"?`)) return;
+async function deleteTemplate(tpl) {
+  if (!window.confirm(t("providers.templateDeleteConfirm", { name: tpl.name }))) return;
   try {
-    await api(`/admin/api/provider-templates/${t.id}`, { method: "DELETE" });
-    toast("Provider template deleted", "success");
-    if (tplForm.id === t.id) resetTemplateForm();
+    await api(`/admin/api/provider-templates/${tpl.id}`, { method: "DELETE" });
+    toast(t("providers.templateDeleted"), "success");
+    if (tplForm.id === tpl.id) resetTemplateForm();
     await load();
   } catch (e) {
     toast(e.message, "error");
@@ -166,14 +167,14 @@ async function saveAccount() {
       status: accountForm.status,
       nonsecret_config: parseJsonText(accountForm.nonsecret_config, {}),
     };
-    if (!body.template_id || !body.name) throw new Error("Template and name are required");
+    if (!body.template_id || !body.name) throw new Error(t("providers.templateAndNameRequired"));
     let res;
     if (accountForm.id) {
       res = await api(`/admin/api/provider-accounts/${accountForm.id}`, { method: "PATCH", body });
-      toast("Provider account updated", "success");
+      toast(t("providers.accountUpdated"), "success");
     } else {
       res = await api("/admin/api/provider-accounts", { method: "POST", body });
-      toast("Provider account created", "success");
+      toast(t("providers.accountCreated"), "success");
       selectedId.value = res.id;
     }
     await load();
@@ -186,10 +187,10 @@ async function saveAccount() {
 }
 
 async function deleteAccount(a) {
-  if (!window.confirm(`Delete provider account "${a.name}"?`)) return;
+  if (!window.confirm(t("providers.accountDeleteConfirm", { name: a.name }))) return;
   try {
     await api(`/admin/api/provider-accounts/${a.id}`, { method: "DELETE" });
-    toast("Provider account deleted", "success");
+    toast(t("providers.accountDeleted"), "success");
     if (selectedId.value === a.id) {
       selectedId.value = "";
       detail.value = null;
@@ -203,7 +204,7 @@ async function deleteAccount(a) {
 
 async function addKey() {
   if (!selectedId.value || !keyForm.secret.trim()) {
-    toast("Secret is required", "error");
+    toast(t("providers.secretRequired"), "error");
     return;
   }
   busy.value = true;
@@ -213,7 +214,7 @@ async function addKey() {
       body: { name: keyForm.name || "default", secret: keyForm.secret.trim(), weight: Number(keyForm.weight) },
     });
     keyForm.secret = "";
-    toast(`Provider key added (prefix ${res.prefix}); secret is encrypted and never shown again.`, "success");
+    toast(t("providers.keyAdded", { prefix: res.prefix }), "success");
     await loadDetail();
   } catch (e) {
     toast(e.message, "error");
@@ -225,7 +226,7 @@ async function addKey() {
 async function setKeyStatus(k, status) {
   try {
     await api(`/admin/api/provider-keys/${k.id}`, { method: "PATCH", body: { status } });
-    toast(`Key ${status}`, "success");
+    toast(t("providers.keyStatusChanged", { status: enumLabel("status", status) }), "success");
     await loadDetail();
   } catch (e) {
     toast(e.message, "error");
@@ -233,10 +234,10 @@ async function setKeyStatus(k, status) {
 }
 
 async function deleteKey(k) {
-  if (!window.confirm(`Delete provider key "${k.name}" (${k.prefix})?`)) return;
+  if (!window.confirm(t("providers.keyDeleteConfirm", { name: k.name, prefix: k.prefix }))) return;
   try {
     await api(`/admin/api/provider-keys/${k.id}`, { method: "DELETE" });
-    toast("Provider key deleted", "success");
+    toast(t("providers.keyDeleted"), "success");
     await loadDetail();
   } catch (e) {
     toast(e.message, "error");
@@ -250,7 +251,13 @@ async function enqueueTask(type) {
       method: "POST",
       body: { type },
     });
-    toast(`Sidecar ${type} task enqueued (${res.task_id.slice(0, 8)}…)`, "success");
+    toast(
+      t("providers.taskEnqueued", {
+        type: enumLabel("taskType", type),
+        id: res.task_id.slice(0, 8),
+      }),
+      "success",
+    );
   } catch (e) {
     toast(e.message, "error");
   }
@@ -267,53 +274,53 @@ onMounted(async () => {
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Provider templates</h2>
-          <div class="card-sub">Protocol, base URL, auth style, capabilities and model mapping</div>
+          <h2>{{ t("providers.templates") }}</h2>
+          <div class="card-sub">{{ t("providers.templatesSubtitle") }}</div>
         </div>
-        <button class="btn small" @click="resetTemplateForm">New template</button>
+        <button class="btn small" @click="resetTemplateForm">{{ t("providers.newTemplate") }}</button>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Protocol</th>
-              <th>Base URL</th>
-              <th>Auth</th>
-              <th>Capabilities</th>
-              <th class="num">Version</th>
+              <th>{{ t("common.name") }}</th>
+              <th>{{ t("common.protocol") }}</th>
+              <th>{{ t("providers.baseUrl") }}</th>
+              <th>{{ t("providers.auth") }}</th>
+              <th>{{ t("providers.capabilities") }}</th>
+              <th class="num">{{ t("providers.version") }}</th>
               <th></th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="t in templates" :key="t.id" :class="{ selected: tplForm.id === t.id }">
-              <td><strong>{{ t.name }}</strong></td>
-              <td>{{ protocolLabel(t.protocol) }}</td>
-              <td class="mono">{{ t.base_url }}</td>
-              <td>{{ t.auth_style }}</td>
-              <td class="mono">{{ JSON.stringify(t.capabilities) }}</td>
-              <td class="num">{{ t.config_version }}</td>
+            <tr v-for="tpl in templates" :key="tpl.id" :class="{ selected: tplForm.id === tpl.id }">
+              <td><strong>{{ tpl.name }}</strong></td>
+              <td>{{ protocolLabel(tpl.protocol) }}</td>
+              <td class="mono">{{ tpl.base_url }}</td>
+              <td>{{ tpl.auth_style }}</td>
+              <td class="mono">{{ JSON.stringify(tpl.capabilities) }}</td>
+              <td class="num">{{ tpl.config_version }}</td>
               <td class="nowrap">
-                <button class="btn small" @click="editTemplate(t)">Edit</button>
-                <button class="btn small danger" @click="deleteTemplate(t)">Delete</button>
+                <button class="btn small" @click="editTemplate(tpl)">{{ t("common.edit") }}</button>
+                <button class="btn small danger" @click="deleteTemplate(tpl)">{{ t("common.delete") }}</button>
               </td>
             </tr>
             <tr v-if="!templates.length">
-              <td colspan="7" class="empty">No provider templates yet.</td>
+              <td colspan="7" class="empty">{{ t("providers.noTemplates") }}</td>
             </tr>
           </tbody>
         </table>
       </div>
 
       <form class="form" style="margin-top: 14px" @submit.prevent="saveTemplate">
-        <h3>{{ tplForm.id ? "Edit template" : "Create template" }}</h3>
+        <h3>{{ tplForm.id ? t("providers.editTemplate") : t("providers.createTemplate") }}</h3>
         <div class="form-row">
           <div class="field">
-            <label>Name</label>
-            <input v-model="tplForm.name" class="input" placeholder="primary-openai" required />
+            <label>{{ t("common.name") }}</label>
+            <input v-model="tplForm.name" class="input" :placeholder="t('providers.namePlaceholder')" required />
           </div>
           <div class="field">
-            <label>Protocol</label>
+            <label>{{ t("common.protocol") }}</label>
             <select v-model="tplForm.protocol" class="input">
               <option value="openai_chat">OpenAI Chat Completions</option>
               <option value="openai_responses">OpenAI Responses</option>
@@ -321,11 +328,16 @@ onMounted(async () => {
             </select>
           </div>
           <div class="field">
-            <label>Base URL</label>
-            <input v-model="tplForm.base_url" class="input" placeholder="https://api.example.com/v1" required />
+            <label>{{ t("providers.baseUrl") }}</label>
+            <input
+              v-model="tplForm.base_url"
+              class="input"
+              :placeholder="t('providers.baseUrlPlaceholder')"
+              required
+            />
           </div>
           <div class="field">
-            <label>Auth style</label>
+            <label>{{ t("providers.authStyle") }}</label>
             <select v-model="tplForm.auth_style" class="input">
               <option value="bearer">bearer</option>
               <option value="x-api-key">x-api-key</option>
@@ -334,23 +346,25 @@ onMounted(async () => {
         </div>
         <div class="form-row">
           <div class="field">
-            <label>Model mapping (JSON)</label>
+            <label>{{ t("providers.modelMapping") }}</label>
             <textarea v-model="tplForm.model_mapping" class="input" rows="3"></textarea>
           </div>
           <div class="field">
-            <label>Capabilities (JSON; include "models" array for /v1/models)</label>
+            <label>{{ t("providers.capabilitiesLabel") }}</label>
             <textarea v-model="tplForm.capabilities" class="input" rows="3"></textarea>
           </div>
           <div class="field">
-            <label>Nonsecret headers (JSON)</label>
+            <label>{{ t("providers.nonsecretHeaders") }}</label>
             <textarea v-model="tplForm.nonsecret_headers" class="input" rows="3"></textarea>
           </div>
         </div>
         <div class="btn-row">
           <button class="btn primary" type="submit" :disabled="busy">
-            {{ tplForm.id ? "Save template" : "Create template" }}
+            {{ tplForm.id ? t("providers.saveTemplate") : t("providers.createTemplateAction") }}
           </button>
-          <button v-if="tplForm.id" class="btn" type="button" @click="resetTemplateForm">Cancel</button>
+          <button v-if="tplForm.id" class="btn" type="button" @click="resetTemplateForm">
+            {{ t("common.cancel") }}
+          </button>
         </div>
       </form>
     </div>
@@ -358,22 +372,22 @@ onMounted(async () => {
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Provider accounts &amp; key pool</h2>
-          <div class="card-sub">Select an account to manage its encrypted keys, health and sidecar tasks</div>
+          <h2>{{ t("providers.accounts") }}</h2>
+          <div class="card-sub">{{ t("providers.accountsSubtitle") }}</div>
         </div>
-        <button class="btn small" @click="load">Refresh</button>
+        <button class="btn small" @click="load">{{ t("common.refresh") }}</button>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Template</th>
-              <th>Endpoint</th>
-              <th class="num">Priority / Weight</th>
-              <th>Status</th>
-              <th class="num">Balance</th>
-              <th>Last check-in</th>
+              <th>{{ t("common.name") }}</th>
+              <th>{{ t("common.template") }}</th>
+              <th>{{ t("common.endpoint") }}</th>
+              <th class="num">{{ t("providers.priorityWeight") }}</th>
+              <th>{{ t("common.status") }}</th>
+              <th class="num">{{ t("providers.balance") }}</th>
+              <th>{{ t("providers.lastCheckin") }}</th>
               <th></th>
             </tr>
           </thead>
@@ -389,15 +403,15 @@ onMounted(async () => {
               <td>{{ a.template_name || a.template_id }}</td>
               <td class="mono">{{ a.endpoint || "-" }}</td>
               <td class="num">{{ a.priority }} / {{ a.weight }}</td>
-              <td><span :class="statusClass(a.status)">{{ a.status }}</span></td>
+              <td><span :class="statusClass(a.status)">{{ enumLabel("status", a.status) }}</span></td>
               <td class="num">{{ a.balance_micros == null ? "-" : fmtMicros(a.balance_micros, a.balance_currency) }}</td>
               <td class="nowrap">{{ a.last_checkin_at ? fmtTime(a.last_checkin_at) : "-" }}</td>
               <td>
-                <button class="btn small danger" @click.stop="deleteAccount(a)">Delete</button>
+                <button class="btn small danger" @click.stop="deleteAccount(a)">{{ t("common.delete") }}</button>
               </td>
             </tr>
             <tr v-if="!accounts.length">
-              <td colspan="8" class="empty">No provider accounts yet.</td>
+              <td colspan="8" class="empty">{{ t("providers.noAccounts") }}</td>
             </tr>
           </tbody>
         </table>
@@ -407,50 +421,52 @@ onMounted(async () => {
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>{{ accountForm.id ? `Account: ${accountForm.name}` : "Create provider account" }}</h2>
-          <div class="card-sub">Secrets live only in the encrypted key pool; account config is non-secret JSON</div>
+          <h2>{{ accountForm.id ? t("providers.accountTitle", { name: accountForm.name }) : t("providers.createAccountTitle") }}</h2>
+          <div class="card-sub">{{ t("providers.accountSubtitle") }}</div>
         </div>
-        <button v-if="accountForm.id" class="btn small" @click="resetAccountForm">New account</button>
+        <button v-if="accountForm.id" class="btn small" @click="resetAccountForm">{{ t("providers.newAccount") }}</button>
       </div>
       <form class="form" @submit.prevent="saveAccount">
         <div class="form-row">
           <div class="field">
-            <label>Template</label>
+            <label>{{ t("common.template") }}</label>
             <select v-model="accountForm.template_id" class="input">
-              <option v-for="t in templates" :key="t.id" :value="t.id">{{ t.name }} ({{ protocolLabel(t.protocol) }})</option>
+              <option v-for="tpl in templates" :key="tpl.id" :value="tpl.id">
+                {{ tpl.name }} ({{ protocolLabel(tpl.protocol) }})
+              </option>
             </select>
           </div>
           <div class="field">
-            <label>Name</label>
+            <label>{{ t("common.name") }}</label>
             <input v-model="accountForm.name" class="input" placeholder="account-1" required />
           </div>
           <div class="field">
-            <label>Endpoint override</label>
-            <input v-model="accountForm.endpoint" class="input" placeholder="optional" />
+            <label>{{ t("providers.endpointOverride") }}</label>
+            <input v-model="accountForm.endpoint" class="input" :placeholder="t('common.optional')" />
           </div>
           <div class="field">
-            <label>Priority</label>
+            <label>{{ t("common.priority") }}</label>
             <input v-model.number="accountForm.priority" type="number" class="input" />
           </div>
           <div class="field">
-            <label>Weight</label>
+            <label>{{ t("common.weight") }}</label>
             <input v-model.number="accountForm.weight" type="number" min="1" class="input" />
           </div>
           <div class="field">
-            <label>Status</label>
+            <label>{{ t("common.status") }}</label>
             <select v-model="accountForm.status" class="input">
-              <option value="active">active</option>
-              <option value="disabled">disabled</option>
+              <option value="active">{{ enumLabel("status", "active") }}</option>
+              <option value="disabled">{{ enumLabel("status", "disabled") }}</option>
             </select>
           </div>
         </div>
         <div class="field">
-          <label>Non-secret config (JSON, e.g. sidecar check-in/balance config)</label>
+          <label>{{ t("providers.nonsecretConfig") }}</label>
           <textarea v-model="accountForm.nonsecret_config" class="input" rows="5"></textarea>
         </div>
         <div class="btn-row">
           <button class="btn primary" type="submit" :disabled="busy">
-            {{ accountForm.id ? "Save account" : "Create account" }}
+            {{ accountForm.id ? t("providers.saveAccount") : t("providers.createAccount") }}
           </button>
         </div>
       </form>
@@ -459,28 +475,28 @@ onMounted(async () => {
     <div v-if="detail" class="card">
       <div class="card-head">
         <div>
-          <h2>Key pool · {{ detail.name }}</h2>
+          <h2>{{ t("providers.keyPoolTitle", { name: detail.name }) }}</h2>
           <div class="card-sub">
-            Secret material is encrypted at rest; only a short prefix is exposed. Auth: {{ detail.template?.auth_style || "bearer" }}
+            {{ t("providers.keyPoolSubtitle", { auth: detail.template?.auth_style || "bearer" }) }}
           </div>
         </div>
         <div class="btn-row">
-          <button class="btn small" @click="enqueueTask('checkin')">Enqueue check-in</button>
-          <button class="btn small" @click="enqueueTask('balance')">Enqueue balance query</button>
+          <button class="btn small" @click="enqueueTask('checkin')">{{ t("providers.enqueueCheckin") }}</button>
+          <button class="btn small" @click="enqueueTask('balance')">{{ t("providers.enqueueBalance") }}</button>
         </div>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Prefix</th>
-              <th>Status</th>
-              <th class="num">Weight</th>
-              <th class="num">Failures</th>
-              <th>Cooldown</th>
-              <th>Last used</th>
-              <th>Last error</th>
+              <th>{{ t("common.name") }}</th>
+              <th>{{ t("common.prefix") }}</th>
+              <th>{{ t("common.status") }}</th>
+              <th class="num">{{ t("common.weight") }}</th>
+              <th class="num">{{ t("providers.failures") }}</th>
+              <th>{{ t("providers.cooldown") }}</th>
+              <th>{{ t("common.lastUsed") }}</th>
+              <th>{{ t("providers.lastError") }}</th>
               <th></th>
             </tr>
           </thead>
@@ -488,7 +504,7 @@ onMounted(async () => {
             <tr v-for="k in detail.keys || []" :key="k.id">
               <td>{{ k.name }}</td>
               <td class="mono">{{ k.prefix }}</td>
-              <td><span :class="statusClass(k.status)">{{ k.status }}</span></td>
+              <td><span :class="statusClass(k.status)">{{ enumLabel("status", k.status) }}</span></td>
               <td class="num">{{ k.weight }}</td>
               <td class="num">{{ k.consecutive_failures }}</td>
               <td class="nowrap">{{ k.cooldown_until && k.cooldown_until > new Date().toISOString() ? fmtTime(k.cooldown_until) : "-" }}</td>
@@ -499,37 +515,37 @@ onMounted(async () => {
                   v-if="k.status === 'active'"
                   class="btn small"
                   @click="setKeyStatus(k, 'disabled')"
-                >Disable</button>
+                >{{ t("providers.disable") }}</button>
                 <button
                   v-else
                   class="btn small"
                   @click="setKeyStatus(k, 'active')"
-                >Enable</button>
-                <button class="btn small danger" @click="deleteKey(k)">Delete</button>
+                >{{ t("providers.enable") }}</button>
+                <button class="btn small danger" @click="deleteKey(k)">{{ t("common.delete") }}</button>
               </td>
             </tr>
             <tr v-if="!(detail.keys || []).length">
-              <td colspan="9" class="empty">No provider keys yet.</td>
+              <td colspan="9" class="empty">{{ t("providers.noKeys") }}</td>
             </tr>
           </tbody>
         </table>
       </div>
       <form class="form-row" style="margin-top: 12px" @submit.prevent="addKey">
         <div class="field">
-          <label>Key name</label>
+          <label>{{ t("providers.keyName") }}</label>
           <input v-model="keyForm.name" class="input" placeholder="default" />
         </div>
         <div class="field">
-          <label>Secret (never displayed again)</label>
+          <label>{{ t("providers.secret") }}</label>
           <input v-model="keyForm.secret" class="input" type="password" autocomplete="off" placeholder="sk-..." required />
         </div>
         <div class="field">
-          <label>Weight</label>
+          <label>{{ t("common.weight") }}</label>
           <input v-model.number="keyForm.weight" type="number" min="1" class="input" />
         </div>
         <div class="field">
           <label>&nbsp;</label>
-          <button class="btn primary" type="submit" :disabled="busy">Add encrypted key</button>
+          <button class="btn primary" type="submit" :disabled="busy">{{ t("providers.addEncryptedKey") }}</button>
         </div>
       </form>
     </div>

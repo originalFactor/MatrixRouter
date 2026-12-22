@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, reactive, ref } from "vue";
 import { api, fmtMicros, fmtNumber, fmtTime, protocolLabel, statusClass } from "../api.js";
+import { enumLabel, t, yesNo } from "../i18n.js";
 import { toast } from "../store.js";
 
 const requests = ref([]);
@@ -41,46 +42,46 @@ onMounted(load);
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Requests</h2>
-          <div class="card-sub">Gateway request records with attempts, usage and billing detail</div>
+          <h2>{{ t("requests.title") }}</h2>
+          <div class="card-sub">{{ t("requests.subtitle") }}</div>
         </div>
-        <button class="btn small" :disabled="loading" @click="load">Refresh</button>
+        <button class="btn small" :disabled="loading" @click="load">{{ t("common.refresh") }}</button>
       </div>
       <div class="toolbar">
         <div class="field">
-          <label>Status</label>
+          <label>{{ t("common.status") }}</label>
           <select v-model="filters.status" class="input">
-            <option value="">all</option>
-            <option value="pending">pending</option>
-            <option value="succeeded">succeeded</option>
-            <option value="failed">failed</option>
-            <option value="cancelled">cancelled</option>
-            <option value="partial">partial</option>
+            <option value="">{{ t("common.all") }}</option>
+            <option value="pending">{{ enumLabel("status", "pending") }}</option>
+            <option value="succeeded">{{ enumLabel("status", "succeeded") }}</option>
+            <option value="failed">{{ enumLabel("status", "failed") }}</option>
+            <option value="cancelled">{{ enumLabel("status", "cancelled") }}</option>
+            <option value="partial">{{ enumLabel("status", "partial") }}</option>
           </select>
         </div>
         <div class="field">
-          <label>User ID</label>
-          <input v-model="filters.user_id" class="input" placeholder="optional" />
+          <label>{{ t("common.userId") }}</label>
+          <input v-model="filters.user_id" class="input" :placeholder="t('common.optional')" />
         </div>
         <div class="field">
-          <label>Limit</label>
+          <label>{{ t("common.limit") }}</label>
           <input v-model.number="filters.limit" type="number" min="1" max="500" class="input" />
         </div>
-        <button class="btn" @click="load">Apply filters</button>
+        <button class="btn" @click="load">{{ t("requests.applyFilters") }}</button>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Created</th>
-              <th>Request</th>
-              <th>User</th>
-              <th>Model</th>
-              <th>Protocol</th>
-              <th>Status</th>
-              <th>HTTP</th>
-              <th>Finish</th>
-              <th>Committed</th>
+              <th>{{ t("requests.created") }}</th>
+              <th>{{ t("common.request") }}</th>
+              <th>{{ t("common.user") }}</th>
+              <th>{{ t("common.model") }}</th>
+              <th>{{ t("common.protocol") }}</th>
+              <th>{{ t("common.status") }}</th>
+              <th>{{ t("common.http") }}</th>
+              <th>{{ t("requests.finish") }}</th>
+              <th>{{ t("requests.committed") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -101,13 +102,13 @@ onMounted(load);
                   → {{ protocolLabel(r.upstream_protocol) }}
                 </span>
               </td>
-              <td><span :class="statusClass(r.status)">{{ r.status }}</span></td>
+              <td><span :class="statusClass(r.status)">{{ enumLabel("status", r.status) }}</span></td>
               <td class="num">{{ r.client_status_code || "-" }}</td>
               <td>{{ r.finish_reason || "-" }}</td>
-              <td>{{ r.committed ? "yes" : "no" }}</td>
+              <td>{{ yesNo(r.committed) }}</td>
             </tr>
             <tr v-if="!requests.length">
-              <td colspan="9" class="empty">No requests match the filters.</td>
+              <td colspan="9" class="empty">{{ t("requests.noMatch") }}</td>
             </tr>
           </tbody>
         </table>
@@ -117,69 +118,73 @@ onMounted(load);
     <div v-if="detail" class="card">
       <div class="card-head">
         <div>
-          <h2>Request detail</h2>
+          <h2>{{ t("requests.detailTitle") }}</h2>
           <div class="card-sub mono">{{ detail.request.id }}</div>
         </div>
-        <span :class="statusClass(detail.request.status)">{{ detail.request.status }}</span>
+        <span :class="statusClass(detail.request.status)">{{ enumLabel("status", detail.request.status) }}</span>
       </div>
       <dl class="kv">
-        <dt>User / credential</dt>
+        <dt>{{ t("requests.userCredential") }}</dt>
         <dd class="mono">{{ detail.request.user_id }} / {{ detail.request.credential_id }}</dd>
-        <dt>Session</dt>
+        <dt>{{ t("requests.session") }}</dt>
         <dd class="mono">{{ detail.request.session_id || "-" }}</dd>
-        <dt>Model</dt>
+        <dt>{{ t("common.model") }}</dt>
         <dd>{{ detail.request.model }} ({{ protocolLabel(detail.request.protocol) }} → {{ protocolLabel(detail.request.upstream_protocol) }})</dd>
-        <dt>Stream</dt>
-        <dd>{{ detail.request.is_stream ? "yes" : "no" }}</dd>
-        <dt>Trace ID</dt>
+        <dt>{{ t("requests.stream") }}</dt>
+        <dd>{{ yesNo(detail.request.is_stream) }}</dd>
+        <dt>{{ t("requests.traceId") }}</dt>
         <dd class="mono">{{ detail.request.trace_id }}</dd>
-        <dt>Route policy</dt>
+        <dt>{{ t("requests.routePolicy") }}</dt>
         <dd class="mono">{{ detail.request.route_policy_id || "-" }}</dd>
-        <dt>Price version</dt>
+        <dt>{{ t("requests.priceVersion") }}</dt>
         <dd class="mono">{{ detail.request.price_version_id || "-" }}</dd>
-        <dt>Provider</dt>
+        <dt>{{ t("common.provider") }}</dt>
         <dd class="mono">
-          template {{ detail.request.provider_template_id || "-" }} · account {{ detail.request.provider_account_id || "-" }} · key {{ detail.request.provider_key_id || "-" }}
+          {{ t("requests.providerSummary", {
+            template: detail.request.provider_template_id || "-",
+            account: detail.request.provider_account_id || "-",
+            key: detail.request.provider_key_id || "-",
+          }) }}
         </dd>
-        <dt>Error</dt>
+        <dt>{{ t("common.error") }}</dt>
         <dd>
           <span v-if="detail.request.error_category" class="badge bad">{{ detail.request.error_category }}</span>
           {{ detail.request.error_message || "-" }}
         </dd>
-        <dt>Started / finished</dt>
+        <dt>{{ t("requests.startedFinished") }}</dt>
         <dd>{{ fmtTime(detail.request.started_at) }} → {{ fmtTime(detail.request.finished_at) }}</dd>
       </dl>
 
-      <h3 style="margin-top: 16px">Attempts</h3>
+      <h3 style="margin-top: 16px">{{ t("requests.attempts") }}</h3>
       <div class="table-wrap" style="margin-top: 8px">
         <table>
           <thead>
             <tr>
               <th class="num">#</th>
-              <th>Status</th>
-              <th>Provider</th>
-              <th>Model</th>
-              <th>Upstream</th>
-              <th class="num">HTTP</th>
-              <th>Error</th>
-              <th>Committed</th>
-              <th>Started</th>
+              <th>{{ t("common.status") }}</th>
+              <th>{{ t("common.provider") }}</th>
+              <th>{{ t("common.model") }}</th>
+              <th>{{ t("common.upstream") }}</th>
+              <th class="num">{{ t("common.http") }}</th>
+              <th>{{ t("common.error") }}</th>
+              <th>{{ t("requests.committed") }}</th>
+              <th>{{ t("common.started") }}</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="a in detail.attempts || []" :key="a.id">
               <td class="num">{{ a.attempt_no }}</td>
-              <td><span :class="statusClass(a.status)">{{ a.status }}</span></td>
+              <td><span :class="statusClass(a.status)">{{ enumLabel("status", a.status) }}</span></td>
               <td class="mono">{{ (a.provider_account_id || "-").slice(0, 8) }} / {{ (a.provider_key_id || "-").slice(0, 8) }}</td>
               <td>{{ a.model }}</td>
               <td>{{ protocolLabel(a.upstream_protocol) }}</td>
               <td class="num">{{ a.http_status || "-" }}</td>
               <td class="small">{{ a.error_category }} {{ a.error_message }}</td>
-              <td>{{ a.committed ? "yes" : "no" }}</td>
+              <td>{{ yesNo(a.committed) }}</td>
               <td class="nowrap">{{ fmtTime(a.started_at) }}</td>
             </tr>
             <tr v-if="!(detail.attempts || []).length">
-              <td colspan="9" class="empty">No attempts recorded.</td>
+              <td colspan="9" class="empty">{{ t("requests.noAttempts") }}</td>
             </tr>
           </tbody>
         </table>
@@ -187,45 +192,51 @@ onMounted(load);
 
       <div class="grid two" style="margin-top: 16px">
         <div>
-          <h3>Usage</h3>
+          <h3>{{ t("requests.usageTitle") }}</h3>
           <dl v-if="detail.usage" class="kv" style="margin-top: 8px">
-            <dt>Source</dt>
-            <dd>{{ detail.usage.usage_source }}</dd>
-            <dt>Tokens</dt>
+            <dt>{{ t("common.source") }}</dt>
+            <dd>{{ enumLabel("usageSource", detail.usage.usage_source) }}</dd>
+            <dt>{{ t("requests.tokens") }}</dt>
             <dd>
-              prompt {{ fmtNumber(detail.usage.prompt_tokens) }} · completion
-              {{ fmtNumber(detail.usage.completion_tokens) }} · total {{ fmtNumber(detail.usage.total_tokens) }}
+              {{ t("requests.tokensSummary", {
+                prompt: fmtNumber(detail.usage.prompt_tokens),
+                completion: fmtNumber(detail.usage.completion_tokens),
+                total: fmtNumber(detail.usage.total_tokens),
+              }) }}
             </dd>
-            <dt>Cache / reasoning</dt>
+            <dt>{{ t("requests.cacheReasoning") }}</dt>
             <dd>
-              read {{ fmtNumber(detail.usage.cache_read_tokens) }} · write
-              {{ fmtNumber(detail.usage.cache_write_tokens) }} · reasoning {{ fmtNumber(detail.usage.reasoning_tokens) }}
+              {{ t("requests.cacheReasoningSummary", {
+                read: fmtNumber(detail.usage.cache_read_tokens),
+                write: fmtNumber(detail.usage.cache_write_tokens),
+                reasoning: fmtNumber(detail.usage.reasoning_tokens),
+              }) }}
             </dd>
-            <dt>Provider cost</dt>
+            <dt>{{ t("requests.providerCost") }}</dt>
             <dd>{{ fmtMicros(detail.usage.provider_cost_micros) }}</dd>
-            <dt>Price version</dt>
+            <dt>{{ t("requests.priceVersion") }}</dt>
             <dd class="mono">{{ detail.usage.price_version_id || "-" }}</dd>
           </dl>
-          <div v-else class="empty">No usage record.</div>
+          <div v-else class="empty">{{ t("requests.noUsage") }}</div>
         </div>
         <div>
-          <h3>Billing</h3>
+          <h3>{{ t("requests.billingTitle") }}</h3>
           <dl v-if="detail.billing" class="kv" style="margin-top: 8px">
-            <dt>Status</dt>
-            <dd><span :class="statusClass(detail.billing.status)">{{ detail.billing.status }}</span></dd>
-            <dt>Amount</dt>
+            <dt>{{ t("common.status") }}</dt>
+            <dd><span :class="statusClass(detail.billing.status)">{{ enumLabel("status", detail.billing.status) }}</span></dd>
+            <dt>{{ t("common.amount") }}</dt>
             <dd><strong>{{ fmtMicros(detail.billing.amount_micros, detail.billing.currency) }}</strong></dd>
-            <dt>Price version</dt>
+            <dt>{{ t("requests.priceVersion") }}</dt>
             <dd class="mono">{{ detail.billing.price_version_id || "-" }}</dd>
-            <dt>Created</dt>
+            <dt>{{ t("common.created") }}</dt>
             <dd>{{ fmtTime(detail.billing.created_at) }}</dd>
           </dl>
-          <div v-else class="empty">No billing record.</div>
+          <div v-else class="empty">{{ t("requests.noBilling") }}</div>
         </div>
       </div>
 
       <details style="margin-top: 16px">
-        <summary class="muted small">Raw request / usage JSON</summary>
+        <summary class="muted small">{{ t("requests.rawJson") }}</summary>
         <pre class="inline-json" style="margin-top: 8px">{{ JSON.stringify(detail, null, 2) }}</pre>
       </details>
     </div>

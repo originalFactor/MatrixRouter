@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, reactive, ref } from "vue";
 import { api, fmtTime } from "../api.js";
+import { enumLabel, t } from "../i18n.js";
 import { toast } from "../store.js";
 
 const events = ref([]);
@@ -27,7 +28,7 @@ async function loadAudit() {
 
 async function loadVersions() {
   if (!versionQuery.entity_type.trim() || !versionQuery.entity_id.trim()) {
-    toast("Enter both entity type and entity ID (e.g. provider_account, <account-id>).", "error");
+    toast(t("audit.entityRequired"), "error");
     return;
   }
   versionLoading.value = true;
@@ -38,7 +39,7 @@ async function loadVersions() {
     });
     const res = await api(`/admin/api/config-versions?${params.toString()}`);
     versions.value = res.versions || [];
-    if (!versions.value.length) toast("No config versions found for that entity.", "info");
+    if (!versions.value.length) toast(t("audit.noVersionsFound"), "info");
   } catch (e) {
     toast(e.message, "error");
   } finally {
@@ -54,48 +55,47 @@ onMounted(loadAudit);
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Audit events</h2>
-          <div class="card-sub">
-            Authentication, wallet, key and configuration changes. Secrets and full API keys are never written to audit
-            details.
-          </div>
+          <h2>{{ t("audit.events") }}</h2>
+          <div class="card-sub">{{ t("audit.eventsSubtitle") }}</div>
         </div>
-        <button class="btn small" :disabled="loading" @click="loadAudit">Refresh</button>
+        <button class="btn small" :disabled="loading" @click="loadAudit">{{ t("common.refresh") }}</button>
       </div>
       <div class="toolbar">
         <div class="field">
-          <label>Action filter</label>
-          <input v-model="filters.action" class="input" placeholder="e.g. wallet_adjusted" />
+          <label>{{ t("audit.actionFilter") }}</label>
+          <input v-model="filters.action" class="input" :placeholder="t('audit.actionPlaceholder')" />
         </div>
         <div class="field">
-          <label>Limit</label>
+          <label>{{ t("common.limit") }}</label>
           <input v-model.number="filters.limit" type="number" min="1" max="500" class="input" />
         </div>
-        <button class="btn" @click="loadAudit">Apply</button>
+        <button class="btn" @click="loadAudit">{{ t("common.apply") }}</button>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Time</th>
-              <th>Actor</th>
-              <th>Action</th>
-              <th>Object</th>
-              <th class="num">Config ver.</th>
-              <th>Detail</th>
+              <th>{{ t("common.time") }}</th>
+              <th>{{ t("common.actor") }}</th>
+              <th>{{ t("common.action") }}</th>
+              <th>{{ t("common.object") }}</th>
+              <th class="num">{{ t("audit.configVersion") }}</th>
+              <th>{{ t("common.detail") }}</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="e in events" :key="e.id">
               <td class="nowrap">{{ fmtTime(e.created_at) }}</td>
-              <td class="small">{{ e.actor_type }}<span v-if="e.actor_id" class="mono"> · {{ e.actor_id }}</span></td>
+              <td class="small">
+                {{ enumLabel("role", e.actor_type) }}<span v-if="e.actor_id" class="mono"> · {{ e.actor_id }}</span>
+              </td>
               <td><strong>{{ e.action }}</strong></td>
               <td class="mono small">{{ e.object_type }} · {{ e.object_id }}</td>
               <td class="num">{{ e.config_version ?? "-" }}</td>
               <td><pre class="inline-json" style="max-height: 120px">{{ JSON.stringify(e.detail, null, 2) }}</pre></td>
             </tr>
             <tr v-if="!events.length">
-              <td colspan="6" class="empty">No audit events match.</td>
+              <td colspan="6" class="empty">{{ t("audit.noEvents") }}</td>
             </tr>
           </tbody>
         </table>
@@ -105,15 +105,13 @@ onMounted(loadAudit);
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Configuration version history</h2>
-          <div class="card-sub">
-            Snapshots for provider templates, provider accounts, routing policies, price versions and quota policies.
-          </div>
+          <h2>{{ t("audit.versionHistory") }}</h2>
+          <div class="card-sub">{{ t("audit.versionSubtitle") }}</div>
         </div>
       </div>
       <div class="toolbar">
         <div class="field">
-          <label>Entity type</label>
+          <label>{{ t("audit.entityType") }}</label>
           <input
             v-model="versionQuery.entity_type"
             class="input"
@@ -129,20 +127,20 @@ onMounted(loadAudit);
           </datalist>
         </div>
         <div class="field">
-          <label>Entity ID</label>
-          <input v-model="versionQuery.entity_id" class="input" placeholder="uuid" />
+          <label>{{ t("audit.entityId") }}</label>
+          <input v-model="versionQuery.entity_id" class="input" :placeholder="t('audit.entityIdPlaceholder')" />
         </div>
-        <button class="btn" :disabled="versionLoading" @click="loadVersions">Load versions</button>
+        <button class="btn" :disabled="versionLoading" @click="loadVersions">{{ t("audit.loadVersions") }}</button>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th class="num">Version</th>
-              <th>Created</th>
-              <th>Actor</th>
-              <th>Note</th>
-              <th>Snapshot</th>
+              <th class="num">{{ t("audit.version") }}</th>
+              <th>{{ t("common.created") }}</th>
+              <th>{{ t("common.actor") }}</th>
+              <th>{{ t("common.note") }}</th>
+              <th>{{ t("audit.snapshot") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -154,7 +152,7 @@ onMounted(loadAudit);
               <td><pre class="inline-json">{{ JSON.stringify(v.snapshot, null, 2) }}</pre></td>
             </tr>
             <tr v-if="!versions.length">
-              <td colspan="5" class="empty">Enter an entity to inspect its configuration snapshots.</td>
+              <td colspan="5" class="empty">{{ t("audit.noVersions") }}</td>
             </tr>
           </tbody>
         </table>

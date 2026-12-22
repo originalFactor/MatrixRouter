@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { api, fmtClock, fmtMicros, fmtNumber, fmtTime } from "../api.js";
+import { api, fmtClock, fmtMicros, fmtNumber } from "../api.js";
+import { t } from "../i18n.js";
 import { toast } from "../store.js";
 import LineChart from "../components/LineChart.vue";
 
@@ -13,38 +14,46 @@ const error = ref("");
 let timer = null;
 
 const rangeOptions = [
-  { hours: 24, label: "24h" },
-  { hours: 6, label: "6h" },
-  { hours: 1, label: "1h" },
+  { hours: 24, labelKey: "dashboard.range24" },
+  { hours: 6, labelKey: "dashboard.range6" },
+  { hours: 1, labelKey: "dashboard.range1" },
 ];
 
 const bucketMinutes = computed(() => (rangeHours.value <= 1 ? 1 : rangeHours.value <= 6 ? 5 : 15));
-const bucketLabel = computed(() => `${bucketMinutes.value}m buckets · local timezone`);
+const bucketLabel = computed(() => t("dashboard.bucketLabel", { minutes: bucketMinutes.value }));
 const timezone = computed(() => {
   try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "local time";
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || t("dashboard.localTime");
   } catch {
-    return "local time";
+    return t("dashboard.localTime");
   }
 });
+const subtitle = computed(() =>
+  t("dashboard.subtitle", { bucketLabel: bucketLabel.value, timezone: timezone.value }),
+);
+const lastUpdatedText = computed(() =>
+  t("dashboard.lastUpdated", {
+    time: lastUpdated.value ? fmtClock(lastUpdated.value.getTime()) : "-",
+  }),
+);
 
 const labels = computed(() => buckets.value.map((b) => fmtClock(new Date(b.start).getTime())));
 
 const requestSeries = computed(() => [
-  { name: "Succeeded", color: "#2563eb", values: buckets.value.map((b) => b.succeeded) },
-  { name: "Failed", color: "#dc2626", values: buckets.value.map((b) => b.failed) },
-  { name: "Cancelled", color: "#d97706", values: buckets.value.map((b) => b.cancelled) },
-  { name: "Partial", color: "#16a34a", values: buckets.value.map((b) => b.partial) },
+  { name: t("dashboard.series.succeeded"), color: "#2563eb", values: buckets.value.map((b) => b.succeeded) },
+  { name: t("dashboard.series.failed"), color: "#dc2626", values: buckets.value.map((b) => b.failed) },
+  { name: t("dashboard.series.cancelled"), color: "#d97706", values: buckets.value.map((b) => b.cancelled) },
+  { name: t("dashboard.series.partial"), color: "#16a34a", values: buckets.value.map((b) => b.partial) },
 ]);
 
 const tokenSeries = computed(() => [
-  { name: "Prompt tokens", color: "#2563eb", values: buckets.value.map((b) => b.prompt_tokens) },
-  { name: "Completion tokens", color: "#16a34a", values: buckets.value.map((b) => b.completion_tokens) },
+  { name: t("dashboard.series.promptTokens"), color: "#2563eb", values: buckets.value.map((b) => b.prompt_tokens) },
+  { name: t("dashboard.series.completionTokens"), color: "#16a34a", values: buckets.value.map((b) => b.completion_tokens) },
 ]);
 
 const moneySeries = computed(() => [
-  { name: "Revenue (micros)", color: "#2563eb", values: buckets.value.map((b) => b.revenue_micros) },
-  { name: "Provider cost (micros)", color: "#d97706", values: buckets.value.map((b) => b.provider_cost_micros) },
+  { name: t("dashboard.series.revenueMicros"), color: "#2563eb", values: buckets.value.map((b) => b.revenue_micros) },
+  { name: t("dashboard.series.providerCostMicros"), color: "#d97706", values: buckets.value.map((b) => b.provider_cost_micros) },
 ]);
 
 const successRate = computed(() => {
@@ -71,7 +80,7 @@ async function load() {
     buckets.value = ts.buckets || [];
     lastUpdated.value = new Date();
   } catch (e) {
-    error.value = e.message || "Failed to load statistics";
+    error.value = e.message || t("dashboard.loadError");
     toast(error.value, "error");
   } finally {
     loading.value = false;
@@ -97,10 +106,8 @@ onUnmounted(() => {
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Traffic overview</h2>
-          <div class="card-sub">
-            Aggregated from request, usage and billing records · {{ bucketLabel }} · {{ timezone }}
-          </div>
+          <h2>{{ t("dashboard.trafficOverview") }}</h2>
+          <div class="card-sub">{{ subtitle }}</div>
         </div>
         <div class="btn-row">
           <button
@@ -110,52 +117,54 @@ onUnmounted(() => {
             :class="{ primary: rangeHours === opt.hours }"
             @click="selectRange(opt.hours)"
           >
-            {{ opt.label }}
+            {{ t(opt.labelKey) }}
           </button>
-          <button class="btn small" :disabled="loading" @click="load">Refresh</button>
+          <button class="btn small" :disabled="loading" @click="load">{{ t("common.refresh") }}</button>
         </div>
       </div>
       <div class="muted small">
-        Last updated: {{ lastUpdated ? lastUpdated.toLocaleTimeString() : "-" }} · auto-refresh every 30s
+        {{ lastUpdatedText }}
       </div>
       <div v-if="error" class="error-box" style="margin-top: 10px">{{ error }}</div>
     </div>
 
     <div class="grid stats">
       <div class="stat">
-        <div class="label">Requests</div>
+        <div class="label">{{ t("dashboard.requests") }}</div>
         <div class="value">{{ fmtNumber(summary?.requests) }}</div>
-        <div class="hint">last {{ rangeHours }}h</div>
+        <div class="hint">{{ t("dashboard.lastRange", { hours: rangeHours }) }}</div>
       </div>
       <div class="stat">
-        <div class="label">Success rate</div>
+        <div class="label">{{ t("dashboard.successRate") }}</div>
         <div class="value">{{ successRate }}</div>
-        <div class="hint">{{ fmtNumber(summary?.succeeded) }} succeeded</div>
+        <div class="hint">{{ t("dashboard.succeeded", { count: fmtNumber(summary?.succeeded) }) }}</div>
       </div>
       <div class="stat">
-        <div class="label">Failed / Cancelled</div>
+        <div class="label">{{ t("dashboard.failedCancelled") }}</div>
         <div class="value">
           {{ fmtNumber(summary?.failed) }} / {{ fmtNumber(summary?.cancelled) }}
         </div>
-        <div class="hint">partial: {{ fmtNumber(summary?.partial) }}</div>
+        <div class="hint">{{ t("dashboard.partial", { count: fmtNumber(summary?.partial) }) }}</div>
       </div>
       <div class="stat">
-        <div class="label">Total tokens</div>
+        <div class="label">{{ t("dashboard.totalTokens") }}</div>
         <div class="value">{{ fmtNumber(summary?.total_tokens) }}</div>
         <div class="hint">
-          prompt {{ fmtNumber(summary?.prompt_tokens) }} · completion
-          {{ fmtNumber(summary?.completion_tokens) }}
+          {{ t("dashboard.promptCompletion", {
+            prompt: fmtNumber(summary?.prompt_tokens),
+            completion: fmtNumber(summary?.completion_tokens),
+          }) }}
         </div>
       </div>
       <div class="stat">
-        <div class="label">Revenue</div>
+        <div class="label">{{ t("dashboard.revenue") }}</div>
         <div class="value">{{ fmtMicros(summary?.revenue_micros) }}</div>
-        <div class="hint">settled billing records</div>
+        <div class="hint">{{ t("dashboard.settledBilling") }}</div>
       </div>
       <div class="stat">
-        <div class="label">Provider cost</div>
+        <div class="label">{{ t("dashboard.providerCost") }}</div>
         <div class="value">{{ fmtMicros(summary?.provider_cost_micros) }}</div>
-        <div class="hint">margin {{ fmtMicros(marginMicros) }}</div>
+        <div class="hint">{{ t("dashboard.margin", { margin: fmtMicros(marginMicros) }) }}</div>
       </div>
     </div>
 
@@ -163,8 +172,8 @@ onUnmounted(() => {
       <div class="card">
         <div class="card-head">
           <div>
-            <h2>Requests over time</h2>
-            <div class="card-sub">Count per {{ bucketMinutes }}-minute bucket</div>
+            <h2>{{ t("dashboard.requestsOverTime") }}</h2>
+            <div class="card-sub">{{ t("dashboard.countPerBucket", { minutes: bucketMinutes }) }}</div>
           </div>
         </div>
         <div class="chart-legend">
@@ -178,8 +187,8 @@ onUnmounted(() => {
       <div class="card">
         <div class="card-head">
           <div>
-            <h2>Tokens over time</h2>
-            <div class="card-sub">Prompt and completion tokens per bucket</div>
+            <h2>{{ t("dashboard.tokensOverTime") }}</h2>
+            <div class="card-sub">{{ t("dashboard.tokensPerBucket") }}</div>
           </div>
         </div>
         <div class="chart-legend">
@@ -194,8 +203,8 @@ onUnmounted(() => {
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Revenue vs provider cost</h2>
-          <div class="card-sub">Line values are in micros (1,000,000 micros = 1 currency unit)</div>
+          <h2>{{ t("dashboard.revenueVsCost") }}</h2>
+          <div class="card-sub">{{ t("dashboard.microsNote") }}</div>
         </div>
       </div>
       <div class="chart-legend">

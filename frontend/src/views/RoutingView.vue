@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, reactive, ref } from "vue";
 import { api, fmtTime, parseJsonText, statusClass } from "../api.js";
+import { enumLabel, t, yesNo } from "../i18n.js";
 import { toast } from "../store.js";
 
 const policies = ref([]);
@@ -67,13 +68,13 @@ async function save() {
       config: parseJsonText(form.config, {}),
       enabled: Boolean(form.enabled),
     };
-    if (!body.name) throw new Error("Name is required");
+    if (!body.name) throw new Error(t("routing.nameRequired"));
     if (form.id) {
       await api(`/admin/api/routing-policies/${form.id}`, { method: "PATCH", body });
-      toast("Routing policy updated", "success");
+      toast(t("routing.updated"), "success");
     } else {
       await api("/admin/api/routing-policies", { method: "POST", body });
-      toast("Routing policy created", "success");
+      toast(t("routing.created"), "success");
     }
     reset();
     await load();
@@ -85,10 +86,10 @@ async function save() {
 }
 
 async function remove(p) {
-  if (!window.confirm(`Delete routing policy "${p.name}"?`)) return;
+  if (!window.confirm(t("routing.deleteConfirm", { name: p.name }))) return;
   try {
     await api(`/admin/api/routing-policies/${p.id}`, { method: "DELETE" });
-    toast("Routing policy deleted", "success");
+    toast(t("routing.deleted"), "success");
     if (form.id === p.id) reset();
     await load();
   } catch (e) {
@@ -104,45 +105,45 @@ onMounted(load);
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Routing policies</h2>
-          <div class="card-sub">
-            Selection precedence: user_model &gt; user &gt; model &gt; global. Strategy: priority_weighted.
-          </div>
+          <h2>{{ t("routing.title") }}</h2>
+          <div class="card-sub">{{ t("routing.subtitle") }}</div>
         </div>
-        <button class="btn small" @click="reset">New policy</button>
+        <button class="btn small" @click="reset">{{ t("routing.newPolicy") }}</button>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Scope</th>
-              <th>User ID</th>
-              <th>Model pattern</th>
-              <th>Strategy</th>
-              <th class="num">Max attempts</th>
-              <th>Enabled</th>
-              <th>Updated</th>
+              <th>{{ t("common.name") }}</th>
+              <th>{{ t("routing.scope") }}</th>
+              <th>{{ t("common.userId") }}</th>
+              <th>{{ t("routing.modelPattern") }}</th>
+              <th>{{ t("routing.strategy") }}</th>
+              <th class="num">{{ t("routing.maxAttempts") }}</th>
+              <th>{{ t("common.enabled") }}</th>
+              <th>{{ t("common.updated") }}</th>
               <th></th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="p in policies" :key="p.id" :class="{ selected: form.id === p.id }">
               <td><strong>{{ p.name }}</strong></td>
-              <td>{{ p.scope }}</td>
+              <td>{{ enumLabel("scope", p.scope) }}</td>
               <td class="mono">{{ p.user_id || "-" }}</td>
               <td class="mono">{{ p.model_pattern }}</td>
-              <td>{{ p.strategy }}</td>
+              <td>{{ enumLabel("strategy", p.strategy) }}</td>
               <td class="num">{{ p.max_attempts }}</td>
-              <td><span :class="statusClass(p.enabled ? 'active' : 'disabled')">{{ p.enabled ? "yes" : "no" }}</span></td>
+              <td>
+                <span :class="statusClass(p.enabled ? 'active' : 'disabled')">{{ yesNo(p.enabled) }}</span>
+              </td>
               <td class="nowrap">{{ fmtTime(p.updated_at) }}</td>
               <td class="nowrap">
-                <button class="btn small" @click="edit(p)">Edit</button>
-                <button class="btn small danger" @click="remove(p)">Delete</button>
+                <button class="btn small" @click="edit(p)">{{ t("common.edit") }}</button>
+                <button class="btn small danger" @click="remove(p)">{{ t("common.delete") }}</button>
               </td>
             </tr>
             <tr v-if="!policies.length">
-              <td colspan="9" class="empty">No routing policies; the built-in global default applies.</td>
+              <td colspan="9" class="empty">{{ t("routing.noPolicies") }}</td>
             </tr>
           </tbody>
         </table>
@@ -150,53 +151,57 @@ onMounted(load);
     </div>
 
     <div class="card">
-      <h2>{{ form.id ? "Edit routing policy" : "Create routing policy" }}</h2>
+      <h2>{{ form.id ? t("routing.editTitle") : t("routing.createTitle") }}</h2>
       <form class="form" style="margin-top: 12px" @submit.prevent="save">
         <div class="form-row">
           <div class="field">
-            <label>Name</label>
-            <input v-model="form.name" class="input" placeholder="global-default" required />
+            <label>{{ t("common.name") }}</label>
+            <input v-model="form.name" class="input" :placeholder="t('routing.namePlaceholder')" required />
           </div>
           <div class="field">
-            <label>Scope</label>
+            <label>{{ t("routing.scope") }}</label>
             <select v-model="form.scope" class="input">
-              <option value="global">global</option>
-              <option value="user">user</option>
-              <option value="model">model</option>
-              <option value="user_model">user_model</option>
+              <option value="global">{{ enumLabel("scope", "global") }}</option>
+              <option value="user">{{ enumLabel("scope", "user") }}</option>
+              <option value="model">{{ enumLabel("scope", "model") }}</option>
+              <option value="user_model">{{ enumLabel("scope", "user_model") }}</option>
             </select>
           </div>
           <div class="field">
-            <label>User ID (user / user_model)</label>
-            <input v-model="form.user_id" class="input" placeholder="optional" />
+            <label>{{ t("routing.userIdLabel") }}</label>
+            <input v-model="form.user_id" class="input" :placeholder="t('common.optional')" />
           </div>
           <div class="field">
-            <label>Model pattern (model / user_model)</label>
-            <input v-model="form.model_pattern" class="input" placeholder="gpt-*" />
+            <label>{{ t("routing.modelPatternLabel") }}</label>
+            <input
+              v-model="form.model_pattern"
+              class="input"
+              :placeholder="t('routing.modelPatternPlaceholder')"
+            />
           </div>
           <div class="field">
-            <label>Strategy</label>
+            <label>{{ t("routing.strategy") }}</label>
             <select v-model="form.strategy" class="input">
-              <option value="priority_weighted">priority_weighted</option>
+              <option value="priority_weighted">{{ enumLabel("strategy", "priority_weighted") }}</option>
             </select>
           </div>
           <div class="field">
-            <label>Max attempts</label>
+            <label>{{ t("routing.maxAttempts") }}</label>
             <input v-model.number="form.max_attempts" type="number" min="1" max="10" class="input" />
           </div>
         </div>
         <div class="field">
-          <label>Config (JSON, optional e.g. capability filters)</label>
+          <label>{{ t("routing.configLabel") }}</label>
           <textarea v-model="form.config" class="input" rows="4"></textarea>
         </div>
         <label class="btn-row small">
-          <input v-model="form.enabled" type="checkbox" /> Enabled
+          <input v-model="form.enabled" type="checkbox" /> {{ t("common.enabled") }}
         </label>
         <div class="btn-row">
           <button class="btn primary" type="submit" :disabled="busy">
-            {{ form.id ? "Save policy" : "Create policy" }}
+            {{ form.id ? t("routing.savePolicy") : t("routing.createPolicy") }}
           </button>
-          <button v-if="form.id" class="btn" type="button" @click="reset">Cancel</button>
+          <button v-if="form.id" class="btn" type="button" @click="reset">{{ t("common.cancel") }}</button>
         </div>
       </form>
     </div>

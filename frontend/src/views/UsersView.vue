@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from "vue";
 import { api, fmtMicros, fmtNumber, fmtTime, statusClass } from "../api.js";
+import { enumLabel, t } from "../i18n.js";
 import { toast } from "../store.js";
 
 const users = ref([]);
@@ -80,11 +81,11 @@ async function createUser() {
       body: { username: createForm.username.trim(), role: createForm.role },
     });
     secretResult.value = {
-      title: `Invite link for ${res.user.username}`,
+      title: t("users.inviteLinkTitle", { username: res.user.username }),
       value: `${window.location.origin}/admin/invite?token=${res.invite_token}`,
     };
     createForm.username = "";
-    toast("User created. Copy the invite link now.", "success");
+    toast(t("users.userCreated"), "success");
     await loadUsers();
     await selectUser(res.user.id);
   } catch (e) {
@@ -101,10 +102,10 @@ async function regenerateInvite() {
   try {
     const res = await api(`/admin/api/users/${selectedId.value}/invites`, { method: "POST", body: {} });
     secretResult.value = {
-      title: "New invite link (previous sessions revoked)",
+      title: t("users.newInviteTitle"),
       value: `${window.location.origin}/admin/invite?token=${res.invite_token}`,
     };
-    toast("Invite regenerated. Copy it now.", "success");
+    toast(t("users.inviteRegenerated"), "success");
     await loadUsers();
     await loadDetail();
   } catch (e) {
@@ -117,7 +118,7 @@ async function regenerateInvite() {
 async function adjustWallet() {
   const amount = Number(adjustForm.amount);
   if (!Number.isFinite(amount) || amount === 0) {
-    toast("Enter a non-zero amount in currency units (e.g. 10 or -2.5).", "error");
+    toast(t("users.invalidAmount"), "error");
     return;
   }
   const micros = Math.round(amount * 1_000_000);
@@ -130,7 +131,7 @@ async function adjustWallet() {
     adjustForm.amount = "";
     adjustForm.note = "";
     adjustForm.idempotencyKey = "";
-  }, "Wallet adjusted");
+  }, t("users.walletAdjusted"));
 }
 
 async function createApiKey() {
@@ -140,8 +141,8 @@ async function createApiKey() {
       method: "POST",
       body: { label: keyLabel.value || "default" },
     });
-    secretResult.value = { title: "New gateway API key (shown once)", value: res.key };
-    toast("API key created. Copy it now.", "success");
+    secretResult.value = { title: t("users.newKeyTitle"), value: res.key };
+    toast(t("users.keyCreated"), "success");
     await loadDetail();
   } catch (e) {
     toast(e.message, "error");
@@ -151,10 +152,10 @@ async function createApiKey() {
 }
 
 async function revokeApiKey(keyId) {
-  if (!window.confirm("Revoke this API key? Requests using it will fail immediately.")) return;
+  if (!window.confirm(t("users.revokeKeyConfirm"))) return;
   await run(
     () => api(`/admin/api/users/${selectedId.value}/api-keys/${keyId}`, { method: "DELETE" }),
-    "API key revoked",
+    t("users.keyRevoked"),
   );
 }
 
@@ -162,10 +163,10 @@ async function toggleStatus() {
   const u = selected.value;
   if (!u) return;
   const next = u.status === "disabled" ? "active" : "disabled";
-  if (next === "disabled" && !window.confirm(`Disable user ${u.username}?`)) return;
+  if (next === "disabled" && !window.confirm(t("users.disableUserConfirm", { username: u.username }))) return;
   await run(
     () => api(`/admin/api/users/${u.id}`, { method: "PATCH", body: { status: next } }),
-    `User ${next}`,
+    t("users.userStatusUpdated", { status: enumLabel("status", next) }),
   );
 }
 
@@ -179,22 +180,22 @@ async function saveQuota() {
           max_requests_per_minute: Number(quotaForm.max_requests_per_minute),
         },
       }),
-    "Quota policy saved",
+    t("users.quotaSaved"),
   );
 }
 
 async function revokeAdminSessions() {
   await run(
     () => api(`/admin/api/users/${selectedId.value}/sessions/revoke`, { method: "POST", body: {} }),
-    "Admin sessions revoked",
+    t("users.adminSessionsRevoked"),
   );
 }
 
 async function deleteGatewaySessions() {
-  if (!window.confirm("Delete all stored gateway sessions for this user?")) return;
+  if (!window.confirm(t("users.deleteGatewaySessionsConfirm"))) return;
   await run(
     () => api(`/admin/api/users/${selectedId.value}/sessions`, { method: "DELETE" }),
-    "Gateway sessions deleted",
+    t("users.gatewaySessionsDeleted"),
   );
 }
 
@@ -202,9 +203,9 @@ async function copySecret() {
   if (!secretResult.value) return;
   try {
     await navigator.clipboard.writeText(secretResult.value.value);
-    toast("Copied to clipboard", "success");
+    toast(t("users.copied"), "success");
   } catch {
-    toast("Clipboard unavailable; select and copy manually.", "error");
+    toast(t("users.clipboardUnavailable"), "error");
   }
 }
 
@@ -219,26 +220,31 @@ onMounted(async () => {
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Users</h2>
-          <div class="card-sub">Create accounts, manage wallets, API keys and quota policies</div>
+          <h2>{{ t("users.title") }}</h2>
+          <div class="card-sub">{{ t("users.subtitle") }}</div>
         </div>
-        <button class="btn small" :disabled="busy" @click="loadUsers">Refresh</button>
+        <button class="btn small" :disabled="busy" @click="loadUsers">{{ t("common.refresh") }}</button>
       </div>
       <form class="form-row" @submit.prevent="createUser">
         <div class="field">
-          <label>New username</label>
-          <input v-model.trim="createForm.username" class="input" placeholder="alice" required />
+          <label>{{ t("users.newUsername") }}</label>
+          <input
+            v-model.trim="createForm.username"
+            class="input"
+            :placeholder="t('users.usernamePlaceholder')"
+            required
+          />
         </div>
         <div class="field">
-          <label>Role</label>
+          <label>{{ t("common.role") }}</label>
           <select v-model="createForm.role" class="input">
-            <option value="user">user</option>
-            <option value="admin">admin</option>
+            <option value="user">{{ enumLabel("role", "user") }}</option>
+            <option value="admin">{{ enumLabel("role", "admin") }}</option>
           </select>
         </div>
         <div class="field">
           <label>&nbsp;</label>
-          <button class="btn primary" type="submit" :disabled="busy">Create + invite</button>
+          <button class="btn primary" type="submit" :disabled="busy">{{ t("users.createInvite") }}</button>
         </div>
       </form>
       <div v-if="secretResult" class="secret-box" style="margin-top: 12px">
@@ -246,17 +252,17 @@ onMounted(async () => {
           <strong>{{ secretResult.title }}</strong>
           <div class="mono" style="margin-top: 4px">{{ secretResult.value }}</div>
         </div>
-        <button class="btn small" @click="copySecret">Copy</button>
+        <button class="btn small" @click="copySecret">{{ t("common.copy") }}</button>
       </div>
       <div class="table-wrap" style="margin-top: 14px">
         <table>
           <thead>
             <tr>
-              <th>Username</th>
-              <th>Role</th>
-              <th>Status</th>
-              <th class="num">Balance</th>
-              <th>Created</th>
+              <th>{{ t("common.username") }}</th>
+              <th>{{ t("common.role") }}</th>
+              <th>{{ t("common.status") }}</th>
+              <th class="num">{{ t("common.balance") }}</th>
+              <th>{{ t("common.created") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -268,13 +274,13 @@ onMounted(async () => {
               @click="selectUser(u.id)"
             >
               <td><strong>{{ u.username }}</strong></td>
-              <td>{{ u.role }}</td>
-              <td><span :class="statusClass(u.status)">{{ u.status }}</span></td>
+              <td>{{ enumLabel("role", u.role) }}</td>
+              <td><span :class="statusClass(u.status)">{{ enumLabel("status", u.status) }}</span></td>
               <td class="num">{{ fmtMicros(u.wallet?.balance_micros, u.wallet?.currency) }}</td>
               <td class="nowrap">{{ fmtTime(u.created_at) }}</td>
             </tr>
             <tr v-if="!users.length">
-              <td colspan="5" class="empty">No users yet.</td>
+              <td colspan="5" class="empty">{{ t("users.noUsers") }}</td>
             </tr>
           </tbody>
         </table>
@@ -288,78 +294,98 @@ onMounted(async () => {
           <div class="card-sub mono">{{ selected.id }}</div>
         </div>
         <div class="btn-row">
-          <button class="btn small" :disabled="busy" @click="regenerateInvite">New invite link</button>
+          <button class="btn small" :disabled="busy" @click="regenerateInvite">{{ t("users.newInviteLink") }}</button>
           <button class="btn small" :disabled="busy" @click="toggleStatus">
-            {{ selected.status === "disabled" ? "Enable user" : "Disable user" }}
+            {{ selected.status === "disabled" ? t("users.enableUser") : t("users.disableUser") }}
           </button>
-          <button class="btn small" :disabled="busy" @click="revokeAdminSessions">Revoke web sessions</button>
+          <button class="btn small" :disabled="busy" @click="revokeAdminSessions">
+            {{ t("users.revokeWebSessions") }}
+          </button>
           <button class="btn small danger" :disabled="busy" @click="deleteGatewaySessions">
-            Delete gateway sessions
+            {{ t("users.deleteGatewaySessions") }}
           </button>
         </div>
       </div>
       <div class="btn-row" style="margin-bottom: 12px">
-        <button class="btn small" :class="{ primary: tab === 'overview' }" @click="tab = 'overview'">Overview</button>
-        <button class="btn small" :class="{ primary: tab === 'ledger' }" @click="tab = 'ledger'">Ledger</button>
-        <button class="btn small" :class="{ primary: tab === 'billing' }" @click="tab = 'billing'">Billing</button>
+        <button class="btn small" :class="{ primary: tab === 'overview' }" @click="tab = 'overview'">
+          {{ t("users.tab.overview") }}
+        </button>
+        <button class="btn small" :class="{ primary: tab === 'ledger' }" @click="tab = 'ledger'">
+          {{ t("users.tab.ledger") }}
+        </button>
+        <button class="btn small" :class="{ primary: tab === 'billing' }" @click="tab = 'billing'">
+          {{ t("users.tab.billing") }}
+        </button>
       </div>
 
       <div v-if="tab === 'overview'" class="grid">
         <dl class="kv">
-          <dt>Status</dt>
-          <dd><span :class="statusClass(selected.status)">{{ selected.status }}</span></dd>
-          <dt>Role</dt>
-          <dd>{{ selected.role }}</dd>
-          <dt>Wallet balance</dt>
+          <dt>{{ t("common.status") }}</dt>
+          <dd><span :class="statusClass(selected.status)">{{ enumLabel("status", selected.status) }}</span></dd>
+          <dt>{{ t("common.role") }}</dt>
+          <dd>{{ enumLabel("role", selected.role) }}</dd>
+          <dt>{{ t("users.walletBalance") }}</dt>
           <dd>
             <strong>{{ fmtMicros(detail?.wallet?.balance_micros, detail?.wallet?.currency) }}</strong>
           </dd>
-          <dt>Invite expires</dt>
+          <dt>{{ t("users.inviteExpires") }}</dt>
           <dd>{{ selected.invite_expires_at ? fmtTime(selected.invite_expires_at) : "-" }}</dd>
         </dl>
 
         <div class="card" style="box-shadow: none">
-          <h3>Adjust wallet</h3>
-          <div class="card-sub">Amount in currency units. Positive credits, negative debits. Idempotency key prevents duplicates.</div>
+          <h3>{{ t("users.adjustWallet") }}</h3>
+          <div class="card-sub">{{ t("users.adjustSubtitle") }}</div>
           <form class="form" style="margin-top: 10px" @submit.prevent="adjustWallet">
             <div class="form-row">
               <div class="field">
-                <label>Amount (e.g. 10 or -2.5)</label>
-                <input v-model="adjustForm.amount" class="input" inputmode="decimal" placeholder="10" required />
+                <label>{{ t("users.amount") }}</label>
+                <input
+                  v-model="adjustForm.amount"
+                  class="input"
+                  inputmode="decimal"
+                  :placeholder="t('users.amountPlaceholder')"
+                  required
+                />
               </div>
               <div class="field">
-                <label>Idempotency key (optional)</label>
-                <input v-model="adjustForm.idempotencyKey" class="input" placeholder="auto-generated if empty" />
+                <label>{{ t("users.idempotencyKeyOptional") }}</label>
+                <input
+                  v-model="adjustForm.idempotencyKey"
+                  class="input"
+                  :placeholder="t('users.idempotencyPlaceholder')"
+                />
               </div>
               <div class="field">
-                <label>Note</label>
-                <input v-model="adjustForm.note" class="input" placeholder="manual top-up" />
+                <label>{{ t("common.note") }}</label>
+                <input v-model="adjustForm.note" class="input" :placeholder="t('users.notePlaceholder')" />
               </div>
             </div>
-            <div><button class="btn primary" type="submit" :disabled="busy">Apply adjustment</button></div>
+            <div>
+              <button class="btn primary" type="submit" :disabled="busy">{{ t("users.applyAdjustment") }}</button>
+            </div>
           </form>
         </div>
 
         <div class="card" style="box-shadow: none">
-          <h3>Gateway API keys</h3>
+          <h3>{{ t("users.gatewayApiKeys") }}</h3>
           <div class="form-row" style="margin-top: 10px">
             <div class="field">
-              <label>Label</label>
-              <input v-model="keyLabel" class="input" placeholder="laptop" />
+              <label>{{ t("common.label") }}</label>
+              <input v-model="keyLabel" class="input" :placeholder="t('users.keyLabelPlaceholder')" />
             </div>
             <div class="field">
               <label>&nbsp;</label>
-              <button class="btn" :disabled="busy" @click="createApiKey">Create API key</button>
+              <button class="btn" :disabled="busy" @click="createApiKey">{{ t("users.createApiKey") }}</button>
             </div>
           </div>
           <div class="table-wrap" style="margin-top: 10px">
             <table>
               <thead>
                 <tr>
-                  <th>Label</th>
-                  <th>Prefix</th>
-                  <th>Status</th>
-                  <th>Last used</th>
+                  <th>{{ t("common.label") }}</th>
+                  <th>{{ t("common.prefix") }}</th>
+                  <th>{{ t("common.status") }}</th>
+                  <th>{{ t("common.lastUsed") }}</th>
                   <th></th>
                 </tr>
               </thead>
@@ -367,16 +393,16 @@ onMounted(async () => {
                 <tr v-for="k in detail?.api_keys || []" :key="k.id">
                   <td>{{ k.label }}</td>
                   <td class="mono">{{ k.prefix }}</td>
-                  <td><span :class="statusClass(k.status)">{{ k.status }}</span></td>
+                  <td><span :class="statusClass(k.status)">{{ enumLabel("status", k.status) }}</span></td>
                   <td>{{ k.last_used_at ? fmtTime(k.last_used_at) : "-" }}</td>
                   <td>
                     <button v-if="k.status === 'active'" class="btn small danger" @click="revokeApiKey(k.id)">
-                      Revoke
+                      {{ t("users.revoke") }}
                     </button>
                   </td>
                 </tr>
                 <tr v-if="!(detail?.api_keys || []).length">
-                  <td colspan="5" class="empty">No API keys.</td>
+                  <td colspan="5" class="empty">{{ t("users.noApiKeys") }}</td>
                 </tr>
               </tbody>
             </table>
@@ -384,20 +410,20 @@ onMounted(async () => {
         </div>
 
         <div class="card" style="box-shadow: none">
-          <h3>Quota policy</h3>
-          <div class="card-sub">Per-user concurrency and request-rate limits enforced at admission.</div>
+          <h3>{{ t("users.quotaPolicy") }}</h3>
+          <div class="card-sub">{{ t("users.quotaSubtitle") }}</div>
           <div class="form-row" style="margin-top: 10px">
             <div class="field">
-              <label>Max concurrent</label>
+              <label>{{ t("users.maxConcurrent") }}</label>
               <input v-model.number="quotaForm.max_concurrent" type="number" min="1" class="input" />
             </div>
             <div class="field">
-              <label>Max requests / minute</label>
+              <label>{{ t("users.maxRequestsPerMinute") }}</label>
               <input v-model.number="quotaForm.max_requests_per_minute" type="number" min="1" class="input" />
             </div>
             <div class="field">
               <label>&nbsp;</label>
-              <button class="btn" :disabled="busy" @click="saveQuota">Save quota</button>
+              <button class="btn" :disabled="busy" @click="saveQuota">{{ t("users.saveQuota") }}</button>
             </div>
           </div>
         </div>
@@ -407,25 +433,25 @@ onMounted(async () => {
         <table>
           <thead>
             <tr>
-              <th>Time</th>
-              <th>Type</th>
-              <th class="num">Amount</th>
-              <th class="num">Balance after</th>
-              <th>Idempotency key</th>
-              <th>Metadata</th>
+              <th>{{ t("common.time") }}</th>
+              <th>{{ t("common.type") }}</th>
+              <th class="num">{{ t("common.amount") }}</th>
+              <th class="num">{{ t("common.balanceAfter") }}</th>
+              <th>{{ t("common.idempotencyKey") }}</th>
+              <th>{{ t("common.metadata") }}</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="e in ledger" :key="e.id">
               <td class="nowrap">{{ fmtTime(e.created_at) }}</td>
-              <td>{{ e.type }}</td>
+              <td>{{ enumLabel("ledgerType", e.type) }}</td>
               <td class="num">{{ fmtMicros(e.amount_micros, e.currency) }}</td>
               <td class="num">{{ fmtMicros(e.balance_after_micros, e.currency) }}</td>
               <td class="mono">{{ e.idempotency_key }}</td>
               <td class="mono">{{ JSON.stringify(e.metadata) }}</td>
             </tr>
             <tr v-if="!ledger.length">
-              <td colspan="6" class="empty">No ledger entries.</td>
+              <td colspan="6" class="empty">{{ t("users.noLedger") }}</td>
             </tr>
           </tbody>
         </table>
@@ -435,11 +461,11 @@ onMounted(async () => {
         <table>
           <thead>
             <tr>
-              <th>Time</th>
-              <th>Request</th>
-              <th class="num">Amount</th>
-              <th>Status</th>
-              <th>Metadata</th>
+              <th>{{ t("common.time") }}</th>
+              <th>{{ t("common.request") }}</th>
+              <th class="num">{{ t("common.amount") }}</th>
+              <th>{{ t("common.status") }}</th>
+              <th>{{ t("common.metadata") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -447,11 +473,11 @@ onMounted(async () => {
               <td class="nowrap">{{ fmtTime(b.created_at) }}</td>
               <td class="mono">{{ b.request_id }}</td>
               <td class="num">{{ fmtMicros(b.amount_micros, b.currency) }}</td>
-              <td><span :class="statusClass(b.status)">{{ b.status }}</span></td>
+              <td><span :class="statusClass(b.status)">{{ enumLabel("status", b.status) }}</span></td>
               <td class="mono">{{ JSON.stringify(b.metadata) }}</td>
             </tr>
             <tr v-if="!billing.length">
-              <td colspan="5" class="empty">No billing records.</td>
+              <td colspan="5" class="empty">{{ t("users.noBilling") }}</td>
             </tr>
           </tbody>
         </table>

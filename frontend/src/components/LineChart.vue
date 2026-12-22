@@ -1,5 +1,6 @@
 <script setup>
 import { computed } from "vue";
+import { t } from "../i18n.js";
 
 const props = defineProps({
   labels: { type: Array, default: () => [] },
@@ -81,7 +82,7 @@ const hasData = computed(() => props.series.some((s) => (s.values || []).some((v
 
 <template>
   <div>
-    <div v-if="!labels.length" class="empty">No data in the selected range.</div>
+    <div v-if="!labels.length" class="empty">{{ t("chart.noData") }}</div>
     <svg v-else :viewBox="`0 0 ${W} ${height}`" class="line-chart" role="img">
       <g v-for="t in ticks" :key="t.value">
         <line class="grid-line" :x1="padL" :x2="W - padR" :y1="t.y" :y2="t.y" />
@@ -113,7 +114,7 @@ const hasData = computed(() => props.series.some((s) => (s.values || []).some((v
         </template>
       </g>
       <text v-if="!hasData" :x="padL + plotW / 2" :y="padT + plotH / 2" text-anchor="middle">
-        No activity recorded yet
+        {{ t("chart.noActivity") }}
       </text>
     </svg>
   </div>

@@ -47,15 +47,15 @@ export function isAdmin() {
 }
 
 export const NAV_ITEMS = [
-  { name: "dashboard", label: "Dashboard", icon: "▦", admin: true },
-  { name: "users", label: "Users & Wallet", icon: "◉", admin: true },
-  { name: "providers", label: "Providers & Keys", icon: "⚙", admin: true },
-  { name: "routing", label: "Routing", icon: "⇄", admin: true },
-  { name: "pricing", label: "Pricing", icon: "▤", admin: true },
-  { name: "requests", label: "Requests", icon: "≡", admin: true },
-  { name: "sessions", label: "Sessions", icon: "◫", admin: true },
-  { name: "sidecar", label: "Sidecar", icon: "◈", admin: true },
-  { name: "plugins", label: "Plugins", icon: "◆", admin: true },
-  { name: "audit", label: "Audit & Config", icon: "✓", admin: true },
-  { name: "account", label: "My Account", icon: "☺", admin: false },
+  { name: "dashboard", labelKey: "nav.dashboard", icon: "▦", admin: true },
+  { name: "users", labelKey: "nav.users", icon: "◉", admin: true },
+  { name: "providers", labelKey: "nav.providers", icon: "⚙", admin: true },
+  { name: "routing", labelKey: "nav.routing", icon: "⇄", admin: true },
+  { name: "pricing", labelKey: "nav.pricing", icon: "▤", admin: true },
+  { name: "requests", labelKey: "nav.requests", icon: "≡", admin: true },
+  { name: "sessions", labelKey: "nav.sessions", icon: "◫", admin: true },
+  { name: "sidecar", labelKey: "nav.sidecar", icon: "◈", admin: true },
+  { name: "plugins", labelKey: "nav.plugins", icon: "◆", admin: true },
+  { name: "audit", labelKey: "nav.audit", icon: "✓", admin: true },
+  { name: "account", labelKey: "nav.account", icon: "☺", admin: false },
 ];

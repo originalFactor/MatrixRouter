@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, reactive, ref } from "vue";
 import { api, fmtTime, protocolLabel, statusClass } from "../api.js";
+import { enumLabel, t, yesNo } from "../i18n.js";
 import { toast } from "../store.js";
 
 const sessions = ref([]);
@@ -33,10 +34,10 @@ async function open(id) {
 }
 
 async function remove(s) {
-  if (!window.confirm(`Delete session ${s.id.slice(0, 8)}… and all its messages?`)) return;
+  if (!window.confirm(t("sessions.deleteConfirm", { id: s.id.slice(0, 8) }))) return;
   try {
     await api(`/admin/api/sessions/${s.id}`, { method: "DELETE" });
-    toast("Session deleted", "success");
+    toast(t("sessions.deleted"), "success");
     if (selected.value === s.id) {
       selected.value = "";
       detail.value = null;
@@ -55,37 +56,34 @@ onMounted(load);
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Gateway sessions</h2>
-          <div class="card-sub">
-            Sessions expire 24h after their last committed turn by default. Deleting a session never deletes billing,
-            usage or audit records.
-          </div>
+          <h2>{{ t("sessions.title") }}</h2>
+          <div class="card-sub">{{ t("sessions.subtitle") }}</div>
         </div>
-        <button class="btn small" :disabled="loading" @click="load">Refresh</button>
+        <button class="btn small" :disabled="loading" @click="load">{{ t("common.refresh") }}</button>
       </div>
       <div class="toolbar">
         <div class="field">
-          <label>User ID</label>
-          <input v-model="filters.user_id" class="input" placeholder="optional" />
+          <label>{{ t("common.userId") }}</label>
+          <input v-model="filters.user_id" class="input" :placeholder="t('common.optional')" />
         </div>
         <div class="field">
-          <label>Limit</label>
+          <label>{{ t("common.limit") }}</label>
           <input v-model.number="filters.limit" type="number" min="1" max="500" class="input" />
         </div>
-        <button class="btn" @click="load">Apply filters</button>
+        <button class="btn" @click="load">{{ t("requests.applyFilters") }}</button>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Updated</th>
-              <th>Session</th>
-              <th>User</th>
-              <th>Protocol</th>
-              <th>Model</th>
-              <th>Title</th>
-              <th>Status</th>
-              <th>Expires</th>
+              <th>{{ t("common.updated") }}</th>
+              <th>{{ t("sessions.session") }}</th>
+              <th>{{ t("common.user") }}</th>
+              <th>{{ t("common.protocol") }}</th>
+              <th>{{ t("common.model") }}</th>
+              <th>{{ t("common.title") }}</th>
+              <th>{{ t("common.status") }}</th>
+              <th>{{ t("common.expires") }}</th>
               <th></th>
             </tr>
           </thead>
@@ -103,14 +101,14 @@ onMounted(load);
               <td>{{ protocolLabel(s.protocol) }}</td>
               <td>{{ s.model }}</td>
               <td>{{ s.title || "-" }}</td>
-              <td><span :class="statusClass(s.status)">{{ s.status }}</span></td>
+              <td><span :class="statusClass(s.status)">{{ enumLabel("status", s.status) }}</span></td>
               <td class="nowrap">{{ fmtTime(s.expires_at) }}</td>
               <td>
-                <button class="btn small danger" @click.stop="remove(s)">Delete</button>
+                <button class="btn small danger" @click.stop="remove(s)">{{ t("common.delete") }}</button>
               </td>
             </tr>
             <tr v-if="!sessions.length">
-              <td colspan="9" class="empty">No sessions found.</td>
+              <td colspan="9" class="empty">{{ t("sessions.noSessions") }}</td>
             </tr>
           </tbody>
         </table>
@@ -120,33 +118,33 @@ onMounted(load);
     <div v-if="detail" class="card">
       <div class="card-head">
         <div>
-          <h2>Session messages</h2>
+          <h2>{{ t("sessions.messagesTitle") }}</h2>
           <div class="card-sub mono">{{ detail.session.id }}</div>
         </div>
-        <button class="btn small danger" @click="remove(detail.session)">Delete session</button>
+        <button class="btn small danger" @click="remove(detail.session)">{{ t("sessions.deleteSession") }}</button>
       </div>
       <dl class="kv">
-        <dt>User</dt>
+        <dt>{{ t("common.user") }}</dt>
         <dd class="mono">{{ detail.session.user_id }}</dd>
-        <dt>Protocol / model</dt>
+        <dt>{{ t("sessions.protocolModel") }}</dt>
         <dd>{{ protocolLabel(detail.session.protocol) }} · {{ detail.session.model }}</dd>
-        <dt>Title</dt>
+        <dt>{{ t("common.title") }}</dt>
         <dd>{{ detail.session.title || "-" }}</dd>
-        <dt>Created / updated</dt>
+        <dt>{{ t("sessions.createdUpdated") }}</dt>
         <dd>{{ fmtTime(detail.session.created_at) }} → {{ fmtTime(detail.session.updated_at) }}</dd>
-        <dt>Expires</dt>
+        <dt>{{ t("common.expires") }}</dt>
         <dd>{{ fmtTime(detail.session.expires_at) }}</dd>
       </dl>
       <div class="table-wrap" style="margin-top: 14px">
         <table>
           <thead>
             <tr>
-              <th class="num">Seq</th>
-              <th>Role</th>
-              <th>Source</th>
-              <th>Active</th>
-              <th>Content</th>
-              <th>Created</th>
+              <th class="num">{{ t("sessions.seq") }}</th>
+              <th>{{ t("sessions.role") }}</th>
+              <th>{{ t("sessions.source") }}</th>
+              <th>{{ t("sessions.active") }}</th>
+              <th>{{ t("sessions.content") }}</th>
+              <th>{{ t("common.created") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -154,12 +152,12 @@ onMounted(load);
               <td class="num">{{ m.seq }}</td>
               <td>{{ m.role }}</td>
               <td>{{ m.source }}</td>
-              <td>{{ m.active ? "yes" : "no (compacted)" }}</td>
+              <td>{{ m.active ? yesNo(true) : t("sessions.compacted") }}</td>
               <td><pre class="inline-json">{{ JSON.stringify(m.content, null, 2) }}</pre></td>
               <td class="nowrap">{{ fmtTime(m.created_at) }}</td>
             </tr>
             <tr v-if="!(detail.messages || []).length">
-              <td colspan="6" class="empty">No messages in this session.</td>
+              <td colspan="6" class="empty">{{ t("sessions.noMessages") }}</td>
             </tr>
           </tbody>
         </table>

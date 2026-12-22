@@ -1,3 +1,5 @@
+import { localeTag, t } from "./i18n.js";
+
 export class ApiError extends Error {
   constructor(message, status, code) {
     super(message);
@@ -10,12 +12,17 @@ export class ApiError extends Error {
 export async function api(path, { method = "GET", body } = {}) {
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(path, {
-    method,
-    credentials: "same-origin",
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new ApiError(t("api.networkError"), 0, "network_error");
+  }
   const text = await res.text();
   let data = null;
   if (text) {
@@ -27,14 +34,14 @@ export async function api(path, { method = "GET", body } = {}) {
   }
   if (!res.ok) {
     const err = data?.error || {};
-    throw new ApiError(err.message || `Request failed (${res.status})`, res.status, err.code || "");
+    throw new ApiError(err.message || t("api.requestFailed", { status: res.status }), res.status, err.code || "");
   }
   return data;
 }
 
 export function fmtNumber(n) {
   if (n === null || n === undefined || Number.isNaN(Number(n))) return "-";
-  return Number(n).toLocaleString("en-US");
+  return Number(n).toLocaleString(localeTag());
 }
 
 // Micros are 1e-6 currency units. Show up to 4 decimals for readable billing.
@@ -52,12 +59,12 @@ export function fmtTime(iso) {
   if (!iso) return "-";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString();
+  return d.toLocaleString(localeTag());
 }
 
 export function fmtClock(ms) {
   const d = new Date(ms);
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleTimeString(localeTag(), { hour: "2-digit", minute: "2-digit" });
 }
 
 export function parseJsonField(value, fallback = {}) {
@@ -72,17 +79,19 @@ export function parseJsonField(value, fallback = {}) {
 
 export function parseJsonText(text, fallback = {}) {
   if (!text || !text.trim()) return fallback;
-  return JSON.parse(text);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(t("api.invalidJson"));
+  }
 }
 
 export function protocolLabel(protocol) {
   switch (protocol) {
     case "openai_chat":
-      return "OpenAI Chat";
     case "openai_responses":
-      return "OpenAI Responses";
     case "anthropic_messages":
-      return "Anthropic Messages";
+      return t(`protocol.${protocol}`);
     default:
       return protocol || "-";
   }

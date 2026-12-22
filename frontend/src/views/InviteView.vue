@@ -1,7 +1,9 @@
 <script setup>
 import { reactive, ref } from "vue";
 import { api } from "../api.js";
+import { t } from "../i18n.js";
 import { navigate, store, toast } from "../store.js";
+import LanguageSwitcher from "../components/LanguageSwitcher.vue";
 
 const token = store.query.get("token") || "";
 const form = reactive({ password: "", confirm: "" });
@@ -12,15 +14,15 @@ const done = ref(false);
 async function submit() {
   error.value = "";
   if (!token) {
-    error.value = "Missing invite token in the URL.";
+    error.value = t("invite.missingToken");
     return;
   }
   if (form.password.length < 8) {
-    error.value = "Password must be at least 8 characters.";
+    error.value = t("invite.passwordTooShort");
     return;
   }
   if (form.password !== form.confirm) {
-    error.value = "Passwords do not match.";
+    error.value = t("invite.passwordMismatch");
     return;
   }
   busy.value = true;
@@ -30,10 +32,10 @@ async function submit() {
       body: { token, password: form.password },
     });
     done.value = true;
-    toast("Account activated. You can sign in now.", "success");
+    toast(t("invite.successToast"), "success");
     window.setTimeout(() => navigate("/admin/login"), 900);
   } catch (e) {
-    error.value = e.message || "Invite acceptance failed";
+    error.value = e.message || t("invite.failed");
   } finally {
     busy.value = false;
   }
@@ -43,14 +45,17 @@ async function submit() {
 <template>
   <div class="login-wrap">
     <div class="login-card">
-      <div class="brand" style="color: var(--text); padding: 0 0 10px">
-        <span class="brand-mark">M</span><span>MatrixRouter</span>
+      <div class="login-top">
+        <div class="brand" style="color: var(--text); padding: 0">
+          <span class="brand-mark">M</span><span>MatrixRouter</span>
+        </div>
+        <LanguageSwitcher />
       </div>
-      <h1>Accept invite</h1>
-      <p class="muted small">Set a password to activate your account.</p>
+      <h1>{{ t("invite.heading") }}</h1>
+      <p class="muted small">{{ t("invite.subtitle") }}</p>
       <form v-if="!done" class="form" @submit.prevent="submit">
         <div class="field">
-          <label for="invite-password">Password (min 8 characters)</label>
+          <label for="invite-password">{{ t("invite.passwordLabel") }}</label>
           <input
             id="invite-password"
             v-model="form.password"
@@ -61,7 +66,7 @@ async function submit() {
           />
         </div>
         <div class="field">
-          <label for="invite-confirm">Confirm password</label>
+          <label for="invite-confirm">{{ t("invite.confirmLabel") }}</label>
           <input
             id="invite-confirm"
             v-model="form.confirm"
@@ -73,10 +78,10 @@ async function submit() {
         </div>
         <div v-if="error" class="error-box">{{ error }}</div>
         <button class="btn primary" type="submit" :disabled="busy">
-          {{ busy ? "Activating…" : "Activate account" }}
+          {{ busy ? t("invite.activating") : t("invite.activate") }}
         </button>
       </form>
-      <div v-else class="empty">Account activated. Redirecting to sign in…</div>
+      <div v-else class="empty">{{ t("invite.redirecting") }}</div>
     </div>
   </div>
 </template>

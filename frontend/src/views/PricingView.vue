@@ -1,19 +1,20 @@
 <script setup>
 import { onMounted, reactive, ref } from "vue";
 import { api, fmtTime } from "../api.js";
+import { t } from "../i18n.js";
 import { toast } from "../store.js";
 
 const versions = ref([]);
 const busy = ref(false);
 
 const FIELDS = [
-  { key: "input_per_million_micros", label: "Input / 1M tokens (micros)" },
-  { key: "output_per_million_micros", label: "Output / 1M tokens (micros)" },
-  { key: "cache_read_per_million_micros", label: "Cache read / 1M tokens (micros)" },
-  { key: "cache_write_per_million_micros", label: "Cache write / 1M tokens (micros)" },
-  { key: "provider_input_per_million_micros", label: "Provider cost input / 1M (micros)" },
-  { key: "provider_output_per_million_micros", label: "Provider cost output / 1M (micros)" },
-  { key: "provider_cache_read_per_million_micros", label: "Provider cost cache read / 1M (micros)" },
+  { key: "input_per_million_micros", labelKey: "pricing.field.inputPerMillion" },
+  { key: "output_per_million_micros", labelKey: "pricing.field.outputPerMillion" },
+  { key: "cache_read_per_million_micros", labelKey: "pricing.field.cacheReadPerMillion" },
+  { key: "cache_write_per_million_micros", labelKey: "pricing.field.cacheWritePerMillion" },
+  { key: "provider_input_per_million_micros", labelKey: "pricing.field.providerInputPerMillion" },
+  { key: "provider_output_per_million_micros", labelKey: "pricing.field.providerOutputPerMillion" },
+  { key: "provider_cache_read_per_million_micros", labelKey: "pricing.field.providerCacheReadPerMillion" },
 ];
 
 function emptyForm() {
@@ -68,13 +69,13 @@ async function save() {
       effective_to: form.effective_to ? new Date(form.effective_to).toISOString() : "",
     };
     for (const f of FIELDS) body[f.key] = Math.round(Number(form[f.key]) || 0);
-    if (!body.model_pattern) throw new Error("Model pattern is required");
+    if (!body.model_pattern) throw new Error(t("pricing.modelPatternRequired"));
     if (form.id) {
       await api(`/admin/api/price-versions/${form.id}`, { method: "PATCH", body });
-      toast("Price version updated", "success");
+      toast(t("pricing.updated"), "success");
     } else {
       await api("/admin/api/price-versions", { method: "POST", body });
-      toast("Price version created", "success");
+      toast(t("pricing.created"), "success");
     }
     reset();
     await load();
@@ -86,10 +87,10 @@ async function save() {
 }
 
 async function remove(p) {
-  if (!window.confirm(`Delete price version for "${p.model_pattern}"?`)) return;
+  if (!window.confirm(t("pricing.deleteConfirm", { pattern: p.model_pattern }))) return;
   try {
     await api(`/admin/api/price-versions/${p.id}`, { method: "DELETE" });
-    toast("Price version deleted", "success");
+    toast(t("pricing.deleted"), "success");
     if (form.id === p.id) reset();
     await load();
   } catch (e) {
@@ -105,28 +106,25 @@ onMounted(load);
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Price versions</h2>
-          <div class="card-sub">
-            Amounts are integer micros per 1,000,000 tokens (1 USD = 1,000,000 micros). Effective windows are
-            evaluated at request admission.
-          </div>
+          <h2>{{ t("pricing.title") }}</h2>
+          <div class="card-sub">{{ t("pricing.subtitle") }}</div>
         </div>
-        <button class="btn small" @click="reset">New price version</button>
+        <button class="btn small" @click="reset">{{ t("pricing.new") }}</button>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Model pattern</th>
-              <th>Provider</th>
-              <th class="num">Input</th>
-              <th class="num">Output</th>
-              <th class="num">Cache read</th>
-              <th class="num">Cache write</th>
-              <th class="num">Prov. input</th>
-              <th class="num">Prov. output</th>
-              <th>Effective from</th>
-              <th>Effective to</th>
+              <th>{{ t("pricing.modelPattern") }}</th>
+              <th>{{ t("pricing.provider") }}</th>
+              <th class="num">{{ t("pricing.input") }}</th>
+              <th class="num">{{ t("pricing.output") }}</th>
+              <th class="num">{{ t("pricing.cacheRead") }}</th>
+              <th class="num">{{ t("pricing.cacheWrite") }}</th>
+              <th class="num">{{ t("pricing.provInput") }}</th>
+              <th class="num">{{ t("pricing.provOutput") }}</th>
+              <th>{{ t("pricing.effectiveFrom") }}</th>
+              <th>{{ t("pricing.effectiveTo") }}</th>
               <th></th>
             </tr>
           </thead>
@@ -141,14 +139,14 @@ onMounted(load);
               <td class="num">{{ p.provider_input_per_million_micros }}</td>
               <td class="num">{{ p.provider_output_per_million_micros }}</td>
               <td class="nowrap">{{ fmtTime(p.effective_from) }}</td>
-              <td class="nowrap">{{ p.effective_to ? fmtTime(p.effective_to) : "open" }}</td>
+              <td class="nowrap">{{ p.effective_to ? fmtTime(p.effective_to) : t("pricing.open") }}</td>
               <td class="nowrap">
-                <button class="btn small" @click="edit(p)">Edit</button>
-                <button class="btn small danger" @click="remove(p)">Delete</button>
+                <button class="btn small" @click="edit(p)">{{ t("common.edit") }}</button>
+                <button class="btn small danger" @click="remove(p)">{{ t("common.delete") }}</button>
               </td>
             </tr>
             <tr v-if="!versions.length">
-              <td colspan="11" class="empty">No price versions configured; requests will be rejected as unpriced.</td>
+              <td colspan="11" class="empty">{{ t("pricing.empty") }}</td>
             </tr>
           </tbody>
         </table>
@@ -156,41 +154,50 @@ onMounted(load);
     </div>
 
     <div class="card">
-      <h2>{{ form.id ? "Edit price version" : "Create price version" }}</h2>
+      <h2>{{ form.id ? t("pricing.editTitle") : t("pricing.createTitle") }}</h2>
       <form class="form" style="margin-top: 12px" @submit.prevent="save">
         <div class="form-row">
           <div class="field">
-            <label>Model pattern (glob or exact)</label>
-            <input v-model="form.model_pattern" class="input" placeholder="gpt-4o-mini" required />
+            <label>{{ t("pricing.modelPatternLabel") }}</label>
+            <input
+              v-model="form.model_pattern"
+              class="input"
+              :placeholder="t('pricing.modelPatternPlaceholder')"
+              required
+            />
           </div>
           <div class="field">
-            <label>Provider (optional exact match)</label>
-            <input v-model="form.provider" class="input" placeholder="provider name (blank = any)" />
+            <label>{{ t("pricing.providerLabel") }}</label>
+            <input
+              v-model="form.provider"
+              class="input"
+              :placeholder="t('pricing.providerPlaceholder')"
+            />
           </div>
           <div class="field">
-            <label>Currency</label>
+            <label>{{ t("pricing.currency") }}</label>
             <input v-model="form.currency" class="input" placeholder="USD" />
           </div>
           <div class="field">
-            <label>Effective from</label>
+            <label>{{ t("pricing.effectiveFrom") }}</label>
             <input v-model="form.effective_from" type="datetime-local" class="input" />
           </div>
           <div class="field">
-            <label>Effective to (optional)</label>
+            <label>{{ t("pricing.effectiveToOptional") }}</label>
             <input v-model="form.effective_to" type="datetime-local" class="input" />
           </div>
         </div>
         <div class="form-row">
           <div v-for="f in FIELDS" :key="f.key" class="field">
-            <label>{{ f.label }}</label>
+            <label>{{ t(f.labelKey) }}</label>
             <input v-model.number="form[f.key]" type="number" min="0" step="1" class="input" />
           </div>
         </div>
         <div class="btn-row">
           <button class="btn primary" type="submit" :disabled="busy">
-            {{ form.id ? "Save price version" : "Create price version" }}
+            {{ form.id ? t("pricing.save") : t("pricing.create") }}
           </button>
-          <button v-if="form.id" class="btn" type="button" @click="reset">Cancel</button>
+          <button v-if="form.id" class="btn" type="button" @click="reset">{{ t("common.cancel") }}</button>
         </div>
       </form>
     </div>
