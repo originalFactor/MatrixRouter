@@ -1,0 +1,792 @@
+#!/usr/bin/env node
+// Live end-to-end test for MatrixRouter: spawns the gateway binary against a
+// local mock upstream and verifies protocols, streaming, WebSocket, sessions,
+// accounting, failures, sidecar integration and plugin loading.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { createMockUpstream } from "./mock_upstream.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const E2E_DIR = path.join(ROOT, "build", "e2e");
+const BINARY = path.join(ROOT, "build", process.platform === "win32" ? "matrixrouter.exe" : "matrixrouter");
+const ADMIN_PASSWORD = "E2eAdminPass!";
+const SIDECAR_TOKEN = "e2e-sidecar-token";
+
+let assertionCount = 0;
+function ok(cond, message) {
+  assertionCount++;
+  assert.ok(cond, message);
+}
+function eq(actual, expected, message) {
+  assertionCount++;
+  assert.equal(actual, expected, message);
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const port = srv.address().port;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function waitFor(fn, timeoutMs = 15000, intervalMs = 150) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr;
+  while (Date.now() < deadline) {
+    try {
+      const v = await fn();
+      if (v) return v;
+    } catch (err) {
+      lastErr = err;
+    }
+    await sleep(intervalMs);
+  }
+  throw new Error(`waitFor timed out${lastErr ? `: ${lastErr.message}` : ""}`);
+}
+
+async function apiFetch(base, urlPath, { method = "GET", body, headers = {} } = {}) {
+  const h = { ...headers };
+  if (body !== undefined) h["content-type"] = "application/json";
+  const res = await fetch(base + urlPath, {
+    method,
+    headers: h,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json = null;
+  if (text) {
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+  }
+  return { status: res.status, headers: res.headers, text, json };
+}
+
+async function adminReq(base, token, method, urlPath, body) {
+  const res = await apiFetch(base, urlPath, {
+    method,
+    body,
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`admin ${method} ${urlPath} -> ${res.status}: ${res.text}`);
+  }
+  return res.json;
+}
+
+async function login(base, username, password) {
+  const res = await apiFetch(base, "/admin/api/auth/login", {
+    method: "POST",
+    body: { username, password },
+  });
+  if (res.status !== 200) throw new Error(`login ${username} failed: ${res.status} ${res.text}`);
+  return res.json.token;
+}
+
+function sha256File(file) {
+  return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+}
+
+function runProcess(command, args, { cwd, env, timeoutMs = 20000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`process timed out after ${timeoutMs}ms: ${command} ${args.join(" ")}`));
+    }, timeoutMs);
+    child.stdout.on("data", (d) => (stdout += d.toString()));
+    child.stderr.on("data", (d) => (stderr += d.toString()));
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      resolve({ status: code, signal, stdout, stderr });
+    });
+  });
+}
+
+async function startGateway({ port, dbPath, keyPath, plugins, logName, sidecar = true }) {
+  const config = {
+    listen: "127.0.0.1",
+    port,
+    threads: 2,
+    database: dbPath,
+    master_key_file: keyPath,
+    log_level: "info",
+    gateway: { worker_threads: 4, default_max_attempts: 3 },
+    sidecar: {
+      enabled: sidecar,
+      token_env: "MATRIXROUTER_SIDECAR_TOKEN",
+      allow_non_loopback: false,
+      lease_seconds: 30,
+      scheduler_interval_seconds: 3600,
+    },
+    plugins: plugins || { enabled: false },
+  };
+  const cfgPath = path.join(E2E_DIR, `${logName}.config.json`);
+  fs.writeFileSync(cfgPath, JSON.stringify(config, null, 2), "utf8");
+  const logPath = path.join(E2E_DIR, `${logName}.log`);
+  const logStream = fs.createWriteStream(logPath, { flags: "w" });
+  const child = spawn(BINARY, ["--config", cfgPath], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      MATRIXROUTER_ADMIN_PASSWORD: ADMIN_PASSWORD,
+      MATRIXROUTER_SIDECAR_TOKEN: SIDECAR_TOKEN,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child.stdout.pipe(logStream);
+  child.stderr.pipe(logStream);
+  child.on("exit", () => logStream.end());
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await waitFor(async () => {
+      if (child.exitCode !== null) throw new Error(`gateway exited with code ${child.exitCode}`);
+      const res = await apiFetch(base, "/health");
+      return res.status === 200 && res.json?.status === "ok";
+    }, 15000);
+  } catch (err) {
+    child.kill();
+    const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+    throw new Error(`${err.message}\n--- ${logName}.log ---\n${log}`);
+  }
+  return { child, base, port, logPath };
+}
+
+async function setupProvider(base, adminToken, mockBase) {
+  const mk = async (name, protocol, baseUrl, authStyle, caps) => {
+    const tpl = await adminReq(base, adminToken, "POST", "/admin/api/provider-templates", {
+      name,
+      protocol,
+      base_url: baseUrl,
+      auth_style: authStyle,
+      capabilities: caps,
+      model_mapping: {},
+    });
+    const acct = await adminReq(base, adminToken, "POST", "/admin/api/provider-accounts", {
+      template_id: tpl.id,
+      name: `${name}-acct`,
+      priority: 10,
+      weight: 1,
+    });
+    return { tpl, acct };
+  };
+  const chat = await mk("chat", "openai_chat", `${mockBase}/v1`, "bearer", {
+    stream: true,
+    tools: true,
+    vision: true,
+    models: ["chat-model", "fail-model"],
+  });
+  await adminReq(base, adminToken, "POST", `/admin/api/provider-accounts/${chat.acct.id}/keys`, {
+    name: "k1",
+    secret: "sk-e2e-key",
+  });
+  const resp = await mk("resp", "openai_responses", `${mockBase}/v1`, "bearer", {
+    stream: true,
+    tools: false,
+    vision: false,
+    models: ["resp-model"],
+  });
+  await adminReq(base, adminToken, "POST", `/admin/api/provider-accounts/${resp.acct.id}/keys`, {
+    name: "k1",
+    secret: "sk-e2e-key",
+  });
+  const anth = await mk("anth", "anthropic_messages", `${mockBase}/v1`, "x-api-key", {
+    stream: true,
+    tools: true,
+    vision: false,
+    models: ["claude-model"],
+  });
+  await adminReq(base, adminToken, "POST", `/admin/api/provider-accounts/${anth.acct.id}/keys`, {
+    name: "k1",
+    secret: "sk-e2e-anthropic",
+  });
+  return { chat, resp, anth };
+}
+
+async function createUserWithKey(base, adminToken, username, creditMicros) {
+  const created = await adminReq(base, adminToken, "POST", "/admin/api/users", {
+    username,
+    role: "user",
+  });
+  const password = "UserPass123!";
+  const accepted = await apiFetch(base, "/admin/api/auth/accept-invite", {
+    method: "POST",
+    body: { token: created.invite_token, password },
+  });
+  eq(accepted.status, 200, `accept invite ${username}`);
+  const userToken = await login(base, username, password);
+  const userId = created.user.id;
+  if (creditMicros) {
+    await adminReq(base, adminToken, "POST", `/admin/api/users/${userId}/wallet/adjust`, {
+      amount_micros: creditMicros,
+      idempotency_key: `e2e-credit-${username}-${Date.now()}`,
+      note: "e2e credit",
+    });
+  }
+  const keyRes = await apiFetch(base, "/admin/api/me/api-keys", {
+    method: "POST",
+    body: { label: "e2e" },
+    headers: { Authorization: `Bearer ${userToken}` },
+  });
+  eq(keyRes.status, 201, `create api key ${username}`);
+  return { userId, userToken, apiKey: keyRes.json.key };
+}
+
+async function walletMicros(base, adminToken, userId) {
+  const detail = await adminReq(base, adminToken, "GET", `/admin/api/users/${userId}`);
+  return detail.wallet.balance_micros;
+}
+
+// Minimal raw WebSocket client (Node's global WebSocket cannot set Authorization headers).
+function wsConnect(port, urlPath, headers) {
+  return new Promise((resolve, reject) => {
+    const key = crypto.randomBytes(16).toString("base64");
+    const req = http.request({
+      host: "127.0.0.1",
+      port,
+      path: urlPath,
+      headers: {
+        Connection: "Upgrade",
+        Upgrade: "websocket",
+        "Sec-WebSocket-Key": key,
+        "Sec-WebSocket-Version": "13",
+        ...headers,
+      },
+    });
+    req.on("error", reject);
+    req.on("response", (res) => {
+      reject(new Error(`websocket upgrade rejected with HTTP ${res.statusCode}`));
+    });
+    req.on("upgrade", (_res, socket, head) => {
+      const messages = [];
+      const waiters = [];
+      let buf = Buffer.alloc(0);
+      let closed = false;
+      let frag = null;
+      const notify = () => {
+        for (let i = waiters.length - 1; i >= 0; i--) {
+          const w = waiters[i];
+          const hit = messages.find(w.predicate);
+          if (hit) {
+            clearTimeout(w.timer);
+            waiters.splice(i, 1);
+            w.resolve(hit);
+          }
+        }
+      };
+      const feed = (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          if (buf.length < 2) return;
+          const b0 = buf[0];
+          const b1 = buf[1];
+          let len = b1 & 0x7f;
+          let off = 2;
+          if (len === 126) {
+            if (buf.length < 4) return;
+            len = buf.readUInt16BE(2);
+            off = 4;
+          } else if (len === 127) {
+            if (buf.length < 10) return;
+            len = Number(buf.readBigUInt64BE(2));
+            off = 10;
+          }
+          const masked = (b1 & 0x80) !== 0;
+          let maskKey = null;
+          if (masked) {
+            if (buf.length < off + 4) return;
+            maskKey = buf.subarray(off, off + 4);
+            off += 4;
+          }
+          if (buf.length < off + len) return;
+          const payload = Buffer.from(buf.subarray(off, off + len));
+          if (masked) {
+            for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i % 4];
+          }
+          const opcode = b0 & 0x0f;
+          const fin = (b0 & 0x80) !== 0;
+          buf = buf.subarray(off + len);
+          if (opcode === 0x1 || opcode === 0x0) {
+            frag = frag ? Buffer.concat([frag, payload]) : payload;
+            if (fin) {
+              messages.push(frag.toString("utf8"));
+              frag = null;
+              notify();
+            }
+          } else if (opcode === 0x8) {
+            closed = true;
+            notify();
+          } else if (opcode === 0x9) {
+            // Pong (masked empty payload).
+            socket.write(Buffer.from([0x8a, 0x80, 0, 0, 0, 0]));
+          }
+        }
+      };
+      feed(head);
+      socket.on("data", feed);
+      socket.on("close", () => {
+        closed = true;
+        notify();
+      });
+      const client = {
+        messages,
+        get closed() {
+          return closed;
+        },
+        sendText(text) {
+          const payload = Buffer.from(text, "utf8");
+          const mask = crypto.randomBytes(4);
+          let header;
+          if (payload.length < 126) {
+            header = Buffer.from([0x81, 0x80 | payload.length]);
+          } else if (payload.length < 65536) {
+            header = Buffer.alloc(4);
+            header[0] = 0x81;
+            header[1] = 0x80 | 126;
+            header.writeUInt16BE(payload.length, 2);
+          } else {
+            header = Buffer.alloc(10);
+            header[0] = 0x81;
+            header[1] = 0x80 | 127;
+            header.writeBigUInt64BE(BigInt(payload.length), 2);
+          }
+          const masked = Buffer.alloc(payload.length);
+          for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i % 4];
+          socket.write(Buffer.concat([header, mask, masked]));
+        },
+        waitFor(predicate, timeoutMs = 8000) {
+          const hit = messages.find(predicate);
+          if (hit) return Promise.resolve(hit);
+          return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              reject(
+                new Error(
+                  `websocket waitFor timeout; closed=${closed}; messages=${JSON.stringify(messages)}`,
+                ),
+              );
+            }, timeoutMs);
+            waiters.push({ predicate, resolve, reject, timer });
+          });
+        },
+        close() {
+          socket.end();
+        },
+      };
+      resolve(client);
+    });
+    req.end();
+  });
+}
+
+async function main() {
+  if (!fs.existsSync(BINARY)) throw new Error(`gateway binary not found: ${BINARY}`);
+  fs.rmSync(E2E_DIR, { recursive: true, force: true });
+  fs.mkdirSync(E2E_DIR, { recursive: true });
+
+  const mock = createMockUpstream();
+  const mockPort = await mock.listen(0);
+  const mockBase = `http://127.0.0.1:${mockPort}`;
+  const mainPort = await freePort();
+  const pluginPort = await freePort();
+  let gw;
+  let gw2;
+  const cleanup = () => {
+    if (gw?.child && gw.child.exitCode === null) gw.child.kill();
+    if (gw2?.child && gw2.child.exitCode === null) gw2.child.kill();
+  };
+  process.on("exit", cleanup);
+
+  try {
+    console.log(`[e2e] mock upstream ${mockBase}; gateway port ${mainPort}`);
+    gw = await startGateway({
+      port: mainPort,
+      dbPath: path.join("build", "e2e", "main.db"),
+      keyPath: path.join("build", "e2e", "main.key"),
+      logName: "gateway",
+      sidecar: true,
+    });
+    const base = gw.base;
+    const adminToken = await login(base, "admin", ADMIN_PASSWORD);
+    const providers = await setupProvider(base, adminToken, mockBase);
+
+    await adminReq(base, adminToken, "POST", "/admin/api/price-versions", {
+      model_pattern: "*",
+      currency: "USD",
+      input_per_million_micros: 1000000,
+      output_per_million_micros: 2000000,
+      provider_input_per_million_micros: 500000,
+      provider_output_per_million_micros: 1000000,
+    });
+
+    const bob = await createUserWithKey(base, adminToken, "bob", 10_000_000);
+    const bobAuth = { Authorization: `Bearer ${bob.apiKey}` };
+    console.log("[e2e] setup complete");
+
+    // 1. Models list --------------------------------------------------------
+    const models = await apiFetch(base, "/v1/models", { headers: bobAuth });
+    eq(models.status, 200, "GET /v1/models");
+    const modelIds = (models.json.data || []).map((m) => m.id);
+    for (const m of ["chat-model", "resp-model", "claude-model", "fail-model"]) {
+      ok(modelIds.includes(m), `/v1/models includes ${m}`);
+    }
+
+    // 2. OpenAI Chat non-stream + session + accounting ---------------------
+    let beforeCount = mock.state.requests.length;
+    const chat1 = await apiFetch(base, "/v1/chat/completions", {
+      method: "POST",
+      headers: bobAuth,
+      body: { model: "chat-model", messages: [{ role: "user", content: "hi" }] },
+    });
+    eq(chat1.status, 200, `chat non-stream status (${chat1.text})`);
+    eq(chat1.json.choices?.[0]?.message?.content, "Hello from mock", "chat content");
+    ok(chat1.json.usage, "chat usage present");
+    const sessionId = chat1.headers.get("x-matrixrouter-session-id");
+    ok(sessionId && sessionId.length > 8, "gateway returns session id header");
+    const requestId1 = chat1.headers.get("x-matrixrouter-request-id");
+    ok(requestId1, "gateway returns request id header");
+
+    const upstream1 = mock.state.requests.slice(beforeCount);
+    eq(upstream1.length, 1, "one upstream call for chat");
+    eq(upstream1[0].path, "/v1/chat/completions", "chat upstream path");
+    eq(upstream1[0].headers.authorization, "Bearer sk-e2e-key", "provider bearer key injected");
+    eq(upstream1[0].body.model, "chat-model", "upstream model");
+
+    const reqDetail1 = await adminReq(base, adminToken, "GET", `/admin/api/requests/${requestId1}`);
+    eq(reqDetail1.request.status, "succeeded", "request succeeded");
+    eq(reqDetail1.usage.total_tokens, 15, "usage total tokens");
+    eq(reqDetail1.billing.amount_micros, 20, "billing amount (10*1 + 5*2 micros)");
+    eq(reqDetail1.billing.status, "settled", "billing settled");
+    eq(await walletMicros(base, adminToken, bob.userId), 10_000_000 - 20, "wallet charged 20 micros");
+
+    const sessions1 = await adminReq(base, adminToken, "GET", `/admin/api/sessions?user_id=${bob.userId}`);
+    const sess = sessions1.sessions.find((s) => s.id === sessionId);
+    ok(sess, "session created for user");
+    const sessDetail1 = await adminReq(base, adminToken, "GET", `/admin/api/sessions/${sessionId}`);
+    eq(sessDetail1.messages.length, 2, "session has user+assistant messages");
+
+    // 3. OpenAI Chat SSE stream in same session -----------------------------
+    beforeCount = mock.state.requests.length;
+    const chatStream = await apiFetch(base, "/v1/chat/completions", {
+      method: "POST",
+      headers: { ...bobAuth, "X-MatrixRouter-Session-Id": sessionId },
+      body: { model: "chat-model", stream: true, messages: [{ role: "user", content: "stream hi" }] },
+    });
+    eq(chatStream.status, 200, "chat stream status");
+    ok((chatStream.headers.get("content-type") || "").includes("text/event-stream"), "chat SSE content-type");
+    ok(chatStream.text.includes("Hello "), "chat SSE first delta");
+    ok(chatStream.text.includes("from mock"), "chat SSE second delta");
+    ok(chatStream.text.includes("[DONE]"), "chat SSE [DONE]");
+    const upstreamStream = mock.state.requests.slice(beforeCount);
+    eq(upstreamStream.length, 1, "one upstream call for chat stream");
+    ok(
+      Array.isArray(upstreamStream[0].body.messages) && upstreamStream[0].body.messages.length >= 3,
+      "session history sent upstream on second turn",
+    );
+    const sessDetail2 = await adminReq(base, adminToken, "GET", `/admin/api/sessions/${sessionId}`);
+    eq(sessDetail2.messages.length, 4, "session has 4 messages after second turn");
+
+    // 4. OpenAI Responses same-protocol (non-stream + stream) --------------
+    const resp1 = await apiFetch(base, "/v1/responses", {
+      method: "POST",
+      headers: bobAuth,
+      body: { model: "resp-model", input: "hello responses" },
+    });
+    eq(resp1.status, 200, `responses non-stream status (${resp1.text})`);
+    ok(resp1.text.includes("Hello from responses"), "responses output text");
+    const respStream = await apiFetch(base, "/v1/responses", {
+      method: "POST",
+      headers: bobAuth,
+      body: { model: "resp-model", input: "hello stream", stream: true },
+    });
+    eq(respStream.status, 200, "responses stream status");
+    ok(respStream.text.includes("response.output_text.delta"), "responses SSE delta event");
+    ok(respStream.text.includes("response.completed"), "responses SSE completed event");
+    ok(respStream.text.includes("from responses"), "responses SSE text");
+
+    // 5. Anthropic Messages same-protocol (non-stream + stream) ------------
+    beforeCount = mock.state.requests.length;
+    const anth1 = await apiFetch(base, "/v1/messages", {
+      method: "POST",
+      headers: { ...bobAuth, "anthropic-version": "2023-06-01" },
+      body: { model: "claude-model", max_tokens: 64, messages: [{ role: "user", content: "hi" }] },
+    });
+    eq(anth1.status, 200, `anthropic non-stream status (${anth1.text})`);
+    ok(anth1.text.includes("Hello from anthropic"), "anthropic content");
+    const upstreamAnth = mock.state.requests.slice(beforeCount);
+    eq(upstreamAnth.length, 1, "one upstream call for anthropic");
+    eq(upstreamAnth[0].path, "/v1/messages", "anthropic upstream path");
+    eq(upstreamAnth[0].headers["x-api-key"], "sk-e2e-anthropic", "x-api-key auth style");
+    const anthStream = await apiFetch(base, "/v1/messages", {
+      method: "POST",
+      headers: { ...bobAuth, "anthropic-version": "2023-06-01" },
+      body: { model: "claude-model", max_tokens: 64, stream: true, messages: [{ role: "user", content: "hi" }] },
+    });
+    eq(anthStream.status, 200, "anthropic stream status");
+    ok(anthStream.text.includes("message_start"), "anthropic SSE message_start");
+    ok(anthStream.text.includes("content_block_delta"), "anthropic SSE content_block_delta");
+    ok(anthStream.text.includes("message_stop"), "anthropic SSE message_stop");
+    ok(anthStream.text.includes("from anthropic"), "anthropic SSE text");
+
+    // 6. Cross-protocol conversions ----------------------------------------
+    beforeCount = mock.state.requests.length;
+    const crossA = await apiFetch(base, "/v1/messages", {
+      method: "POST",
+      headers: { ...bobAuth, "anthropic-version": "2023-06-01" },
+      body: { model: "chat-model", max_tokens: 64, messages: [{ role: "user", content: "hi" }] },
+    });
+    eq(crossA.status, 200, `anthropic client -> chat upstream (${crossA.text})`);
+    ok(crossA.text.includes("Hello from mock"), "cross anthropic->chat content");
+    eq(mock.state.requests[beforeCount].path, "/v1/chat/completions", "cross upstream uses chat path");
+    eq(mock.state.requests[beforeCount].body.model, "chat-model", "cross upstream model chat-model");
+
+    beforeCount = mock.state.requests.length;
+    const crossB = await apiFetch(base, "/v1/chat/completions", {
+      method: "POST",
+      headers: bobAuth,
+      body: { model: "claude-model", messages: [{ role: "user", content: "hi" }] },
+    });
+    eq(crossB.status, 200, `chat client -> anthropic upstream (${crossB.text})`);
+    eq(crossB.json.choices?.[0]?.message?.content, "Hello from anthropic", "cross chat->anthropic content");
+    eq(mock.state.requests[beforeCount].path, "/v1/messages", "cross upstream uses anthropic path");
+
+    const crossStream = await apiFetch(base, "/v1/messages", {
+      method: "POST",
+      headers: { ...bobAuth, "anthropic-version": "2023-06-01" },
+      body: {
+        model: "chat-model",
+        max_tokens: 64,
+        stream: true,
+        messages: [{ role: "user", content: "hi stream" }],
+      },
+    });
+    eq(crossStream.status, 200, "cross anthropic stream status");
+    ok(crossStream.text.includes("message_start"), "cross stream message_start");
+    ok(crossStream.text.includes("content_block_delta"), "cross stream content_block_delta");
+    ok(crossStream.text.includes("message_stop"), "cross stream message_stop");
+    ok(crossStream.text.includes("Hello "), "cross stream text delta");
+    console.log("[e2e] protocols and streaming ok");
+
+    // 7. WebSocket chat ----------------------------------------------------
+    const ws = await wsConnect(mainPort, "/v1/ws/chat/completions", bobAuth);
+    ws.sendText(
+      JSON.stringify({
+        model: "chat-model",
+        messages: [{ role: "user", content: "ws hello" }],
+      }),
+    );
+    await ws.waitFor((m) => m.includes("Hello ") || m.includes("from mock"), 8000);
+    await ws.waitFor(
+      (m) => m.includes("[DONE]") || m.includes('"finish_reason":"stop"') || m.includes("response.completed"),
+      8000,
+    );
+    const wsJoined = ws.messages.join("\n");
+    ok(wsJoined.includes("Hello "), "ws frame contains first delta");
+    ok(wsJoined.includes("from mock"), "ws frame contains second delta");
+    ws.close();
+    console.log("[e2e] websocket ok");
+
+    // 8. Sidecar live integration ------------------------------------------
+    await adminReq(base, adminToken, "PATCH", `/admin/api/provider-accounts/${providers.chat.acct.id}`, {
+      nonsecret_config: {
+        sidecar: {
+          checkin: {
+            url: `${mockBase}/checkin`,
+            method: "POST",
+            headers: { "X-Sidecar-Test": "1" },
+            body: { hello: "sidecar" },
+          },
+          balance: {
+            url: `${mockBase}/balance`,
+            method: "GET",
+            response_path: "data.balance",
+            scale: 1000000,
+          },
+        },
+      },
+    });
+    await adminReq(base, adminToken, "POST", `/admin/api/provider-accounts/${providers.chat.acct.id}/tasks`, {
+      type: "checkin",
+      idempotency_key: `e2e-checkin-${Date.now()}`,
+    });
+    await adminReq(base, adminToken, "POST", `/admin/api/provider-accounts/${providers.chat.acct.id}/tasks`, {
+      type: "balance",
+      idempotency_key: `e2e-balance-${Date.now()}`,
+    });
+    const sidecarState = path.join(E2E_DIR, "sidecar-state.json");
+    const sidecarEnv = {
+      ...process.env,
+      MR_GATEWAY_URL: base,
+      MATRIXROUTER_SIDECAR_TOKEN: SIDECAR_TOKEN,
+      MR_SIDECAR_STATE: sidecarState,
+      MR_SIDECAR_POLL_MS: "50",
+    };
+    for (let i = 0; i < 2; i++) {
+      const run = await runProcess(
+        process.execPath,
+        [path.join("sidecar", "src", "index.mjs"), "--once"],
+        { cwd: ROOT, env: sidecarEnv, timeoutMs: 20000 },
+      );
+      if (run.status !== 0) {
+        throw new Error(`sidecar run ${i} failed (${run.status}): ${run.stdout}\n${run.stderr}`);
+      }
+    }
+    const sidecarReqs = mock.state.requests.filter((r) => r.path === "/checkin" || r.path === "/balance");
+    eq(sidecarReqs.length, 2, "sidecar executed checkin and balance");
+    ok(
+      sidecarReqs.every((r) => r.headers.authorization === "Bearer sk-e2e-key"),
+      "sidecar sent decrypted provider key",
+    );
+    ok(
+      sidecarReqs.every((r) => typeof r.headers["idempotency-key"] === "string" && r.headers["idempotency-key"].length > 0),
+      "sidecar sent idempotency key",
+    );
+    const tasks = await adminReq(base, adminToken, "GET", "/admin/api/sidecar/tasks?limit=50");
+    const completed = tasks.tasks.filter((t) => t.status === "completed");
+    ok(completed.length >= 2, "sidecar tasks completed");
+    const chatAcct = await adminReq(
+      base,
+      adminToken,
+      "GET",
+      `/admin/api/provider-accounts/${providers.chat.acct.id}`,
+    );
+    ok(chatAcct.last_checkin_at, "account last_checkin_at updated");
+    eq(chatAcct.balance_micros, 12_500_000, "account balance_micros updated (12.5 * 1e6)");
+    eq(chatAcct.balance_currency, "CNY", "account balance currency updated");
+    console.log("[e2e] sidecar ok");
+
+    // 9. Auth and balance errors -------------------------------------------
+    const noKey = await apiFetch(base, "/v1/models");
+    eq(noKey.status, 401, "missing API key rejected");
+    const badKey = await apiFetch(base, "/v1/models", { headers: { Authorization: "Bearer mr_invalid" } });
+    eq(badKey.status, 401, "invalid API key rejected");
+    const carol = await createUserWithKey(base, adminToken, "carol", 0);
+    beforeCount = mock.state.requests.length;
+    const broke = await apiFetch(base, "/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${carol.apiKey}` },
+      body: { model: "chat-model", messages: [{ role: "user", content: "hi" }] },
+    });
+    ok(broke.status >= 400 && broke.status < 500, `zero balance rejected with 4xx (got ${broke.status})`);
+    eq(mock.state.requests.length, beforeCount, "no upstream call for zero balance user");
+
+    // 10. Failure path, retries, no charge ---------------------------------
+    const walletBeforeFail = await walletMicros(base, adminToken, bob.userId);
+    beforeCount = mock.state.requests.length;
+    const failed = await apiFetch(base, "/v1/chat/completions", {
+      method: "POST",
+      headers: bobAuth,
+      body: { model: "fail-model", messages: [{ role: "user", content: "fail" }] },
+    });
+    ok(failed.status >= 500, `upstream failure surfaces 5xx (got ${failed.status})`);
+    const failAttempts = mock.state.requests.slice(beforeCount).filter((r) => r.path === "/v1/chat/completions");
+    ok(failAttempts.length >= 1 && failAttempts.length <= 3, `failure retried within budget (${failAttempts.length})`);
+    eq(await walletMicros(base, adminToken, bob.userId), walletBeforeFail, "wallet unchanged on failure");
+    console.log("[e2e] failure path ok");
+
+    // 11. Plugin loading and hooks (separate gateway instance) -------------
+    const cDll = path.join(ROOT, "build", "gw_example_c.dll");
+    const cppDll = path.join(ROOT, "build", "gw_example_cpp.dll");
+    if (!fs.existsSync(cDll) || !fs.existsSync(cppDll)) {
+      throw new Error("example plugin DLLs are missing; build them first");
+    }
+    const caps = [
+      "log",
+      "metrics",
+      "request_kv",
+      "candidate_select",
+      "request_header_modify",
+      "response_observe",
+    ];
+    const pluginConfig = {
+      enabled: true,
+      timeout_ms: 500,
+      slow_hook_warn_ms: 50,
+      observation_fail_policy: "fail_open",
+      allow: [
+        {
+          id: "example-c",
+          path: cDll.replace(/\\/g, "/"),
+          factory_id: "default",
+          sha256: sha256File(cDll),
+          granted_capabilities: caps,
+          fail_policy: "fail_open",
+        },
+        {
+          id: "example-cpp",
+          path: cppDll.replace(/\\/g, "/"),
+          factory_id: "default",
+          sha256: sha256File(cppDll),
+          granted_capabilities: caps,
+          fail_policy: "fail_open",
+        },
+      ],
+    };
+    gw2 = await startGateway({
+      port: pluginPort,
+      dbPath: path.join("build", "e2e", "plugins.db"),
+      keyPath: path.join("build", "e2e", "plugins.key"),
+      logName: "gateway-plugins",
+      sidecar: false,
+      plugins: pluginConfig,
+    });
+    const health2 = await apiFetch(gw2.base, "/health");
+    eq(health2.json.plugins_loaded, true, "plugins_loaded true on gateway2");
+    const adminToken2 = await login(gw2.base, "admin", ADMIN_PASSWORD);
+    await setupProvider(gw2.base, adminToken2, mockBase);
+    await adminReq(gw2.base, adminToken2, "POST", "/admin/api/price-versions", {
+      model_pattern: "*",
+      currency: "USD",
+      input_per_million_micros: 1000000,
+      output_per_million_micros: 2000000,
+    });
+    const dave = await createUserWithKey(gw2.base, adminToken2, "dave", 5_000_000);
+    const pChat = await apiFetch(gw2.base, "/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${dave.apiKey}` },
+      body: { model: "chat-model", messages: [{ role: "user", content: "plugins" }] },
+    });
+    eq(pChat.status, 200, `chat request with plugins (${pChat.text})`);
+    const pluginList = await adminReq(gw2.base, adminToken2, "GET", "/admin/api/plugins");
+    const loaded = pluginList.plugins.filter((p) => p.status === "loaded");
+    eq(loaded.length, 2, `both C and C++ plugins loaded (${JSON.stringify(pluginList.plugins)})`);
+    for (const p of loaded) {
+      ok(p.hook_calls > 0, `plugin ${p.id} hooks called (${p.hook_calls})`);
+      eq(p.active_calls, 0, `plugin ${p.id} no active calls after request`);
+    }
+    console.log("[e2e] plugins ok");
+
+    console.log(`\nE2E OK: ${assertionCount} assertions passed`);
+  } finally {
+    cleanup();
+    await mock.close().catch(() => {});
+    await sleep(150);
+  }
+}
+
+main().catch((err) => {
+  console.error("\nE2E FAILED:", err?.stack || err);
+  process.exitCode = 1;
+});

@@ -1,0 +1,916 @@
+// Backend unit and integration tests (no network listeners required).
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "matrixrouter/accounting/pricing.h"
+#include "matrixrouter/accounting/store.h"
+#include "matrixrouter/audit/store.h"
+#include "matrixrouter/core/config.h"
+#include "matrixrouter/core/crypto.h"
+#include "matrixrouter/core/util.h"
+#include "matrixrouter/execution/store.h"
+#include "matrixrouter/identity/store.h"
+#include "matrixrouter/persistence/db.h"
+#include "matrixrouter/persistence/migrations.h"
+#include "matrixrouter/plugins/manager.h"
+#include "matrixrouter/protocol/normalized.h"
+#include "matrixrouter/protocol/protocol.h"
+#include "matrixrouter/protocol/sse.h"
+#include "matrixrouter/protocol/stream.h"
+#include "matrixrouter/provider/store.h"
+#include "matrixrouter/routing/router.h"
+#include "matrixrouter/session/compaction.h"
+#include "matrixrouter/session/store.h"
+#include "matrixrouter/sidecar/store.h"
+
+using namespace mr;
+
+namespace {
+
+int gChecks = 0;
+int gFailures = 0;
+
+#define CHECK(cond)                                                              \
+  do {                                                                           \
+    ++gChecks;                                                                   \
+    if (!(cond)) {                                                               \
+      ++gFailures;                                                               \
+      std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": " #cond << "\n"; \
+    }                                                                            \
+  } while (0)
+
+#define CHECK_EQ(actual, expected)                                                \
+  do {                                                                            \
+    ++gChecks;                                                                    \
+    auto _a = (actual);                                                           \
+    auto _e = (expected);                                                         \
+    if (!(_a == _e)) {                                                            \
+      ++gFailures;                                                                \
+      std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": " #actual " != " \
+                << #expected << "\n";                                             \
+    }                                                                             \
+  } while (0)
+
+#define CHECK_API_ERROR(expr, expectedCode)                                       \
+  do {                                                                            \
+    ++gChecks;                                                                    \
+    bool _caught = false;                                                         \
+    try {                                                                         \
+      expr;                                                                       \
+    } catch (const ApiError& e) {                                                 \
+      _caught = true;                                                             \
+      if (e.code != (expectedCode)) {                                             \
+        ++gFailures;                                                              \
+        std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": code "          \
+                  << e.code << " != " << (expectedCode) << "\n";                  \
+      }                                                                           \
+    } catch (const std::exception& e) {                                           \
+      _caught = true;                                                             \
+      ++gFailures;                                                                \
+      std::cerr << "FAIL " << __FILE__ << ":" << __LINE__                         \
+                << ": unexpected exception type: " << e.what() << "\n";           \
+    }                                                                             \
+    if (!_caught) {                                                               \
+      ++gFailures;                                                                \
+      std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": no exception for " #expr "\n"; \
+    }                                                                             \
+  } while (0)
+
+void testUtilJsonCrypto() {
+  CHECK_EQ(hexEncode(std::string("abc")), std::string("616263"));
+  auto decodedBytes = hexDecode("616263");
+  CHECK_EQ(hexEncode(decodedBytes.data(), decodedBytes.size()), std::string("616263"));
+  CHECK_EQ(base64Decode(base64Encode("hello world")), std::string("hello world"));
+  CHECK_EQ(sha256Hex("abc"),
+           std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+  CHECK(constantTimeEquals("abc", "abc"));
+  CHECK(!constantTimeEquals("abc", "abd"));
+  CHECK(startsWith("prefix-body", "prefix"));
+  CHECK(endsWith("body.suffix", "suffix"));
+  CHECK_EQ(trim("  x \t\n"), std::string("x"));
+  CHECK_EQ(split("a,b,c", ',').size(), static_cast<size_t>(3));
+
+  Json::Value parsed;
+  CHECK(tryParseJson("{\"a\":1}", parsed));
+  CHECK_EQ(jsonInt64(parsed, "a", 0), static_cast<int64_t>(1));
+  Json::Value badJson;
+  CHECK(!tryParseJson("{bad", badJson));
+  Json::Value dumped = parseJson(dumpJson(parsed));
+  CHECK_EQ(jsonInt64(dumped, "a", 0), static_cast<int64_t>(1));
+
+  CHECK_EQ(parseRetryAfterSeconds("7", 60), static_cast<int64_t>(7));
+  CHECK(parseRetryAfterSeconds("9999", 60) <= 60);
+  CHECK_EQ(parseRetryAfterSeconds("not-a-number", 60), static_cast<int64_t>(-1));
+
+  // Master key encryption: roundtrip, context binding, wrong-key rejection, reencrypt.
+  std::string k1 = MasterKey::generateBase64Key();
+  std::string k2 = MasterKey::generateBase64Key();
+  auto b1 = MasterKey::parseKeyMaterial(k1);
+  auto b2 = MasterKey::parseKeyMaterial(k2);
+  CHECK(b1.size() >= 32);
+  MasterKey key1 = MasterKey::fromBytes(b1);
+  MasterKey key2 = MasterKey::fromBytes(b2);
+  std::string envelope = key1.encrypt("sk-secret-value", "provider_key");
+  CHECK(key1.decrypt(envelope, "provider_key") == std::string("sk-secret-value"));
+  CHECK(envelope.find("sk-secret-value") == std::string::npos);
+  bool wrongContext = false;
+  try {
+    key1.decrypt(envelope, "other_context");
+  } catch (const CryptoError&) {
+    wrongContext = true;
+  }
+  CHECK(wrongContext);
+  bool wrongKey = false;
+  try {
+    key2.decrypt(envelope, "provider_key");
+  } catch (const CryptoError&) {
+    wrongKey = true;
+  }
+  CHECK(wrongKey);
+  MasterKey rotated = MasterKey::fromBytes(b2, {b1});
+  CHECK(rotated.decrypt(envelope, "provider_key") == std::string("sk-secret-value"));
+  std::string reencrypted = rotated.reencrypt(envelope, "provider_key");
+  CHECK(rotated.decrypt(reencrypted, "provider_key") == std::string("sk-secret-value"));
+
+  std::string ph = passwordHash("hunter2", 2000);
+  CHECK(verifyPassword("hunter2", ph));
+  CHECK(!verifyPassword("wrong", ph));
+
+  auto apiKey = generateApiKey();
+  CHECK(apiKey.fullKey.rfind("mr_", 0) == 0);
+  CHECK_EQ(hashApiKey(apiKey.fullKey), apiKey.hash);
+  CHECK(apiKey.prefix.size() >= 8);
+}
+
+void testConfig() {
+  std::string path =
+      (std::filesystem::temp_directory_path() / ("mr_test_" + randomHex(4) + ".json")).string();
+  {
+    std::ofstream out(path);
+    out << R"({"port":8999,"threads":6,"gateway":{"default_max_attempts":4},)"
+        << R"("sidecar":{"enabled":true,"lease_seconds":45},)"
+        << R"("plugins":{"enabled":true,"allow":[{"id":"p1","path":"x.dll","granted_capabilities":["log","metrics"]}]}})";
+  }
+  Config cfg = Config::load(path);
+  CHECK_EQ(cfg.port, 8999);
+  CHECK_EQ(cfg.threads, 6);
+  CHECK_EQ(cfg.gateway.default_max_attempts, 4);
+  CHECK(cfg.sidecar.enabled);
+  CHECK_EQ(cfg.sidecar.lease_seconds, 45);
+  CHECK(cfg.plugins.enabled);
+  CHECK_EQ(cfg.plugins.entries.size(), static_cast<size_t>(1));
+  CHECK(cfg.plugins.entries[0].granted_capabilities == ((1u << 0) | (1u << 1)));
+  CHECK_EQ(jsonInt64(cfg.toJson(), "port", 0), static_cast<int64_t>(8999));
+  std::filesystem::remove(path);
+
+  std::string badPath =
+      (std::filesystem::temp_directory_path() / ("mr_test_" + randomHex(4) + ".json")).string();
+  {
+    std::ofstream out(badPath);
+    out << R"({"port":0})";
+  }
+  bool threw = false;
+  try {
+    Config::load(badPath);
+  } catch (const ConfigError&) {
+    threw = true;
+  }
+  CHECK(threw);
+  std::filesystem::remove(badPath);
+}
+
+void testPricing() {
+  CHECK_EQ(microsForTokens(10, 1000000), static_cast<int64_t>(10));
+  CHECK_EQ(microsForTokens(3, 333333), static_cast<int64_t>(1)); // ceil
+  CHECK_EQ(microsForTokens(1000000, 2000000), static_cast<int64_t>(2000000));
+  CHECK_EQ(microsForTokens(0, 1000000), static_cast<int64_t>(0));
+  CHECK_EQ(microsForTokens(std::numeric_limits<int64_t>::max() / 2,
+                           std::numeric_limits<int64_t>::max()),
+           std::numeric_limits<int64_t>::max());
+
+  PriceVersion price;
+  price.inputPerMillionMicros = 1000000;
+  price.outputPerMillionMicros = 2000000;
+  price.cacheReadPerMillionMicros = 2000000;
+  price.cacheWritePerMillionMicros = 3000000;
+  price.providerInputPerMillionMicros = 500000;
+  price.providerOutputPerMillionMicros = 1000000;
+  price.providerCacheReadPerMillionMicros = 500000;
+
+  UsageTokens usage;
+  usage.promptTokens = 10;
+  usage.completionTokens = 5;
+  CostBreakdown cost = computeUserCost(usage, price);
+  CHECK_EQ(cost.inputMicros, static_cast<int64_t>(10));
+  CHECK_EQ(cost.outputMicros, static_cast<int64_t>(10));
+  CHECK_EQ(cost.totalMicros, static_cast<int64_t>(20));
+
+  UsageTokens cached;
+  cached.promptTokens = 100;
+  cached.completionTokens = 0;
+  cached.cacheReadTokens = 40;
+  cached.cacheWriteTokens = 10;
+  CostBreakdown cc = computeUserCost(cached, price);
+  CHECK_EQ(cc.inputMicros, static_cast<int64_t>(50));
+  CHECK_EQ(cc.cacheReadMicros, static_cast<int64_t>(80));
+  CHECK_EQ(cc.cacheWriteMicros, static_cast<int64_t>(30));
+  CHECK_EQ(cc.totalMicros, static_cast<int64_t>(160));
+
+  UsageTokens prov;
+  prov.promptTokens = 100;
+  prov.completionTokens = 10;
+  CostBreakdown pc = computeProviderCost(prov, price);
+  CHECK_EQ(pc.inputMicros, static_cast<int64_t>(50));
+  CHECK_EQ(pc.outputMicros, static_cast<int64_t>(10));
+  CHECK_EQ(estimateReserveMicros(price, 100, 4096, 0), static_cast<int64_t>(100 + 8192));
+  CHECK_EQ(estimateReserveMicros(price, 100, 4096, 500), static_cast<int64_t>(100 + 8192 + 500));
+
+  CHECK(globMatch("*", "anything"));
+  CHECK(globMatch("gpt-*", "gpt-4o-mini"));
+  CHECK(!globMatch("claude-*", "gpt-4o-mini"));
+  CHECK_EQ(estimateTokensForText("12345678"), static_cast<int64_t>(2));
+}
+
+void testDatabaseAndMigrations() {
+  SqliteDb db(":memory:");
+  applyMigrations(db, "");
+  auto tables = db.query(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+      "('users','wallet_accounts','wallet_ledger','billing_records','request_records','"
+      "sessions','session_messages','provider_templates','provider_accounts','provider_keys',"
+      "'price_versions','sidecar_tasks','audit_events','config_versions','plugin_state')");
+  CHECK_EQ(tables.size(), static_cast<size_t>(15));
+  auto migCount1 = db.queryOne("SELECT COUNT(*) AS c FROM schema_migrations");
+  CHECK(migCount1 && rowInt(*migCount1, "c") >= 1);
+  applyMigrations(db, ""); // idempotent
+  auto migCount2 = db.queryOne("SELECT COUNT(*) AS c FROM schema_migrations");
+  CHECK_EQ(rowInt(*migCount2, "c"), rowInt(*migCount1, "c"));
+
+  db.exec("CREATE TABLE t(x INTEGER)");
+  {
+    Transaction tx(db);
+    db.execute("INSERT INTO t(x) VALUES(?)", {SqlValue::integer(1)});
+    tx.commit();
+  }
+  {
+    Transaction tx(db);
+    db.execute("INSERT INTO t(x) VALUES(?)", {SqlValue::integer(2)});
+    // no commit -> rollback
+  }
+  auto count = db.queryOne("SELECT COUNT(*) AS c FROM t");
+  CHECK_EQ(rowInt(*count, "c"), static_cast<int64_t>(1));
+}
+
+void testSseAndStreams() {
+  // SSE parser with split chunks, CRLF, multi-line data, and comments.
+  SseParser parser;
+  std::string raw =
+      ": comment\r\nevent: message\r\ndata: line1\r\ndata: line2\r\n\r\n"
+      "data: [DONE]\n\n";
+  std::vector<SseEvent> events;
+  for (char c : raw) {
+    auto evs = parser.feed(&c, 1);
+    events.insert(events.end(), evs.begin(), evs.end());
+  }
+  CHECK_EQ(events.size(), static_cast<size_t>(2));
+  if (events.size() >= 2) {
+    CHECK_EQ(events[0].event, std::string("message"));
+    CHECK_EQ(events[0].data, std::string("line1\nline2"));
+    CHECK_EQ(events[1].data, std::string("[DONE]"));
+  }
+  auto encoded = encodeSse("ping", "{\"x\":1}");
+  CHECK(encoded.find("event: ping") != std::string::npos);
+  CHECK(encoded.find("data: {\"x\":1}") != std::string::npos);
+
+  // Chat stream decoder: text deltas, finish reason, usage, [DONE].
+  StreamDecoder chatDec(Protocol::OpenAIChat);
+  std::string body;
+  body += "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+          "\"content\":\"Hel\"}}]}\n\n";
+  body += "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},"
+          "\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,"
+          "\"completion_tokens\":5,\"total_tokens\":15}}\n\n";
+  body += "data: [DONE]\n\n";
+  std::vector<StreamEvent> chatEvents;
+  // Feed in two halves to exercise buffering.
+  auto ev1 = chatDec.feed(body.data(), body.size() / 2);
+  auto ev2 = chatDec.feed(body.data() + body.size() / 2, body.size() - body.size() / 2);
+  chatEvents.insert(chatEvents.end(), ev1.begin(), ev1.end());
+  chatEvents.insert(chatEvents.end(), ev2.begin(), ev2.end());
+  auto tail = chatDec.finish();
+  chatEvents.insert(chatEvents.end(), tail.begin(), tail.end());
+  std::string text;
+  bool sawFinish = false;
+  for (const auto& ev : chatEvents) {
+    if (ev.type == EventType::TextDelta) text += ev.text;
+    if (ev.type == EventType::Finish) sawFinish = true;
+  }
+  CHECK_EQ(text, std::string("Hello"));
+  CHECK(sawFinish);
+  CHECK(chatDec.terminated());
+  CHECK_EQ(chatDec.usage().promptTokens, static_cast<int64_t>(10));
+  CHECK_EQ(chatDec.usage().completionTokens, static_cast<int64_t>(5));
+
+  // Anthropic stream decoder.
+  StreamDecoder anthDec(Protocol::AnthropicMessages);
+  std::string anthBody;
+  anthBody += "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\","
+              "\"model\":\"claude-x\",\"usage\":{\"input_tokens\":8,\"output_tokens\":0}}}\n\n";
+  anthBody += "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,"
+              "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+  anthBody += "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,"
+              "\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n";
+  anthBody += "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+  anthBody += "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{"
+              "\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n";
+  anthBody += "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+  auto aevs = anthDec.feed(anthBody.data(), anthBody.size());
+  std::string anthText;
+  for (const auto& ev : aevs) {
+    if (ev.type == EventType::TextDelta) anthText += ev.text;
+  }
+  CHECK_EQ(anthText, std::string("Hi"));
+  CHECK(anthDec.terminated());
+  CHECK_EQ(anthDec.usage().promptTokens, static_cast<int64_t>(8));
+  CHECK_EQ(anthDec.usage().completionTokens, static_cast<int64_t>(4));
+
+  // Stream encoders for each client protocol.
+  auto encodeAll = [](Protocol proto) {
+    StreamEncoder enc(proto, "client-model", "resp-1");
+    std::string all;
+    StreamEvent start;
+    start.type = EventType::Start;
+    for (auto& o : enc.encode(start)) all += o.sse + o.wsFrame;
+    StreamEvent delta;
+    delta.type = EventType::TextDelta;
+    delta.text = "hello-stream";
+    for (auto& o : enc.encode(delta)) all += o.sse + o.wsFrame;
+    StreamEvent finish;
+    finish.type = EventType::Finish;
+    finish.stopReason = "stop";
+    finish.usage.promptTokens = 2;
+    finish.usage.completionTokens = 3;
+    for (auto& o : enc.encode(finish)) all += o.sse + o.wsFrame;
+    StreamEvent done;
+    done.type = EventType::Done;
+    for (auto& o : enc.encode(done)) all += o.sse + o.wsFrame;
+    return all;
+  };
+  std::string chatOut = encodeAll(Protocol::OpenAIChat);
+  CHECK(chatOut.find("hello-stream") != std::string::npos);
+  CHECK(chatOut.find("[DONE]") != std::string::npos);
+  std::string respOut = encodeAll(Protocol::OpenAIResponses);
+  CHECK(respOut.find("response.output_text.delta") != std::string::npos);
+  CHECK(respOut.find("response.completed") != std::string::npos);
+  std::string anthOut = encodeAll(Protocol::AnthropicMessages);
+  CHECK(anthOut.find("content_block_delta") != std::string::npos);
+  CHECK(anthOut.find("message_stop") != std::string::npos);
+}
+
+void testProtocolConversions() {
+  Json::Value chatBody = parseJson(R"({
+    "model":"chat-model",
+    "messages":[
+      {"role":"system","content":"be brief"},
+      {"role":"user","content":"hello"}
+    ],
+    "max_tokens":32,
+    "temperature":0.5,
+    "stream":true
+  })");
+  NormalizedRequest chatReq = parseRequest(Protocol::OpenAIChat, chatBody);
+  CHECK_EQ(chatReq.model, std::string("chat-model"));
+  CHECK_EQ(chatReq.system, std::string("be brief"));
+  CHECK_EQ(chatReq.messages.size(), static_cast<size_t>(1));
+  CHECK(chatReq.messages[0].parts.size() == 1 &&
+        chatReq.messages[0].parts[0].text == "hello");
+  CHECK(chatReq.maxTokens.has_value() && *chatReq.maxTokens == 32);
+  CHECK(chatReq.stream);
+  CHECK(chatReq.temperature.has_value() && std::fabs(*chatReq.temperature - 0.5) < 1e-9);
+
+  // Semantic validation: n>1 must be rejected explicitly.
+  Json::Value badN = parseJson(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"n":2})");
+  CHECK_API_ERROR(parseRequest(Protocol::OpenAIChat, badN), "unsupported_parameter");
+
+  // Anthropic request -> OpenAI Chat upstream body.
+  Json::Value anthBody = parseJson(R"({
+    "model":"claude-model",
+    "max_tokens":64,
+    "system":"sys prompt",
+    "messages":[{"role":"user","content":"hi"}]
+  })");
+  NormalizedRequest anthReq = parseRequest(Protocol::AnthropicMessages, anthBody);
+  CHECK_EQ(anthReq.system, std::string("sys prompt"));
+  CHECK_EQ(anthReq.messages.size(), static_cast<size_t>(1));
+  Json::Value upChat = encodeRequest(Protocol::OpenAIChat, anthReq, "upstream-chat", false);
+  CHECK_EQ(jsonString(upChat, "model"), std::string("upstream-chat"));
+  CHECK(upChat["messages"].isArray());
+  bool sawSystem = false, sawUser = false;
+  for (const auto& m : upChat["messages"]) {
+    std::string role = jsonString(m, "role");
+    if (role == "system") sawSystem = true;
+    if (role == "user") sawUser = true;
+  }
+  CHECK(sawSystem && sawUser);
+  CHECK_EQ(jsonInt64(upChat, "max_tokens", 0), static_cast<int64_t>(64));
+
+  // Chat tool call response encoded for Anthropic clients.
+  Json::Value chatRespBody = parseJson(R"({
+    "id":"chatcmpl-1",
+    "model":"chat-model",
+    "choices":[{"index":0,"finish_reason":"tool_calls","message":{
+      "role":"assistant","content":null,
+      "tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":1}"}}]
+    }}],
+    "usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}
+  })");
+  NormalizedResponse chatResp = parseResponse(Protocol::OpenAIChat, chatRespBody, "chat-model");
+  CHECK_EQ(chatResp.parts.size(), static_cast<size_t>(1));
+  CHECK(chatResp.parts[0].type == PartType::ToolUse);
+  CHECK_EQ(chatResp.parts[0].toolName, std::string("lookup"));
+  CHECK_EQ(chatResp.usage.promptTokens, static_cast<int64_t>(4));
+  Json::Value anthOut = encodeResponse(Protocol::AnthropicMessages, chatResp, "claude-model", "resp-1");
+  CHECK_EQ(jsonString(anthOut, "role"), std::string("assistant"));
+  bool sawToolUse = false;
+  for (const auto& block : anthOut["content"]) {
+    if (jsonString(block, "type") == "tool_use" && jsonString(block, "name") == "lookup") {
+      sawToolUse = true;
+      CHECK_EQ(jsonInt64(block["input"], "q", 0), static_cast<int64_t>(1));
+    }
+  }
+  CHECK(sawToolUse);
+  CHECK_EQ(jsonString(anthOut, "stop_reason"), std::string("tool_use"));
+
+  // Responses API non-stream response parsed and encoded back to chat.
+  Json::Value responsesBody = parseJson(R"({
+    "id":"resp_1","object":"response","status":"completed","model":"resp-model",
+    "output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed",
+      "content":[{"type":"output_text","text":"Hello responses","annotations":[]}]}],
+    "usage":{"input_tokens":12,"output_tokens":6,"total_tokens":18}
+  })");
+  NormalizedResponse respNorm = parseResponse(Protocol::OpenAIResponses, responsesBody, "resp-model");
+  CHECK_EQ(respNorm.parts.size(), static_cast<size_t>(1));
+  CHECK_EQ(respNorm.parts[0].text, std::string("Hello responses"));
+  CHECK_EQ(respNorm.usage.promptTokens, static_cast<int64_t>(12));
+  CHECK_EQ(respNorm.usage.completionTokens, static_cast<int64_t>(6));
+  Json::Value chatOut = encodeResponse(Protocol::OpenAIChat, respNorm, "client-model", "resp_1");
+  CHECK_EQ(jsonString(chatOut["choices"][0]["message"], "content"),
+           std::string("Hello responses"));
+
+  // Capability/protocol compatibility rules.
+  NormalizedRequest toolReq;
+  ToolDef tool;
+  tool.name = "lookup";
+  tool.parameters = parseJson(R"({"type":"object"})");
+  toolReq.tools.push_back(tool);
+  toolReq.responseFormat = "json_object";
+  CapabilityRequirements reqs = capabilityRequirements(toolReq);
+  CHECK(reqs.tools);
+  CHECK(reqs.jsonMode);
+  CHECK(!protocolSupportsRequirements(Protocol::AnthropicMessages, reqs));
+  CHECK(protocolSupportsRequirements(Protocol::OpenAIChat, reqs));
+  CapabilityRequirements reasoning;
+  reasoning.clientProtocol = Protocol::OpenAIChat;
+  reasoning.reasoning = true;
+  CHECK(!protocolSupportsRequirements(Protocol::AnthropicMessages, reasoning));
+  CHECK(protocolSupportsRequirements(Protocol::OpenAIChat, reasoning));
+
+  Json::Value mapping = parseJson(R"({"alias":"upstream-model"})");
+  CHECK_EQ(mapModelForTemplate(mapping, "alias"), std::string("upstream-model"));
+  CHECK_EQ(mapModelForTemplate(mapping, "unknown"), std::string("unknown"));
+}
+
+struct Fixture {
+  SqliteDb db{":memory:"};
+  Fixture() { applyMigrations(db, ""); }
+};
+
+void testStoresAndRouter() {
+  Fixture f;
+  IdentityStore identity(f.db);
+  AccountingStore accounting(f.db);
+  ProviderStore providers(f.db);
+  AuditStore audit(f.db);
+
+  User alice = identity.createUser("alice", "user", "active", "", "", "");
+  CHECK(identity.findUserByUsername("alice").has_value());
+  CHECK(accounting.getWallet(alice.id).has_value());
+  CHECK_EQ(identity.countUsers(), 1);
+
+  auto cred = identity.createCredential(alice.id, "laptop", sha256Hex("keyhash"), "mr_testprefix");
+  CHECK(identity.findCredentialByHash(sha256Hex("keyhash")).has_value());
+  CHECK(identity.revokeCredential(alice.id, cred.id));
+  CHECK(!identity.revokeCredential(alice.id, cred.id));
+  identity.createAdminSession(alice.id, sha256Hex("token"), isoAfterHours(1));
+  CHECK(identity.findAdminSessionByTokenHash(sha256Hex("token")).has_value());
+  identity.revokeAdminSessionByTokenHash(sha256Hex("token"));
+  auto revoked = identity.findAdminSessionByTokenHash(sha256Hex("token"));
+  CHECK(revoked && !revoked->revokedAt.empty());
+
+  // Provider validation and CRUD.
+  ProviderTemplate badTpl;
+  badTpl.name = "bad";
+  badTpl.protocol = "not-a-protocol";
+  badTpl.baseUrl = "http://127.0.0.1:1";
+  CHECK_API_ERROR(providers.createTemplate(badTpl), "invalid_protocol");
+
+  ProviderTemplate tpl;
+  tpl.name = "chat";
+  tpl.protocol = "openai_chat";
+  tpl.baseUrl = "http://127.0.0.1:1/v1";
+  tpl.authStyle = "bearer";
+  tpl.capabilitiesJson = R"({"stream":true,"tools":true,"json_mode":true,"vision":false,"models":["m1"]})";
+  tpl.modelMappingJson = R"({"alias":"m1"})";
+  tpl = providers.createTemplate(tpl);
+  CHECK_EQ(tpl.configVersion, 1);
+  ProviderAccount account;
+  account.templateId = tpl.id;
+  account.name = "acct";
+  account.status = "active";
+  account = providers.createAccount(account);
+  ProviderKey key;
+  key.accountId = account.id;
+  key.name = "k1";
+  key.keyCiphertext = "cipher";
+  key.keyPrefix = "sk-...";
+  key = providers.createKey(key);
+  CHECK_EQ(providers.listKeys(account.id).size(), static_cast<size_t>(1));
+
+  RoutingPolicy badPolicy;
+  badPolicy.name = "bad";
+  badPolicy.strategy = "random_unsupported";
+  CHECK_API_ERROR(providers.createRoutingPolicy(badPolicy), "invalid_argument");
+  RoutingPolicy policy;
+  policy.name = "alice-model";
+  policy.scope = "user_model";
+  policy.userId = alice.id;
+  policy.modelPattern = "m1";
+  policy.strategy = "priority_weighted";
+  policy.maxAttempts = 5;
+  policy.enabled = true;
+  policy = providers.createRoutingPolicy(policy);
+
+  QuotaPolicy quota = providers.upsertQuotaPolicy(alice.id, 3, 120);
+  CHECK_EQ(quota.maxConcurrent, 3);
+  CHECK(providers.getQuotaPolicyForUser(alice.id).has_value());
+
+  // Router candidate selection.
+  Config cfg;
+  Router router(f.db, cfg);
+  NormalizedRequest req;
+  req.model = "m1";
+  Message msg;
+  msg.role = Role::User;
+  Part part;
+  part.type = PartType::Text;
+  part.text = "hello";
+  msg.parts.push_back(part);
+  req.messages.push_back(msg);
+  req.stream = true;
+
+  RouteSelection sel = router.selectCandidates(alice.id, req, false);
+  CHECK(sel.hasExplicitPolicy);
+  CHECK_EQ(sel.policy.id, policy.id);
+  CHECK_EQ(sel.policy.maxAttempts, 5);
+  CHECK_EQ(sel.candidates.size(), static_cast<size_t>(1));
+  if (!sel.candidates.empty()) {
+    CHECK_EQ(sel.candidates[0].upstreamModel, std::string("m1"));
+    CHECK(sel.candidates[0].protocol == Protocol::OpenAIChat);
+    CHECK_EQ(sel.candidates[0].key.id, key.id);
+  }
+
+  NormalizedRequest aliasReq = req;
+  aliasReq.model = "alias";
+  RouteSelection aliasSel = router.selectCandidates(alice.id, aliasReq, false);
+  CHECK_EQ(aliasSel.candidates.size(), static_cast<size_t>(1));
+  if (!aliasSel.candidates.empty()) {
+    CHECK_EQ(aliasSel.candidates[0].upstreamModel, std::string("m1"));
+  }
+
+  NormalizedRequest visionReq = req;
+  Part image;
+  image.type = PartType::Image;
+  image.imageUrl = "https://example.com/x.png";
+  visionReq.messages[0].parts.push_back(image);
+  RouteSelection visionSel = router.selectCandidates(alice.id, visionReq, false);
+  CHECK(visionSel.candidates.empty()); // template lacks vision capability
+
+  providers.markKeyFailure(key.id, "rate limited", false, cfg.gateway.key_max_consecutive_failures,
+                           isoAfterSeconds(60));
+  RouteSelection cooled = router.selectCandidates(alice.id, req, false);
+  CHECK(cooled.candidates.empty()); // key in cooldown
+  providers.markKeySuccess(key.id);
+  CHECK_EQ(router.selectCandidates(alice.id, req, false).candidates.size(), static_cast<size_t>(1));
+
+  // Audit events and config versions.
+  audit.record("admin", alice.id, "wallet_adjusted", "wallet_account", alice.id,
+               R"({"amount_micros":100})", 2);
+  audit.recordConfigVersion("provider_template", tpl.id, 1, R"({"name":"chat"})", alice.id,
+                            "provider_template_created");
+  auto events = audit.listAudit(10, 0, "wallet_adjusted");
+  CHECK_EQ(events.size(), static_cast<size_t>(1));
+  CHECK(events[0].configVersion.has_value() && *events[0].configVersion == 2);
+  CHECK_EQ(audit.listConfigVersions("provider_template", tpl.id).size(), static_cast<size_t>(1));
+
+  // Request store lifecycle.
+  Transaction tx(f.db);
+  RequestRecord rr;
+  rr.id = newId();
+  rr.userId = alice.id;
+  rr.credentialId = cred.id;
+  rr.model = "m1";
+  rr.protocol = "openai_chat";
+  rr.status = "reserved";
+  rr.traceId = "trace-1";
+  rr.createdAt = nowIso();
+  rr.startedAt = rr.createdAt;
+  RequestStore requests(f.db);
+  requests.createRequestInTx(rr);
+  tx.commit();
+  RequestAttempt attempt;
+  attempt.requestId = rr.id;
+  attempt.attemptNo = 1;
+  attempt.providerTemplateId = tpl.id;
+  attempt.providerAccountId = account.id;
+  attempt.providerKeyId = key.id;
+  attempt.upstreamProtocol = "openai_chat";
+  attempt.model = "m1";
+  attempt.status = "started";
+  attempt.startedAt = nowIso();
+  std::string attemptId = requests.createAttempt(attempt);
+  CHECK(!attemptId.empty());
+  requests.finishAttempt(attemptId, "succeeded", 200, "", "", true);
+  requests.updateRoute(rr.id, policy.id, "openai_chat", tpl.id, account.id, key.id);
+  requests.markCommitted(rr.id);
+  auto fetched = requests.getRequest(rr.id);
+  CHECK(fetched.has_value());
+  CHECK(fetched->routePolicyId == policy.id);
+  CHECK_EQ(requests.attemptsFor(rr.id).size(), static_cast<size_t>(1));
+  CHECK_EQ(requests.listRequests(10, 0, alice.id, "in_progress").size(), static_cast<size_t>(1));
+
+  // Accounting: idempotent adjust, reservation, settlement, usage/billing.
+  LedgerEntry adj1 = accounting.adjust(alice.id, 1000, "adjust-1", "{}", true);
+  LedgerEntry adj2 = accounting.adjust(alice.id, 1000, "adjust-1", "{}", true);
+  CHECK_EQ(adj1.id, adj2.id);
+  CHECK_EQ(accounting.getWallet(alice.id)->balanceMicros, static_cast<int64_t>(1000));
+  CHECK_API_ERROR(accounting.adjust(alice.id, -5000, "adjust-neg", "{}", false), "insufficient_balance");
+
+  PriceVersion price;
+  price.modelPattern = "m1";
+  price.currency = "USD";
+  price.effectiveFrom = isoAfterSeconds(-60);
+  price.inputPerMillionMicros = 1000000;
+  price.outputPerMillionMicros = 2000000;
+  price.providerInputPerMillionMicros = 500000;
+  price.providerOutputPerMillionMicros = 1000000;
+  PriceVersion storedPrice = accounting.createPriceVersion(price);
+  CHECK(accounting.findActivePrice("m1", "", nowIso()).has_value());
+  CHECK(!accounting.findActivePrice("other", "", nowIso()).has_value());
+
+  std::string reqId = rr.id;
+  {
+    Transaction txn(f.db);
+    accounting.reserveInTx(alice.id, reqId, 100, "{}");
+    txn.commit();
+  }
+  CHECK_EQ(accounting.getWallet(alice.id)->balanceMicros, static_cast<int64_t>(900));
+
+  SettlementInput si;
+  si.requestId = reqId;
+  si.userId = alice.id;
+  si.priceVersionId = storedPrice.id;
+  si.currency = "USD";
+  si.usage.promptTokens = 10;
+  si.usage.completionTokens = 5;
+  si.actualMicros = 20;
+  si.providerCostMicros = 10;
+  si.usageSource = "provider";
+  si.requestStatus = "succeeded";
+  si.finishReason = "stop";
+  si.clientStatusCode = 200;
+  si.committed = true;
+  si.attemptId = attemptId;
+  si.providerAccountId = account.id;
+  si.providerKeyId = key.id;
+  bool sessionCallbackRan = false;
+  accounting.settle(si, [&sessionCallbackRan]() { sessionCallbackRan = true; });
+  CHECK(sessionCallbackRan);
+  CHECK_EQ(accounting.getWallet(alice.id)->balanceMicros, static_cast<int64_t>(980));
+  auto bill = accounting.findBillingByRequest(reqId);
+  CHECK(bill.has_value());
+  CHECK_EQ(bill->amountMicros, static_cast<int64_t>(20));
+  CHECK_EQ(bill->status, std::string("settled"));
+  // Replay must be idempotent.
+  accounting.settle(si, nullptr);
+  CHECK_EQ(accounting.getWallet(alice.id)->balanceMicros, static_cast<int64_t>(980));
+  CHECK_EQ(accounting.listBilling(alice.id).size(), static_cast<size_t>(1));
+  CHECK_EQ(accounting.listUsage(alice.id).size(), static_cast<size_t>(1));
+  CHECK_EQ(accounting.listLedger(alice.id).size(), static_cast<size_t>(4)); // adjust, reserve, release, charge
+  CHECK(accounting.findBillingByRequest(reqId)->amountMicros == 20);
+
+  // Sessions + compaction plan.
+  SessionStore sessions(f.db);
+  {
+    Transaction txn(f.db);
+    sessions.ensureSessionRowInTx("sess-1", alice.id, "openai_chat", "m1", 24);
+    txn.commit();
+  }
+  auto sess = sessions.getSessionForUser("sess-1", alice.id);
+  CHECK(sess.has_value());
+  CHECK(!sessions.getSessionForUser("sess-1", "someone-else").has_value());
+  std::vector<Message> current;
+  Message userMsg;
+  userMsg.role = Role::User;
+  Part up;
+  up.type = PartType::Text;
+  up.text = "hello session";
+  userMsg.parts.push_back(up);
+  current.push_back(userMsg);
+  Message assistantMsg;
+  assistantMsg.role = Role::Assistant;
+  Part ap;
+  ap.type = PartType::Text;
+  ap.text = "hello back";
+  assistantMsg.parts.push_back(ap);
+  CompactionConfig ccfg;
+  CompactionPlan plan = planCompaction({}, current, ccfg);
+  CHECK_EQ(plan.summarizeCount, 0);
+  CHECK_EQ(plan.effectiveHistory.size(), static_cast<size_t>(1));
+  {
+    Transaction txn(f.db);
+    sessions.commitTurnInTx("sess-1", alice.id, "openai_chat", "m1", "First chat", plan, current,
+                           assistantMsg, 24);
+    txn.commit();
+  }
+  CHECK_EQ(sessions.activeMessages("sess-1").size(), static_cast<size_t>(2));
+  CHECK_EQ(sessions.listAllMessages("sess-1").size(), static_cast<size_t>(2));
+  CHECK_API_ERROR(sessions.deleteSession("sess-1", "wrong-owner"), "session_not_found");
+  CHECK_EQ(sessions.deleteSession("sess-1", alice.id), 1);
+  CHECK(!sessions.getSessionById("sess-1").has_value());
+
+  // Long stored history produces a compaction plan that keeps current messages.
+  std::vector<Message> longHistory;
+  for (int i = 0; i < 8; i++) {
+    Message m;
+    m.role = (i % 2 == 0) ? Role::User : Role::Assistant;
+    Part p;
+    p.type = PartType::Text;
+    p.text = std::string(400, 'x') + std::to_string(i);
+    m.parts.push_back(p);
+    longHistory.push_back(m);
+  }
+  CompactionConfig compactCfg;
+  compactCfg.thresholdTokens = 50;
+  compactCfg.keepRecentTokens = 40;
+  compactCfg.snippetChars = 30;
+  CompactionPlan compacted = planCompaction(longHistory, current, compactCfg);
+  CHECK(compacted.summarizeCount > 0);
+  CHECK(!compacted.summaryText.empty());
+  CHECK(compacted.effectiveHistory.size() >= current.size());
+
+  // Sidecar task store lifecycle.
+  SidecarStore sidecar(f.db);
+  std::string taskId = sidecar.enqueue(account.id, key.id, "checkin", "idem-sidecar-1", "{}",
+                                       nowIso(), 3);
+  CHECK_EQ(sidecar.countPending(), 1);
+  sidecar.heartbeat("0.1.0", 1);
+  SidecarState sstate = sidecar.getState();
+  CHECK_EQ(sstate.version, std::string("0.1.0"));
+  CHECK(!sstate.lastHeartbeatAt.empty());
+  auto claimed = sidecar.claim("worker-1", 30);
+  CHECK(claimed.has_value());
+  if (claimed) {
+    CHECK_EQ(claimed->id, taskId);
+    CHECK_EQ(claimed->attempts, 1);
+    CHECK(sidecar.completeTask(taskId, "idem-sidecar-1", true, false, R"({"ok":true})", "", nullptr));
+    CHECK(sidecar.completeTask(taskId, "idem-sidecar-1", true, false, R"({"ok":true})", "", nullptr)); // replay
+    CHECK(!sidecar.completeTask(taskId, "wrong-idem", true, false, "{}", "", nullptr));
+  }
+  auto task = sidecar.getTask(taskId);
+  CHECK(task && task->status == "completed");
+  CHECK(!sidecar.claim("worker-1", 30).has_value());
+  std::string cancelledId = sidecar.enqueue(account.id, key.id, "balance", "idem-sidecar-2", "{}",
+                                            nowIso(), 3);
+  sidecar.cancelTask(cancelledId);
+  auto cancelledTask = sidecar.getTask(cancelledId);
+  CHECK(cancelledTask && cancelledTask->status == "cancelled");
+}
+
+void testPlugins() {
+  Fixture f;
+  Config cfg;
+  cfg.plugins.enabled = true;
+  const uint32_t allCaps =
+      (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5);
+
+  PluginsConfig::Entry cEntry;
+  cEntry.id = "example-c";
+  cEntry.path = MR_PLUGIN_C_PATH;
+  cEntry.factory_id = "default";
+  cEntry.granted_capabilities = allCaps;
+  cEntry.fail_policy = "fail_open";
+  PluginsConfig::Entry cppEntry;
+  cppEntry.id = "example-cpp";
+  cppEntry.path = MR_PLUGIN_CPP_PATH;
+  cppEntry.factory_id = "default";
+  cppEntry.granted_capabilities = allCaps;
+  cppEntry.fail_policy = "fail_open";
+  cfg.plugins.entries = {cEntry, cppEntry};
+
+  PluginManager plugins(f.db, cfg, [](const std::string&) {});
+  plugins.loadConfigured();
+  CHECK(plugins.hasPlugins());
+  Json::Value list = plugins.listPluginsJson();
+  CHECK_EQ(list.size(), 2u);
+  int loadedCount = 0;
+  for (const auto& p : list) {
+    if (jsonString(p, "status") == "loaded") loadedCount++;
+  }
+  CHECK_EQ(loadedCount, 2);
+
+  PluginRequestState state;
+  PluginRequestMeta meta;
+  meta.requestId = "r1";
+  meta.userId = "u1";
+  meta.model = "m1";
+  meta.protocol = "openai_chat";
+  meta.stream = true;
+  PluginDecision d1 = plugins.onRequest(state, meta);
+  CHECK(!d1.abort);
+  bool foundHeaderOp = false;
+  for (const auto& op : d1.headerOps) {
+    if (toLower(op.name) == "x-example-plugin" && op.value == "c-v1") foundHeaderOp = true;
+  }
+  CHECK(foundHeaderOp); // C example plugin sets this header
+
+  std::vector<PluginCandidateView> candidates(1);
+  candidates[0].accountId = "a1";
+  candidates[0].templateId = "t1";
+  candidates[0].protocol = "openai_chat";
+  candidates[0].model = "m1";
+  uint32_t selected = 0;
+  PluginDecision d2 = plugins.onUpstreamSelect(state, "r1", "p1", "", candidates, 1, selected);
+  CHECK(!d2.abort);
+  CHECK_EQ(selected, 0u);
+  PluginDecision d3 = plugins.onResponseChunk(state, "r1", "openai_chat", "text", "hi", 1, 1, false);
+  CHECK(!d3.abort);
+  plugins.onLog(state, "r1", 2, "test log");
+
+  Json::Value after = plugins.listPluginsJson();
+  for (const auto& p : after) {
+    CHECK_EQ(p["active_calls"].asUInt64(), 0ULL);
+  }
+  plugins.shutdown();
+  CHECK(!plugins.hasPlugins());
+
+  // Capability denial: granting only LOG must reject an example plugin that
+  // requests more capabilities.
+  Config deniedCfg;
+  deniedCfg.plugins.enabled = true;
+  PluginsConfig::Entry denied = cEntry;
+  denied.id = "example-c-denied";
+  denied.granted_capabilities = (1u << 0);
+  deniedCfg.plugins.entries = {denied};
+  PluginManager deniedManager(f.db, deniedCfg, [](const std::string&) {});
+  deniedManager.loadConfigured();
+  CHECK(!deniedManager.hasPlugins());
+  auto deniedRow = f.db.queryOne(
+      "SELECT status, last_error FROM plugin_state WHERE status = 'failed' AND last_error LIKE ?",
+      {SqlValue::text("%capabilities%")});
+  CHECK(deniedRow.has_value());
+  if (deniedRow) {
+    CHECK_EQ(rowText(*deniedRow, "status"), std::string("failed"));
+    CHECK(rowText(*deniedRow, "last_error").find("capabilities") != std::string::npos);
+  }
+  PluginRequestState deniedState;
+  PluginDecision dd = deniedManager.onRequest(deniedState, meta);
+  CHECK(!dd.abort); // failed plugin is not invoked; fail-open observation policy
+  deniedManager.shutdown();
+}
+
+} // namespace
+
+int main() {
+  try {
+    testUtilJsonCrypto();
+    testConfig();
+    testPricing();
+    testDatabaseAndMigrations();
+    testSseAndStreams();
+    testProtocolConversions();
+    testStoresAndRouter();
+    testPlugins();
+  } catch (const std::exception& e) {
+    std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
+    return 2;
+  }
+  std::cout << "backend_tests: " << (gChecks - gFailures) << "/" << gChecks
+            << " checks passed\n";
+  return gFailures == 0 ? 0 : 1;
+}

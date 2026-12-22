@@ -1,0 +1,105 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "matrixrouter/core/config.h"
+#include "matrixrouter/core/crypto.h"
+#include "matrixrouter/execution/stream_sink.h"
+#include "matrixrouter/persistence/db.h"
+#include "matrixrouter/plugins/manager.h"
+#include "matrixrouter/protocol/normalized.h"
+
+namespace mr {
+
+class UpstreamConnection;
+class PluginManager;
+
+struct GatewayRequest {
+  Protocol protocol = Protocol::OpenAIChat;
+  std::string body;
+  std::map<std::string, std::string> headers; // lower-case keys
+  bool wsFrames = false;
+  std::string clientIp;
+  // Set for WebSocket turns after the upgrade handshake authenticated the key.
+  std::string authUserId;
+  std::string authCredentialId;
+  // Optional client liveness probe (used for non-stream HTTP cancellation).
+  std::function<bool()> clientAlive;
+};
+
+struct HttpResult {
+  int status = 200;
+  std::string contentType = "application/json";
+  std::string body;
+  std::map<std::string, std::string> headers;
+};
+
+using StartStreamFn =
+    std::function<std::shared_ptr<StreamSink>(int status,
+                                              const std::map<std::string, std::string>& headers)>;
+using FinishHttpFn = std::function<void(HttpResult&&)>;
+
+struct AuthResult {
+  bool ok = false;
+  std::string userId;
+  std::string credentialId;
+  std::string username;
+  int status = 401;
+  std::string code;
+  std::string message;
+};
+
+class GatewayExecutor {
+ public:
+  GatewayExecutor(SqliteDb& db, const Config& cfg, MasterKey& masterKey, PluginManager& plugins);
+
+  AuthResult authenticateHeaders(const std::map<std::string, std::string>& headers);
+  std::string createSessionForUser(const std::string& userId, Protocol protocol);
+  std::vector<std::string> listModels();
+
+  // Blocks until the request reaches its terminal settlement and response has
+  // been handed to finish()/startStream(). Call only from a worker thread.
+  void execute(const GatewayRequest& req, const StartStreamFn& startStream,
+               const FinishHttpFn& finish);
+
+  // Cancels all active upstream connections (shutdown path).
+  void cancelAll();
+
+  // Startup recovery of unfinished requests and reservations.
+  int recoverOnStartup();
+
+  // Session expiry cleanup + configured usage/billing/audit retention.
+  void runRetentionCleanup();
+
+ private:
+  bool acquireSlot(const std::string& userId, int maxConcurrent);
+  void releaseSlot(const std::string& userId);
+  bool checkRateLimit(const std::string& userId, int limitPerMinute);
+
+  SqliteDb& db_;
+  const Config& cfg_;
+  MasterKey& masterKey_;
+  PluginManager& plugins_;
+
+  std::mutex admissionMutex_;
+  int globalActive_ = 0;
+  std::map<std::string, int> userActive_;
+  struct RateWindow {
+    int64_t windowStartMs = 0;
+    int count = 0;
+  };
+  std::map<std::string, RateWindow> rateWindows_;
+
+  std::mutex activeMutex_;
+  std::map<std::string, std::shared_ptr<UpstreamConnection>> activeConnections_;
+  std::atomic<bool> shuttingDown_{false};
+};
+
+} // namespace mr

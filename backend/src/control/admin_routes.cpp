@@ -1,0 +1,2033 @@
+#include "control/admin_routes.h"
+
+#include <algorithm>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+#include <drogon/drogon.h>
+
+#include "app/app_state.h"
+#include "ingress/http_helpers.h"
+#include "matrixrouter/accounting/store.h"
+#include "matrixrouter/audit/store.h"
+#include "matrixrouter/core/crypto.h"
+#include "matrixrouter/core/util.h"
+#include "matrixrouter/execution/store.h"
+#include "matrixrouter/identity/store.h"
+#include "matrixrouter/provider/store.h"
+#include "matrixrouter/session/store.h"
+#include "matrixrouter/sidecar/service.h"
+#include "matrixrouter/sidecar/store.h"
+
+namespace mr {
+namespace {
+
+using HttpCallback = std::function<void(const drogon::HttpResponsePtr&)>;
+
+Json::Value bodyJson(const drogon::HttpRequestPtr& req) {
+  std::string b = bodyString(req);
+  if (trim(b).empty()) return Json::Value(Json::objectValue);
+  Json::Value j = parseJson(b);
+  if (!j.isObject()) throw ApiError(400, "invalid_json", "Request body must be a JSON object");
+  return j;
+}
+
+std::string reqStr(const Json::Value& b, const char* key, const std::string& def = "") {
+  if (!b.isObject() || !b.isMember(key) || b[key].isNull()) return def;
+  if (!b[key].isString()) throw ApiError(400, "invalid_argument", std::string(key) + " must be a string");
+  return b[key].asString();
+}
+
+std::string reqRequiredStr(const Json::Value& b, const char* key) {
+  std::string v = reqStr(b, key);
+  if (v.empty()) throw ApiError(400, "invalid_argument", std::string(key) + " is required");
+  return v;
+}
+
+int64_t reqInt(const Json::Value& b, const char* key, int64_t def) {
+  if (!b.isObject() || !b.isMember(key) || b[key].isNull()) return def;
+  const Json::Value& v = b[key];
+  if (v.isIntegral()) return v.asInt64();
+  if (v.isDouble() && std::floor(v.asDouble()) == v.asDouble()) {
+    return static_cast<int64_t>(v.asDouble());
+  }
+  throw ApiError(400, "invalid_argument", std::string(key) + " must be an integer");
+}
+
+bool reqBool(const Json::Value& b, const char* key, bool def) {
+  if (!b.isObject() || !b.isMember(key) || b[key].isNull()) return def;
+  if (!b[key].isBool()) throw ApiError(400, "invalid_argument", std::string(key) + " must be boolean");
+  return b[key].asBool();
+}
+
+bool hasField(const Json::Value& b, const char* key) {
+  return b.isObject() && b.isMember(key) && !b[key].isNull();
+}
+
+std::string jsonFieldToStr(const Json::Value& b, const char* key, const std::string& existing,
+                           bool required = false) {
+  if (!hasField(b, key)) {
+    if (required && existing.empty()) {
+      throw ApiError(400, "invalid_argument", std::string(key) + " is required");
+    }
+    return existing;
+  }
+  if (b[key].isString()) {
+    std::string s = b[key].asString();
+    if (!s.empty()) {
+      Json::Value parsed;
+      if (!tryParseJson(s, parsed)) {
+        throw ApiError(400, "invalid_json", std::string(key) + " must be valid JSON");
+      }
+    }
+    return s;
+  }
+  return dumpJson(b[key]);
+}
+
+int queryInt(const drogon::HttpRequestPtr& req, const std::string& name, int def) {
+  std::string v = req->getParameter(name);
+  if (v.empty()) return def;
+  try {
+    return std::stoi(v);
+  } catch (...) {
+    return def;
+  }
+}
+
+std::string queryStr(const drogon::HttpRequestPtr& req, const std::string& name) {
+  return req->getParameter(name);
+}
+
+std::optional<User> requireAdmin(const drogon::HttpRequestPtr& req, const HttpCallback& reply) {
+  auto auth = authenticateSession(req);
+  if (!auth.ok) {
+    reply(errorResponse(401, "unauthenticated", "Authentication required"));
+    return std::nullopt;
+  }
+  if (auth.user.role != "admin") {
+    reply(errorResponse(403, "forbidden", "Admin role required"));
+    return std::nullopt;
+  }
+  return auth.user;
+}
+
+std::optional<User> requireUser(const drogon::HttpRequestPtr& req, const HttpCallback& reply) {
+  auto auth = authenticateSession(req);
+  if (!auth.ok) {
+    reply(errorResponse(401, "unauthenticated", "Authentication required"));
+    return std::nullopt;
+  }
+  return auth.user;
+}
+
+Json::Value walletJson(const std::optional<WalletAccount>& w) {
+  if (!w) return Json::Value(Json::nullValue);
+  Json::Value j(Json::objectValue);
+  j["user_id"] = w->userId;
+  j["balance_micros"] = static_cast<Json::Int64>(w->balanceMicros);
+  j["currency"] = w->currency;
+  j["status"] = w->status;
+  j["updated_at"] = w->updatedAt;
+  return j;
+}
+
+Json::Value ledgerJson(const LedgerEntry& e) {
+  Json::Value j(Json::objectValue);
+  j["id"] = e.id;
+  j["user_id"] = e.userId;
+  j["type"] = e.type;
+  j["amount_micros"] = static_cast<Json::Int64>(e.amountMicros);
+  j["balance_after_micros"] = static_cast<Json::Int64>(e.balanceAfterMicros);
+  j["currency"] = e.currency;
+  j["idempotency_key"] = e.idempotencyKey;
+  j["request_id"] = e.requestId.empty() ? Json::Value(Json::nullValue) : Json::Value(e.requestId);
+  j["metadata"] = Json::Value(Json::objectValue);
+  Json::Value parsed;
+  if (tryParseJson(e.metadataJson, parsed) && parsed.isObject()) j["metadata"] = parsed;
+  j["created_at"] = e.createdAt;
+  return j;
+}
+
+Json::Value billingJson(const BillingRecord& b) {
+  Json::Value j(Json::objectValue);
+  j["id"] = b.id;
+  j["request_id"] = b.requestId;
+  j["user_id"] = b.userId;
+  j["price_version_id"] = b.priceVersionId.empty() ? Json::Value(Json::nullValue)
+                                                   : Json::Value(b.priceVersionId);
+  j["amount_micros"] = static_cast<Json::Int64>(b.amountMicros);
+  j["currency"] = b.currency;
+  j["status"] = b.status;
+  j["metadata"] = Json::Value(Json::objectValue);
+  Json::Value parsed;
+  if (tryParseJson(b.metadataJson, parsed) && parsed.isObject()) j["metadata"] = parsed;
+  j["created_at"] = b.createdAt;
+  return j;
+}
+
+Json::Value usageJson(const UsageRecord& u) {
+  Json::Value j(Json::objectValue);
+  j["id"] = u.id;
+  j["request_id"] = u.requestId;
+  j["attempt_id"] = u.attemptId;
+  j["provider_account_id"] = u.providerAccountId;
+  j["provider_key_id"] = u.providerKeyId;
+  j["usage_source"] = u.usageSource;
+  j["prompt_tokens"] = static_cast<Json::Int64>(u.promptTokens);
+  j["completion_tokens"] = static_cast<Json::Int64>(u.completionTokens);
+  j["cache_read_tokens"] = static_cast<Json::Int64>(u.cacheReadTokens);
+  j["cache_write_tokens"] = static_cast<Json::Int64>(u.cacheWriteTokens);
+  j["reasoning_tokens"] = static_cast<Json::Int64>(u.reasoningTokens);
+  j["total_tokens"] = static_cast<Json::Int64>(u.totalTokens);
+  j["price_version_id"] = u.priceVersionId.empty() ? Json::Value(Json::nullValue)
+                                                   : Json::Value(u.priceVersionId);
+  j["provider_cost_micros"] = static_cast<Json::Int64>(u.providerCostMicros);
+  j["currency"] = u.currency;
+  j["provider_usage"] = Json::Value(Json::nullValue);
+  Json::Value pu;
+  if (!u.providerUsageJson.empty() && tryParseJson(u.providerUsageJson, pu)) {
+    j["provider_usage"] = pu;
+  }
+  j["gateway_estimate"] = Json::Value(Json::nullValue);
+  Json::Value ge;
+  if (!u.gatewayEstimateJson.empty() && tryParseJson(u.gatewayEstimateJson, ge)) {
+    j["gateway_estimate"] = ge;
+  }
+  j["created_at"] = u.createdAt;
+  return j;
+}
+
+Json::Value credentialJson(const Credential& c) {
+  Json::Value j(Json::objectValue);
+  j["id"] = c.id;
+  j["user_id"] = c.userId;
+  j["label"] = c.label;
+  j["prefix"] = c.prefix;
+  j["status"] = c.status;
+  j["created_at"] = c.createdAt;
+  j["last_used_at"] = c.lastUsedAt.empty() ? Json::Value(Json::nullValue)
+                                           : Json::Value(c.lastUsedAt);
+  j["revoked_at"] = c.revokedAt.empty() ? Json::Value(Json::nullValue) : Json::Value(c.revokedAt);
+  return j;
+}
+
+Json::Value sessionJson(const SessionRecord& s) {
+  Json::Value j(Json::objectValue);
+  j["id"] = s.id;
+  j["user_id"] = s.userId;
+  j["protocol"] = s.protocol;
+  j["model"] = s.model;
+  j["title"] = s.title;
+  j["status"] = s.status;
+  j["created_at"] = s.createdAt;
+  j["updated_at"] = s.updatedAt;
+  j["expires_at"] = s.expiresAt;
+  return j;
+}
+
+Json::Value taskJson(const SidecarTask& t) {
+  Json::Value j(Json::objectValue);
+  j["id"] = t.id;
+  j["account_id"] = t.accountId;
+  j["provider_key_id"] = t.providerKeyId;
+  j["task_type"] = t.taskType;
+  j["status"] = t.status;
+  j["idempotency_key"] = t.idempotencyKey;
+  j["request"] = Json::Value(Json::objectValue);
+  Json::Value snap;
+  if (tryParseJson(t.requestSnapshotJson, snap)) j["request"] = snap;
+  j["result"] = Json::Value(Json::nullValue);
+  Json::Value res;
+  if (!t.resultJson.empty() && tryParseJson(t.resultJson, res)) j["result"] = res;
+  j["attempts"] = t.attempts;
+  j["max_attempts"] = t.maxAttempts;
+  j["last_error"] = t.lastError;
+  j["scheduled_at"] = t.scheduledAt;
+  j["created_at"] = t.createdAt;
+  j["updated_at"] = t.updatedAt;
+  j["completed_at"] = t.completedAt.empty() ? Json::Value(Json::nullValue)
+                                            : Json::Value(t.completedAt);
+  return j;
+}
+
+void recordConfigChange(AppState& st, const std::string& actorId, const std::string& action,
+                        const std::string& entityType, const std::string& entityId,
+                        int configVersion, const Json::Value& snapshot) {
+  Json::Value detail(Json::objectValue);
+  detail["config_version"] = configVersion;
+  st.audit->record("admin", actorId, action, entityType, entityId, dumpJson(detail),
+                   configVersion);
+  if (configVersion > 0) {
+    st.audit->recordConfigVersion(entityType, entityId, configVersion, dumpJson(snapshot),
+                                  actorId, action);
+  }
+}
+
+Json::Value parseJsonColumn(const std::string& s) {
+  Json::Value v;
+  if (tryParseJson(s, v)) return v;
+  return Json::Value(Json::objectValue);
+}
+
+// ----------------------------- Handler helpers -----------------------------
+
+void handleLogin(const drogon::HttpRequestPtr& req, HttpCallback reply) {
+  try {
+    AppState& state = appState();
+    std::string ip = peerIp(req);
+    {
+      std::lock_guard<std::mutex> lock(state.loginMutex);
+      int64_t minute = nowMs() / 60000;
+      auto& w = state.loginWindows[ip];
+      if (w.first != minute) {
+        w.first = minute;
+        w.second = 0;
+      }
+      if (w.second >= state.cfg.admin.login_rate_limit_per_minute) {
+        reply(errorResponse(429, "rate_limit_exceeded", "Too many login attempts; retry later"));
+        return;
+      }
+      w.second++;
+    }
+    Json::Value body = bodyJson(req);
+    std::string username = reqStr(body, "username");
+    std::string password = reqStr(body, "password");
+    auto user = state.identity->findUserByUsername(username);
+    if (!user || !user->canLogin() || !verifyPassword(password, user->passwordHash)) {
+      state.audit->record("anonymous", ip, "admin_login_failed", "user", username, "{}");
+      reply(errorResponse(401, "invalid_credentials", "Invalid username or password"));
+      return;
+    }
+    std::string token = randomHex(32);
+    std::string expires = isoFromMs(nowMs() + int64_t(state.cfg.admin.session_ttl_minutes) * 60000LL);
+    state.identity->createAdminSession(user->id, sha256Hex(token), expires);
+    state.audit->record("user", user->id, "admin_login_succeeded", "user", user->id, "{}");
+    Json::Value out(Json::objectValue);
+    out["user"] = userToJson(*user);
+    out["token"] = token;
+    auto resp = jsonResponse(200, out);
+    setCookie(resp, "mr_admin_session", token, state.cfg.admin.session_ttl_minutes * 60);
+    reply(resp);
+  } catch (const ApiError& e) {
+    reply(errorResponse(e.status, e.code, e.what()));
+  } catch (const std::exception&) {
+    reply(errorResponse(500, "internal_error", "Internal error"));
+  }
+}
+
+void handleLogout(const drogon::HttpRequestPtr& req, HttpCallback reply) {
+  try {
+    std::string token = cookieValue(req, "mr_admin_session");
+    if (token.empty()) {
+      std::string authz = req->getHeader("authorization");
+      if (authz.size() > 7 && toLower(authz.substr(0, 7)) == "bearer ") {
+        token = trim(authz.substr(7));
+      }
+    }
+    if (!token.empty()) {
+      appState().identity->revokeAdminSessionByTokenHash(sha256Hex(token));
+    }
+    Json::Value ok(Json::objectValue);
+    ok["ok"] = true;
+    auto out = jsonResponse(200, ok);
+    clearCookie(out, "mr_admin_session");
+    reply(out);
+  } catch (const std::exception&) {
+    reply(errorResponse(500, "internal_error", "Internal error"));
+  }
+}
+
+void handleAcceptInvite(const drogon::HttpRequestPtr& req, HttpCallback reply) {
+  try {
+    AppState& state = appState();
+    Json::Value body = bodyJson(req);
+    std::string token = reqRequiredStr(body, "token");
+    std::string password = reqStr(body, "password");
+    if (password.size() < 8) {
+      throw ApiError(400, "weak_password", "Password must be at least 8 characters");
+    }
+    auto user = state.identity->findUserByInviteTokenHash(sha256Hex(token));
+    if (!user || user->inviteExpiresAt.empty() || user->inviteExpiresAt <= nowIso()) {
+      throw ApiError(400, "invalid_invite", "Invite token is invalid or expired");
+    }
+    state.identity->acceptInvite(user->id, passwordHash(password));
+    state.audit->record("user", user->id, "invite_accepted", "user", user->id, "{}");
+    Json::Value out(Json::objectValue);
+    out["ok"] = true;
+    reply(jsonResponse(200, out));
+  } catch (const ApiError& e) {
+    reply(errorResponse(e.status, e.code, e.what()));
+  } catch (const std::exception&) {
+    reply(errorResponse(500, "internal_error", "Internal error"));
+  }
+}
+
+void registerAuthRoutes() {
+  drogon::app().registerHandler(
+      "/admin/api/auth/login",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        handleLogin(req, std::move(cb));
+      },
+      {drogon::Post});
+  drogon::app().registerHandler(
+      "/admin/api/auth/logout",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        handleLogout(req, std::move(cb));
+      },
+      {drogon::Post});
+  drogon::app().registerHandler(
+      "/admin/api/auth/accept-invite",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        handleAcceptInvite(req, std::move(cb));
+      },
+      {drogon::Post});
+  drogon::app().registerHandler(
+      "/admin/api/auth/me",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto auth = authenticateSession(req);
+        if (!auth.ok) {
+          reply(errorResponse(401, "unauthenticated", "Authentication required"));
+          return;
+        }
+        Json::Value out(Json::objectValue);
+        out["user"] = userToJson(auth.user);
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+}
+
+// ----------------------------- User self-service -----------------------------
+
+void registerMeRoutes() {
+  drogon::app().registerHandler(
+      "/admin/api/me",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto user = requireUser(req, reply);
+        if (!user) return;
+        Json::Value out(Json::objectValue);
+        out["user"] = userToJson(*user);
+        out["wallet"] = walletJson(appState().accounting->getWallet(user->id));
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/me/wallet",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto user = requireUser(req, reply);
+        if (!user) return;
+        reply(jsonResponse(200, walletJson(appState().accounting->getWallet(user->id))));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/me/ledger",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto user = requireUser(req, reply);
+        if (!user) return;
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& e : appState().accounting->listLedger(user->id, queryInt(req, "limit", 100),
+                                                               queryInt(req, "offset", 0))) {
+          arr.append(ledgerJson(e));
+        }
+        out["entries"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/me/billing",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto user = requireUser(req, reply);
+        if (!user) return;
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& b : appState().accounting->listBilling(
+                 user->id, queryInt(req, "limit", 100), queryInt(req, "offset", 0))) {
+          arr.append(billingJson(b));
+        }
+        out["records"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/me/usage",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto user = requireUser(req, reply);
+        if (!user) return;
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& u : appState().accounting->listUsage(
+                 user->id, queryInt(req, "limit", 100), queryInt(req, "offset", 0))) {
+          arr.append(usageJson(u));
+        }
+        out["records"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/me/api-keys",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto user = requireUser(req, reply);
+        if (!user) return;
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& c : appState().identity->listCredentials(user->id)) {
+          arr.append(credentialJson(c));
+        }
+        out["keys"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/me/api-keys",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto user = requireUser(req, reply);
+        if (!user) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          std::string label = reqStr(body, "label", "default");
+          auto key = generateApiKey();
+          auto cred = state.identity->createCredential(user->id, label, key.hash, key.prefix);
+          Json::Value detail(Json::objectValue);
+          detail["credential_id"] = cred.id;
+          detail["prefix"] = cred.prefix;
+          state.audit->record("user", user->id, "api_key_created", "user_credential", cred.id,
+                              dumpJson(detail));
+          Json::Value out(Json::objectValue);
+          out["key"] = key.fullKey; // returned once
+          out["credential"] = credentialJson(cred);
+          reply(jsonResponse(201, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/me/api-keys/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& keyId) {
+        HttpCallback reply = std::move(cb);
+        auto user = requireUser(req, reply);
+        if (!user) return;
+        bool ok = appState().identity->revokeCredential(user->id, keyId);
+        if (!ok) {
+          reply(errorResponse(404, "not_found", "API key not found"));
+          return;
+        }
+        appState().audit->record("user", user->id, "api_key_revoked", "user_credential", keyId,
+                                 "{}");
+        Json::Value out(Json::objectValue);
+        out["ok"] = true;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Delete});
+
+  drogon::app().registerHandler(
+      "/admin/api/me/requests",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto user = requireUser(req, reply);
+        if (!user) return;
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& r : appState().requests->listRequests(
+                 queryInt(req, "limit", 50), queryInt(req, "offset", 0), user->id, "")) {
+          arr.append(requestRecordToJson(r));
+        }
+        out["requests"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/me/sessions",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto user = requireUser(req, reply);
+        if (!user) return;
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& s : appState().sessions->listSessions(
+                 user->id, queryInt(req, "limit", 50), queryInt(req, "offset", 0))) {
+          arr.append(sessionJson(s));
+        }
+        out["sessions"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/me/sessions/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& sessionId) {
+        HttpCallback reply = std::move(cb);
+        auto user = requireUser(req, reply);
+        if (!user) return;
+        try {
+          int deleted = appState().sessions->deleteSession(sessionId, user->id);
+          Json::Value out(Json::objectValue);
+          out["deleted"] = deleted;
+          reply(jsonResponse(200, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        }
+      },
+      {drogon::Delete});
+}
+
+// ----------------------------- Admin: users -----------------------------
+
+void registerAdminUserRoutes() {
+  drogon::app().registerHandler(
+      "/admin/api/users",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& u : state.identity->listUsers()) {
+          Json::Value uj = userToJson(u);
+          uj["wallet"] = walletJson(state.accounting->getWallet(u.id));
+          arr.append(uj);
+        }
+        out["users"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/users",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          std::string username = trim(reqRequiredStr(body, "username"));
+          std::string role = reqStr(body, "role", "user");
+          if (role != "admin" && role != "user") {
+            throw ApiError(400, "invalid_role", "role must be admin or user");
+          }
+          if (username.size() < 3 || username.size() > 64) {
+            throw ApiError(400, "invalid_argument", "username must be 3..64 characters");
+          }
+          for (char c : username) {
+            if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.')) {
+              throw ApiError(400, "invalid_argument", "username contains invalid characters");
+            }
+          }
+          int ttlHours = static_cast<int>(reqInt(body, "invite_ttl_hours",
+                                                 state.cfg.admin.invite_ttl_hours));
+          if (ttlHours < 1 || ttlHours > 24 * 30) ttlHours = state.cfg.admin.invite_ttl_hours;
+          std::string invite = randomHex(32);
+          std::string expires = isoAfterHours(ttlHours);
+          User u = state.identity->createUser(username, role, "invited", "", sha256Hex(invite),
+                                              expires, state.cfg.accounting.default_currency);
+          state.audit->record("admin", actor->id, "user_created", "user", u.id, "{}");
+          Json::Value out(Json::objectValue);
+          out["user"] = userToJson(u);
+          out["invite_token"] = invite; // returned once
+          out["invite_expires_at"] = expires;
+          reply(jsonResponse(201, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        auto user = state.identity->findUserById(userId);
+        if (!user) {
+          reply(errorResponse(404, "not_found", "User not found"));
+          return;
+        }
+        Json::Value out(Json::objectValue);
+        out["user"] = userToJson(*user);
+        out["wallet"] = walletJson(state.accounting->getWallet(userId));
+        Json::Value keys(Json::arrayValue);
+        for (const auto& c : state.identity->listCredentials(userId)) {
+          keys.append(credentialJson(c));
+        }
+        out["api_keys"] = keys;
+        if (auto q = state.providers->getQuotaPolicyForUser(userId)) {
+          out["quota"] = quotaPolicyToJson(*q);
+        } else {
+          out["quota"] = Json::Value(Json::nullValue);
+        }
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          std::optional<std::string> role;
+          std::optional<std::string> status;
+          if (hasField(body, "role")) role = reqStr(body, "role");
+          if (hasField(body, "status")) status = reqStr(body, "status");
+          state.identity->updateUser(userId, role, status);
+          if (status && *status == "disabled") {
+            state.identity->revokeAdminSessionsForUser(userId);
+          }
+          auto updated = state.identity->findUserById(userId);
+          state.audit->record("admin", actor->id, "user_updated", "user", userId,
+                              dumpJson(body));
+          reply(jsonResponse(200, userToJson(*updated)));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Patch});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}/invites",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          auto user = state.identity->findUserById(userId);
+          if (!user) {
+            reply(errorResponse(404, "not_found", "User not found"));
+            return;
+          }
+          Json::Value body = bodyJson(req);
+          int ttlHours = static_cast<int>(reqInt(body, "invite_ttl_hours",
+                                                 state.cfg.admin.invite_ttl_hours));
+          if (ttlHours < 1 || ttlHours > 24 * 30) ttlHours = state.cfg.admin.invite_ttl_hours;
+          std::string invite = randomHex(32);
+          std::string expires = isoAfterHours(ttlHours);
+          state.identity->setInvite(userId, sha256Hex(invite), expires, "invited");
+          state.identity->revokeAdminSessionsForUser(userId);
+          state.audit->record("admin", actor->id, "user_invited", "user", userId, "{}");
+          Json::Value out(Json::objectValue);
+          out["invite_token"] = invite;
+          out["invite_expires_at"] = expires;
+          reply(jsonResponse(200, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}/wallet/adjust",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          if (!state.identity->findUserById(userId)) {
+            throw ApiError(404, "not_found", "User not found");
+          }
+          Json::Value body = bodyJson(req);
+          if (!hasField(body, "amount_micros")) {
+            throw ApiError(400, "invalid_argument", "amount_micros is required");
+          }
+          int64_t amount = reqInt(body, "amount_micros", 0);
+          std::string idem = reqRequiredStr(body, "idempotency_key");
+          if (idem.size() > 160) throw ApiError(400, "invalid_argument", "idempotency_key too long");
+          Json::Value meta(Json::objectValue);
+          meta["note"] = reqStr(body, "note");
+          meta["actor_id"] = actor->id;
+          LedgerEntry e = state.accounting->adjust(userId, amount, idem, dumpJson(meta), true);
+          Json::Value detail(Json::objectValue);
+          detail["amount_micros"] = static_cast<Json::Int64>(amount);
+          detail["idempotency_key"] = idem;
+          detail["ledger_type"] = e.type;
+          state.audit->record("admin", actor->id, "wallet_adjusted", "wallet_account", userId,
+                              dumpJson(detail));
+          Json::Value out(Json::objectValue);
+          out["ledger_entry"] = ledgerJson(e);
+          out["wallet"] = walletJson(state.accounting->getWallet(userId));
+          reply(jsonResponse(200, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}/ledger",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        if (!state.identity->findUserById(userId)) {
+          reply(errorResponse(404, "not_found", "User not found"));
+          return;
+        }
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& e : state.accounting->listLedger(
+                 userId, queryInt(req, "limit", 100), queryInt(req, "offset", 0))) {
+          arr.append(ledgerJson(e));
+        }
+        out["entries"] = arr;
+        out["wallet"] = walletJson(state.accounting->getWallet(userId));
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}/billing",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& b : appState().accounting->listBilling(
+                 userId, queryInt(req, "limit", 100), queryInt(req, "offset", 0))) {
+          arr.append(billingJson(b));
+        }
+        out["records"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}/api-keys",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        if (!state.identity->findUserById(userId)) {
+          reply(errorResponse(404, "not_found", "User not found"));
+          return;
+        }
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& c : state.identity->listCredentials(userId)) arr.append(credentialJson(c));
+        out["keys"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}/api-keys",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          if (!state.identity->findUserById(userId)) {
+            throw ApiError(404, "not_found", "User not found");
+          }
+          Json::Value body = bodyJson(req);
+          std::string label = reqStr(body, "label", "default");
+          auto key = generateApiKey();
+          auto cred = state.identity->createCredential(userId, label, key.hash, key.prefix);
+          Json::Value detail(Json::objectValue);
+          detail["credential_id"] = cred.id;
+          detail["prefix"] = cred.prefix;
+          detail["user_id"] = userId;
+          state.audit->record("admin", actor->id, "api_key_created", "user_credential", cred.id,
+                              dumpJson(detail));
+          Json::Value out(Json::objectValue);
+          out["key"] = key.fullKey;
+          out["credential"] = credentialJson(cred);
+          reply(jsonResponse(201, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}/api-keys/{2}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId, const std::string& keyId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        if (!state.identity->revokeCredential(userId, keyId)) {
+          reply(errorResponse(404, "not_found", "API key not found"));
+          return;
+        }
+        state.audit->record("admin", actor->id, "api_key_revoked", "user_credential", keyId,
+                            "{}");
+        Json::Value out(Json::objectValue);
+        out["ok"] = true;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Delete});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}/sessions/revoke",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        appState().identity->revokeAdminSessionsForUser(userId);
+        appState().audit->record("admin", actor->id, "user_sessions_revoked", "user", userId, "{}");
+        Json::Value out(Json::objectValue);
+        out["ok"] = true;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}/sessions",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        int deleted = appState().sessions->deleteSessionsForUser(userId);
+        appState().audit->record("admin", actor->id, "user_sessions_deleted", "user", userId,
+                                 "{}");
+        Json::Value out(Json::objectValue);
+        out["deleted"] = deleted;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Delete});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}/quota",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        if (!state.identity->findUserById(userId)) {
+          reply(errorResponse(404, "not_found", "User not found"));
+          return;
+        }
+        if (auto q = state.providers->getQuotaPolicyForUser(userId)) {
+          reply(jsonResponse(200, quotaPolicyToJson(*q)));
+        } else {
+          reply(jsonResponse(200, Json::Value(Json::nullValue)));
+        }
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/users/{1}/quota",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& userId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          if (!state.identity->findUserById(userId)) {
+            throw ApiError(404, "not_found", "User not found");
+          }
+          Json::Value body = bodyJson(req);
+          int maxConcurrent = static_cast<int>(
+              reqInt(body, "max_concurrent", state.cfg.gateway.max_concurrent_per_user));
+          int maxRpm = static_cast<int>(
+              reqInt(body, "max_requests_per_minute", state.cfg.admin.api_rate_limit_per_minute));
+          QuotaPolicy q = state.providers->upsertQuotaPolicy(userId, maxConcurrent, maxRpm);
+          state.audit->record("admin", actor->id, "quota_policy_updated", "quota_policy", q.id,
+                              dumpJson(quotaPolicyToJson(q)), q.configVersion);
+          state.audit->recordConfigVersion("quota_policy", userId, q.configVersion,
+                                           dumpJson(quotaPolicyToJson(q)), actor->id,
+                                           "quota_policy_updated");
+          reply(jsonResponse(200, quotaPolicyToJson(q)));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Put});
+}
+
+// ----------------------------- Admin: provider templates/accounts/keys -------------
+
+void registerAdminProviderRoutes() {
+  drogon::app().registerHandler(
+      "/admin/api/provider-templates",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& t : appState().providers->listTemplates()) arr.append(templateToJson(t));
+        out["templates"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-templates",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          ProviderTemplate t;
+          t.name = reqRequiredStr(body, "name");
+          t.protocol = reqRequiredStr(body, "protocol");
+          t.baseUrl = reqRequiredStr(body, "base_url");
+          t.authStyle = reqStr(body, "auth_style", "bearer");
+          t.modelMappingJson = jsonFieldToStr(body, "model_mapping", "{}");
+          t.capabilitiesJson = jsonFieldToStr(body, "capabilities", "{}");
+          t.nonsecretHeadersJson = jsonFieldToStr(body, "nonsecret_headers", "{}");
+          t = state.providers->createTemplate(t);
+          recordConfigChange(state, actor->id, "provider_template_created", "provider_template",
+                             t.id, t.configVersion, templateToJson(t));
+          reply(jsonResponse(201, templateToJson(t)));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-templates/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& id) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        auto t = appState().providers->getTemplate(id);
+        if (!t) {
+          reply(errorResponse(404, "not_found", "Provider template not found"));
+          return;
+        }
+        reply(jsonResponse(200, templateToJson(*t)));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-templates/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& id) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          auto existing = state.providers->getTemplate(id);
+          if (!existing) throw ApiError(404, "not_found", "Provider template not found");
+          Json::Value body = bodyJson(req);
+          ProviderTemplate t = *existing;
+          if (hasField(body, "name")) t.name = reqStr(body, "name");
+          if (hasField(body, "protocol")) t.protocol = reqStr(body, "protocol");
+          if (hasField(body, "base_url")) t.baseUrl = reqStr(body, "base_url");
+          if (hasField(body, "auth_style")) t.authStyle = reqStr(body, "auth_style");
+          t.modelMappingJson = jsonFieldToStr(body, "model_mapping", t.modelMappingJson);
+          t.capabilitiesJson = jsonFieldToStr(body, "capabilities", t.capabilitiesJson);
+          t.nonsecretHeadersJson =
+              jsonFieldToStr(body, "nonsecret_headers", t.nonsecretHeadersJson);
+          t = state.providers->updateTemplate(id, t);
+          recordConfigChange(state, actor->id, "provider_template_updated", "provider_template",
+                             t.id, t.configVersion, templateToJson(t));
+          reply(jsonResponse(200, templateToJson(t)));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Patch});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-templates/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& id) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          state.providers->deleteTemplate(id);
+          state.audit->record("admin", actor->id, "provider_template_deleted", "provider_template",
+                              id, "{}");
+          Json::Value out(Json::objectValue);
+          out["ok"] = true;
+          reply(jsonResponse(200, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        }
+      },
+      {drogon::Delete});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-accounts",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& a : state.providers->listAccounts(queryStr(req, "template_id"))) {
+          Json::Value aj = accountToJson(a);
+          if (auto t = state.providers->getTemplate(a.templateId)) {
+            aj["template_name"] = t->name;
+            aj["protocol"] = t->protocol;
+          }
+          arr.append(aj);
+        }
+        out["accounts"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-accounts",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          ProviderAccount a;
+          a.templateId = reqRequiredStr(body, "template_id");
+          a.name = reqRequiredStr(body, "name");
+          a.endpoint = reqStr(body, "endpoint");
+          a.priority = static_cast<int>(reqInt(body, "priority", 100));
+          a.weight = static_cast<int>(reqInt(body, "weight", 1));
+          a.status = reqStr(body, "status", "active");
+          a.nonsecretConfigJson = jsonFieldToStr(body, "nonsecret_config", "{}");
+          a = state.providers->createAccount(a);
+          recordConfigChange(state, actor->id, "provider_account_created", "provider_account",
+                             a.id, a.configVersion, accountToJson(a));
+          reply(jsonResponse(201, accountToJson(a)));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-accounts/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& id) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        auto a = state.providers->getAccount(id);
+        if (!a) {
+          reply(errorResponse(404, "not_found", "Provider account not found"));
+          return;
+        }
+        Json::Value out = accountToJson(*a);
+        Json::Value keys(Json::arrayValue);
+        for (const auto& k : state.providers->listKeys(id)) keys.append(keyToPublicJson(k));
+        out["keys"] = keys;
+        if (auto t = state.providers->getTemplate(a->templateId)) {
+          out["template"] = templateToJson(*t);
+        }
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-accounts/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& id) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          auto existing = state.providers->getAccount(id);
+          if (!existing) throw ApiError(404, "not_found", "Provider account not found");
+          Json::Value body = bodyJson(req);
+          ProviderAccount a = *existing;
+          if (hasField(body, "template_id")) a.templateId = reqStr(body, "template_id");
+          if (hasField(body, "name")) a.name = reqStr(body, "name");
+          if (hasField(body, "endpoint")) a.endpoint = reqStr(body, "endpoint");
+          if (hasField(body, "priority")) a.priority = static_cast<int>(reqInt(body, "priority", a.priority));
+          if (hasField(body, "weight")) a.weight = static_cast<int>(reqInt(body, "weight", a.weight));
+          if (hasField(body, "status")) a.status = reqStr(body, "status");
+          a.nonsecretConfigJson =
+              jsonFieldToStr(body, "nonsecret_config", a.nonsecretConfigJson);
+          a = state.providers->updateAccount(id, a);
+          recordConfigChange(state, actor->id, "provider_account_updated", "provider_account", a.id,
+                             a.configVersion, accountToJson(a));
+          reply(jsonResponse(200, accountToJson(a)));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Patch});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-accounts/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& id) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          appState().providers->deleteAccount(id);
+          appState().audit->record("admin", actor->id, "provider_account_deleted",
+                                   "provider_account", id, "{}");
+          Json::Value out(Json::objectValue);
+          out["ok"] = true;
+          reply(jsonResponse(200, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        }
+      },
+      {drogon::Delete});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-accounts/{1}/tasks",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& accountId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          std::string type = reqStr(body, "type", "checkin");
+          std::string idem = reqStr(body, "idempotency_key");
+          std::string taskId = enqueueSidecarTask(state, accountId, type, actor->id, idem);
+          Json::Value out(Json::objectValue);
+          out["task_id"] = taskId;
+          reply(jsonResponse(201, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-accounts/{1}/keys",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& accountId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        if (!state.providers->getAccount(accountId)) {
+          reply(errorResponse(404, "account_not_found", "Provider account not found"));
+          return;
+        }
+        Json::Value arr(Json::arrayValue);
+        for (const auto& k : state.providers->listKeys(accountId)) {
+          arr.append(keyToPublicJson(k));
+        }
+        Json::Value out(Json::objectValue);
+        out["keys"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-accounts/{1}/keys",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& accountId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          std::string secret = reqRequiredStr(body, "secret");
+          ProviderKey k;
+          k.accountId = accountId;
+          k.name = reqStr(body, "name", "default");
+          k.keyCiphertext = state.masterKey->encrypt(secret, "provider_key");
+          std::string prefix = secret.size() > 6 ? secret.substr(0, 6) + "..." : "***";
+          k.keyPrefix = prefix;
+          k.weight = static_cast<int>(reqInt(body, "weight", 1));
+          k = state.providers->createKey(k);
+          Json::Value detail(Json::objectValue);
+          detail["provider_key_id"] = k.id;
+          detail["account_id"] = accountId;
+          detail["prefix"] = k.keyPrefix;
+          state.audit->record("admin", actor->id, "provider_key_created", "provider_key", k.id,
+                              dumpJson(detail));
+          reply(jsonResponse(201, keyToPublicJson(k)));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-keys/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& keyId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          std::optional<std::string> status;
+          std::optional<int> weight;
+          if (hasField(body, "status")) status = reqStr(body, "status");
+          if (hasField(body, "weight")) weight = static_cast<int>(reqInt(body, "weight", 1));
+          ProviderKey k = state.providers->updateKeyMeta(keyId, status, weight);
+          state.audit->record("admin", actor->id, "provider_key_updated", "provider_key", keyId,
+                              dumpJson(keyToPublicJson(k)));
+          reply(jsonResponse(200, keyToPublicJson(k)));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Patch});
+
+  drogon::app().registerHandler(
+      "/admin/api/provider-keys/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& keyId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          appState().providers->deleteKey(keyId);
+          appState().audit->record("admin", actor->id, "provider_key_deleted", "provider_key",
+                                   keyId, "{}");
+          Json::Value out(Json::objectValue);
+          out["ok"] = true;
+          reply(jsonResponse(200, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        }
+      },
+      {drogon::Delete});
+}
+
+// ----------------------------- Admin: routing, pricing, requests, stats -------
+
+void registerAdminRoutingPricingRoutes() {
+  drogon::app().registerHandler(
+      "/admin/api/routing-policies",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        Json::Value arr(Json::arrayValue);
+        for (const auto& p : appState().providers->listRoutingPolicies()) {
+          arr.append(routingPolicyToJson(p));
+        }
+        Json::Value out(Json::objectValue);
+        out["policies"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/routing-policies",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          RoutingPolicy p;
+          p.name = reqRequiredStr(body, "name");
+          p.scope = reqStr(body, "scope", "global");
+          p.userId = reqStr(body, "user_id");
+          p.modelPattern = reqStr(body, "model_pattern", "*");
+          p.strategy = reqStr(body, "strategy", "priority_weighted");
+          p.maxAttempts =
+              static_cast<int>(reqInt(body, "max_attempts", state.cfg.gateway.default_max_attempts));
+          p.configJson = jsonFieldToStr(body, "config", "{}");
+          p.enabled = reqBool(body, "enabled", true);
+          p = state.providers->createRoutingPolicy(p);
+          recordConfigChange(state, actor->id, "routing_policy_created", "routing_policy", p.id,
+                             p.configVersion, routingPolicyToJson(p));
+          reply(jsonResponse(201, routingPolicyToJson(p)));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/routing-policies/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& id) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        auto p = appState().providers->getRoutingPolicy(id);
+        if (!p) {
+          reply(errorResponse(404, "not_found", "Routing policy not found"));
+          return;
+        }
+        reply(jsonResponse(200, routingPolicyToJson(*p)));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/routing-policies/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& id) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          auto existing = state.providers->getRoutingPolicy(id);
+          if (!existing) throw ApiError(404, "not_found", "Routing policy not found");
+          Json::Value body = bodyJson(req);
+          RoutingPolicy p = *existing;
+          if (hasField(body, "name")) p.name = reqStr(body, "name");
+          if (hasField(body, "scope")) p.scope = reqStr(body, "scope");
+          if (hasField(body, "user_id")) p.userId = reqStr(body, "user_id");
+          if (hasField(body, "model_pattern")) p.modelPattern = reqStr(body, "model_pattern");
+          if (hasField(body, "strategy")) p.strategy = reqStr(body, "strategy");
+          if (hasField(body, "max_attempts")) {
+            p.maxAttempts = static_cast<int>(reqInt(body, "max_attempts", p.maxAttempts));
+          }
+          if (hasField(body, "config")) p.configJson = jsonFieldToStr(body, "config", p.configJson);
+          if (hasField(body, "enabled")) p.enabled = reqBool(body, "enabled", p.enabled);
+          p = state.providers->updateRoutingPolicy(id, p);
+          recordConfigChange(state, actor->id, "routing_policy_updated", "routing_policy", p.id,
+                             p.configVersion, routingPolicyToJson(p));
+          reply(jsonResponse(200, routingPolicyToJson(p)));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Patch});
+
+  drogon::app().registerHandler(
+      "/admin/api/routing-policies/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& id) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        appState().providers->deleteRoutingPolicy(id);
+        appState().audit->record("admin", actor->id, "routing_policy_deleted", "routing_policy", id,
+                                 "{}");
+        Json::Value out(Json::objectValue);
+        out["ok"] = true;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Delete});
+
+  drogon::app().registerHandler(
+      "/admin/api/price-versions",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        Json::Value arr(Json::arrayValue);
+        for (const auto& p : appState().accounting->listPriceVersions()) {
+          Json::Value j(Json::objectValue);
+          j["id"] = p.id;
+          j["model_pattern"] = p.modelPattern;
+          j["provider"] = p.provider.empty() ? Json::Value(Json::nullValue) : Json::Value(p.provider);
+          j["currency"] = p.currency;
+          j["effective_from"] = p.effectiveFrom;
+          j["effective_to"] = p.effectiveTo.empty() ? Json::Value(Json::nullValue)
+                                                    : Json::Value(p.effectiveTo);
+          j["input_per_million_micros"] = static_cast<Json::Int64>(p.inputPerMillionMicros);
+          j["output_per_million_micros"] = static_cast<Json::Int64>(p.outputPerMillionMicros);
+          j["cache_read_per_million_micros"] =
+              static_cast<Json::Int64>(p.cacheReadPerMillionMicros);
+          j["cache_write_per_million_micros"] =
+              static_cast<Json::Int64>(p.cacheWritePerMillionMicros);
+          j["provider_input_per_million_micros"] =
+              static_cast<Json::Int64>(p.providerInputPerMillionMicros);
+          j["provider_output_per_million_micros"] =
+              static_cast<Json::Int64>(p.providerOutputPerMillionMicros);
+          j["provider_cache_read_per_million_micros"] =
+              static_cast<Json::Int64>(p.providerCacheReadPerMillionMicros);
+          j["config_version"] = p.configVersion;
+          j["created_at"] = p.createdAt;
+          j["updated_at"] = p.updatedAt;
+          arr.append(j);
+        }
+        Json::Value out(Json::objectValue);
+        out["price_versions"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/price-versions",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          PriceVersion p;
+          p.modelPattern = reqRequiredStr(body, "model_pattern");
+          p.provider = reqStr(body, "provider");
+          p.currency = reqStr(body, "currency", state.cfg.accounting.default_currency);
+          p.effectiveFrom = reqStr(body, "effective_from", nowIso());
+          p.effectiveTo = reqStr(body, "effective_to");
+          p.inputPerMillionMicros = reqInt(body, "input_per_million_micros", 0);
+          p.outputPerMillionMicros = reqInt(body, "output_per_million_micros", 0);
+          p.cacheReadPerMillionMicros = reqInt(body, "cache_read_per_million_micros", 0);
+          p.cacheWritePerMillionMicros = reqInt(body, "cache_write_per_million_micros", 0);
+          p.providerInputPerMillionMicros = reqInt(body, "provider_input_per_million_micros", 0);
+          p.providerOutputPerMillionMicros = reqInt(body, "provider_output_per_million_micros", 0);
+          p.providerCacheReadPerMillionMicros =
+              reqInt(body, "provider_cache_read_per_million_micros", 0);
+          p = state.accounting->createPriceVersion(p);
+          Json::Value snapshot(Json::objectValue);
+          snapshot["id"] = p.id;
+          snapshot["model_pattern"] = p.modelPattern;
+          snapshot["provider"] = p.provider;
+          snapshot["currency"] = p.currency;
+          snapshot["input_per_million_micros"] =
+              static_cast<Json::Int64>(p.inputPerMillionMicros);
+          snapshot["output_per_million_micros"] =
+              static_cast<Json::Int64>(p.outputPerMillionMicros);
+          recordConfigChange(state, actor->id, "price_version_created", "price_version", p.id,
+                             p.configVersion, snapshot);
+          reply(jsonResponse(201, snapshot));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/price-versions/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& id) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          auto existing = state.accounting->getPriceVersion(id);
+          if (!existing) throw ApiError(404, "not_found", "Price version not found");
+          Json::Value body = bodyJson(req);
+          PriceVersion p = *existing;
+          if (hasField(body, "model_pattern")) p.modelPattern = reqStr(body, "model_pattern");
+          if (hasField(body, "provider")) p.provider = reqStr(body, "provider");
+          if (hasField(body, "currency")) p.currency = reqStr(body, "currency");
+          if (hasField(body, "effective_from")) p.effectiveFrom = reqStr(body, "effective_from");
+          if (hasField(body, "effective_to")) p.effectiveTo = reqStr(body, "effective_to");
+          if (hasField(body, "input_per_million_micros")) {
+            p.inputPerMillionMicros = reqInt(body, "input_per_million_micros", p.inputPerMillionMicros);
+          }
+          if (hasField(body, "output_per_million_micros")) {
+            p.outputPerMillionMicros = reqInt(body, "output_per_million_micros", p.outputPerMillionMicros);
+          }
+          if (hasField(body, "cache_read_per_million_micros")) {
+            p.cacheReadPerMillionMicros =
+                reqInt(body, "cache_read_per_million_micros", p.cacheReadPerMillionMicros);
+          }
+          if (hasField(body, "cache_write_per_million_micros")) {
+            p.cacheWritePerMillionMicros =
+                reqInt(body, "cache_write_per_million_micros", p.cacheWritePerMillionMicros);
+          }
+          if (hasField(body, "provider_input_per_million_micros")) {
+            p.providerInputPerMillionMicros =
+                reqInt(body, "provider_input_per_million_micros", p.providerInputPerMillionMicros);
+          }
+          if (hasField(body, "provider_output_per_million_micros")) {
+            p.providerOutputPerMillionMicros =
+                reqInt(body, "provider_output_per_million_micros", p.providerOutputPerMillionMicros);
+          }
+          if (hasField(body, "provider_cache_read_per_million_micros")) {
+            p.providerCacheReadPerMillionMicros = reqInt(
+                body, "provider_cache_read_per_million_micros", p.providerCacheReadPerMillionMicros);
+          }
+          p = state.accounting->updatePriceVersion(id, p);
+          Json::Value snapshot(Json::objectValue);
+          snapshot["id"] = p.id;
+          snapshot["model_pattern"] = p.modelPattern;
+          snapshot["provider"] = p.provider;
+          snapshot["currency"] = p.currency;
+          snapshot["input_per_million_micros"] =
+              static_cast<Json::Int64>(p.inputPerMillionMicros);
+          snapshot["output_per_million_micros"] =
+              static_cast<Json::Int64>(p.outputPerMillionMicros);
+          snapshot["config_version"] = p.configVersion;
+          snapshot["updated_at"] = p.updatedAt;
+          recordConfigChange(state, actor->id, "price_version_updated", "price_version", p.id,
+                             p.configVersion, snapshot);
+          reply(jsonResponse(200, snapshot));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Patch});
+
+  drogon::app().registerHandler(
+      "/admin/api/price-versions/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& id) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          appState().accounting->deletePriceVersion(id);
+          appState().audit->record("admin", actor->id, "price_version_deleted", "price_version", id,
+                                   "{}");
+          Json::Value out(Json::objectValue);
+          out["ok"] = true;
+          reply(jsonResponse(200, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        }
+      },
+      {drogon::Delete});
+}
+
+void registerAdminInspectionRoutes() {
+  drogon::app().registerHandler(
+      "/admin/api/requests",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        int limit = std::max(1, std::min(500, queryInt(req, "limit", 100)));
+        int offset = std::max(0, queryInt(req, "offset", 0));
+        Json::Value arr(Json::arrayValue);
+        for (const auto& r : appState().requests->listRequests(
+                 limit, offset, queryStr(req, "user_id"), queryStr(req, "status"))) {
+          arr.append(requestRecordToJson(r));
+        }
+        Json::Value out(Json::objectValue);
+        out["requests"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/requests/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& requestId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        auto r = state.requests->getRequest(requestId);
+        if (!r) {
+          reply(errorResponse(404, "not_found", "Request not found"));
+          return;
+        }
+        Json::Value out(Json::objectValue);
+        out["request"] = requestRecordToJson(*r);
+        Json::Value attempts(Json::arrayValue);
+        for (const auto& a : state.requests->attemptsFor(requestId)) {
+          attempts.append(requestAttemptToJson(a));
+        }
+        out["attempts"] = attempts;
+        auto usageRow = state.db->queryOne("SELECT * FROM usage_records WHERE request_id = ?",
+                                           {SqlValue::text(requestId)});
+        if (usageRow) {
+          Json::Value u(Json::objectValue);
+          u["usage_source"] = rowText(*usageRow, "usage_source");
+          u["prompt_tokens"] = static_cast<Json::Int64>(rowInt(*usageRow, "prompt_tokens"));
+          u["completion_tokens"] = static_cast<Json::Int64>(rowInt(*usageRow, "completion_tokens"));
+          u["cache_read_tokens"] = static_cast<Json::Int64>(rowInt(*usageRow, "cache_read_tokens"));
+          u["cache_write_tokens"] =
+              static_cast<Json::Int64>(rowInt(*usageRow, "cache_write_tokens"));
+          u["reasoning_tokens"] = static_cast<Json::Int64>(rowInt(*usageRow, "reasoning_tokens"));
+          u["total_tokens"] = static_cast<Json::Int64>(rowInt(*usageRow, "total_tokens"));
+          u["price_version_id"] = rowText(*usageRow, "price_version_id");
+          u["provider_cost_micros"] =
+              static_cast<Json::Int64>(rowInt(*usageRow, "provider_cost_micros"));
+          u["provider_usage"] = parseJsonColumn(rowText(*usageRow, "provider_usage_json"));
+          u["gateway_estimate"] = parseJsonColumn(rowText(*usageRow, "gateway_estimate_json"));
+          out["usage"] = u;
+        } else {
+          out["usage"] = Json::Value(Json::nullValue);
+        }
+        if (auto b = state.accounting->findBillingByRequest(requestId)) {
+          out["billing"] = billingJson(*b);
+        } else {
+          out["billing"] = Json::Value(Json::nullValue);
+        }
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/usage",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        std::string userId = queryStr(req, "user_id");
+        if (userId.empty()) {
+          Json::Value out(Json::objectValue);
+          Json::Value arr(Json::arrayValue);
+          auto rows = appState().db->query(
+              "SELECT u.* FROM usage_records u ORDER BY u.created_at DESC LIMIT ?",
+              {SqlValue::integer(queryInt(req, "limit", 100))});
+          for (const auto& r : rows) {
+            UsageRecord u;
+            u.id = rowText(r, "id");
+            u.requestId = rowText(r, "request_id");
+            u.usageSource = rowText(r, "usage_source");
+            u.promptTokens = rowInt(r, "prompt_tokens");
+            u.completionTokens = rowInt(r, "completion_tokens");
+            u.cacheReadTokens = rowInt(r, "cache_read_tokens");
+            u.cacheWriteTokens = rowInt(r, "cache_write_tokens");
+            u.reasoningTokens = rowInt(r, "reasoning_tokens");
+            u.totalTokens = rowInt(r, "total_tokens");
+            u.priceVersionId = rowText(r, "price_version_id");
+            u.providerCostMicros = rowInt(r, "provider_cost_micros");
+            u.currency = rowText(r, "currency", "USD");
+            u.providerUsageJson = rowText(r, "provider_usage_json");
+            u.gatewayEstimateJson = rowText(r, "gateway_estimate_json");
+            u.createdAt = rowText(r, "created_at");
+            arr.append(usageJson(u));
+          }
+          out["records"] = arr;
+          reply(jsonResponse(200, out));
+          return;
+        }
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& u : appState().accounting->listUsage(
+                 userId, queryInt(req, "limit", 100), queryInt(req, "offset", 0))) {
+          arr.append(usageJson(u));
+        }
+        out["records"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/sessions",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& s : appState().sessions->listSessions(
+                 queryStr(req, "user_id"), queryInt(req, "limit", 100),
+                 queryInt(req, "offset", 0))) {
+          Json::Value sj = sessionJson(s);
+          if (auto u = appState().identity->findUserById(s.userId)) {
+            sj["username"] = u->username;
+          }
+          arr.append(sj);
+        }
+        out["sessions"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/sessions/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& sessionId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        auto s = state.sessions->getSessionById(sessionId);
+        if (!s) {
+          reply(errorResponse(404, "not_found", "Session not found"));
+          return;
+        }
+        Json::Value out(Json::objectValue);
+        out["session"] = sessionJson(*s);
+        Json::Value arr(Json::arrayValue);
+        for (const auto& m : state.sessions->listAllMessages(sessionId)) {
+          Json::Value mj(Json::objectValue);
+          mj["id"] = m.id;
+          mj["seq"] = static_cast<Json::Int64>(m.seq);
+          mj["role"] = m.role;
+          mj["source"] = m.source;
+          mj["active"] = m.active;
+          mj["content"] = parseJsonColumn(m.contentJson);
+          mj["created_at"] = m.createdAt;
+          arr.append(mj);
+        }
+        out["messages"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/sessions/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& sessionId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        int deleted = appState().sessions->deleteSession(sessionId, "");
+        appState().audit->record("admin", actor->id, "session_deleted", "session", sessionId,
+                                 "{}");
+        Json::Value out(Json::objectValue);
+        out["deleted"] = deleted;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Delete});
+
+  drogon::app().registerHandler(
+      "/admin/api/audit",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        int limit = std::max(1, std::min(500, queryInt(req, "limit", 100)));
+        int offset = std::max(0, queryInt(req, "offset", 0));
+        for (const auto& e : appState().audit->listAudit(limit, offset, queryStr(req, "action"))) {
+          Json::Value j(Json::objectValue);
+          j["id"] = e.id;
+          j["actor_type"] = e.actorType;
+          j["actor_id"] = e.actorId;
+          j["action"] = e.action;
+          j["object_type"] = e.objectType;
+          j["object_id"] = e.objectId;
+          j["config_version"] = e.configVersion ? Json::Value(*e.configVersion)
+                                                : Json::Value(Json::nullValue);
+          j["detail"] = parseJsonColumn(e.detailJson);
+          j["created_at"] = e.createdAt;
+          arr.append(j);
+        }
+        out["events"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/config-versions",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        std::string entityType = queryStr(req, "entity_type");
+        std::string entityId = queryStr(req, "entity_id");
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        if (!entityType.empty() && !entityId.empty()) {
+          for (const auto& v : appState().audit->listConfigVersions(entityType, entityId)) {
+            Json::Value j(Json::objectValue);
+            j["id"] = v.id;
+            j["entity_type"] = v.entityType;
+            j["entity_id"] = v.entityId;
+            j["config_version"] = v.configVersion;
+            j["snapshot"] = parseJsonColumn(v.snapshotJson);
+            j["actor_id"] = v.actorId;
+            j["note"] = v.note;
+            j["created_at"] = v.createdAt;
+            arr.append(j);
+          }
+        }
+        out["versions"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/stats/summary",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        int hours = std::max(1, std::min(24 * 30, queryInt(req, "range_hours", 24)));
+        int64_t to = nowMs();
+        int64_t from = to - static_cast<int64_t>(hours) * 3600 * 1000;
+        Json::Value out = appState().accounting->querySummary(from, to);
+        out["range_hours"] = hours;
+        out["generated_at"] = isoFromMs(to);
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/stats/timeseries",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        int hours = std::max(1, std::min(24 * 30, queryInt(req, "range_hours", 24)));
+        int bucket = std::max(1, std::min(24 * 60, queryInt(req, "bucket_minutes", 15)));
+        int64_t to = nowMs();
+        int64_t from = to - static_cast<int64_t>(hours) * 3600 * 1000;
+        Json::Value out(Json::objectValue);
+        out["from"] = isoFromMs(from);
+        out["to"] = isoFromMs(to);
+        out["bucket_minutes"] = bucket;
+        Json::Value arr(Json::arrayValue);
+        for (const auto& b : appState().accounting->queryTimeseries(from, to, bucket)) {
+          Json::Value j(Json::objectValue);
+          j["start"] = b.bucketStart;
+          j["requests"] = static_cast<Json::Int64>(b.requests);
+          j["succeeded"] = static_cast<Json::Int64>(b.succeeded);
+          j["failed"] = static_cast<Json::Int64>(b.failed);
+          j["cancelled"] = static_cast<Json::Int64>(b.cancelled);
+          j["partial"] = static_cast<Json::Int64>(b.partial);
+          j["prompt_tokens"] = static_cast<Json::Int64>(b.promptTokens);
+          j["completion_tokens"] = static_cast<Json::Int64>(b.completionTokens);
+          j["total_tokens"] = static_cast<Json::Int64>(b.totalTokens);
+          j["revenue_micros"] = static_cast<Json::Int64>(b.revenueMicros);
+          j["provider_cost_micros"] = static_cast<Json::Int64>(b.providerCostMicros);
+          arr.append(j);
+        }
+        out["buckets"] = arr;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/plugins",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        Json::Value out(Json::objectValue);
+        out["plugins"] = appState().plugins->listPluginsJson();
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/sidecar/tasks",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        Json::Value out(Json::objectValue);
+        Json::Value arr(Json::arrayValue);
+        int limit = std::max(1, std::min(500, queryInt(req, "limit", 100)));
+        for (const auto& t : state.sidecar->listTasks(limit, queryStr(req, "status"))) {
+          arr.append(taskJson(t));
+        }
+        out["tasks"] = arr;
+        SidecarState st = state.sidecar->getState();
+        Json::Value sj(Json::objectValue);
+        sj["version"] = st.version;
+        sj["last_heartbeat_at"] = st.lastHeartbeatAt.empty() ? Json::Value(Json::nullValue)
+                                                              : Json::Value(st.lastHeartbeatAt);
+        sj["last_claim_at"] = st.lastClaimAt.empty() ? Json::Value(Json::nullValue)
+                                                     : Json::Value(st.lastClaimAt);
+        sj["queued_tasks"] = st.queuedTasks;
+        int64_t staleMs = int64_t(std::max(30, state.cfg.sidecar.lease_seconds * 3)) * 1000;
+        sj["stale"] = st.lastHeartbeatAt.empty() ||
+                      st.lastHeartbeatAt < isoFromMs(nowMs() - staleMs);
+        out["state"] = sj;
+        out["enabled"] = state.cfg.sidecar.enabled;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/admin/api/sidecar/tasks/{1}/cancel",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& taskId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        auto t = appState().sidecar->getTask(taskId);
+        if (!t) {
+          reply(errorResponse(404, "not_found", "Sidecar task not found"));
+          return;
+        }
+        appState().sidecar->cancelTask(taskId);
+        appState().audit->record("admin", actor->id, "sidecar_task_cancelled", "sidecar_task",
+                                 taskId, "{}");
+        Json::Value out(Json::objectValue);
+        out["ok"] = true;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Post});
+}
+
+} // namespace
+
+void registerAdminRoutes() {
+  registerAuthRoutes();
+  registerMeRoutes();
+  registerAdminUserRoutes();
+  registerAdminProviderRoutes();
+  registerAdminRoutingPricingRoutes();
+  registerAdminInspectionRoutes();
+}
+
+} // namespace mr

@@ -1,0 +1,133 @@
+cmake_minimum_required(VERSION 3.21)
+project(MatrixRouter VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 11)
+
+if(MSVC)
+  add_compile_options(/W3 /utf-8 /EHsc /permissive- /bigobj)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
+find_package(Drogon CONFIG REQUIRED)
+find_package(OpenSSL REQUIRED)
+find_package(JsonCpp CONFIG REQUIRED)
+find_package(unofficial-sqlite3 CONFIG REQUIRED)
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+set(FRONTEND_DIST "${CMAKE_SOURCE_DIR}/frontend/dist")
+set(GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
+set(GENERATED_FRONTEND "${GENERATED_DIR}/frontend_embedded.cpp")
+set(GENERATED_MIGRATIONS "${GENERATED_DIR}/migrations_embedded.cpp")
+file(MAKE_DIRECTORY "${GENERATED_DIR}")
+
+execute_process(
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/gen_frontend.py"
+          "${FRONTEND_DIST}" "${GENERATED_FRONTEND}"
+  RESULT_VARIABLE GEN_FRONTEND_RESULT
+)
+if(NOT GEN_FRONTEND_RESULT EQUAL 0)
+  message(FATAL_ERROR "failed to generate embedded frontend assets")
+endif()
+
+execute_process(
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/gen_migrations.py"
+          "${CMAKE_SOURCE_DIR}/migrations" "${GENERATED_MIGRATIONS}"
+  RESULT_VARIABLE GEN_MIGRATIONS_RESULT
+)
+if(NOT GEN_MIGRATIONS_RESULT EQUAL 0)
+  message(FATAL_ERROR "failed to generate embedded migrations")
+endif()
+
+file(GLOB_RECURSE BACKEND_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/backend/src/*.cpp")
+list(FILTER BACKEND_SOURCES EXCLUDE REGEX "/backend/src/main\\.cpp$")
+
+add_library(matrixrouter_core OBJECT
+  ${BACKEND_SOURCES}
+  ${GENERATED_FRONTEND}
+  ${GENERATED_MIGRATIONS}
+)
+
+target_include_directories(matrixrouter_core PUBLIC
+  "${CMAKE_SOURCE_DIR}/backend/include"
+  "${CMAKE_SOURCE_DIR}/backend/src"
+  "${CMAKE_SOURCE_DIR}/plugin-sdk/include"
+  "${GENERATED_DIR}"
+)
+
+target_link_libraries(matrixrouter_core PUBLIC
+  Drogon::Drogon
+  OpenSSL::SSL
+  OpenSSL::Crypto
+  JsonCpp::JsonCpp
+  unofficial::sqlite3::sqlite3
+)
+
+add_executable(matrixrouter
+  "${CMAKE_SOURCE_DIR}/backend/src/main.cpp"
+)
+target_link_libraries(matrixrouter PRIVATE matrixrouter_core)
+
+if(MSVC)
+  target_compile_options(matrixrouter_core PRIVATE /W3)
+  target_compile_options(matrixrouter PRIVATE /W3)
+else()
+  target_compile_options(matrixrouter_core PRIVATE -Wall -Wextra)
+  target_compile_options(matrixrouter PRIVATE -Wall -Wextra)
+endif()
+
+# Copy runtime DLLs next to the executable on Windows (including transitive
+# dependencies such as OpenSSL and zlib that are not direct link targets).
+if(WIN32)
+  add_custom_command(TARGET matrixrouter POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_RUNTIME_DLLS:matrixrouter>
+            $<TARGET_FILE_DIR:matrixrouter>
+    COMMAND_EXPAND_LISTS
+  )
+  set(VCPKG_EXTRA_DLLS "")
+  foreach(prefix IN LISTS CMAKE_PREFIX_PATH)
+    file(GLOB _prefix_dlls "${prefix}/bin/*.dll")
+    list(APPEND VCPKG_EXTRA_DLLS ${_prefix_dlls})
+  endforeach()
+  if(VCPKG_EXTRA_DLLS)
+    add_custom_command(TARGET matrixrouter POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              ${VCPKG_EXTRA_DLLS}
+              $<TARGET_FILE_DIR:matrixrouter>
+    )
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Plugin SDK examples and ABI compile test
+# ---------------------------------------------------------------------------
+if(EXISTS "${CMAKE_SOURCE_DIR}/plugin-sdk/include/mr/gw_plugin.h")
+  add_library(gw_example_c SHARED
+    "${CMAKE_SOURCE_DIR}/plugin-sdk/examples/c_plugin/gw_example_c.c")
+  target_include_directories(gw_example_c PRIVATE "${CMAKE_SOURCE_DIR}/plugin-sdk/include")
+
+  add_library(gw_example_cpp SHARED
+    "${CMAKE_SOURCE_DIR}/plugin-sdk/examples/cpp_plugin/gw_example_cpp.cpp")
+  target_include_directories(gw_example_cpp PRIVATE "${CMAKE_SOURCE_DIR}/plugin-sdk/include")
+  target_compile_features(gw_example_cpp PRIVATE cxx_std_17)
+
+  # Compile-only check: builds the ABI header as C (not C++).
+  add_library(abi_header_test OBJECT
+    "${CMAKE_SOURCE_DIR}/plugin-sdk/tests/abi_header_test.c")
+  target_include_directories(abi_header_test PRIVATE "${CMAKE_SOURCE_DIR}/plugin-sdk/include")
+
+  enable_testing()
+
+  add_executable(backend_tests
+    "${CMAKE_SOURCE_DIR}/backend/tests/core_tests.cpp")
+  target_link_libraries(backend_tests PRIVATE matrixrouter_core)
+  target_compile_definitions(backend_tests PRIVATE
+    MR_PLUGIN_C_PATH="$<TARGET_FILE:gw_example_c>"
+    MR_PLUGIN_CPP_PATH="$<TARGET_FILE:gw_example_cpp>"
+  )
+  add_dependencies(backend_tests gw_example_c gw_example_cpp)
+  add_test(NAME backend_core COMMAND backend_tests)
+endif()

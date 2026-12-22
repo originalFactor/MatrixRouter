@@ -1,0 +1,74 @@
+{
+  "listen": "127.0.0.1",
+  "port": 8080,
+  "threads": 4,
+  "database": "data/matrixrouter.db",
+  "master_key_env": "MATRIXROUTER_MASTER_KEY",
+  "master_key_file": "data/master.key",
+  "previous_master_keys": [],
+  "ca_bundle_path": "",
+  "insecure_skip_tls_verify": false,
+  "log_level": "info",
+  "release_reservations_on_start": true,
+  "gateway": {
+    "max_request_bytes": 4194304,
+    "max_buffer_bytes": 262144,
+    "max_upstream_chunk_bytes": 65536,
+    "max_upstream_response_bytes": 16777216,
+    "connect_timeout_ms": 5000,
+    "request_timeout_ms": 120000,
+    "ttft_timeout_ms": 30000,
+    "idle_timeout_ms": 60000,
+    "worker_threads": 16,
+    "max_concurrent_global": 128,
+    "max_concurrent_per_user": 8,
+    "default_max_attempts": 3,
+    "default_output_tokens": 1024,
+    "reserve_floor_micros": 0,
+    "cooldown_seconds": 30,
+    "cooldown_max_seconds": 300,
+    "key_max_consecutive_failures": 10,
+    "allow_ws_http_fallback": true,
+    "max_sse_queue_chunks": 1024
+  },
+  "session": {
+    "enabled": true,
+    "ttl_hours": 24,
+    "cleanup_interval_seconds": 300,
+    "compaction_threshold_tokens": 6000,
+    "keep_recent_tokens": 2000,
+    "summary_snippet_chars": 400
+  },
+  "accounting": {
+    "default_currency": "USD"
+  },
+  "admin": {
+    "session_ttl_minutes": 720,
+    "invite_ttl_hours": 168,
+    "bootstrap_username": "admin",
+    "bootstrap_password_env": "MATRIXROUTER_ADMIN_PASSWORD",
+    "login_rate_limit_per_minute": 20,
+    "api_rate_limit_per_minute": 600
+  },
+  "sidecar": {
+    "enabled": false,
+    "token_env": "MATRIXROUTER_SIDECAR_TOKEN",
+    "lease_seconds": 60,
+    "allow_non_loopback": false,
+    "scheduler_interval_seconds": 30,
+    "max_attempts": 5,
+    "sidecar_url": "http://127.0.0.1:8090"
+  },
+  "plugins": {
+    "enabled": false,
+    "slow_hook_warn_ms": 50,
+    "timeout_ms": 500,
+    "observation_fail_policy": "fail_open",
+    "allow": []
+  },
+  "retention": {
+    "usage_days": 0,
+    "billing_days": 0,
+    "audit_days": 0
+  }
+}

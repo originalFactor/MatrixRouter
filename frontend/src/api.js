@@ -1,0 +1,96 @@
+export class ApiError extends Error {
+  constructor(message, status, code) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export async function api(path, { method = "GET", body } = {}) {
+  const headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, {
+    method,
+    credentials: "same-origin",
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { raw: text };
+    }
+  }
+  if (!res.ok) {
+    const err = data?.error || {};
+    throw new ApiError(err.message || `Request failed (${res.status})`, res.status, err.code || "");
+  }
+  return data;
+}
+
+export function fmtNumber(n) {
+  if (n === null || n === undefined || Number.isNaN(Number(n))) return "-";
+  return Number(n).toLocaleString("en-US");
+}
+
+// Micros are 1e-6 currency units. Show up to 4 decimals for readable billing.
+export function fmtMicros(micros, currency = "USD") {
+  if (micros === null || micros === undefined) return "-";
+  const value = Number(micros) / 1_000_000;
+  const sign = value < 0 ? "-" : "";
+  const abs = Math.abs(value);
+  const fixed = abs >= 1 ? abs.toFixed(4) : abs.toFixed(6);
+  const trimmed = fixed.replace(/0+$/, "").replace(/\.$/, "");
+  return `${sign}${trimmed} ${currency}`;
+}
+
+export function fmtTime(iso) {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString();
+}
+
+export function fmtClock(ms) {
+  const d = new Date(ms);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+export function parseJsonField(value, fallback = {}) {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === "object") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+export function parseJsonText(text, fallback = {}) {
+  if (!text || !text.trim()) return fallback;
+  return JSON.parse(text);
+}
+
+export function protocolLabel(protocol) {
+  switch (protocol) {
+    case "openai_chat":
+      return "OpenAI Chat";
+    case "openai_responses":
+      return "OpenAI Responses";
+    case "anthropic_messages":
+      return "Anthropic Messages";
+    default:
+      return protocol || "-";
+  }
+}
+
+export function statusClass(status) {
+  if (["active", "succeeded", "completed", "ok"].includes(status)) return "badge good";
+  if (["invited", "pending", "partial"].includes(status)) return "badge warn";
+  if (["failed", "disabled", "revoked", "cancelled", "error"].includes(status)) return "badge bad";
+  return "badge neutral";
+}
