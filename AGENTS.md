@@ -60,7 +60,7 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 | Backend build | `scripts\build.bat` | Configures CMake Release/Ninja into `build/` and builds; extra args are forwarded to `cmake --build`. |
 | Frontend build | `powershell -ExecutionPolicy Bypass -File scripts\build_frontend.ps1` | Runs `npm ci` and `npm run build`; re-run `scripts\build.bat` afterward to embed assets. |
 | Frontend dev server | `cd frontend; npm run dev` | Vite at `127.0.0.1:5173`; proxies `/admin/api`, `/v1`, `/internal` to `127.0.0.1:8080`. |
-| Run gateway | `.\build\matrixrouter.exe --config config.example.json` | Set `MATRIXROUTER_ADMIN_PASSWORD` before first run. Also accepts `--config=<path>`, positional path, or `MR_CONFIG`; no config file is loaded implicitly. Admin UI: `http://127.0.0.1:8080/admin/`. |
+| Run gateway | `.\build\matrixrouter.exe --config config.example.json` | First set `$env:MATRIXROUTER_ADMIN_PASSWORD = "<strong-password>"` (placeholder password; env name configured by `admin.bootstrap_password_env` in `config.example.json`). Also accepts `--config=<path>`, positional path, or `MR_CONFIG`; no config file is loaded implicitly. Admin UI: `http://127.0.0.1:8080/admin/`. |
 | Run sidecar | `cd sidecar; node src/index.mjs` | Requires `MATRIXROUTER_SIDECAR_TOKEN`; set `MR_GATEWAY_URL` if gateway is not `http://127.0.0.1:8080`. Use `--once` or `MR_SIDECAR_ONCE=1` for one cycle. |
 | Backend tests | `ctest --test-dir build --output-on-failure` | Runs CTest target `backend_core` (`build/backend_tests.exe`). |
 | Sidecar tests | `cd sidecar; node --test test/` | Same as `npm test`; Node built-in test runner, no install needed. |
