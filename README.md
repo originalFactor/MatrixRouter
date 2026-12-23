@@ -4,19 +4,25 @@ Multi-protocol AI API gateway: OpenAI Chat Completions, OpenAI Responses and Ant
 
 ## Quick start
 
+Use the unified project manager script from the repository root:
+
 ```powershell
-# 1. Build backend (MSVC Build Tools required; vcpkg dependencies in vcpkg_installed/)
-scripts\build.bat
+# 1. Install workspace dependencies (vcpkg C++ packages, frontend npm packages)
+powershell -ExecutionPolicy Bypass -File .\manage.ps1 setup
 
-# 2. Build frontend (Vue 3 + Vite) and re-run build to embed it
-powershell -ExecutionPolicy Bypass -File scripts\build_frontend.ps1
-scripts\build.bat
+# 2. Build frontend + backend and start the gateway
+powershell -ExecutionPolicy Bypass -File .\manage.ps1 dev
 
-# 3. Bootstrap admin and run
-$env:MATRIXROUTER_ADMIN_PASSWORD = "ChangeMe-strong-password"
-$env:MATRIXROUTER_SIDECAR_TOKEN = "optional-sidecar-token"
-.\build\matrixrouter.exe --config config.example.json
+# 3. Build, test and package a release zip under dist/
+powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish -Version 0.1.0
+
+# Or build frontend + backend without running
+powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 ```
+
+`dev` uses `config.json` when present (otherwise `config.example.json`) and bootstraps the admin account with `-AdminPassword` or `MATRIXROUTER_ADMIN_PASSWORD` (falling back to a local development password that it prints). Add `-SkipFrontend` to skip the embedded admin build. `publish` runs CTest, sidecar tests and e2e by default; add `-SkipTests` to skip them.
+
+For prebuilt release archives, extract the zip, set `MATRIXROUTER_ADMIN_PASSWORD` (and optional `MATRIXROUTER_SIDECAR_TOKEN`), then run `.\matrixrouter.exe --config config.example.json`.
 
 Open `http://127.0.0.1:8080/admin/` and sign in as `admin`.
 
@@ -43,7 +49,8 @@ frontend/       Vue 3 + Vite admin console (embedded into the gateway binary)
 sidecar/        Node.js check-in/balance worker (no npm dependencies)
 plugin-sdk/     C ABI v1 header, C/C++ example plugins, ABI compile test
 migrations/     SQLite schema migrations (embedded at build time)
-scripts/        Build, frontend, packaging, mock upstream and e2e test scripts
+manage.ps1       Project manager (setup, build, publish, dev)
+scripts/        Code generation, mock upstream and e2e test scripts
 docs/           Decisions, protocol matrix, state machine, transport, performance, deployment/ops
 ```
 

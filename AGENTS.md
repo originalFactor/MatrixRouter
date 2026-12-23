@@ -47,7 +47,8 @@ MatrixRouter is a single-node, multi-protocol AI API gateway. It exposes OpenAI 
 - `sidecar/src/`, `sidecar/test/` — dependency-free Node ESM worker and its `node:test` suite.
 - `plugin-sdk/` — `include/mr/gw_plugin.h` (C ABI v1), C/C++ examples, and compile-only `tests/abi_header_test.c`.
 - `migrations/` — embedded SQLite migrations named `NNNN_name.sql` (currently `0001_init.sql`). Add new numbered files rather than editing applied migrations; rebuild/reconfigure to embed.
-- `scripts/` — Windows build/frontend/package wrappers, configure-time Python asset/migration generators, mock upstream, and e2e harness.
+- `manage.ps1` — unified project manager (`setup`, `build`, `publish`, `dev`, `help`).
+- `scripts/` — configure-time Python asset/migration generators, mock upstream, and e2e harness.
 - `docs/` — operational/design contracts; `spec.md` and `plan.md` are baseline/planning documents, not necessarily current layout.
 - Generated or gitignored: `build/`, `dist/`, `frontend/dist/`, `frontend/node_modules/`, `vcpkg_installed/`, `data/`, `config.json`, `.env*`. Never hand-edit `build/generated/*.cpp`.
 
@@ -57,15 +58,16 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 
 | Task | Command | Notes |
 |---|---|---|
-| Backend build | `scripts\build.bat` | Configures CMake Release/Ninja into `build/` and builds; extra args are forwarded to `cmake --build`. |
-| Frontend build | `powershell -ExecutionPolicy Bypass -File scripts\build_frontend.ps1` | Runs `npm ci` and `npm run build`; re-run `scripts\build.bat` afterward to embed assets. |
+| Workspace setup | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 setup` | Verifies MSVC/CMake/Ninja/Python/Node/vcpkg, installs vcpkg deps and frontend npm packages. |
+| Build | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 build` | Builds frontend (installing npm deps if missing) and backend; `-SkipFrontend` rebuilds backend only. |
+| Build and run | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 dev` | Builds frontend/backend and starts the gateway; accepts `-Config`, `-AdminPassword`, `-SkipFrontend`. |
 | Frontend dev server | `cd frontend; npm run dev` | Vite at `127.0.0.1:5173`; proxies `/admin/api`, `/v1`, `/internal` to `127.0.0.1:8080`. |
 | Run gateway | `.\build\matrixrouter.exe --config config.example.json` | First set `$env:MATRIXROUTER_ADMIN_PASSWORD = "<strong-password>"` (placeholder password; env name configured by `admin.bootstrap_password_env` in `config.example.json`). Also accepts `--config=<path>`, positional path, or `MR_CONFIG`; no config file is loaded implicitly. Admin UI: `http://127.0.0.1:8080/admin/`. |
 | Run sidecar | `cd sidecar; node src/index.mjs` | Requires `MATRIXROUTER_SIDECAR_TOKEN`; set `MR_GATEWAY_URL` if gateway is not `http://127.0.0.1:8080`. Use `--once` or `MR_SIDECAR_ONCE=1` for one cycle. |
 | Backend tests | `ctest --test-dir build --output-on-failure` | Runs CTest target `backend_core` (`build/backend_tests.exe`). |
 | Sidecar tests | `cd sidecar; node --test test/` | Same as `npm test`; Node built-in test runner, no install needed. |
 | E2E tests | `node scripts\e2e_test.mjs` | Requires built `build/matrixrouter.exe` and example plugin DLLs; writes artifacts under `build/e2e/`. |
-| Full release gate | `powershell -ExecutionPolicy Bypass -File scripts\package.ps1 [-Version 0.1.0] [-SkipTests]` | Builds frontend/backend, runs CTest + sidecar + e2e unless skipped, stages and zips `dist/matrixrouter-<Version>-win-x64`. |
+| Full release gate | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish [-Version 0.1.0] [-SkipTests]` | Builds frontend/backend, runs CTest + sidecar + e2e unless skipped, stages and zips `dist/matrixrouter-<Version>-win-x64`. |
 | Lint/format/typecheck | None configured | No ESLint/Prettier/tsconfig/clang-format/coverage/CI scripts exist. Compiler warnings (`/W3` on MSVC, `-Wall -Wextra` non-MSVC) and `npm run build` are the only static gates. |
 
 ## Code Conventions & Common Patterns
@@ -97,7 +99,7 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 - Config/default changes: update `config.example.json`, `backend/include/matrixrouter/core/config.h`, `backend/src/core/config.cpp`, and the config reference in `docs/deployment.md`.
 - Protocol/state behavior: update `docs/protocol-matrix.md`, `docs/state-machine.md`, and relevant tests; record frozen design changes in `docs/decisions.md`.
 - Plugin ABI: update `plugin-sdk/include/mr/gw_plugin.h` and `plugin-sdk/tests/abi_header_test.c`.
-- Frontend or migration changes: build frontend, then re-run backend configure/build (`scripts\build.bat`) so embedded assets/migrations refresh.
+- Frontend or migration changes: run `powershell -ExecutionPolicy Bypass -File .\manage.ps1 build` so frontend assets and migrations are rebuilt and re-embedded.
 
 ## Important Files
 
@@ -105,7 +107,7 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 - **Gateway core:** `backend/src/execution/executor.cpp` (high-risk state machine); `backend/src/execution/{pool,stream_sink,store}.cpp`; `backend/src/ingress/{gateway_routes,ws_controller,http_helpers}.cpp`; `backend/src/control/{admin_routes,internal_routes,static_routes}.cpp`.
 - **Contracts/domain:** `backend/include/matrixrouter/protocol/normalized.h`; `backend/src/protocol/{protocol,normalized,stream,sse}.cpp`; `backend/src/routing/router.cpp`; `backend/src/transport/upstream.cpp`; `backend/src/accounting/{store,pricing}.cpp`; `backend/src/provider/store.cpp`; `backend/src/session/{store,compaction}.cpp`; `backend/src/plugins/manager.cpp`; `plugin-sdk/include/mr/gw_plugin.h`.
 - **Client entry points:** `frontend/src/{main.js,App.vue,store.js,api.js}` and `frontend/src/views/*.vue`; `sidecar/src/{index.mjs,sidecar.mjs}`.
-- **Build/tooling:** `CMakeLists.txt`, `vcpkg.json`, `frontend/package.json`, `frontend/vite.config.js`, `sidecar/package.json`, `scripts/{build.bat,build_frontend.ps1,package.ps1,gen_frontend.py,gen_migrations.py,e2e_test.mjs,mock_upstream.mjs}`.
+- **Build/tooling:** `manage.ps1`, `CMakeLists.txt`, `vcpkg.json`, `frontend/package.json`, `frontend/vite.config.js`, `sidecar/package.json`, `scripts/{gen_frontend.py,gen_migrations.py,e2e_test.mjs,mock_upstream.mjs}`.
 - **Tests:** `backend/tests/core_tests.cpp`, `plugin-sdk/tests/abi_header_test.c`, `sidecar/test/sidecar.test.mjs`.
 - **Docs/contracts:** `README.md`, `docs/{decisions,protocol-matrix,state-machine,transport,deployment}.md`; `spec.md`/`plan.md` are planning context.
 - **Never edit generated outputs:** `build/generated/frontend_embedded.cpp`, `build/generated/migrations_embedded.cpp`, `frontend/dist/**`, `build/`, `dist/`.
@@ -117,7 +119,7 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 - **Frontend runtime:** Node.js ≥ 20/npm with Vue 3 and Vite 6; `frontend/package-lock.json` is authoritative (`npm ci`). Plain JS, no TypeScript config.
 - **Sidecar/e2e runtime:** Node.js ≥ 20, ESM, built-in modules only; no npm install is required for the sidecar.
 - **Package managers:** vcpkg for C++ dependencies; npm for frontend only. There is no root `package.json`, workspace tooling, Bun, Docker, Makefile, justfile, Taskfile, or CI configuration.
-- **Code generation/build coupling:** CMake configure runs `scripts/gen_frontend.py` to embed `frontend/dist` and `scripts/gen_migrations.py` to embed `migrations/*.sql`. Missing `frontend/dist` still configures but embeds zero assets, leaving the admin UI unavailable. Re-run CMake configure (`scripts\build.bat`) after frontend or migration changes.
+- **Code generation/build coupling:** CMake configure runs `scripts/gen_frontend.py` to embed `frontend/dist` and `scripts/gen_migrations.py` to embed `migrations/*.sql`. Missing `frontend/dist` still configures but embeds zero assets, leaving the admin UI unavailable. Re-run the build (`manage.ps1 build`) after frontend or migration changes.
 - **Source discovery:** `backend/src/**/*.cpp` (except `main.cpp`) is globbed at CMake configure time. New backend `.cpp` files are picked up on reconfigure; new test `.cpp` files are not globbed and must be added explicitly to `backend_tests` in `CMakeLists.txt`.
 - **Defaults:** gateway listens on `127.0.0.1:8080`, database is `data/matrixrouter.db`, master key file is `data/master.key`, and sidecar is disabled by default. First admin is bootstrapped only when no users exist and `MATRIXROUTER_ADMIN_PASSWORD` (or configured `admin.bootstrap_password_env`) is set.
 - **Sidecar configuration:** `MATRIXROUTER_SIDECAR_TOKEN` required (`MR_SIDECAR_TOKEN` fallback), `MR_GATEWAY_URL` default `http://127.0.0.1:8080`, `MR_SIDECAR_STATE` default `data/sidecar-state.json`; `--once`/`MR_SIDECAR_ONCE=1` executes a single cycle.
@@ -131,12 +133,12 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 - **Sidecar:** `cd sidecar; node --test test/` (or `npm test`) uses Node's built-in `node:test`/`node:assert/strict`, real ephemeral HTTP fake gateway/provider servers, and temp state files cleaned up via `t.after`. Tests import production `Sidecar`/helpers directly.
 - **E2E:** `node scripts\e2e_test.mjs` requires a built `build/matrixrouter.exe` and the Windows example plugin DLLs (`gw_example_c.dll`, `gw_example_cpp.dll`). It starts the mock provider in-process, spawns gateway process(es) and sidecar `--once`, and runs all phases sequentially. Artifacts/logs/DBs are written to `build/e2e/`; assertions pin concrete billing micros, token totals, session counts, retry, and plugin behavior—update them alongside intentional behavior changes.
 - **Frontend:** no unit/component/e2e test framework or test scripts. `npm run build` (Vite build) is the only automated check; use `npm run dev` against a running gateway for manual QA.
-- **All-in-one gate:** `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` builds, runs CTest + sidecar tests + e2e (unless `-SkipTests`), then stages/zips the release.
+- **All-in-one gate:** `powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish` builds, runs CTest + sidecar tests + e2e (unless `-SkipTests`), then stages/zips the release.
 
 **Coverage and expectations**
 
 - No coverage flags, reporting, thresholds, CI, or pre-commit hooks are configured. There is no backend test filter/watch mode and no per-function selection; e2e always runs the full script.
 - For backend changes: rebuild, run `ctest --test-dir build --output-on-failure`, and run `node scripts\e2e_test.mjs` for ingress, streaming, accounting, session, sidecar, or plugin behavior.
 - For sidecar changes: run `cd sidecar; node --test test/`; run e2e when changing the gateway/sidecar contract.
-- For frontend changes: build the frontend, rerun `scripts\build.bat` to embed it, and verify the admin UI/API against a running gateway.
+- For frontend changes: run `powershell -ExecutionPolicy Bypass -File .\manage.ps1 build` to rebuild and embed the frontend, then verify the admin UI/API against a running gateway.
 - When changing edge-case behavior, add deterministic assertions to the relevant existing suite; keep tests isolated and cleanup-safe (temp files/dirs and ephemeral servers). Performance targets in `docs/performance.md` are not runnable because `scripts/bench/` is absent.

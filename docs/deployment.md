@@ -15,13 +15,17 @@
 
 ## 2. 构建（Windows x64）
 
-前置：Visual Studio Build Tools（含 MSVC v145 工具链与 Windows SDK）、Python 3、Node.js 20+、vcpkg 依赖已安装到 `vcpkg_installed/x64-windows`（`drogon`、`openssl`、`sqlite3`）。
+前置：Visual Studio Build Tools（含 MSVC 工具链与 Windows SDK）、CMake ≥ 3.21、Ninja、Python 3、Node.js 20+，以及 vcpkg（`VCPKG_ROOT` 或 `C:\vcpkg`，依赖 `drogon`、`openssl`、`sqlite3`）。
 
-```bat
-scripts\build.bat
+```powershell
+# 校验工具链并安装 vcpkg / npm 依赖
+powershell -ExecutionPolicy Bypass -File .\manage.ps1 setup
+
+# 构建前端与管理后端（内嵌前端资源）
+powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 ```
 
-等价步骤：`cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=<repo>\vcpkg_installed\x64-windows`，再 `cmake --build build`。
+构建内部等价于执行 `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=<repo>\vcpkg_installed\x64-windows`，再 `cmake --build build`；CMake 配置阶段会把 `frontend/dist` 与 `migrations/*.sql` 重新嵌入。
 
 构建同时产出：
 
@@ -29,9 +33,9 @@ scripts\build.bat
 - `build/backend_tests.exe`（CTest）
 - `build/gw_example_c.dll`、`build/gw_example_cpp.dll`（插件示例）
 
-前端源码变更后先执行 `powershell -ExecutionPolicy Bypass -File scripts\build_frontend.ps1`，再运行 `scripts\build.bat`（CMake 配置阶段会把 `frontend/dist` 重新嵌入）。
+前端源码变更后重新执行 `manage.ps1 build` 即可同时重建前端并重新嵌入；仅重建后端可加 `-SkipFrontend`。
 
-发布包：`powershell -ExecutionPolicy Bypass -File scripts\package.ps1`（构建前端/后端、运行测试与 e2e、在 `dist/` 生成 zip）。
+发布包：`powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish`（构建前端/后端、运行测试与 e2e、在 `dist/` 生成 zip）。
 
 ## 3. 首次启动与管理员引导
 

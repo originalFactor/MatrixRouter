@@ -31,7 +31,7 @@ void serveIndex(const std::function<void(const drogon::HttpResponsePtr&)>& callb
     resp->setContentTypeCodeAndCustomString(drogon::CT_CUSTOM, "text/html; charset=utf-8");
     resp->setBody(
         "<!doctype html><html><body><h1>MatrixRouter</h1>"
-        "<p>Admin frontend is not built. Run scripts/build_frontend.ps1.</p></body></html>");
+        "<p>Admin frontend is not built. Run manage.ps1 build.</p></body></html>");
     callback(resp);
     return;
   }
