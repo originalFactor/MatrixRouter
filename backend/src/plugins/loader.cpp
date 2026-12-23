@@ -53,13 +53,17 @@ std::string readFileBinary(const fs::path& p) {
   return ss.str();
 }
 
+constexpr uint64_t kMaxSingleFileBytes = 64ULL * 1024 * 1024;
+
 bool readFileStrict(const fs::path& p, std::string& out) {
+  std::error_code ec;
+  auto size = fs::file_size(p, ec);
+  if (ec || size > kMaxSingleFileBytes) return false;
   std::ifstream in(p, std::ios::binary);
   if (!in) return false;
-  std::stringstream ss;
-  ss << in.rdbuf();
-  out = ss.str();
-  return true;
+  out.resize(static_cast<size_t>(size));
+  if (size > 0) in.read(&out[0], static_cast<std::streamsize>(size));
+  return in.good() || in.gcount() == static_cast<std::streamsize>(size);
 }
 
 // Minimal ZIP reader (store + deflate via zlib inflate raw). Only regular file

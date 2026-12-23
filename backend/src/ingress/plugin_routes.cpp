@@ -71,6 +71,7 @@ AuthUser authenticatePluginRequest(const drogon::HttpRequestPtr& req) {
   if (token.empty()) return out;
   auto sess = state.identity->findAdminSessionByTokenHash(sha256Hex(token));
   if (!sess) return out;
+  if (!sess->revokedAt.empty()) return out;
   if (sess->expiresAt < nowIso()) return out;
   auto user = state.identity->findUserById(sess->userId);
   if (!user || user->status != "active") return out;
@@ -85,12 +86,15 @@ AuthUser authenticatePluginRequest(const drogon::HttpRequestPtr& req) {
 void setPluginAssetHeaders(const drogon::HttpResponsePtr& resp, bool isEntry) {
   resp->addHeader("Content-Security-Policy",
                   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                  "img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'self'");
+                  "img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; "
+                  "base-uri 'none'; form-action 'none'; object-src 'none'");
   resp->addHeader("X-Content-Type-Options", "nosniff");
   if (isEntry) {
-    resp->addHeader("Cache-Control", "no-store");
+    resp->addHeader("Cache-Control", "private, no-cache");
   } else {
-    resp->addHeader("Cache-Control", "public, max-age=31536000, immutable");
+    // Admin-authenticated assets must never be cached by shared proxies, and
+    // plugin reloads change content without changing URLs.
+    resp->addHeader("Cache-Control", "private, no-cache");
   }
 }
 
@@ -131,7 +135,7 @@ void registerPluginRoutes() {
   // variable-length multi-segment tail, and Drogon has no route removal API,
   // so plugin routes are dispatched through one handler and a registry lookup.
   drogon::app().registerHandlerViaRegex(
-      "^/(?:[a-z0-9-]+)/api/.*|^/plugins/.*",
+      "^/[a-z0-9._-]+/api/.*|^/plugins/[a-z0-9._-]+/.*",
       [](const drogon::HttpRequestPtr& req,
          std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         AppState& state = appState();
@@ -225,6 +229,15 @@ void registerPluginRoutes() {
             drogon::CT_CUSTOM, res.contentType.empty() ? "application/json" : res.contentType);
         resp->setBody(res.body);
         resp->addHeader("X-Content-Type-Options", "nosniff");
+        if (match->auth == "public") {
+          // Plugin frontends run in an opaque-origin sandboxed iframe; their
+          // fetch() of a public plugin route needs an explicit CORS grant
+          // (credential-less only: no Allow-Credentials / cookie access).
+          resp->addHeader("Access-Control-Allow-Origin", "*");
+          resp->addHeader("Access-Control-Allow-Headers", "content-type");
+          resp->addHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH");
+          resp->addHeader("Vary", "Origin");
+        }
         for (const auto& kv : res.headers) {
           resp->addHeader(kv.first, kv.second);
         }

@@ -1053,7 +1053,7 @@ void testPlugins() {
     PluginManager badManager(f.db, badCfg, [](const std::string&) {});
     badManager.loadConfigured();
     CHECK(badManager.hasPlugins());
-    PluginRequestState badState;
+    auto badState = std::make_shared<PluginRequestState>();
     PluginRequestMeta badMeta;
     badMeta.requestId = "r-bad";
     badMeta.userId = "u-bad";
@@ -1096,7 +1096,7 @@ void testPlugins() {
   }
   CHECK_EQ(loadedCount, 2);
 
-  PluginRequestState state;
+  auto state = std::make_shared<PluginRequestState>();
   PluginRequestMeta meta;
   meta.requestId = "r1";
   meta.userId = "u1";
@@ -1150,7 +1150,7 @@ void testPlugins() {
     CHECK_EQ(rowText(*deniedRow, "status"), std::string("failed"));
     CHECK(rowText(*deniedRow, "last_error").find("capabilities") != std::string::npos);
   }
-  PluginRequestState deniedState;
+  auto deniedState = std::make_shared<PluginRequestState>();
   PluginDecision dd = deniedManager.onRequest(deniedState, meta);
   CHECK(!dd.abort); // failed plugin is not invoked; fail-open observation policy
   deniedManager.shutdown();
@@ -1525,7 +1525,7 @@ void testQuickJsPlugins() {
     auto mgr = loadJsPlugin(f, "qjs-ok", js, {"request_header_modify"});
     CHECK(mgr->hasPlugins());
     CHECK(mgr->hasPhaseHooks(ExtensionPhase::IngressRequest));
-    PluginRequestState state;
+    auto state = std::make_shared<PluginRequestState>();
     PluginRequestMeta meta;
     meta.requestId = "r1";
     meta.model = "m";
@@ -1544,7 +1544,7 @@ void testQuickJsPlugins() {
     const std::string js = "export function onRequest(req) { while (true) {} }\n";
     auto mgr = loadJsPlugin(f, "qjs-loop", js, {"request_header_modify"}, 200);
     CHECK(mgr->hasPlugins());
-    PluginRequestState state;
+    auto state = std::make_shared<PluginRequestState>();
     PluginRequestMeta meta;
     meta.requestId = "r1";
     meta.model = "m";
@@ -1569,7 +1569,7 @@ void testQuickJsPlugins() {
         "export async function onRequest(req) { await fetch(\"http://127.0.0.1:1/x\"); return {}; }\n";
     auto mgr = loadJsPlugin(f, "qjs-nofetch", js, {"request_header_modify"}, 400);
     CHECK(mgr->hasPlugins());
-    PluginRequestState state;
+    auto state = std::make_shared<PluginRequestState>();
     PluginRequestMeta meta;
     meta.requestId = "r1";
     PluginDecision d = mgr->onRequest(state, meta);
@@ -1584,7 +1584,7 @@ void testQuickJsPlugins() {
         "export async function onRequest(req) { await fetch(\"http://disallowed.example/x\"); return {}; }\n";
     auto mgr = loadJsPlugin(f, "qjs-host", js, {"outbound_fetch", "request_header_modify"}, 400, {"allowed.example"});
     CHECK(mgr->hasPlugins());
-    PluginRequestState state;
+    auto state = std::make_shared<PluginRequestState>();
     PluginRequestMeta meta;
     meta.requestId = "r1";
     PluginDecision d = mgr->onRequest(state, meta);
@@ -1600,7 +1600,7 @@ void testQuickJsPlugins() {
         "import { kv } from \"matrixrouter\";\n"
         "export function onRequest(req) { kv.set(\"k\", \"v-\" + (kv.get(\"n\") || 0)); kv.set(\"n\", String(Number(kv.get(\"n\") || 0) + 1)); return {}; }\n";
     auto mgr = loadJsPlugin(f, "qjs-kv", js, {"persistent_kv", "request_header_modify"});
-    PluginRequestState state;
+    auto state = std::make_shared<PluginRequestState>();
     PluginRequestMeta meta;
     meta.requestId = "r1";
     mgr->onRequest(state, meta);
@@ -1623,7 +1623,7 @@ void testQuickJsPlugins() {
         "export function onRequest(req) { const a = []; while (true) { a.push(new Array(100000).fill(1)); } }\n";
     auto mgr = loadJsPlugin(f, "qjs-oom", js, {"request_header_modify"}, 300, {}, true, 4);
     CHECK(mgr->hasPlugins());
-    PluginRequestState state;
+    auto state = std::make_shared<PluginRequestState>();
     PluginRequestMeta meta;
     meta.requestId = "r1";
     PluginDecision d = mgr->onRequest(state, meta);
@@ -1727,7 +1727,7 @@ void testQuickJsPlugins() {
     auto mgr = loadJsPlugin(f, "qjs-gate", js, {"log"}); // no ingress/header capability
     CHECK(mgr->hasPlugins());
     CHECK(!mgr->hasPhaseHooks(ExtensionPhase::IngressRequest));
-    PluginRequestState state;
+    auto state = std::make_shared<PluginRequestState>();
     PluginRequestMeta meta;
     meta.requestId = "r1";
     PluginDecision d = mgr->onRequest(state, meta);
@@ -1754,7 +1754,7 @@ void testQuickJsPlugins() {
     auto mgr = loadJsPlugin(f, "qjs-token", js, {"outbound_fetch", "request_header_modify"}, 500,
                             {"127.0.0.1"}, true);
     CHECK(mgr->hasPlugins());
-    PluginRequestState state;
+    auto state = std::make_shared<PluginRequestState>();
     PluginRequestMeta meta;
     meta.requestId = "r1";
     PluginDecision d = mgr->onRequest(state, meta);
@@ -1782,7 +1782,7 @@ void testQuickJsPlugins() {
     auto mgr = loadJsPlugin(f, "qjs-allow", js, {"outbound_fetch", "request_header_modify"},
                             400, {}, true);
     CHECK(mgr->hasPlugins());
-    PluginRequestState state;
+    auto state = std::make_shared<PluginRequestState>();
     PluginRequestMeta meta;
     meta.requestId = "r1";
     PluginDecision d = mgr->onRequest(state, meta);
@@ -1799,7 +1799,7 @@ void testQuickJsPlugins() {
     auto mgr = loadJsPlugin(f, "qjs-priv", js, {"outbound_fetch", "request_header_modify"},
                             400, {"10.0.0.1"}, false);
     CHECK(mgr->hasPlugins());
-    PluginRequestState state;
+    auto state = std::make_shared<PluginRequestState>();
     PluginRequestMeta meta;
     meta.requestId = "r1";
     PluginDecision d = mgr->onRequest(state, meta);
@@ -1897,7 +1897,8 @@ void testQuickJsPlugins() {
     mgr->shutdown();
   }
 
-  // 16. Reload works (no lock deadlock) and keeps the plugin usable.
+  // 16. Reload works (no lock deadlock) and keeps the plugin usable, including
+  //     plugins that own routes and provider definitions (atomic swap).
   {
     Fixture f;
     const std::string js = "export function onRequest(req) { return { headers: { \"x-r\": \"1\" } }; }\n";
@@ -1907,11 +1908,45 @@ void testQuickJsPlugins() {
     CHECK(mgr->reloadPlugin("qjs-reload", err));
     CHECK(err.empty());
     CHECK(mgr->hasPlugins());
-    PluginRequestState state;
+    auto state = std::make_shared<PluginRequestState>();
     PluginRequestMeta meta;
     meta.requestId = "r1";
     PluginDecision d = mgr->onRequest(state, meta);
     CHECK(!d.abort);
+    bool gotHeader = false;
+    for (const auto& op : d.headerOps) {
+      if (toLower(op.name) == "x-r") {
+        gotHeader = true;
+        CHECK_EQ(op.value, std::string("1"));
+      }
+    }
+    CHECK(gotHeader);
+    mgr->shutdown();
+  }
+  {
+    Fixture f;
+    const std::string js =
+        "import { registerRoute } from \"matrixrouter\";\n"
+        "registerRoute(\"GET\", \"ping\", { auth: \"public\" }, () => ({ status: 200, body: \"pong\" }));\n"
+        "export function onRequest(req) { return {}; }\n";
+    auto mgr = loadJsPlugin(f, "qjs-reload-route", js, {"route_register", "request_header_modify"});
+    CHECK(mgr->hasPlugins());
+    CHECK_EQ(mgr->listRoutes().size(), static_cast<size_t>(1));
+    std::string err;
+    CHECK(mgr->reloadPlugin("qjs-reload-route", err));
+    CHECK(err.empty());
+    CHECK(mgr->hasPlugins());
+    auto routes = mgr->listRoutes();
+    CHECK_EQ(routes.size(), static_cast<size_t>(1));
+    PluginRouteRequest req;
+    req.method = routes[0].method;
+    req.path = routes[0].path;
+    PluginRouteResult rr = mgr->dispatchRoute(req);
+    CHECK(rr.handled);
+    CHECK_EQ(rr.status, 200);
+    CHECK_EQ(rr.body, std::string("pong"));
+    // Unknown plugin reload returns false rather than silently succeeding.
+    CHECK(!mgr->reloadPlugin("does-not-exist", err));
     mgr->shutdown();
   }
 
@@ -1940,6 +1975,60 @@ void testQuickJsPlugins() {
         "export function onRequest(req) { return {}; }\n";
     auto mgr = loadJsPlugin(f, "provres", js, {"provider_register"});
     CHECK(!mgr->hasPlugins());
+    mgr->shutdown();
+  }
+
+  // 18. Route responses reject header-name CR/LF injection and dangerous headers.
+  {
+    Fixture f;
+    const std::string js =
+        "import { registerRoute } from \"matrixrouter\";\n"
+        "registerRoute(\"GET\", \"evil\", { auth: \"public\" }, () => ({ status: 200, "
+        "headers: { \"X-Foo\\r\\nSet-Cookie: s=1\": \"v\", \"x-ok\": \"1\", "
+        "\"set-cookie\": \"a=b\", \"content-type\": \"text/html\" }, body: \"x\" }));\n"
+        "export function onRequest(req) { return {}; }\n";
+    auto mgr = loadJsPlugin(f, "qjs-rhdr", js, {"route_register"});
+    CHECK(mgr->hasPlugins());
+    PluginRouteRequest req;
+    req.method = "GET";
+    req.path = "/p-qjs-rhdr/api/evil";
+    PluginRouteResult rr = mgr->dispatchRoute(req);
+    CHECK(rr.handled);
+    CHECK_EQ(rr.status, 200);
+    CHECK_EQ(rr.headers.count("X-Foo\r\nSet-Cookie: s=1"), static_cast<size_t>(0));
+    CHECK_EQ(rr.headers.count("set-cookie"), static_cast<size_t>(0));
+    CHECK_EQ(rr.headers.count("content-type"), static_cast<size_t>(0));
+    CHECK_EQ(rr.headers.count("x-ok"), static_cast<size_t>(1));
+    mgr->shutdown();
+  }
+
+  // 19. Secret names are limited to the administrator allow[].secrets list.
+  {
+    Fixture f;
+    const std::string js =
+        "import { secret } from \"matrixrouter\";\n"
+        "export async function onRequest(req) {\n"
+        "  try { secret(\"other\"); return { headers: { \"x-s\": \"ok\" } }; }\n"
+        "  catch (e) { return { headers: { \"x-s\": e.code || String(e) } }; }\n"
+        "}\n";
+    // Store a secret first via the secret store's constructor API.
+    auto mgr = loadJsPlugin(f, "qjs-sec2", js, {"request_header_modify", "secrets"});
+    CHECK(mgr->hasPlugins());
+    // No allow[].secrets configured: secret name resolves against the store only
+    // (unknown name -> secret_not_found), never a fabricated value.
+    auto state = std::make_shared<PluginRequestState>();
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(!d.abort);
+    bool got = false;
+    for (const auto& op : d.headerOps) {
+      if (toLower(op.name) == "x-s") {
+        got = true;
+        CHECK_EQ(op.value, std::string("secret_not_found"));
+      }
+    }
+    CHECK(got);
     mgr->shutdown();
   }
 

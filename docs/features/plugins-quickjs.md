@@ -61,19 +61,19 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
          registerRoute, registerFrontend, defineProvider } from "matrixrouter";
 ```
 
-- `fetch(url, { method, headers, body, timeoutMs })`：宿主 `UpstreamConnection` 执行（不在 JS 线程阻塞），受**管理员** `allow[].net_allowlist` 约束（manifest `net_allowlist` 只能收窄，不能放宽）；回环/私网字面量需管理员授予 `allow_private`；超时会被钳制到当前调用剩余 deadline（≤120s）。返回 `{status, ok, headers, text(), json(), bytes()}`。
+- `fetch(url, { method, headers, body, timeoutMs })`：宿主 `UpstreamConnection` 执行（不在 JS 线程阻塞），受**管理员** `allow[].net_allowlist` 约束（manifest `net_allowlist` 与之取真交集，只能收窄，不能放宽）；回环/私网地址需管理员授予 `allow_private`：字面量（含十进制/十六进制/八进制/短形式 IPv4、IPv4-mapped IPv6、`localhost.`）与 DNS 解析结果都会检查，拒绝解析到私网的 host（连接层无 IP pinning，见文末已知缺口）；超时会被钳制到当前调用剩余 deadline（≤120s）。返回 `{status, ok, headers, text(), json(), bytes()}`。
 - `kv.get/set/delete/list`：持久 KV（`plugin_kv`，需 `persistent_kv`）。
 - `requestKv.get/set/delete`：请求期 KV（需 `request_kv`，仅钩子内有效）。
 - `log.debug/info/warn/error`，`metric(name, value, labels?)`，`config(key?)`。
-- `secret(name)`：立即按名字解析（未配置抛 `secret_not_found`），返回**不透明 token 对象**（16 字节随机 token，仅本运行时内可解析）。任务 `auth_value` 同样以不透明 token 下发给 JS；JS 手写对象或猜测 token 均无法解析任何密钥（`secret_not_found`），明文只在 `fetch` 填充请求头/体时于宿主侧出现。
+- `secret(name)`：需 `secrets` 能力；管理员 `allow[].secrets` 非空时只允许其中的 name（否则 `secret_denied`）。立即按名字解析（未配置抛 `secret_not_found`），返回**不透明 token 对象**（16 字节随机 token，`__mr_secret_token` 为不可枚举属性，仅本运行时内可解析）。任务 `auth_value` 同样以不透明 token 下发给 JS；JS 手写对象或猜测 token 均无法解析任何密钥（`secret_not_found`），明文只在 `fetch` 填充请求头/体时于宿主侧出现。token 无按秘钥的目标/过期绑定（allowlist 内任意 host/header/body 仍可携带，见文末已知缺口）。
 - `timer.setTimeout/setInterval/clear/cron(expr, cb)`：宿主调度，重入时跳过并记 `timer_overlap`。`cron` 支持完整 5 字段 UTC cron（分/时/日/月/周，`*`、列表、范围、步长），表达式非法在注册时抛 `invalid_argument`。
 - `ctx`：当前调用上下文（`requestId, attemptNo, userId, model, protocol, stream, sessionId, provider?`），`user_context`/`provider_context` 门控。
 - `host.getUser/getUsageSummary/listProviderAccounts/getProviderAccount/reportCheckin/reportBalance`。
-- `registerRoute(method, path, [options,] handler)`：仅模块加载期调用、需 `route_register`；路径必须在 `/<ns>/api/` 下。`options = { auth?: "admin"|"user"|"public"（默认 admin）, rateLimitPerMinute?, maxBodyBytes? }`，非法 `auth` 使加载失败。Handler 返回 `{status, contentType?, headers?, body}`，status 限于 100–599，响应头禁止 `content-length/transfer-encoding/set-cookie/connection/CSP/XFO` 与 CRLF。传给 handler 的请求头已剔除 `Authorization/Cookie/Proxy-Authorization`。
-- `registerFrontend({navLabel, navKey, icon, assetsDir})`：托管 `/plugins/<id>/<assetsDir 内文件>`（需 `frontend_assets` 与管理员会话；仅 `assetsDir` 内文件可读，包代码/manifest 永不暴露）。未调用时回退 manifest `frontend` 字段（仅当授予 `frontend_assets`）。管理端 iframe 使用 `sandbox="allow-scripts allow-forms"`（无 `allow-same-origin`），插件页为不透明源，不能以同源身份调用管理 API。
-- `defineProvider(def)`：阶段 4 自定义供应商定义。内置协议 id（`openai_chat/openai_responses/anthropic_messages`）保留不可占用（`reserved_protocol`）；`def.id` 会自动加上 `<pluginId>.` 命名空间前缀，模板协议引用该命名空间 id。
+- `registerRoute(method, path, [options,] handler)`：仅模块加载期调用、需 `route_register`；路径必须在 `/<ns>/api/` 下。`options = { auth?: "admin"|"user"|"public"（默认 admin）, rateLimitPerMinute?, maxBodyBytes? }`，非法 `auth` 使加载失败。Handler 返回 `{status, contentType?, headers?, body}`，status 限于 100–599；header 名须为合法 RFC 7230 字段名（禁止 CR/LF/冒号/控制符），响应头禁止 `content-length/transfer-encoding/set-cookie/connection/content-type/cache-control/CSP/XFO/nosniff/location/refresh/www-authenticate/ACAO/ACAC`，值禁止 CR/LF。传给 handler 的请求头已剔除 `Authorization/Cookie/Proxy-Authorization/x-api-key/api-key/x-auth-token/x-access-token/x-goog-api-key`。`public` 档路由响应带 `Access-Control-Allow-Origin: *`（无 Allow-Credentials）；`user` 档仅接受管理会话登录用户。路由路径正则允许 id 含 `.` 与 `_`。
+- `registerFrontend({navLabel, navKey, icon, assetsDir})`：托管 `/plugins/<id>/<assetsDir 内文件>`（需 `frontend_assets` 与**未撤销**的管理员会话；仅 `assetsDir` 内文件可读，包代码/manifest 永不暴露；响应 `Cache-Control: private, no-cache`，CSP 含 `base-uri 'none'; form-action 'none'; object-src 'none'`）。未调用时回退 manifest `frontend` 字段（仅当授予 `frontend_assets`）。管理端 iframe 使用 `sandbox="allow-scripts allow-forms"`（无 `allow-same-origin`），插件页为不透明源，不能以同源身份调用管理 API。
+- `defineProvider(def)`：阶段 4 自定义供应商定义。内置协议 id（`openai_chat/openai_responses/anthropic_messages`）保留不可占用（`reserved_protocol`）；`def.id` 会自动加上 `<pluginId>.` 命名空间前缀，模板协议引用该命名空间 id。模式 A `endpointTemplate` 与模式 B `buildRequest` 返回的 URL 必须与模板/账户 endpoint 同 scheme+host+port（否则 `plugin_provider_target_denied`）。
 
-**能力门控**：每个阶段除要求相应能力外还必须在授权集中（`capabilityAllowsPhase`）：`IngressRequest`（`middleware_ingress` 或 `request_header_modify`）、`ProviderSelected`（`middleware_provider_selected` 或 `candidate_select`）、`UpstreamRequest`（`middleware_upstream_request`）、`ResponseChunk`/`ResponseComplete`（`middleware_response_chunk`/`middleware_response_complete` 或 `response_observe`）、`Log`（`log`）。未授予能力的钩子**根本不会被调用**（不会收到 payload）。`UpstreamRequest` 阶段传给插件的 `headers` 已剔除 `authorization/x-api-key/api-key/cookie/...` 等凭据头；插件 `endpoint` patch 仅允许同 scheme+host+port（禁止改 host）。`method` 仅允许 GET/POST/PUT/PATCH/DELETE。
+**能力门控**（原生与 QuickJS 钩子同规则：未授予能力的钩子根本不被调用、不会收到 payload）：每个阶段除要求相应能力外还必须在授权集中（`capabilityAllowsPhase`）：`IngressRequest`（`middleware_ingress` 或 `request_header_modify`）、`ProviderSelected`（`middleware_provider_selected` 或 `candidate_select`）、`UpstreamRequest`（`middleware_upstream_request`）、`ResponseChunk`/`ResponseComplete`（`middleware_response_chunk`/`middleware_response_complete` 或 `response_observe`）、`Log`（`log`）。未授予能力的钩子**根本不会被调用**（不会收到 payload）。`UpstreamRequest` 阶段传给插件的 `headers` 已剔除 `authorization/x-api-key/api-key/proxy-authorization/cookie/set-cookie/x-goog-api-key/x-auth-token/x-access-token` 等凭据头；插件 `endpoint` patch 仅允许同 scheme+host+port（禁止改 host）。`method` 仅允许 GET/POST/PUT/PATCH/DELETE。决策字段按阶段与能力过滤：`abort` 需要该阶段 middleware 能力；`headers` 仅 ingress+`request_header_modify`；chunk 的 `drop`/`delta` 仅 `middleware_response_chunk`（仅 `response_observe` 的插件不能改写 chunk）；`shortCircuit` 校验 status 100–599 与 header 名/值（无 CRLF）。
 
 **Middleware 导出约定**：模块命名导出 `onRequest / onProviderSelected / onUpstreamRequest / onResponseChunk / onResponseComplete / onLog`，或 `export default { middleware: { ingress, providerSelected, upstreamRequest, responseChunk, responseComplete, onLog }, hooks: {...} }`。返回值：`{continue: true}`、`{headers:{...}}`（`null` 表示删除，黑名单 header 报 `plugin_forbidden_header`）、`{abort: true, errorCode, errorMessage}`、`{drop: true}` / `{delta: "..."}`（ResponseChunk）、`{patch:{endpoint?, headers?, body?}}`（UpstreamRequest）、`{shortCircuit:{status, headers, body}}`（Ingress/Upstream）。
 
@@ -88,7 +88,8 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
 ## 6. 生命周期与管理 API
 
 - 启动：原生插件先加载，再加载 QuickJS 包（manifest → runtime → 执行入口 → 快照路由/前端/供应商登记 → 接入管线）。
-- 热重载/卸载仅限 QuickJS 插件（重载在锁外构建新实例、锁内原子替换并重新登记路由，旧实例在锁外 `shutdown()`）：`POST /admin/api/plugins/{id}/reload`、`POST /admin/api/plugins/{id}/unload`（`requireAdmin`，写审计 `plugin_reloaded/plugin_unloaded`）；原生插件仍只启动加载（#11）。
+- 热重载/卸载仅限 QuickJS 插件：重载在锁外构建新实例；锁内 `commitJsProviderLocked` 在一个临界区替换该插件的 routes/providers/lifecycle（先全量校验再写入，冲突/失败时回滚旧注册并保留旧实例），成功后换入新实例并 `rebuildOrdered()`，旧实例在锁外 `shutdown()`。带路由/provider 的插件可正常重载。
+- 加载期绑定：package `id` 必须等于管理员 `allow[].id`（`ns:<namespace>` 除外），否则 `plugin_id_mismatch`；重复 `id` 的第二个插件被拒绝。插件任务无隐式 fallback：必须绑定 `plugin_id`，仅当恰有一个可处理该任务类型的插件时自动推断，否则入队返回 `plugin_id_required`。`POST /admin/api/plugins/{id}/reload`、`POST /admin/api/plugins/{id}/unload`（`requireAdmin`，写审计 `plugin_reloaded/plugin_unloaded`）；原生插件仍只启动加载（#11）。
 - 其它：`GET /admin/api/plugins`（含 `kind, priority, hooks_registered, routes, providers, circuit, frontend`）、`POST /admin/api/plugins/{id}/reset-circuit`、`POST /admin/api/plugins/{id}/config`、`GET /admin/api/plugin-frontends`、`GET /admin/api/plugin-tasks`、`POST /admin/api/plugin-tasks/{id}/cancel`、`POST /admin/api/provider-accounts/{id}/tasks`（手动触发，body `{type, plugin_id?, idempotency_key?}`）。
 
 ## 7. 签到示例（checkin-demo）
@@ -114,3 +115,13 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
 4. 保留供应商账户 `nonsecret_config.sidecar.checkin/balance` 配置（兼容原结构）。
 5. 旧表 `sidecar_tasks/sidecar_state` 不再写入；确认无需历史后可 `DELETE FROM sidecar_tasks`。
 6. 管理后台 **Sidecar** 页面移除，任务改在 **Plugins** 页面查看/取消（`/admin/api/plugin-tasks`）。
+
+
+## 已知加固缺口（低权限信任仍不满足）
+
+- `fetch` 的私网拦截检查字面量与解析结果，连接层无 IP pinning（DNS rebinding TOCTOU 窗口仍存在）；`allow_private` 仅管理员可授予。
+- 任务/`secret()` token 无 `{pluginId, taskId, purpose, expiry, allowedHosts}` 绑定；`allow[].secrets` 只限定 name。
+- 原生 C ABI `gw_host_api_v2` 多数函数仍为占位（`host.*` 在 JS 侧返回 null）；原生插件无法注册路由/前端资源。
+- `registerRoute` 的 `auth:"user"` 仅覆盖管理后台登录用户；`public` 档限流以空用户 id 聚合全站匿名桶。
+- 钩子 deadline 仍为 `js_timeout_ms`（默认 500ms）；`drainJobs` 超过 10000 个 pending job 视为失败。
+- 重载/卸载在管理 API 请求线程执行（join 可能等待 worker/fetch）。

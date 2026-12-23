@@ -15,8 +15,7 @@
     "route_register",
     "frontend_assets"
   ],
-  "net_allowlist": ["*"],
-  "allow_private": true,
+  "net_allowlist": [],
   "frontend": {
     "assetsDir": "web",
     "navLabel": "签到",

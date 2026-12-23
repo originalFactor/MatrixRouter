@@ -55,5 +55,5 @@
 - 能力授权统一：`plugins.allow[]` 白名单 + `granted_capabilities` 与插件声明的能力交叉校验；未授权调用报错并记 `hook_errors`/审计。能力位**不是**安全沙箱。
 - QuickJS：每插件独立 `JSRuntime`（`JS_SetMemoryLimit`/`JS_SetMaxStackSize`/`JS_SetInterruptHandler` 超时中止），不提供文件系统/`std`/`os`，模块加载仅允许 `"matrixrouter"` 与包内相对模块；`net_allowlist` 限制出站域名；`secret()` 返回引用对象，明文只在 `fetch` 头/体中由宿主解析，不进入 JS 变量。
 - 插件路由：`/<ns>/api/...` 需 `auth`（`admin`/`user`/`public`）、每路由限流与请求/响应大小上限；响应 header 黑名单同上游（`authorization, x-api-key, host, content-length, connection, transfer-encoding, cookie, proxy-authorization`）。
-- 插件前端：`/plugins/<id>/...` 走 iframe 沙箱（`sandbox="allow-scripts allow-forms allow-same-origin"`）与 CSP `frame-ancestors 'self'`，资源内容 hash 缓存（入口 `no-store`），插件脚本不经 `postMessage` 调宿主 `/admin/api`。
+- 插件前端：`/plugins/<id>/...` 需**未撤销**的管理员会话，只读 `assetsDir` 内文件；iframe 沙箱为 `sandbox="allow-scripts allow-forms"`（不含 `allow-same-origin`，插件页为不透明源，不能以同源身份调宿主 `/admin/api`）；CSP 含 `frame-ancestors 'self'; base-uri 'none'; form-action 'none'; object-src 'none'`；响应 `Cache-Control: private, no-cache`。`public` 档插件路由返回 `Access-Control-Allow-Origin: *`（无凭据）。
 - 密钥：`plugin_secret` 以主密钥 AES-256-GCM 加密存储；日志经 `sanitizeForLog` 脱敏。

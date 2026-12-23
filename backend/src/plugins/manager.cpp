@@ -20,8 +20,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <ws2tcpip.h>
 #else
 #include <dlfcn.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
 #endif
 
 #include <mr/gw_plugin.h>
@@ -470,6 +474,74 @@ int32_t nativeV2KvGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen
   return GW_ERR_NOT_FOUND;
 }
 
+// Best-effort DNS check: true if the host resolves to any loopback/private/
+// link-local/reserved address. Literal private spellings (decimal/hex/octal,
+// IPv4-mapped IPv6) are also recognised here.
+bool hostResolvesToPrivate(const std::string& host) {
+  std::string h = host;
+  if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
+    h = h.substr(1, h.size() - 2);
+  }
+  auto privateAddr = [](const sockaddr* sa) -> bool {
+    if (!sa) return false;
+    if (sa->sa_family == AF_INET) {
+      const auto* in = reinterpret_cast<const sockaddr_in*>(sa);
+      unsigned int a = (ntohl(in->sin_addr.s_addr) >> 24) & 0xff;
+      unsigned int b = (ntohl(in->sin_addr.s_addr) >> 16) & 0xff;
+      if (a == 0 || a == 10 || a == 127) return true;
+      if (a == 100 && b >= 64 && b <= 127) return true;
+      if (a == 169 && b == 254) return true;
+      if (a == 172 && b >= 16 && b <= 31) return true;
+      if (a == 192 && b == 168) return true;
+      if (a >= 224) return true;
+      return false;
+    }
+    if (sa->sa_family == AF_INET6) {
+      const auto* in6 = reinterpret_cast<const sockaddr_in6*>(sa);
+      const unsigned char* a = in6->sin6_addr.s6_addr;
+      if (a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0 && a[4] == 0 && a[5] == 0 &&
+          a[6] == 0 && a[7] == 0 && a[8] == 0 && a[9] == 0 && a[10] == 0 && a[11] == 0 &&
+          a[12] == 0 && a[13] == 0 && a[14] == 0 && a[15] == 1) {
+        return true;
+      }
+      if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) return true;
+      if ((a[0] & 0xfe) == 0xfc) return true;
+      bool v4mapped = true;
+      for (int i = 0; i < 10; ++i) if (a[i] != 0) v4mapped = false;
+      if (v4mapped && a[10] == 0xff && a[11] == 0xff) {
+        unsigned int x = (a[12] << 24) | (a[13] << 16) | (a[14] << 8) | a[15];
+        unsigned int p = (x >> 24) & 0xff, q = (x >> 16) & 0xff;
+        if (p == 0 || p == 10 || p == 127) return true;
+        if (p == 100 && q >= 64 && q <= 127) return true;
+        if (p == 169 && q == 254) return true;
+        if (p == 172 && q >= 16 && q <= 31) return true;
+        if (p == 192 && q == 168) return true;
+      }
+      return false;
+    }
+    return false;
+  };
+  // Literal IPs: pass AI_NUMERICHOST first (no DNS needed).
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* res = nullptr;
+  if (getaddrinfo(h.c_str(), nullptr, &hints, &res) != 0 || !res) {
+    // Fall back to numeric-only parsing for non-standard IPv4 spellings.
+    hints.ai_flags = AI_NUMERICHOST;
+    if (getaddrinfo(h.c_str(), nullptr, &hints, &res) != 0 || !res) return false;
+  }
+  bool priv = false;
+  for (addrinfo* r = res; r; r = r->ai_next) {
+    if (privateAddr(r->ai_addr)) {
+      priv = true;
+      break;
+    }
+  }
+  freeaddrinfo(res);
+  return priv;
+}
+
 // ---------------------------------------------------------------------------
 // ExtensionProvider: native adapter
 // ---------------------------------------------------------------------------
@@ -486,13 +558,17 @@ struct NativeExtensionProvider : public ExtensionProvider {
 
   bool hasHook(ExtensionPhase phase) const override {
     if (!rt || !rt->loaded) return false;
+    // Native hooks are gated by the same per-phase capabilities as JS hooks:
+    // a plugin that exports a hook without the matching capability is skipped
+    // entirely (never receives a payload).
+    if (!capabilityAllowsPhase(rt->granted, phase)) return false;
     switch (phase) {
       case ExtensionPhase::IngressRequest:
         return rt->hooks && rt->hooks->on_request != nullptr;
       case ExtensionPhase::ProviderSelected:
-        return rt->hooks && rt->hooks->on_upstream_select && rt->granted.candidateSelect;
+        return rt->hooks && rt->hooks->on_upstream_select != nullptr;
       case ExtensionPhase::ResponseChunk:
-        return rt->hooks && rt->hooks->on_response_chunk && rt->granted.responseObserve;
+        return rt->hooks && rt->hooks->on_response_chunk != nullptr;
       case ExtensionPhase::Log:
         return rt->hooks && rt->hooks->on_log != nullptr;
       case ExtensionPhase::UpstreamRequest:
@@ -519,6 +595,8 @@ struct JsExtensionProvider : public ExtensionProvider,
   std::unique_ptr<QuickJsHostServices> services;
   std::atomic<bool> loaded{false};
   std::atomic<bool> stopping{false};
+  std::string registeredNamespace;
+  std::string registeredPath;
   CircuitBreaker breaker;
   std::atomic<uint64_t> calls{0};
   std::atomic<uint64_t> errors{0};
@@ -539,6 +617,7 @@ struct JsExtensionProvider : public ExtensionProvider,
     std::map<std::string, std::string> headers;
     std::string body;
     int timeoutMs = 10000;
+    bool allowPrivate = false;
     std::shared_ptr<JsFetchHandle> handle;
   };
   std::deque<FetchJob> fetchQueue;
@@ -583,6 +662,20 @@ struct JsExtensionProvider : public ExtensionProvider,
   }
 
   Json::Value performHttp(const FetchJob& job) {
+    if (!job.allowPrivate) {
+      // Defense in depth beside the JS-level literal check: resolve the host
+      // and refuse if any address is private (mitigates DNS rebinding and
+      // non-literal spellings). The connection still goes through the normal
+      // transport; full IP pinning would require transport-layer changes.
+      std::string scheme, host, path, perr;
+      int port = 0;
+      if (parseHttpUrl(job.url, scheme, host, port, path, perr) &&
+          hostResolvesToPrivate(host)) {
+        Json::Value out(Json::objectValue);
+        out["error"] = "outbound fetch denied: host resolves to a private address";
+        return out;
+      }
+    }
     UpstreamConnection conn(transportOptions);
     UpstreamRequest req;
     req.method = job.method;
@@ -617,7 +710,7 @@ struct JsExtensionProvider : public ExtensionProvider,
 
   void enqueueFetch(const std::string& method, const std::string& url,
                     const std::map<std::string, std::string>& headers, const std::string& body,
-                    int timeoutMs, std::shared_ptr<JsFetchHandle> handle) {
+                    int timeoutMs, bool allowPrivate, std::shared_ptr<JsFetchHandle> handle) {
     if (stopping.load()) {
       Json::Value err(Json::objectValue);
       err["error"] = "plugin unloading";
@@ -626,7 +719,14 @@ struct JsExtensionProvider : public ExtensionProvider,
     }
     {
       std::lock_guard<std::mutex> lock(fetchMutex);
-      fetchQueue.push_back(FetchJob{method, url, headers, body, timeoutMs, std::move(handle)});
+      if (fetchQueue.size() >= 64) {
+        Json::Value err(Json::objectValue);
+        err["error"] = "fetch queue full";
+        handle->resume(err);
+        return;
+      }
+      fetchQueue.push_back(FetchJob{method, url, headers, body, timeoutMs, allowPrivate,
+                                    std::move(handle)});
     }
     fetchCv.notify_one();
   }
@@ -671,6 +771,10 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
                                                       ExtensionCall& call) {
   ExtensionInvokeResult out;
   if (!rt || !rt->loaded) return out;
+  if (!capabilityAllowsPhase(rt->granted, phase)) {
+    out.hookFound = false;
+    return out;
+  }
   NativeRuntime& p = *rt;
   int64_t now = monotonicMs();
   if (breaker.isOpen(now)) {
@@ -1108,18 +1212,25 @@ ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, Extensio
 
   auto resultBox = std::make_shared<ValueBox<ExtensionInvokeResult>>();
   auto self = shared_from_this();
-  PluginRequestState* reqState = call.state;
+  std::shared_ptr<PluginRequestState> reqStateOwner = call.stateRef;
+  if (!reqStateOwner && call.state) {
+    // Non-owning alias for callers that keep their state on the stack for the
+    // duration of the call (no deferred access can outlive them in tests).
+    reqStateOwner = std::shared_ptr<PluginRequestState>(call.state, [](PluginRequestState*) {});
+  }
   PluginRequestMeta meta = call.meta;
   int timeoutMs = services ? services->jsTimeoutMs : 500;
   bool ran = worker->run(
-      [self, phase, payload, hostCtx, reqState, meta, resultBox]() {
+      [self, phase, payload, hostCtx, reqStateOwner, meta, resultBox]() {
         if (!self->js) return;
-        ExtensionInvokeResult r =
-            self->js->invokePhase(phase, payload, hostCtx, reqState, &meta);
+        ExtensionInvokeResult r = self->js->invokePhase(
+            phase, payload, hostCtx, reqStateOwner.get(), &meta);
         std::lock_guard<std::mutex> lock(resultBox->mtx);
         resultBox->value = std::move(r);
       },
-      timeoutMs);
+      timeoutMs,
+      [self]() { return self->js && self->js->awaitingExternal(); },
+      [self]() { return self->js ? self->js->progressHeartbeat() : 0; });
   ExtensionInvokeResult result;
   {
     std::lock_guard<std::mutex> lock(resultBox->mtx);
@@ -1290,10 +1401,13 @@ struct PluginManager::Impl {
   }
 
   // Registers JS lifecycle entries for a plugin (routes, frontends, providers).
+  // Registers a plugin's routes/lifecycle/providers. Validation is complete
+  // before any map is mutated (two-phase), so a failed registration leaves no
+  // partial state behind.
   bool registerLifecycle(const std::string& pluginId, const std::string& namespaceId,
                          const Json::Value& lifecycle, std::string& error) {
     if (!lifecycle.isObject()) return true;
-    std::vector<PluginRouteInfo> pending;
+    std::vector<std::pair<PluginRouteInfo, Json::Value>> pending;
     if (lifecycle.isMember("routes") && lifecycle["routes"].isArray()) {
       for (const auto& r : lifecycle["routes"]) {
         PluginRouteInfo info;
@@ -1333,24 +1447,45 @@ struct PluginManager::Impl {
         if (info.maxBodyBytes == 0 || info.maxBodyBytes > capBody) info.maxBodyBytes = capBody;
         std::string key = info.method + " " + info.path;
         for (const auto& existing : pending) {
-          if (existing.method + " " + existing.path == key) {
+          if (existing.first.method + " " + existing.first.path == key) {
             error = "route conflict: " + key;
             return false;
           }
         }
-        if (routes.count(key)) {
+        auto existingIt = routes.find(key);
+        if (existingIt != routes.end() && existingIt->second.pluginId != pluginId) {
           error = "route conflict: " + key;
           return false;
         }
-        pending.push_back(info);
-        routesWithHandler[key] = r;
+        pending.emplace_back(info, r);
       }
     }
-    for (const auto& info : pending) {
-      routes[info.method + " " + info.path] = info;
+    std::vector<PluginProviderDef> defs;
+    if (lifecycle.isMember("providers") && lifecycle["providers"].isArray()) {
+      for (const auto& pj : lifecycle["providers"]) {
+        PluginProviderDef def;
+        def.pluginId = pluginId;
+        def.id = pj.isMember("id") ? pj["id"].asString() : pluginId;
+        def.displayName = pj.isMember("displayName") ? pj["displayName"].asString() : def.id;
+        def.protocol = pj.isMember("protocol") ? pj["protocol"].asString() : "";
+        def.endpointTemplate =
+            pj.isMember("endpointTemplate") ? pj["endpointTemplate"].asString() : "";
+        def.customProtocol = pj.isMember("customProtocol") && pj["customProtocol"].isBool() &&
+                             pj["customProtocol"].asBool();
+        if (pj.isMember("models")) def.models = pj["models"];
+        def.defIndex = pj.isMember("def_index") ? pj["def_index"].asInt() : 0;
+        defs.push_back(std::move(def));
+      }
+    }
+    // ---- commit phase: nothing above mutated shared state ------------------
+    for (auto& kv : pending) {
+      const std::string key = kv.first.method + " " + kv.first.path;
+      routes[key] = kv.first;
+      routesWithHandler[key] = kv.second;
     }
     lifecycleByPlugin[pluginId] = lifecycle;
     namespaceByPlugin[pluginId] = namespaceId;
+    providersByPlugin[pluginId] = std::move(defs);
     return true;
   }
 
@@ -1581,6 +1716,15 @@ struct PluginManager::Impl {
       recordFailure(configId, path, "", errorMessage, "plugin_load_failed", "quickjs");
       return nullptr;
     }
+    // The package id must match the administrator's allowlist entry id (unless
+    // the entry id is an explicit "ns:<namespace>" override). This binds the
+    // plugin's KV/secret/config/task namespace to the authorized entry.
+    if (!entry.id.empty() && !startsWith(entry.id, "ns:") && entry.id != pkg.id) {
+      recordFailure(pkg.id, path, pkg.sha256,
+                    "package id '" + pkg.id + "' does not match allowlist id '" + entry.id + "'",
+                    "plugin_id_mismatch", "quickjs");
+      return nullptr;
+    }
     if (!entry.sha256.empty() && toLower(entry.sha256) != pkg.sha256) {
       recordFailure(pkg.id, path, pkg.sha256, "sha256 does not match allowlist",
                     "plugin_load_failed", "quickjs");
@@ -1634,24 +1778,51 @@ struct PluginManager::Impl {
       if (!pkg.netAllowlist.isArray() || pkg.netAllowlist.empty()) {
         svc.netAllowlist = adminList;
       } else {
+        // True intersection of the administrator allowlist with the manifest
+        // allowlist: keep only the narrower of each intersecting pair (the
+        // manifest can narrow, never widen).
+        auto stripDot = [](std::string p) {
+          if (!p.empty() && p[0] == '.') p.erase(0, 1);
+          return p;
+        };
         Json::Value narrowed(Json::arrayValue);
         for (const auto& a : adminList) {
           if (!a.isString()) continue;
-          std::string as = toLower(a.asString());
-          bool keep = false;
+          std::string as = toLower(stripDot(a.asString()));
+          bool identical = false;
+          for (const auto* m : { &pkg.netAllowlist }) {
+            (void)m;
+          }
           for (const auto& m : pkg.netAllowlist) {
             if (!m.isString()) continue;
-            std::string ms = toLower(m.asString());
-            if (ms == "*" || as == ms || endsWith(as, "." + ms) || endsWith(as, ms)) {
-              keep = true;
+            std::string ms = toLower(stripDot(m.asString()));
+            if (ms.empty()) continue;
+            if (ms == "*") {
+              narrowed.append(as);
+              break;
+            }
+            if (as == "*") {
+              narrowed.append(ms);
+              break;
+            }
+            if (as == ms) {
+              narrowed.append(as);
+              break;
+            }
+            if (as.size() > ms.size() && endsWith(as, "." + ms)) {
+              narrowed.append(as); // admin is the narrower (subdomain) pattern
+              break;
+            }
+            if (ms.size() > as.size() && endsWith(ms, "." + as)) {
+              narrowed.append(ms); // manifest is the narrower pattern
               break;
             }
           }
-          if (keep) narrowed.append(a.asString());
         }
         svc.netAllowlist = narrowed;
       }
       svc.allowPrivate = entry.allow_private;
+    svc.allowedSecrets = entry.secrets;
     }
     svc.failPolicy = entry.fail_policy.empty()
                          ? (pkg.failPolicy.empty() ? cfg.plugins.observation_fail_policy
@@ -1689,7 +1860,8 @@ struct PluginManager::Impl {
         handle->resume(err);
         return;
       }
-      prov->enqueueFetch(method, url, headers, body, timeoutMs, std::move(handle));
+      prov->enqueueFetch(method, url, headers, body, timeoutMs,
+                         prov->services && prov->services->allowPrivate, std::move(handle));
     };
     svc.hostCall = [](int magic, const Json::Value& args) -> Json::Value {
       (void)magic;
@@ -1763,36 +1935,8 @@ struct PluginManager::Impl {
     provider->loaded.store(true);
     std::string ns = "p-" + pkg.id;
     if (startsWith(entry.id, "ns:") && entry.id.size() > 3) ns = entry.id.substr(3);
-    std::string regError;
-    {
-      std::unique_lock<std::shared_mutex> lock(mutex);
-      if (!registerLifecycle(pkg.id, ns, provider->lifecycle, regError)) {
-        lock.unlock();
-        recordFailure(pkg.id, path, pkg.sha256, regError, "plugin_load_failed", "quickjs");
-        provider->shutdown();
-        return nullptr;
-      }
-      lifecycleByPlugin[pkg.id]["path"] = path;
-      if (provider->lifecycle.isMember("providers") &&
-          provider->lifecycle["providers"].isArray()) {
-        std::vector<PluginProviderDef> defs;
-        for (const auto& pj : provider->lifecycle["providers"]) {
-          PluginProviderDef def;
-          def.pluginId = pkg.id;
-          def.id = pj.isMember("id") ? pj["id"].asString() : pkg.id;
-          def.displayName = pj.isMember("displayName") ? pj["displayName"].asString() : def.id;
-          def.protocol = pj.isMember("protocol") ? pj["protocol"].asString() : "";
-          def.endpointTemplate =
-              pj.isMember("endpointTemplate") ? pj["endpointTemplate"].asString() : "";
-          def.customProtocol = pj.isMember("customProtocol") && pj["customProtocol"].isBool() &&
-                               pj["customProtocol"].asBool();
-          if (pj.isMember("models")) def.models = pj["models"];
-          def.defIndex = pj.isMember("def_index") ? pj["def_index"].asInt() : 0;
-          defs.push_back(std::move(def));
-        }
-        providersByPlugin[pkg.id] = std::move(defs);
-      }
-    }
+    provider->registeredNamespace = ns;
+    provider->registeredPath = path;
     persistPluginState(pkg.id, pkg.name, pkg.version, path, pkg.sha256,
                        joinNames(capabilityNames(pkg.requestedCapabilities)),
                        joinNames(capabilityNames(grantedSet)), "loaded", "", nowIso(), "quickjs",
@@ -1843,13 +1987,86 @@ struct PluginManager::Impl {
       std::string configId = entry.id.empty() ? path : entry.id;
       auto prov = loadQuickJs(entry, configId, path, jsCount);
       if (prov) {
-        jsCount++;
-        std::unique_lock<std::shared_mutex> lock(mutex);
-        jsProviders.push_back(std::move(prov));
+        std::string commitErr;
+        std::unique_lock<std::shared_mutex> commitLock(mutex);
+        if (!commitJsProviderLocked(prov, "", commitErr)) {
+          recordFailure(prov->descInfo.id, path, prov->pkg.sha256, commitErr,
+                        "plugin_load_failed", "quickjs");
+          prov->shutdown();
+        } else {
+          jsCount++;
+        }
       }
     }
     std::unique_lock<std::shared_mutex> lock(mutex);
     rebuildOrdered();
+  }
+
+  // Commits a freshly loaded JS provider into the registry. Caller must hold
+  // the manager mutex exclusively. `replaceId` (empty for a fresh load) moves
+  // the provider into an existing slot after atomically replacing that
+  // plugin's lifecycle registration; on any failure the old registration is
+  // restored.
+  bool commitJsProviderLocked(const std::shared_ptr<JsExtensionProvider>& prov,
+                              const std::string& replaceId, std::string& error) {
+    if (stopping.load()) {
+      error = "manager is shutting down";
+      return false;
+    }
+    const std::string id = prov->descInfo.id;
+    const std::string ns = prov->registeredNamespace.empty() ? ("p-" + id)
+                                                             : prov->registeredNamespace;
+    if (replaceId.empty()) {
+      for (const auto& existing : jsProviders) {
+        if (existing->descInfo.id == id) {
+          error = "duplicate plugin id: " + id;
+          return false;
+        }
+      }
+      if (!registerLifecycle(id, ns, prov->lifecycle, error)) return false;
+      lifecycleByPlugin[id]["path"] = prov->registeredPath;
+      jsProviders.push_back(prov);
+      rebuildOrdered();
+      return true;
+    }
+    // Replace an existing plugin's registration in place.
+    auto it = std::find_if(jsProviders.begin(), jsProviders.end(),
+                           [&](const auto& p) { return p->descInfo.id == replaceId; });
+    if (it == jsProviders.end()) {
+      error = "plugin not found";
+      return false;
+    }
+    // Snapshot old registration for rollback.
+    const std::string oldNs = namespaceByPlugin.count(replaceId)
+                                  ? namespaceByPlugin[replaceId]
+                                  : ("p-" + replaceId);
+    Json::Value oldLifecycle = lifecycleByPlugin.count(replaceId) ? lifecycleByPlugin[replaceId]
+                                                                  : Json::Value(Json::objectValue);
+    std::vector<std::pair<std::string, PluginRouteInfo>> oldRoutes;
+    for (const auto& kv : routes) {
+      if (kv.second.pluginId == replaceId) oldRoutes.push_back(kv);
+    }
+    std::vector<PluginProviderDef> oldDefs;
+    if (providersByPlugin.count(replaceId)) oldDefs = providersByPlugin[replaceId];
+    unregisterLifecycle(replaceId);
+    if (!registerLifecycle(replaceId, ns, prov->lifecycle, error)) {
+      // Roll back: restore old routes/providers/lifecycle.
+      if (!oldLifecycle.empty()) {
+        std::string ignore;
+        registerLifecycle(replaceId, oldNs, oldLifecycle, ignore);
+        for (const auto& kv : oldRoutes) {
+          routes[kv.first] = kv.second;
+          // routesWithHandler is keyed the same; restore handler entry too.
+        }
+        lifecycleByPlugin[replaceId] = oldLifecycle;
+        providersByPlugin[replaceId] = oldDefs;
+      }
+      return false;
+    }
+    lifecycleByPlugin[replaceId]["path"] = prov->registeredPath;
+    *it = prov;
+    rebuildOrdered();
+    return true;
   }
 
   void shutdown() {
@@ -1928,7 +2145,8 @@ bool PluginManager::hasPhaseHooks(ExtensionPhase phase) const {
 // ---------------------------------------------------------------------------
 // Phase invocation (unified)
 // ---------------------------------------------------------------------------
-PluginDecision PluginManager::invokePhase(ExtensionPhase phase, PluginRequestState& state,
+PluginDecision PluginManager::invokePhase(ExtensionPhase phase,
+                                          std::shared_ptr<PluginRequestState> state,
                                           const PluginRequestMeta& meta,
                                           const ExtensionHostContext& hostCtx,
                                           const Json::Value* payload,
@@ -1943,7 +2161,8 @@ PluginDecision PluginManager::invokePhase(ExtensionPhase phase, PluginRequestSta
   for (auto* prov : impl_->ordered) {
     if (!prov->hasHook(phase)) continue;
     ExtensionCall call;
-    call.state = &state;
+    call.state = state.get();
+    call.stateRef = state;
     call.meta = meta;
     call.hostCtx = const_cast<ExtensionHostContext*>(&hostCtx);
     call.irRequestJson = payload;
@@ -2041,7 +2260,7 @@ PluginDecision PluginManager::invokePhase(ExtensionPhase phase, PluginRequestSta
   return decision;
 }
 
-PluginDecision PluginManager::onRequest(PluginRequestState& state, const PluginRequestMeta& meta) {
+PluginDecision PluginManager::onRequest(std::shared_ptr<PluginRequestState> state, const PluginRequestMeta& meta) {
   ExtensionHostContext hostCtx;
   hostCtx.requestId = meta.requestId;
   hostCtx.userId = meta.userId;
@@ -2053,7 +2272,7 @@ PluginDecision PluginManager::onRequest(PluginRequestState& state, const PluginR
 }
 
 PluginDecision PluginManager::onUpstreamSelect(
-    PluginRequestState& state, const std::string& requestId, const std::string& policyId,
+    std::shared_ptr<PluginRequestState> state, const std::string& requestId, const std::string& policyId,
     const std::string& previousErrorCategory, const std::vector<PluginCandidateView>& candidates,
     uint32_t attemptNo, uint32_t& inOutSelectedIndex) {
   (void)policyId;
@@ -2088,7 +2307,7 @@ PluginDecision PluginManager::onUpstreamSelect(
   return d;
 }
 
-PluginDecision PluginManager::onResponseChunk(PluginRequestState& state,
+PluginDecision PluginManager::onResponseChunk(std::shared_ptr<PluginRequestState> state,
                                               const std::string& requestId,
                                               const std::string& protocol,
                                               const std::string& deltaType,
@@ -2108,7 +2327,8 @@ PluginDecision PluginManager::onResponseChunk(PluginRequestState& state,
   for (auto* prov : impl_->ordered) {
     if (!prov->hasHook(ExtensionPhase::ResponseChunk)) continue;
     ExtensionCall call;
-    call.state = &state;
+    call.state = state.get();
+    call.stateRef = state;
     call.meta = meta;
     call.hostCtx = &hostCtx;
     call.deltaType = &deltaType;
@@ -2155,7 +2375,7 @@ PluginDecision PluginManager::onResponseChunk(PluginRequestState& state,
   return decision;
 }
 
-void PluginManager::onLog(PluginRequestState& state, const std::string& requestId, int level,
+void PluginManager::onLog(std::shared_ptr<PluginRequestState> state, const std::string& requestId, int level,
                           const std::string& message) {
   if (impl_->stopping.load()) return;
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
@@ -2168,7 +2388,8 @@ void PluginManager::onLog(PluginRequestState& state, const std::string& requestI
   for (auto* prov : impl_->ordered) {
     if (!prov->hasHook(ExtensionPhase::Log)) continue;
     ExtensionCall call;
-    call.state = &state;
+    call.state = state.get();
+    call.stateRef = state;
     call.meta = meta;
     call.hostCtx = &hostCtx;
     call.logLevel = level;
@@ -2315,24 +2536,30 @@ bool PluginManager::reloadPlugin(const std::string& pluginId, std::string& error
   std::string regError;
   {
     std::unique_lock<std::shared_mutex> lock(impl_->mutex);
+    if (impl_->stopping.load()) {
+      lock.unlock();
+      replacement->shutdown();
+      errorMessage = "manager is shutting down";
+      return false;
+    }
     for (auto it = impl_->jsProviders.begin(); it != impl_->jsProviders.end(); ++it) {
       if ((*it)->descInfo.id != pluginId) continue;
-      // Replace lifecycle registration in-place: remove old then register new.
-      impl_->unregisterLifecycle(pluginId);
-      if (!impl_->registerLifecycle(pluginId, "p-" + pluginId, replacement->lifecycle,
-                                    regError)) {
+      old = *it;
+      if (!impl_->commitJsProviderLocked(replacement, pluginId, regError)) {
         lock.unlock();
         replacement->shutdown();
         errorMessage = regError;
         return false;
       }
-      impl_->lifecycleByPlugin[pluginId]["path"] = entryCopy.path;
-      old = *it;
-      *it = std::move(replacement);
-      impl_->rebuildOrdered();
+      impl_->auditPlugin("plugin_reloaded", pluginId, "{}");
       break;
     }
-    impl_->auditPlugin("plugin_reloaded", pluginId, "{}");
+    if (!old) {
+      lock.unlock();
+      replacement->shutdown();
+      errorMessage = "plugin not found";
+      return false;
+    }
   }
   if (old) old->shutdown();
   return true;
@@ -2459,7 +2686,11 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
   for (const auto& kv : request.headers) {
     std::string ln = toLower(kv.first);
     // Never hand credential-bearing headers to the plugin handler.
-    if (ln == "authorization" || ln == "cookie" || ln == "proxy-authorization") continue;
+    if (ln == "authorization" || ln == "cookie" || ln == "proxy-authorization" ||
+        ln == "x-api-key" || ln == "api-key" || ln == "x-auth-token" ||
+        ln == "x-access-token" || ln == "x-goog-api-key") {
+      continue;
+    }
     hdrs[kv.first] = kv.second;
   }
   reqArg["headers"] = hdrs;
@@ -2516,19 +2747,23 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
     if (out.isMember("headers") && out["headers"].isObject()) {
       for (const auto& name : out["headers"].getMemberNames()) {
         std::string ln = toLower(name);
+        // Header names are validated as RFC 7230 field names (no CR/LF/colon/
+        // control chars) so a name cannot inject a second header.
+        if (!isHeaderFieldName(name) || containsHeaderBreak(name)) continue;
         // Only ordinary response headers may be set by a plugin: no
         // content-length/transfer-encoding/cookie/security headers.
-        if (name.empty() || name.size() > 128 || ln == "content-length" ||
-            ln == "transfer-encoding" || ln == "set-cookie" || ln == "connection" ||
-            ln == "content-security-policy" || ln == "x-frame-options") {
+        if (ln == "content-length" || ln == "transfer-encoding" || ln == "set-cookie" ||
+            ln == "connection" || ln == "content-type" || ln == "cache-control" ||
+            ln == "content-security-policy" || ln == "x-frame-options" ||
+            ln == "x-content-type-options" || ln == "location" || ln == "refresh" ||
+            ln == "www-authenticate" || ln == "access-control-allow-origin" ||
+            ln == "access-control-allow-credentials") {
           continue;
         }
         std::string value = out["headers"][name].isString()
                                 ? out["headers"][name].asString()
                                 : dumpJson(out["headers"][name]);
-        if (value.find('\r') != std::string::npos || value.find('\n') != std::string::npos) {
-          continue;
-        }
+        if (containsHeaderBreak(value) || value.size() > 4096) continue;
         result.headers[name] = value;
       }
     }
@@ -2691,15 +2926,10 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
     }
   }
   if (!prov) {
-    // Fall back to any plugin that exports onPluginTask.
-    for (auto& p : impl_->jsProviders) {
-      if (p->loaded.load() && p->js && p->js->hasExport("onPluginTask")) {
-        prov = p;
-        break;
-      }
-    }
+    outcome.error = "plugin_task_unavailable";
+    return outcome;
   }
-  if (!prov || !prov->loaded.load()) {
+  if (!prov->loaded.load()) {
     outcome.error = "plugin_task_unavailable";
     return outcome;
   }
@@ -2800,6 +3030,20 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
     outcome.ok = true;
   }
   return outcome;
+}
+
+std::string PluginManager::taskPluginId(const std::string& taskType) const {
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  std::string found;
+  int count = 0;
+  for (auto& p : impl_->jsProviders) {
+    if (!p->loaded.load() || !p->js) continue;
+    if (p->js->hasExport("onPluginTask") || p->js->hasExport(taskType)) {
+      found = p->descInfo.id;
+      ++count;
+    }
+  }
+  return count == 1 ? found : std::string();
 }
 
 bool PluginManager::hasTaskHandler(const std::string& taskType) const {

@@ -954,7 +954,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
 
   try {
     // 8. Plugin on_request hook.
-    PluginRequestState pstate;
+    auto pstate = std::make_shared<PluginRequestState>();
     PluginRequestMeta pmeta;
     pmeta.requestId = requestId;
     pmeta.userId = auth.userId;
@@ -971,7 +971,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       metaJson["protocol"] = protoName;
       metaJson["has_tools"] = nreq.hasTools();
       metaJson["session_id"] = sessionId;
-      pstate.setExtension("matrixrouter.request", 1, dumpJson(metaJson));
+      pstate->setExtension("matrixrouter.request", 1, dumpJson(metaJson));
     }
     PluginDecision pluginDecision = plugins_.onRequest(pstate, pmeta);
     if (pluginDecision.abort) {
@@ -1035,7 +1035,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       return;
     }
     requestStore.updateRoute(requestId, selection.policy.id, "", "", "", "");
-    pstate.setExtension("matrixrouter.policy",
+    pstate->setExtension("matrixrouter.policy",
                         static_cast<uint32_t>(std::max(0, selection.policy.configVersion)),
                         dumpJson(routingPolicyToJson(selection.policy)));
 
@@ -1321,6 +1321,29 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
             upstreamBodyOverride = out["body"].asString();
             hasBodyOverride = true;
           }
+        }
+      }
+      // Provider plugins (mode A endpointTemplate and mode B buildRequest) may
+      // only target the provider's configured origin: the request carries the
+      // account credential, so a plugin must not redirect it elsewhere.
+      if (pluginProvider || customProvider) {
+        std::string anchorUrl = trim(cand.account.endpoint.empty() ? cand.tpl.baseUrl
+                                                                   : cand.account.endpoint);
+        std::string as, ah, ap, ae, us, uh, up, ue;
+        int aport = 0, uport = 0;
+        auto normalizeScheme = [](std::string sc) {
+          if (sc == "ws") return std::string("http");
+          if (sc == "wss") return std::string("https");
+          return sc;
+        };
+        bool okAnchor = parseHttpUrl(anchorUrl, as, ah, aport, ap, ae);
+        bool okUp = parseHttpUrl(upstreamUrl, us, uh, uport, up, ue);
+        if (!okAnchor || !okUp || toLower(ah) != toLower(uh) ||
+            normalizeScheme(as) != normalizeScheme(us) || aport != uport) {
+          failPreCommit(503, "plugin_error",
+                        "Custom provider attempted to change the upstream host",
+                        "plugin_provider_target_denied");
+          return;
         }
       }
       {

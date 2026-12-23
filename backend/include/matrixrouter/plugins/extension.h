@@ -181,6 +181,10 @@ struct ExtensionDecision {
 // Borrowed payload valid only during invoke().
 struct ExtensionCall {
   PluginRequestState* state = nullptr;
+  // Optional owning reference: when set, plugin runtimes must capture this
+  // shared_ptr in deferred work so a timed-out call never touches a destroyed
+  // state. `state` must alias the same object.
+  std::shared_ptr<PluginRequestState> stateRef;
   PluginRequestMeta meta;
   const Json::Value* irRequestJson = nullptr; // IngressRequest / UpstreamRequest
   const std::vector<PluginCandidateView>* candidates = nullptr; // ProviderSelected

@@ -36,6 +36,9 @@ struct QuickJsHostServices {
   Json::Value configSchema = Json::Value(Json::objectValue);
   Json::Value netAllowlist = Json::Value(Json::arrayValue);
   bool allowPrivate = false;
+  // When non-empty, secret(name) may only name entries from this list
+  // (administrator allow[].secrets).
+  std::vector<std::string> allowedSecrets;
   std::string failPolicy;
   int priority = 100;
   std::string displayName;
@@ -130,15 +133,23 @@ class PluginJsRuntime {
   bool invokeTimer(uint64_t timerId, std::string& errorMessage);
   struct DueTimer {
     uint64_t id = 0;
-    int intervalMs = 0;
+    int64_t intervalMs = 0;
   };
   std::vector<DueTimer> takeDueTimers(int64_t nowMs);
 
   Json::Value lifecycleJson() const;
   void setWorkerWakeup(std::function<void()> wakeup);
-  // Worker-thread entry point: resolves completed fetches and drains pending
-  // jobs outside of a blocking call (fire-and-forget continuations).
+  // Worker-thread entry point: resolves completed fetches that belong to no
+  // in-flight call (fire-and-forget continuations) under a js_timeout deadline.
+  // Fetches belonging to the currently awaited call are left alone: they are
+  // resumed by settleCallResult with the call's own request context restored.
   void pumpPendingResumes();
+  // Heartbeat: non-zero monotonically increasing value each time JS code is
+  // observed to make progress (script entry / pending-job yield). The worker
+  // uses it to tell a busy script from an idle one waiting on a pending job.
+  uint64_t progressHeartbeat() const;
+  // True while a call is blocked awaiting an external event (pending fetch).
+  bool awaitingExternal() const;
   void shutdown();
 
   uint64_t calls() const { return calls_; }
@@ -173,7 +184,9 @@ class PluginJsWorker {
 
   // Runs fn on the worker thread and waits up to timeoutMs. Returns false on
   // timeout (the caller treats it as a plugin_timeout failure).
-  bool run(const std::function<void()>& fn, int timeoutMs);
+  bool run(const std::function<void()>& fn, int timeoutMs,
+           std::function<bool()> yieldable = nullptr,
+           std::function<uint64_t()> progress = nullptr);
 
   // Posts an asynchronous job (does not wait). Used for timer callbacks.
   void post(std::function<void()> fn);

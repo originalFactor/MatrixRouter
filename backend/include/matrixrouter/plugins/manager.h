@@ -116,21 +116,23 @@ class PluginManager {
   bool hasPhaseHooks(ExtensionPhase phase) const;
 
   // Legacy hook entry points (kept for executor call sites).
-  PluginDecision onRequest(PluginRequestState& state, const PluginRequestMeta& meta);
-  PluginDecision onUpstreamSelect(PluginRequestState& state, const std::string& requestId,
+  PluginDecision onRequest(std::shared_ptr<PluginRequestState> state, const PluginRequestMeta& meta);
+  PluginDecision onUpstreamSelect(std::shared_ptr<PluginRequestState> state, const std::string& requestId,
                                   const std::string& policyId,
                                   const std::string& previousErrorCategory,
                                   const std::vector<PluginCandidateView>& candidates,
                                   uint32_t attemptNo, uint32_t& inOutSelectedIndex);
-  PluginDecision onResponseChunk(PluginRequestState& state, const std::string& requestId,
+  PluginDecision onResponseChunk(std::shared_ptr<PluginRequestState> state, const std::string& requestId,
                                  const std::string& protocol, const std::string& deltaType,
                                  const std::string& deltaText, uint64_t sequence,
                                  uint32_t attemptNo, bool isFinal);
-  void onLog(PluginRequestState& state, const std::string& requestId, int level,
+  void onLog(std::shared_ptr<PluginRequestState> state, const std::string& requestId, int level,
              const std::string& message);
 
-  // Extended unified phase invocation (phase 3).
-  PluginDecision invokePhase(ExtensionPhase phase, PluginRequestState& state,
+  // Extended unified phase invocation (phase 3). The state is passed by
+  // shared_ptr so deferred (timed-out) worker work can never touch a destroyed
+  // request state.
+  PluginDecision invokePhase(ExtensionPhase phase, std::shared_ptr<PluginRequestState> state,
                              const PluginRequestMeta& meta, const ExtensionHostContext& hostCtx,
                              const Json::Value* payload = nullptr,
                              const std::vector<PluginCandidateView>* candidates = nullptr,
@@ -175,6 +177,10 @@ class PluginManager {
   // Returns true when some loaded plugin can handle plugin tasks (exports
   // onPluginTask) or explicitly handles the task type.
   bool hasTaskHandler(const std::string& taskType) const;
+  // Returns the id of the single loaded plugin that can handle `taskType`, or
+  // an empty string when none or more than one plugin qualifies (the caller
+  // must then require an explicit plugin id).
+  std::string taskPluginId(const std::string& taskType) const;
 
   // ---- Timers ------------------------------------------------------------
   // Runs due timer callbacks for all loaded JS plugins (called from scheduler).

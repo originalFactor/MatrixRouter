@@ -115,9 +115,14 @@ std::string enqueuePluginTask(AppState& state, const std::string& accountId,
   Json::Value snapshot = buildTaskPayload(state, *account, *tpl, type);
   std::string targetPlugin = pluginId;
   if (targetPlugin.empty()) {
-    // Plugin id from the account/template config if explicitly declared, else
-    // any plugin that handles tasks (resolved by the manager at run time).
-    targetPlugin = "";
+    // No implicit fallback: the task must name the plugin that will receive the
+    // account's provider key. When exactly one plugin can handle the task type
+    // it is inferred; otherwise the caller must pass pluginId explicitly.
+    targetPlugin = state.plugins->taskPluginId(type);
+    if (targetPlugin.empty()) {
+      throw ApiError(400, "plugin_id_required",
+                     "Multiple plugins handle plugin tasks; specify plugin_id");
+    }
   }
   std::string idem = type + ":" + accountId + ":" +
                      (customIdempotencyKey.empty() ? newId() : customIdempotencyKey);
