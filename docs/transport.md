@@ -21,13 +21,13 @@ Drogon `HttpClient` 的常规回调在响应结束后才交付完整响应体，
 ```text
 client HTTP/SSE/WS
   -> Drogon route / WebSocketController
-  -> GatewayExecutor::execute (worker thread)
-  -> Router::selectCandidates (policy, capabilities, key pool/cooldown)
-  -> UpstreamConnection (connect + TLS + request/WS upgrade)
-  -> incremental chunk queue (bounded: max_buffer_bytes, max_upstream_chunk_bytes)
-  -> StreamDecoder (upstream protocol -> normalized StreamEvent)
-  -> StreamEncoder (normalized -> client protocol SSE / WS frame)
-  -> Drogon async stream (one chunk in flight via TcpConnection::bytesSent)
+  -> GatewayExecutor::execute（工作线程）
+  -> Router::selectCandidates（策略、能力、密钥池/冷却）
+  -> UpstreamConnection（连接 + TLS + 请求/WS 升级）
+  -> 增量分块队列（有界：max_buffer_bytes、max_upstream_chunk_bytes）
+  -> StreamDecoder（上游协议 -> 归一化 StreamEvent）
+  -> StreamEncoder（归一化 -> 客户端协议 SSE / WS 帧）
+  -> Drogon 异步流（经 TcpConnection::bytesSent 保证同一时刻仅一个分块在途）
 ```
 
 ## 背压与取消

@@ -28,7 +28,7 @@ MatrixRouter/
 │   │   ├── routing/                # 候选生成、选择、故障切换
 │   │   ├── transport/              # 上游 HTTP/WS、流控、连接管理
 │   │   ├── session/                # 历史存储与压缩
-│   │   ├── accounting/             # usage、provider cost、wallet ledger
+│   │   ├── accounting/             # 用量、供应商成本、钱包账本
 │   │   ├── plugins/                # C ABI loader、授权、hooks
 │   │   ├── control/                # 管理 API、审计、配置版本
 │   │   └── persistence/            # SQLite、迁移和 Repository

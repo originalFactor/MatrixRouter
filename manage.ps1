@@ -281,7 +281,7 @@ function Invoke-Publish {
         if (Test-Path $src) { Copy-Item $src $pluginsDir }
     }
 
-    foreach ($dir in @("sidecar\src", "docs", "migrations", "plugin-sdk")) {
+    foreach ($dir in @("sidecar\src", "docs", "migrations", "plugin-sdk", "assets")) {
         $src = Join-Path $root $dir
         if (Test-Path $src) {
             $dest = Join-Path $stage $dir
@@ -292,6 +292,8 @@ function Invoke-Publish {
     Copy-Item (Join-Path $root "sidecar\package.json") (Join-Path $stage "sidecar")
     Copy-Item (Join-Path $root "config.example.json") $stage
     Copy-Item (Join-Path $root "README.md") $stage
+    Copy-Item (Join-Path $root "README-en.md") $stage
+    Copy-Item (Join-Path $root "LICENSE") $stage
     $stagedScripts = Join-Path $stage "scripts"
     New-Item -ItemType Directory -Path $stagedScripts -Force | Out-Null
     foreach ($script in @("mock_upstream.mjs", "e2e_test.mjs")) {

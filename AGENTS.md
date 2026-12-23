@@ -7,7 +7,7 @@ MatrixRouter is a single-node, multi-protocol AI API gateway. It exposes OpenAI 
 - First-release scope is single-instance, single-node, with SQLite.
 - Native plugins run in-process; capability flags are not a security sandbox, and there is no hot unload.
 - Build, test, and packaging workflows target Windows x64/MSVC. POSIX `#ifdef` fallbacks exist in source, but scripts and e2e are Windows-first.
-- Documentation is mixed-language: README and code comments are English; `spec.md`, `plan.md`, and `docs/` are Simplified Chinese.
+- Documentation is Simplified Chinese: `docs/` (including `docs/spec.md` and `docs/plan.md`) and `README.md` are written in Simplified Chinese; `README-en.md` is the maintained English counterpart and must be kept in sync with `README.md`. Code comments are English. All future documentation must be written in Simplified Chinese.
 
 ## Architecture & Data Flow
 
@@ -49,7 +49,7 @@ MatrixRouter is a single-node, multi-protocol AI API gateway. It exposes OpenAI 
 - `migrations/` — embedded SQLite migrations named `NNNN_name.sql` (currently `0001_init.sql`). Add new numbered files rather than editing applied migrations; rebuild/reconfigure to embed.
 - `manage.ps1` — unified project manager (`setup`, `build`, `publish`, `dev`, `help`).
 - `scripts/` — configure-time Python asset/migration generators, mock upstream, and e2e harness.
-- `docs/` — operational/design contracts; `spec.md` and `plan.md` are baseline/planning documents, not necessarily current layout.
+- `docs/` — Simplified Chinese operational/design contracts; `docs/spec.md` and `docs/plan.md` are baseline/planning documents, not necessarily current layout.
 - Generated or gitignored: `build/`, `dist/`, `frontend/dist/`, `frontend/node_modules/`, `vcpkg_installed/`, `data/`, `config.json`, `.env*`. Never hand-edit `build/generated/*.cpp`.
 
 ## Development Commands
@@ -100,6 +100,7 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 - Protocol/state behavior: update `docs/protocol-matrix.md`, `docs/state-machine.md`, and relevant tests; record frozen design changes in `docs/decisions.md`.
 - Plugin ABI: update `plugin-sdk/include/mr/gw_plugin.h` and `plugin-sdk/tests/abi_header_test.c`.
 - Frontend or migration changes: run `powershell -ExecutionPolicy Bypass -File .\manage.ps1 build` so frontend assets and migrations are rebuilt and re-embedded.
+- Documentation: write all documentation in Simplified Chinese; when setup, usage, or user-visible behavior changes, keep `README.md` and `README-en.md` in sync.
 
 ## Important Files
 
@@ -109,7 +110,7 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 - **Client entry points:** `frontend/src/{main.js,App.vue,store.js,api.js}` and `frontend/src/views/*.vue`; `sidecar/src/{index.mjs,sidecar.mjs}`.
 - **Build/tooling:** `manage.ps1`, `CMakeLists.txt`, `vcpkg.json`, `frontend/package.json`, `frontend/vite.config.js`, `sidecar/package.json`, `scripts/{gen_frontend.py,gen_migrations.py,e2e_test.mjs,mock_upstream.mjs}`.
 - **Tests:** `backend/tests/core_tests.cpp`, `plugin-sdk/tests/abi_header_test.c`, `sidecar/test/sidecar.test.mjs`.
-- **Docs/contracts:** `README.md`, `docs/{decisions,protocol-matrix,state-machine,transport,deployment}.md`; `spec.md`/`plan.md` are planning context.
+- **Docs/contracts:** `README.md`, `README-en.md`, `docs/{decisions,protocol-matrix,state-machine,transport,deployment}.md`, `docs/spec.md`, `docs/plan.md`; spec/plan are planning context.
 - **Never edit generated outputs:** `build/generated/frontend_embedded.cpp`, `build/generated/migrations_embedded.cpp`, `frontend/dist/**`, `build/`, `dist/`.
 - **Known doc drift:** prefer code/manifests when docs conflict. There is no `matrixrouter rekey` CLI (only `--help`/`--config`); `log_level` accepts only `debug|info|warn|error`; `docs/performance.md` references an absent `scripts/bench/`; README's fixed backend check count can lag the test binary.
 

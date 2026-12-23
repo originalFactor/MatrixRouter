@@ -1,64 +1,273 @@
-# MatrixRouter
+<a id="readme-top"></a>
 
-Multi-protocol AI API gateway: OpenAI Chat Completions, OpenAI Responses and Anthropic Messages on one ingress, with cross-protocol conversion, SSE/WebSocket streaming, prepaid wallet accounting, persistent sessions with compaction, encrypted provider key pool, routing/cooldown/retry, Node check-in/balance sidecar, native plugin ABI v1, and an embedded Vue admin console with 24-hour charts.
+[English](README-en.md) | **简体中文**
 
-## Quick start
+<!-- 项目徽章 -->
+[![License][license-shield]][license-url]
+[![C++][cpp-shield]][cpp-url]
+[![Node.js][node-shield]][node-url]
+[![Platform][platform-shield]][platform-url]
 
-Use the unified project manager script from the repository root:
+<!-- 项目 Logo -->
+<br />
+<div align="center">
+  <a href="https://github.com/originalFactor/MatrixRouter">
+    <img src="assets/logo.svg" alt="MatrixRouter logo" width="120" height="120">
+  </a>
+
+  <h3 align="center">MatrixRouter</h3>
+
+  <p align="center">
+    单节点、多协议 AI API 网关，支持跨协议转换、预付钱包计费与内嵌管理后台。
+    <br />
+    <a href="docs/deployment.md"><strong>浏览文档 »</strong></a>
+    <br />
+    <br />
+    <a href="https://github.com/originalFactor/MatrixRouter/issues/new?labels=bug&template=bug-report---.md">报告 Bug</a>
+    &middot;
+    <a href="https://github.com/originalFactor/MatrixRouter/issues/new?labels=enhancement&template=feature-request---.md">请求新功能</a>
+  </p>
+</div>
+
+<!-- 目录 -->
+<details>
+  <summary>目录</summary>
+  <ol>
+    <li>
+      <a href="#about-the-project">关于项目</a>
+      <ul>
+        <li><a href="#built-with">技术栈</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#getting-started">快速开始</a>
+      <ul>
+        <li><a href="#prerequisites">环境要求</a></li>
+        <li><a href="#installation">安装</a></li>
+        <li><a href="#prebuilt-release">预编译发布包</a></li>
+      </ul>
+    </li>
+    <li><a href="#usage">使用</a></li>
+    <li><a href="#testing">测试</a></li>
+    <li><a href="#repository-layout">仓库结构</a></li>
+    <li><a href="#documentation">文档</a></li>
+    <li><a href="#roadmap">路线图</a></li>
+    <li><a href="#contributing">参与贡献</a></li>
+    <li><a href="#license">许可证</a></li>
+    <li><a href="#contact">联系方式</a></li>
+    <li><a href="#acknowledgments">致谢</a></li>
+  </ol>
+</details>
+
+<!-- 关于项目 -->
+<a id="about-the-project"></a>
+
+## 关于项目
+
+MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows x64/MSVC，使用 SQLite 持久化），在同一入口提供 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages，并支持 SSE 与 `/v1/ws/*` 下的 WebSocket 变体。
+
+主要特性：
+
+- **跨协议转换** — 统一协议模型；对不支持的语义字段显式拒绝，并按能力门控。
+- **流式传输** — SSE 与 WebSocket；有界队列、字节/分块上限以及基于客户端存活的取消机制。
+- **预付钱包计费** — 整数微单位金额、只追加账本和幂等的终态结算。
+- **持久会话** — 会话轮次与压缩；会话提交在 SQLite SAVEPOINT 中执行，因此不会丢失计费。
+- **供应商密钥池** — AES-256-GCM 加密密钥、健康状态追踪、路由、冷却与提交前重试。
+- **Node sidecar** — 零依赖的签到/余额 worker，经回环地址轮询 `/internal/sidecar/*`。
+- **原生插件** — 进程内 C ABI v1 插件，支持能力位、allowlist/SHA-256 校验与同步钩子。
+- **内嵌管理后台** — 在 `/admin/` 提供的 Vue 3 SPA，包含 24 小时统计图表。
+
+<p align="right">(<a href="#readme-top">返回顶部</a>)</p>
+
+<a id="built-with"></a>
+
+### 技术栈
+
+- [C++20](https://en.cppreference.com/w/cpp/20)
+- [CMake](https://cmake.org/)
+- [Ninja](https://ninja-build.org/)
+- [Drogon](https://github.com/drogonframework/drogon)
+- [OpenSSL](https://www.openssl.org/)
+- [SQLite](https://www.sqlite.org/)
+- [JsonCpp](https://github.com/open-source-parsers/jsoncpp)
+- [Vue 3](https://vuejs.org/) + [Vite 6](https://vite.dev/)
+- [Node.js](https://nodejs.org/)（sidecar、e2e 测试）
+
+<p align="right">(<a href="#readme-top">返回顶部</a>)</p>
+
+<!-- 快速开始 -->
+<a id="getting-started"></a>
+
+## 快速开始
+
+<a id="prerequisites"></a>
+
+### 环境要求
+
+- Windows x64，安装 MSVC Build Tools
+- CMake ≥ 3.21
+- Ninja
+- Python 3（CMake 配置阶段运行资源/迁移生成脚本时需要）
+- Node.js ≥ 20
+- `vcpkg_installed/x64-windows` 下的 vcpkg 依赖
+
+<a id="installation"></a>
+
+### 安装
+
+在仓库根目录使用统一的项目管理脚本：
 
 ```powershell
-# 1. Install workspace dependencies (vcpkg C++ packages, frontend npm packages)
+# 1. 安装工作区依赖（vcpkg C++ 包、前端 npm 包）
 powershell -ExecutionPolicy Bypass -File .\manage.ps1 setup
 
-# 2. Build frontend + backend and start the gateway
+# 2. 构建前端与后端并启动网关
 powershell -ExecutionPolicy Bypass -File .\manage.ps1 dev
 
-# 3. Build, test and package a release zip under dist/
+# 3. 构建、测试并打包发布 zip 到 dist/
 powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish -Version 0.1.0
 
-# Or build frontend + backend without running
+# 或仅构建前端与后端，不启动
 powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 ```
 
-`dev` uses `config.json` when present (otherwise `config.example.json`) and bootstraps the admin account with `-AdminPassword` or `MATRIXROUTER_ADMIN_PASSWORD` (falling back to a local development password that it prints). Add `-SkipFrontend` to skip the embedded admin build. `publish` runs CTest, sidecar tests and e2e by default; add `-SkipTests` to skip them.
+`dev` 在存在 `config.json` 时使用它（否则使用 `config.example.json`），并通过 `-AdminPassword` 或 `MATRIXROUTER_ADMIN_PASSWORD` 初始化管理员账号（都未提供时回退到本地开发密码并打印）。添加 `-SkipFrontend` 可跳过内嵌管理后台构建。`publish` 默认运行 CTest、sidecar 测试与 e2e；添加 `-SkipTests` 可跳过。
 
-For prebuilt release archives, extract the zip, set `MATRIXROUTER_ADMIN_PASSWORD` (and optional `MATRIXROUTER_SIDECAR_TOKEN`), then run `.\matrixrouter.exe --config config.example.json`.
+<a id="prebuilt-release"></a>
 
-Open `http://127.0.0.1:8080/admin/` and sign in as `admin`.
+### 预编译发布包
 
-- Configure a provider template/account/key in **Providers & Keys**.
-- Add a price version in **Pricing** and (optionally) a routing policy in **Routing**.
-- Create a user in **Users & Wallet**, accept the invite link, top up the wallet, and create a gateway API key.
-- Call `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or the WebSocket endpoints `/v1/ws/chat/completions`, `/v1/ws/responses`, `/v1/ws/messages`.
-
-See `docs/deployment.md` for configuration, master key rotation, backup/restore, sidecar and plugin operations.
-
-## Tests
+解压 zip，设置 `MATRIXROUTER_ADMIN_PASSWORD`（以及可选的 `MATRIXROUTER_SIDECAR_TOKEN`），然后运行：
 
 ```powershell
-ctest --test-dir build --output-on-failure     # backend unit/integration (207 checks)
-cd sidecar; node --test test/                  # sidecar idempotency/queue/version tests
-node scripts\e2e_test.mjs                      # live e2e: protocols, SSE, WS, accounting, sessions, sidecar, plugins
+.\matrixrouter.exe --config config.example.json
 ```
 
-## Repository layout
+<p align="right">(<a href="#readme-top">返回顶部</a>)</p>
+
+<!-- 使用 -->
+<a id="usage"></a>
+
+## 使用
+
+打开 `http://127.0.0.1:8080/admin/`，使用 `admin` 登录。
+
+1. 在 **供应商与密钥** 中配置供应商模板/账号/密钥。
+2. 在 **计费定价** 中添加价格版本，并（可选）在 **路由策略** 中配置路由策略。
+3. 在 **用户与钱包** 中创建用户，接受邀请链接，为钱包充值，并创建网关 API 密钥。
+4. 调用 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 或 WebSocket 端点 `/v1/ws/chat/completions`、`/v1/ws/responses`、`/v1/ws/messages`。
+
+配置、主密钥轮换、备份/恢复、sidecar 与插件运维见 [`docs/deployment.md`](docs/deployment.md)。
+
+<p align="right">(<a href="#readme-top">返回顶部</a>)</p>
+
+<!-- 测试 -->
+<a id="testing"></a>
+
+## 测试
+
+```powershell
+ctest --test-dir build --output-on-failure     # 后端单元/集成测试（207 项检查）
+cd sidecar; node --test test/                  # sidecar 幂等/队列/版本测试
+node scripts\e2e_test.mjs                      # 实时 e2e：协议、SSE、WS、计费、会话、sidecar、插件
+```
+
+<p align="right">(<a href="#readme-top">返回顶部</a>)</p>
+
+<!-- 仓库结构 -->
+<a id="repository-layout"></a>
+
+## 仓库结构
 
 ```text
-backend/        C++20 gateway (Drogon ingress, transport, protocol, routing, accounting, sessions, plugins, sidecar IPC)
-frontend/       Vue 3 + Vite admin console (embedded into the gateway binary)
-sidecar/        Node.js check-in/balance worker (no npm dependencies)
-plugin-sdk/     C ABI v1 header, C/C++ example plugins, ABI compile test
-migrations/     SQLite schema migrations (embedded at build time)
-manage.ps1       Project manager (setup, build, publish, dev)
-scripts/        Code generation, mock upstream and e2e test scripts
-docs/           Decisions, protocol matrix, state machine, transport, performance, deployment/ops
+backend/        C++20 网关（Drogon 入口、传输、协议、路由、计费、会话、插件、sidecar IPC）
+frontend/       Vue 3 + Vite 管理后台（内嵌进网关二进制）
+sidecar/        Node.js 签到/余额 worker（零 npm 依赖）
+plugin-sdk/     C ABI v1 头文件、C/C++ 示例插件、ABI 编译测试
+migrations/     SQLite 模式迁移（构建时内嵌）
+manage.ps1      项目管理脚本（setup、build、publish、dev）
+scripts/        代码生成、mock 上游与 e2e 测试脚本
+docs/           规格、计划、决策、协议矩阵、状态机、传输、性能、部署/运维
 ```
 
-## Documentation
+<p align="right">(<a href="#readme-top">返回顶部</a>)</p>
 
-- `docs/decisions.md` — frozen design decisions
-- `docs/protocol-matrix.md` — cross-protocol support matrix and rejection rules
-- `docs/state-machine.md` — request/attempt/accounting state machine
-- `docs/transport.md` — transport spike conclusion (Drogon + custom upstream adapter)
-- `docs/performance.md` — performance targets and stress method
-- `docs/deployment.md` — deployment and operations manual
+<!-- 文档 -->
+<a id="documentation"></a>
+
+## 文档
+
+- [`docs/spec.md`](docs/spec.md) — 系统规格与设计基线
+- [`docs/plan.md`](docs/plan.md) — 分阶段实施与验收计划
+- [`docs/decisions.md`](docs/decisions.md) — 冻结的设计决策
+- [`docs/protocol-matrix.md`](docs/protocol-matrix.md) — 跨协议支持矩阵与拒绝规则
+- [`docs/state-machine.md`](docs/state-machine.md) — Request/Attempt/计费状态机
+- [`docs/transport.md`](docs/transport.md) — 传输适配验证结论（Drogon + 自定义上游适配）
+- [`docs/performance.md`](docs/performance.md) — 性能目标与压测方法
+- [`docs/deployment.md`](docs/deployment.md) — 部署与运维手册
+
+<p align="right">(<a href="#readme-top">返回顶部</a>)</p>
+
+<!-- 路线图 -->
+<a id="roadmap"></a>
+
+## 路线图
+
+- 分阶段实施与验收计划见 [`docs/plan.md`](docs/plan.md)。
+- 计划中的功能与已知问题见 [open issues](https://github.com/originalFactor/MatrixRouter/issues)。
+
+<p align="right">(<a href="#readme-top">返回顶部</a>)</p>
+
+<!-- 参与贡献 -->
+<a id="contributing"></a>
+
+## 参与贡献
+
+1. Fork 本项目。
+2. 遵循 [`AGENTS.md`](AGENTS.md) 中的约定（代码风格、迁移、协议/状态更新、前端路由）。
+3. 根据改动范围运行 `manage.ps1 build`、`ctest --test-dir build --output-on-failure`、sidecar 测试和 `node scripts\e2e_test.mjs` 进行构建与验证。
+4. 提交 Pull Request。
+
+<p align="right">(<a href="#readme-top">返回顶部</a>)</p>
+
+<!-- 许可证 -->
+<a id="license"></a>
+
+## 许可证
+
+本项目基于 GNU Affero General Public License v3.0 许可。详见 [LICENSE](LICENSE)。
+
+<p align="right">(<a href="#readme-top">返回顶部</a>)</p>
+
+<!-- 联系方式 -->
+<a id="contact"></a>
+
+## 联系方式
+
+项目：[https://github.com/originalFactor/MatrixRouter](https://github.com/originalFactor/MatrixRouter)
+
+<p align="right">(<a href="#readme-top">返回顶部</a>)</p>
+
+<!-- 致谢 -->
+<a id="acknowledgments"></a>
+
+## 致谢
+
+- [Best-README-Template](https://github.com/othneildrew/Best-README-Template)
+- [Drogon](https://github.com/drogonframework/drogon)
+- [OpenSSL](https://www.openssl.org/)
+- [SQLite](https://www.sqlite.org/)
+- [Vue 3](https://vuejs.org/) / [Vite](https://vite.dev/)
+- [Shields.io](https://shields.io/)
+
+<p align="right">(<a href="#readme-top">返回顶部</a>)</p>
+
+<!-- MARKDOWN LINKS & IMAGES -->
+[license-shield]: https://img.shields.io/badge/License-AGPL--3.0-blue.svg?style=for-the-badge
+[license-url]: LICENSE
+[cpp-shield]: https://img.shields.io/badge/C%2B%2B-20-blue.svg?style=for-the-badge
+[cpp-url]: https://en.cppreference.com/w/cpp/20
+[node-shield]: https://img.shields.io/badge/Node.js-%E2%89%A520-green.svg?style=for-the-badge
+[node-url]: https://nodejs.org/
+[platform-shield]: https://img.shields.io/badge/Platform-Windows%20x64-lightgrey.svg?style=for-the-badge
+[platform-url]: docs/deployment.md

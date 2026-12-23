@@ -1,0 +1,245 @@
+<a id="readme-top"></a>
+
+**English** | [简体中文](README.md)
+
+<!-- PROJECT SHIELDS -->
+[![License][license-shield]][license-url]
+[![C++][cpp-shield]][cpp-url]
+[![Node.js][node-shield]][node-url]
+[![Platform][platform-shield]][platform-url]
+
+<!-- PROJECT LOGO -->
+<br />
+<div align="center">
+  <a href="https://github.com/originalFactor/MatrixRouter">
+    <img src="assets/logo.svg" alt="MatrixRouter logo" width="120" height="120">
+  </a>
+
+  <h3 align="center">MatrixRouter</h3>
+
+  <p align="center">
+    Single-node, multi-protocol AI API gateway with cross-protocol conversion, prepaid wallet accounting and an embedded admin console.
+    <br />
+    <a href="docs/deployment.md"><strong>Explore the docs »</strong></a>
+    <br />
+    <br />
+    <a href="https://github.com/originalFactor/MatrixRouter/issues/new?labels=bug&template=bug-report---.md">Report Bug</a>
+    &middot;
+    <a href="https://github.com/originalFactor/MatrixRouter/issues/new?labels=enhancement&template=feature-request---.md">Request Feature</a>
+  </p>
+</div>
+
+<!-- TABLE OF CONTENTS -->
+<details>
+  <summary>Table of Contents</summary>
+  <ol>
+    <li>
+      <a href="#about-the-project">About The Project</a>
+      <ul>
+        <li><a href="#built-with">Built With</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#getting-started">Getting Started</a>
+      <ul>
+        <li><a href="#prerequisites">Prerequisites</a></li>
+        <li><a href="#installation">Installation</a></li>
+        <li><a href="#prebuilt-release">Prebuilt Release</a></li>
+      </ul>
+    </li>
+    <li><a href="#usage">Usage</a></li>
+    <li><a href="#testing">Testing</a></li>
+    <li><a href="#repository-layout">Repository Layout</a></li>
+    <li><a href="#documentation">Documentation</a></li>
+    <li><a href="#roadmap">Roadmap</a></li>
+    <li><a href="#contributing">Contributing</a></li>
+    <li><a href="#license">License</a></li>
+    <li><a href="#contact">Contact</a></li>
+    <li><a href="#acknowledgments">Acknowledgments</a></li>
+  </ol>
+</details>
+
+<!-- ABOUT THE PROJECT -->
+## About The Project
+
+MatrixRouter is a single-node, single-instance AI API gateway (Windows x64/MSVC first, SQLite persistence) that exposes OpenAI Chat Completions, OpenAI Responses and Anthropic Messages on one ingress, plus SSE and WebSocket variants under `/v1/ws/*`.
+
+Features:
+
+- **Cross-protocol conversion** — normalized protocol model with explicit rejection of unsupported semantic fields, capability-gated.
+- **Streaming** — SSE and WebSocket with bounded queues, byte/chunk caps and client-liveness cancellation.
+- **Prepaid wallet accounting** — integer micro-unit money, append-only ledger and idempotent terminal settlement.
+- **Persistent sessions** — session turns with compaction; session commit runs in a SQLite savepoint so it cannot lose billing.
+- **Provider key pool** — AES-256-GCM encrypted keys, health tracking, routing, cooldowns and pre-commit retries.
+- **Node sidecar** — dependency-free check-in/balance worker polling `/internal/sidecar/*` over loopback.
+- **Native plugins** — in-process C ABI v1 plugins with capability flags, allowlist/SHA-256 checks and synchronous hooks.
+- **Embedded admin console** — Vue 3 SPA served at `/admin/` with 24-hour charts.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+### Built With
+
+- [C++20](https://en.cppreference.com/w/cpp/20)
+- [CMake](https://cmake.org/)
+- [Ninja](https://ninja-build.org/)
+- [Drogon](https://github.com/drogonframework/drogon)
+- [OpenSSL](https://www.openssl.org/)
+- [SQLite](https://www.sqlite.org/)
+- [JsonCpp](https://github.com/open-source-parsers/jsoncpp)
+- [Vue 3](https://vuejs.org/) + [Vite 6](https://vite.dev/)
+- [Node.js](https://nodejs.org/) (sidecar, e2e tests)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- GETTING STARTED -->
+## Getting Started
+
+### Prerequisites
+
+- Windows x64 with MSVC Build Tools
+- CMake ≥ 3.21
+- Ninja
+- Python 3 (required at CMake configure time for asset/migration generators)
+- Node.js ≥ 20
+- vcpkg dependencies under `vcpkg_installed/x64-windows`
+
+### Installation
+
+Use the unified project manager script from the repository root:
+
+```powershell
+# 1. Install workspace dependencies (vcpkg C++ packages, frontend npm packages)
+powershell -ExecutionPolicy Bypass -File .\manage.ps1 setup
+
+# 2. Build frontend + backend and start the gateway
+powershell -ExecutionPolicy Bypass -File .\manage.ps1 dev
+
+# 3. Build, test and package a release zip under dist/
+powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish -Version 0.1.0
+
+# Or build frontend + backend without running
+powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
+```
+
+`dev` uses `config.json` when present (otherwise `config.example.json`) and bootstraps the admin account with `-AdminPassword` or `MATRIXROUTER_ADMIN_PASSWORD` (falling back to a local development password that it prints). Add `-SkipFrontend` to skip the embedded admin build. `publish` runs CTest, sidecar tests and e2e by default; add `-SkipTests` to skip them.
+
+### Prebuilt Release
+
+Extract the zip, set `MATRIXROUTER_ADMIN_PASSWORD` (and optional `MATRIXROUTER_SIDECAR_TOKEN`), then run:
+
+```powershell
+.\matrixrouter.exe --config config.example.json
+```
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- USAGE -->
+## Usage
+
+Open `http://127.0.0.1:8080/admin/` and sign in as `admin`.
+
+1. Configure a provider template/account/key in **Providers & Keys**.
+2. Add a price version in **Pricing** and (optionally) a routing policy in **Routing**.
+3. Create a user in **Users & Wallet**, accept the invite link, top up the wallet, and create a gateway API key.
+4. Call `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or the WebSocket endpoints `/v1/ws/chat/completions`, `/v1/ws/responses`, `/v1/ws/messages`.
+
+See [`docs/deployment.md`](docs/deployment.md) for configuration, master key rotation, backup/restore, sidecar and plugin operations.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- TESTING -->
+## Testing
+
+```powershell
+ctest --test-dir build --output-on-failure     # backend unit/integration (207 checks)
+cd sidecar; node --test test/                  # sidecar idempotency/queue/version tests
+node scripts\e2e_test.mjs                      # live e2e: protocols, SSE, WS, accounting, sessions, sidecar, plugins
+```
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- REPOSITORY LAYOUT -->
+## Repository Layout
+
+```text
+backend/        C++20 gateway (Drogon ingress, transport, protocol, routing, accounting, sessions, plugins, sidecar IPC)
+frontend/       Vue 3 + Vite admin console (embedded into the gateway binary)
+sidecar/        Node.js check-in/balance worker (no npm dependencies)
+plugin-sdk/     C ABI v1 header, C/C++ example plugins, ABI compile test
+migrations/     SQLite schema migrations (embedded at build time)
+manage.ps1       Project manager (setup, build, publish, dev)
+scripts/        Code generation, mock upstream and e2e test scripts
+docs/           Spec, plan, decisions, protocol matrix, state machine, transport, performance, deployment/ops
+```
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- DOCUMENTATION -->
+## Documentation
+
+> Detailed documentation under [`docs/`](docs/) is currently written in Simplified Chinese.
+
+- [`docs/spec.md`](docs/spec.md) — system specification and design baseline
+- [`docs/plan.md`](docs/plan.md) — phased implementation and acceptance plan
+- [`docs/decisions.md`](docs/decisions.md) — frozen design decisions
+- [`docs/protocol-matrix.md`](docs/protocol-matrix.md) — cross-protocol support matrix and rejection rules
+- [`docs/state-machine.md`](docs/state-machine.md) — request/attempt/accounting state machine
+- [`docs/transport.md`](docs/transport.md) — transport spike conclusion (Drogon + custom upstream adapter)
+- [`docs/performance.md`](docs/performance.md) — performance targets and stress method
+- [`docs/deployment.md`](docs/deployment.md) — deployment and operations manual
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- ROADMAP -->
+## Roadmap
+
+- See [`docs/plan.md`](docs/plan.md) for the phased implementation and acceptance plan.
+- See the [open issues](https://github.com/originalFactor/MatrixRouter/issues) for proposed features and known issues.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- CONTRIBUTING -->
+## Contributing
+
+1. Fork the project.
+2. Follow the conventions in [`AGENTS.md`](AGENTS.md) (code style, migrations, protocol/state updates, frontend routes).
+3. Build and verify with `manage.ps1 build`, `ctest --test-dir build --output-on-failure`, sidecar tests and `node scripts\e2e_test.mjs` as applicable.
+4. Open a pull request.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- LICENSE -->
+## License
+
+Licensed under the GNU Affero General Public License v3.0. See [LICENSE](LICENSE).
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- CONTACT -->
+## Contact
+
+Project: [https://github.com/originalFactor/MatrixRouter](https://github.com/originalFactor/MatrixRouter)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- ACKNOWLEDGMENTS -->
+## Acknowledgments
+
+- [Best-README-Template](https://github.com/othneildrew/Best-README-Template)
+- [Drogon](https://github.com/drogonframework/drogon)
+- [OpenSSL](https://www.openssl.org/)
+- [SQLite](https://www.sqlite.org/)
+- [Vue 3](https://vuejs.org/) / [Vite](https://vite.dev/)
+- [Shields.io](https://shields.io/)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- MARKDOWN LINKS & IMAGES -->
+[license-shield]: https://img.shields.io/badge/License-AGPL--3.0-blue.svg?style=for-the-badge
+[license-url]: LICENSE
+[cpp-shield]: https://img.shields.io/badge/C%2B%2B-20-blue.svg?style=for-the-badge
+[cpp-url]: https://en.cppreference.com/w/cpp/20
+[node-shield]: https://img.shields.io/badge/Node.js-%E2%89%A520-green.svg?style=for-the-badge
+[node-url]: https://nodejs.org/
+[platform-shield]: https://img.shields.io/badge/Platform-Windows%20x64-lightgrey.svg?style=for-the-badge
+[platform-url]: docs/deployment.md
