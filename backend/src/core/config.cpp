@@ -28,6 +28,21 @@ uint32_t parseCapabilities(const Json::Value& v) {
   return mask;
 }
 
+void warnUnknownKeys(const Json::Value& j, const std::vector<const char*>& allowed,
+                     const std::string& prefix, std::vector<std::string>& out) {
+  if (!j.isObject()) return;
+  for (const auto& name : j.getMemberNames()) {
+    bool known = false;
+    for (const char* a : allowed) {
+      if (name == a) {
+        known = true;
+        break;
+      }
+    }
+    if (!known) out.push_back(prefix + name);
+  }
+}
+
 void loadGateway(const Json::Value& j, GatewayConfig& g) {
   if (!j.isObject()) return;
   g.max_request_bytes = static_cast<size_t>(jsonInt64(j, "max_request_bytes", g.max_request_bytes));
@@ -195,6 +210,53 @@ Config Config::load(const std::string& path) {
   loadSidecar(root["sidecar"], cfg.sidecar);
   loadPlugins(root["plugins"], cfg.plugins);
   loadRetention(root["retention"], cfg.retention);
+
+  // Report unrecognised keys (typos were previously ignored silently).
+  warnUnknownKeys(root,
+                  {"listen", "port", "threads", "database", "master_key_env",
+                   "master_key_file", "log_level", "insecure_skip_tls_verify",
+                   "migrations_dir", "release_reservations_on_start", "ca_bundle_path",
+                   "previous_master_keys", "gateway", "session", "accounting", "admin",
+                   "sidecar", "plugins", "retention"},
+                  "", cfg.unknown_keys);
+  warnUnknownKeys(root["gateway"],
+                  {"max_request_bytes", "max_buffer_bytes", "max_upstream_chunk_bytes",
+                   "max_upstream_response_bytes", "connect_timeout_ms", "request_timeout_ms",
+                   "ttft_timeout_ms", "idle_timeout_ms", "worker_threads",
+                   "max_concurrent_global", "max_concurrent_per_user", "default_max_attempts",
+                   "default_output_tokens", "reserve_floor_micros", "cooldown_seconds",
+                   "cooldown_max_seconds", "key_max_consecutive_failures",
+                   "allow_ws_http_fallback", "max_sse_queue_chunks"},
+                  "gateway.", cfg.unknown_keys);
+  warnUnknownKeys(root["session"],
+                  {"enabled", "ttl_hours", "cleanup_interval_seconds",
+                   "compaction_threshold_tokens", "keep_recent_tokens", "summary_snippet_chars"},
+                  "session.", cfg.unknown_keys);
+  warnUnknownKeys(root["accounting"], {"default_currency"}, "accounting.", cfg.unknown_keys);
+  warnUnknownKeys(root["admin"],
+                  {"session_ttl_minutes", "invite_ttl_hours", "bootstrap_username",
+                   "bootstrap_password_env", "login_rate_limit_per_minute",
+                   "api_rate_limit_per_minute"},
+                  "admin.", cfg.unknown_keys);
+  warnUnknownKeys(root["sidecar"],
+                  {"enabled", "token_env", "lease_seconds", "allow_non_loopback",
+                   "scheduler_interval_seconds", "max_attempts", "sidecar_url"},
+                  "sidecar.", cfg.unknown_keys);
+  warnUnknownKeys(root["plugins"],
+                  {"enabled", "slow_hook_warn_ms", "timeout_ms", "observation_fail_policy",
+                   "allow"},
+                  "plugins.", cfg.unknown_keys);
+  warnUnknownKeys(root["retention"], {"usage_days", "billing_days", "audit_days"},
+                  "retention.", cfg.unknown_keys);
+  if (root["plugins"]["allow"].isArray()) {
+    for (const auto& item : root["plugins"]["allow"]) {
+      if (!item.isObject()) continue;
+      warnUnknownKeys(item,
+                      {"id", "path", "factory_id", "sha256", "granted_capabilities", "config",
+                       "fail_policy"},
+                      "plugins.allow[].", cfg.unknown_keys);
+    }
+  }
 
   // Environment overrides for deployment flexibility.
   if (const char* v = std::getenv("MR_LISTEN")) cfg.listen = v;

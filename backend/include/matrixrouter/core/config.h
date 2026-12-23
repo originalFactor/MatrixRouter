@@ -99,6 +99,9 @@ struct Config {
   bool insecure_skip_tls_verify = false;
   std::string migrations_dir;
   bool release_reservations_on_start = true;
+  // Dotted paths of config JSON keys not recognised by the loader. Unknown keys
+  // are ignored; callers surface them so typos do not fail silently.
+  std::vector<std::string> unknown_keys;
 
   GatewayConfig gateway;
   SessionConfig session;

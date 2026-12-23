@@ -46,8 +46,10 @@ class MasterKey {
   const Entry* find(const std::string& id) const;
 };
 
-std::string passwordHash(const std::string& password, int iterations = 210000);
+constexpr int kPasswordHashIterations = 600000;
+std::string passwordHash(const std::string& password, int iterations = kPasswordHashIterations);
 bool verifyPassword(const std::string& password, const std::string& stored);
+int passwordHashIterations(const std::string& stored);
 
 ApiKeyMaterial generateApiKey();
 std::string hashApiKey(const std::string& fullKey);

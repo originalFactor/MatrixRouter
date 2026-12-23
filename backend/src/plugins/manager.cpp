@@ -607,6 +607,26 @@ int64_t endCall(PluginRuntime& p, uint64_t id) {
   return nowMs() - start;
 }
 
+bool isHeaderFieldName(const std::string& name) {
+  if (name.empty() || name.size() > 128) return false;
+  for (unsigned char c : name) {
+    if (c <= 0x20 || c >= 0x7f || c == ':' || c == '(' || c == ')' || c == ',' ||
+        c == '/' || c == ';' || c == '<' || c == '=' || c == '>' || c == '?' ||
+        c == '@' || c == '[' || c == '\\' || c == ']' || c == '{' || c == '}' ||
+        c == '"') {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool containsHeaderBreak(const std::string& s) {
+  for (char c : s) {
+    if (c == '\r' || c == '\n' || c == '\0') return true;
+  }
+  return false;
+}
+
 void applyPolicyFailure(PluginRuntime& p, bool policyHook, const std::string& code,
                         const std::string& message, PluginDecision& decision,
                         const std::function<void(const std::string&)>& log) {
@@ -726,10 +746,18 @@ PluginDecision PluginManager::onRequest(PluginRequestState& state, const PluginR
                              impl_->log);
           return decision;
         }
+        std::string value = gwToStd(op.value);
+        if (!isHeaderFieldName(name) || containsHeaderBreak(gwToStd(op.name)) ||
+            containsHeaderBreak(value)) {
+          applyPolicyFailure(p, true, "plugin_forbidden_header",
+                             "plugin attempted to set an invalid header", decision,
+                             impl_->log);
+          return decision;
+        }
         PluginHeaderOp hop;
         hop.remove = op.kind == GW_HEADER_REMOVE;
         hop.name = name;
-        hop.value = gwToStd(op.value);
+        hop.value = std::move(value);
         if (hop.value.size() > 4096) {
           applyPolicyFailure(p, true, "plugin_error", "plugin header value too large", decision,
                              impl_->log);

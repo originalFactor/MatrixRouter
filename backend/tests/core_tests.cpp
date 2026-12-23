@@ -141,6 +141,9 @@ void testUtilJsonCrypto() {
   std::string ph = passwordHash("hunter2", 2000);
   CHECK(verifyPassword("hunter2", ph));
   CHECK(!verifyPassword("wrong", ph));
+  CHECK_EQ(passwordHashIterations(ph), 10000); // iterations are clamped to >= 10000
+  CHECK_EQ(passwordHashIterations(passwordHash("hunter2")), kPasswordHashIterations);
+  CHECK(kPasswordHashIterations >= 600000);
 
   auto apiKey = generateApiKey();
   CHECK(apiKey.fullKey.rfind("mr_", 0) == 0);
@@ -167,7 +170,27 @@ void testConfig() {
   CHECK_EQ(cfg.plugins.entries.size(), static_cast<size_t>(1));
   CHECK(cfg.plugins.entries[0].granted_capabilities == ((1u << 0) | (1u << 1)));
   CHECK_EQ(jsonInt64(cfg.toJson(), "port", 0), static_cast<int64_t>(8999));
+  CHECK(cfg.unknown_keys.empty());
   std::filesystem::remove(path);
+
+  std::string unknownPath =
+      (std::filesystem::temp_directory_path() / ("mr_test_" + randomHex(4) + ".json")).string();
+  {
+    std::ofstream out(unknownPath);
+    out << R"({"port":8999,"prot":123,"gateway":{"default_max_attempts":4,"typo":1},)"
+        << R"("plugins":{"enabled":true,"allow":[{"id":"p1","path":"x.dll","bogus":true}]}})";
+  }
+  Config unknownCfg = Config::load(unknownPath);
+  bool sawPort = false, sawGatewayTypo = false, sawAllowBogus = false;
+  for (const auto& k : unknownCfg.unknown_keys) {
+    if (k == "prot") sawPort = true;
+    if (k == "gateway.typo") sawGatewayTypo = true;
+    if (k == "plugins.allow[].bogus") sawAllowBogus = true;
+  }
+  CHECK(sawPort);
+  CHECK(sawGatewayTypo);
+  CHECK(sawAllowBogus);
+  std::filesystem::remove(unknownPath);
 
   std::string badPath =
       (std::filesystem::temp_directory_path() / ("mr_test_" + randomHex(4) + ".json")).string();
@@ -1018,6 +1041,32 @@ void testStoresAndRouter() {
 
 void testPlugins() {
   Fixture f;
+  {
+    // A plugin that tries to inject CRLF into a header value must be rejected.
+    Config badCfg;
+    badCfg.plugins.enabled = true;
+    PluginsConfig::Entry bad;
+    bad.id = "bad-header";
+    bad.path = MR_PLUGIN_BAD_HEADER_PATH;
+    bad.factory_id = "default";
+    bad.granted_capabilities = (1u << 4);
+    badCfg.plugins.entries = {bad};
+    PluginManager badManager(f.db, badCfg, [](const std::string&) {});
+    badManager.loadConfigured();
+    CHECK(badManager.hasPlugins());
+    PluginRequestState badState;
+    PluginRequestMeta badMeta;
+    badMeta.requestId = "r-bad";
+    badMeta.userId = "u-bad";
+    badMeta.model = "m";
+    badMeta.protocol = "openai_chat";
+    badMeta.stream = false;
+    PluginDecision badDecision = badManager.onRequest(badState, badMeta);
+    CHECK(badDecision.abort);
+    CHECK_EQ(badDecision.errorCode, std::string("plugin_forbidden_header"));
+    CHECK(badDecision.headerOps.empty());
+    badManager.shutdown();
+  }
   Config cfg;
   cfg.plugins.enabled = true;
   const uint32_t allCaps =

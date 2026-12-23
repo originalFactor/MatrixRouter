@@ -299,10 +299,22 @@ void handleLogin(const drogon::HttpRequestPtr& req, HttpCallback reply) {
     std::string username = reqStr(body, "username");
     std::string password = reqStr(body, "password");
     auto user = state.identity->findUserByUsername(username);
-    if (!user || !user->canLogin() || !verifyPassword(password, user->passwordHash)) {
+    bool canLogin = user && user->canLogin();
+    // Run a full PBKDF2 verification even when the user does not exist so that
+    // response timing cannot be used to enumerate valid usernames.
+    std::string storedHash = canLogin ? user->passwordHash : passwordHash("dummy-verify-" + username);
+    bool valid = verifyPassword(password, storedHash) && canLogin;
+    if (!valid) {
       state.audit->record("anonymous", ip, "admin_login_failed", "user", username, "{}");
       reply(errorResponse(401, "invalid_credentials", "Invalid username or password"));
       return;
+    }
+    if (passwordHashIterations(user->passwordHash) < kPasswordHashIterations) {
+      try {
+        state.identity->updatePasswordHash(user->id, passwordHash(password));
+      } catch (...) {
+        // Rehash failure must not block a valid login; the old hash remains valid.
+      }
     }
     std::string token = randomHex(32);
     std::string expires = isoFromMs(nowMs() + int64_t(state.cfg.admin.session_ttl_minutes) * 60000LL);

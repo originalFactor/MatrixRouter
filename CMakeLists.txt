@@ -125,13 +125,18 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/plugin-sdk/include/mr/gw_plugin.h")
 
   enable_testing()
 
+  add_library(gw_test_bad_header SHARED
+    "${CMAKE_SOURCE_DIR}/plugin-sdk/tests/gw_test_bad_header.c")
+  target_include_directories(gw_test_bad_header PRIVATE "${CMAKE_SOURCE_DIR}/plugin-sdk/include")
+
   add_executable(backend_tests
     "${CMAKE_SOURCE_DIR}/backend/tests/core_tests.cpp")
   target_link_libraries(backend_tests PRIVATE matrixrouter_core)
   target_compile_definitions(backend_tests PRIVATE
     MR_PLUGIN_C_PATH="$<TARGET_FILE:gw_example_c>"
     MR_PLUGIN_CPP_PATH="$<TARGET_FILE:gw_example_cpp>"
+    MR_PLUGIN_BAD_HEADER_PATH="$<TARGET_FILE:gw_test_bad_header>"
   )
-  add_dependencies(backend_tests gw_example_c gw_example_cpp)
+  add_dependencies(backend_tests gw_example_c gw_example_cpp gw_test_bad_header)
   add_test(NAME backend_core COMMAND backend_tests)
 endif()

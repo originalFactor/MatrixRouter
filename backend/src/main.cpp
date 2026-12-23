@@ -96,6 +96,9 @@ int main(int argc, char** argv) {
     setLogLevel(cfg.log_level);
     logInfo("starting MatrixRouter (listen=" + cfg.listen + ":" + std::to_string(cfg.port) +
             ", db=" + cfg.database + ")");
+    for (const auto& key : cfg.unknown_keys) {
+      logWarn("unknown config key ignored: " + sanitizeForLog(key, 128));
+    }
 
     ensureParentDir(cfg.database);
     if (!cfg.master_key_file.empty()) ensureParentDir(cfg.master_key_file);

@@ -226,9 +226,26 @@ void removeHeaderCaseInsensitive(std::map<std::string, std::string>& headers,
   }
 }
 
+bool isValidHeaderField(const std::string& s, bool name) {
+  for (unsigned char c : s) {
+    if (c == '\r' || c == '\n' || c == '\0') return false;
+    if (name && (c <= 0x20 || c >= 0x7f || c == ':' || c == '(' || c == ')' || c == ',' ||
+                 c == '/' || c == ';' || c == '<' || c == '=' || c == '>' || c == '?' ||
+                 c == '@' || c == '[' || c == '\\' || c == ']' || c == '{' || c == '}' ||
+                 c == '"')) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void applyPluginHeaders(std::map<std::string, std::string>& headers,
                         const std::vector<PluginHeaderOp>& ops) {
   for (const auto& op : ops) {
+    if (op.name.empty() || !isValidHeaderField(op.name, true) ||
+        !isValidHeaderField(op.value, false)) {
+      continue;
+    }
     if (op.remove) removeHeaderCaseInsensitive(headers, op.name);
     else setHeaderCaseInsensitive(headers, op.name, op.value);
   }

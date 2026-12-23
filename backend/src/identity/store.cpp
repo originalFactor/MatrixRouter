@@ -153,6 +153,11 @@ void IdentityStore::acceptInvite(const std::string& userId, const std::string& p
       {SqlValue::text(passwordHash), SqlValue::text(nowIso()), SqlValue::text(userId)});
 }
 
+void IdentityStore::updatePasswordHash(const std::string& userId, const std::string& passwordHash) {
+  db_.execute("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+              {SqlValue::text(passwordHash), SqlValue::text(nowIso()), SqlValue::text(userId)});
+}
+
 AdminSession IdentityStore::createAdminSession(const std::string& userId,
                                                const std::string& tokenHash,
                                                const std::string& expiresAt) {

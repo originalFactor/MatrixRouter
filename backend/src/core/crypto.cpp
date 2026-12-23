@@ -263,6 +263,16 @@ std::string passwordHash(const std::string& password, int iterations) {
          base64Encode(salt.data(), salt.size()) + "$" + base64Encode(out.data(), out.size());
 }
 
+int passwordHashIterations(const std::string& stored) {
+  auto parts = split(stored, '$');
+  if (parts.size() != 4 || parts[0] != "pbkdf2-sha256") return 0;
+  try {
+    return std::stoi(parts[1]);
+  } catch (...) {
+    return 0;
+  }
+}
+
 bool verifyPassword(const std::string& password, const std::string& stored) {
   auto parts = split(stored, '$');
   if (parts.size() != 4 || parts[0] != "pbkdf2-sha256") return false;

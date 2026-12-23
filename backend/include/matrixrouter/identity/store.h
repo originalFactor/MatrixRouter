@@ -62,6 +62,7 @@ class IdentityStore {
   void setInvite(const std::string& userId, const std::string& inviteTokenHash,
                  const std::string& inviteExpiresAt, const std::string& status);
   void acceptInvite(const std::string& userId, const std::string& passwordHash);
+  void updatePasswordHash(const std::string& userId, const std::string& passwordHash);
 
   AdminSession createAdminSession(const std::string& userId, const std::string& tokenHash,
                                   const std::string& expiresAt);
