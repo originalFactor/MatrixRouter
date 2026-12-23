@@ -590,40 +590,16 @@ bool hostResolvesToPrivate(const std::string& host) {
   }
   auto privateAddr = [](const sockaddr* sa) -> bool {
     if (!sa) return false;
+    char buf[INET6_ADDRSTRLEN] = {0};
     if (sa->sa_family == AF_INET) {
       const auto* in = reinterpret_cast<const sockaddr_in*>(sa);
-      unsigned int a = (ntohl(in->sin_addr.s_addr) >> 24) & 0xff;
-      unsigned int b = (ntohl(in->sin_addr.s_addr) >> 16) & 0xff;
-      if (a == 0 || a == 10 || a == 127) return true;
-      if (a == 100 && b >= 64 && b <= 127) return true;
-      if (a == 169 && b == 254) return true;
-      if (a == 172 && b >= 16 && b <= 31) return true;
-      if (a == 192 && b == 168) return true;
-      if (a >= 224) return true;
-      return false;
+      if (!inet_ntop(AF_INET, &in->sin_addr, buf, sizeof(buf))) return true;
+      return isPrivateIpString(buf);
     }
     if (sa->sa_family == AF_INET6) {
       const auto* in6 = reinterpret_cast<const sockaddr_in6*>(sa);
-      const unsigned char* a = in6->sin6_addr.s6_addr;
-      if (a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0 && a[4] == 0 && a[5] == 0 &&
-          a[6] == 0 && a[7] == 0 && a[8] == 0 && a[9] == 0 && a[10] == 0 && a[11] == 0 &&
-          a[12] == 0 && a[13] == 0 && a[14] == 0 && a[15] == 1) {
-        return true;
-      }
-      if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) return true;
-      if ((a[0] & 0xfe) == 0xfc) return true;
-      bool v4mapped = true;
-      for (int i = 0; i < 10; ++i) if (a[i] != 0) v4mapped = false;
-      if (v4mapped && a[10] == 0xff && a[11] == 0xff) {
-        unsigned int x = (a[12] << 24) | (a[13] << 16) | (a[14] << 8) | a[15];
-        unsigned int p = (x >> 24) & 0xff, q = (x >> 16) & 0xff;
-        if (p == 0 || p == 10 || p == 127) return true;
-        if (p == 100 && q >= 64 && q <= 127) return true;
-        if (p == 169 && q == 254) return true;
-        if (p == 172 && q >= 16 && q <= 31) return true;
-        if (p == 192 && q == 168) return true;
-      }
-      return false;
+      if (!inet_ntop(AF_INET6, &in6->sin6_addr, buf, sizeof(buf))) return true;
+      return isPrivateIpString(buf);
     }
     return false;
   };
@@ -696,7 +672,7 @@ struct NativeExtensionProvider : public ExtensionProvider {
 struct JsExtensionProvider : public ExtensionProvider,
                              public std::enable_shared_from_this<JsExtensionProvider> {
   PluginPackage pkg;
-  std::unique_ptr<PluginJsRuntime> js;
+  std::shared_ptr<PluginJsRuntime> js;
   std::unique_ptr<PluginJsWorker> worker;
   std::unique_ptr<QuickJsHostServices> services;
   std::atomic<bool> loaded{false};
@@ -871,6 +847,10 @@ struct JsExtensionProvider : public ExtensionProvider,
 };
 
 } // namespace
+
+// Public test/exposure wrapper for the resolver-IP classifier used by the
+// outbound fetch IP filter and the DNS precheck.
+bool isPrivateOrReservedIpText(const std::string& ip) { return isPrivateIpString(ip); }
 
 // ---------------------------------------------------------------------------
 // NativeExtensionProvider methods
@@ -1427,12 +1407,17 @@ void JsExtensionProvider::shutdown() {
   if (stopping.exchange(true)) return;
   stopFetchThread();
   if (js) {
-    // Free the JSRuntime/JSContext on the worker thread that owns them.
+    auto jsPtr = js;
     if (worker) {
-      auto jsPtr = js.get();
-      worker->run([jsPtr]() { jsPtr->shutdown(); }, 2000);
+      // Free the JSRuntime/JSContext on the worker thread that owns them.
+      // If the worker does not respond in time it is stuck in JS: shutdown()
+      // refuses to free from this thread (no cross-thread race); the lambda
+      // still holds a reference, so the runtime stays alive until the worker
+      // drains (or leaks on process exit).
+      worker->runOutcome([jsPtr]() { jsPtr->shutdown(); }, 2000);
     }
-    js->shutdown(); // no-op if the worker call completed
+    // Dropping our reference is safe: when the worker has not run the shutdown
+    // lambda yet the lambda owns a reference; if it has, JS is already freed.
     js.reset();
   }
   if (worker) worker->stop();
@@ -2071,7 +2056,7 @@ struct PluginManager::Impl {
     provider->services = std::move(services);
 
     provider->js =
-        std::make_unique<PluginJsRuntime>(*provider->services, pkg);
+        std::make_shared<PluginJsRuntime>(*provider->services, pkg);
     provider->startFetchThread();
     provider->js->setWorkerWakeup([provWeak]() {
       // Resume completed fetches on the plugin's own worker thread (JS is only
@@ -2176,7 +2161,20 @@ struct PluginManager::Impl {
       auto prov = loadNative(entry, configId, path);
       if (prov) {
         std::unique_lock<std::shared_mutex> lock(mutex);
-        nativeProviders.push_back(std::move(prov));
+        bool dup = false;
+        for (const auto& existing : nativeProviders) {
+          if (existing->descInfo.id == prov->descInfo.id) dup = true;
+        }
+        for (const auto& existing : jsProviders) {
+          if (existing->descInfo.id == prov->descInfo.id) dup = true;
+        }
+        if (dup) {
+          recordFailure(prov->descInfo.id, path, "", "duplicate plugin id: " + prov->descInfo.id,
+                        "plugin_id_mismatch", "native");
+          prov->shutdown();
+        } else {
+          nativeProviders.push_back(std::move(prov));
+        }
       }
     }
     int jsCount = 0;
@@ -2894,21 +2892,9 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
   Json::Value hdrs(Json::objectValue);
   for (const auto& kv : request.headers) {
     std::string ln = toLower(kv.first);
-    // Never hand credential-bearing headers to the plugin handler (same
-    // heuristic as the upstream hook payload: any auth/token/secret/key word).
-    bool cred = ln == "authorization" || ln == "cookie" || ln == "proxy-authorization" ||
-                ln == "www-authenticate";
-    static const char* kWords[] = {"auth", "token", "secret", "key", "credential",
-                                   "session", "signature", "password", "cookie"};
-    if (!cred) {
-      for (const char* w : kWords) {
-        if (ln.find(w) != std::string::npos) {
-          cred = true;
-          break;
-        }
-      }
-    }
-    if (cred) continue;
+    // Never hand credential-bearing headers to the plugin handler: uses the
+    // same shared heuristic as the upstream hook payload / header deny-list.
+    if (isCredentialName(ln)) continue;
     hdrs[kv.first] = kv.second;
   }
   reqArg["headers"] = hdrs;
@@ -2968,22 +2954,10 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
         // Header names are validated as RFC 7230 field names (no CR/LF/colon/
         // control chars) so a name cannot inject a second header.
         if (!isHeaderFieldName(name) || containsHeaderBreak(name)) continue;
-        // Only ordinary response headers may be set by a plugin: no
-        // content-length/transfer-encoding/cookie/security headers.
-        if (ln == "content-length" || ln == "transfer-encoding" || ln == "set-cookie" ||
-            ln == "connection" || ln == "content-type" || ln == "cache-control" ||
-            ln == "content-security-policy" || ln == "x-frame-options" ||
-            ln == "x-content-type-options" || ln == "location" || ln == "refresh" ||
-            ln == "www-authenticate" || ln == "access-control-allow-origin" ||
-            ln == "access-control-allow-credentials" ||
-            ln == "access-control-allow-headers" || ln == "access-control-allow-methods" ||
-            ln == "access-control-expose-headers" || ln == "access-control-max-age" ||
-            ln == "strict-transport-security" || ln == "vary" ||
-            ln == "clear-site-data" || ln == "cross-origin-opener-policy" ||
-            ln == "cross-origin-resource-policy" || ln == "content-disposition" ||
-            ln == "public-key-pins" || ln == "report-to" || ln == "nel") {
-          continue;
-        }
+        // Only ordinary response headers may be set by a plugin (shared
+        // deny-list with the JS shortCircuit path: framing/cookie/security
+        // headers are never plugin-settable).
+        if (isForbiddenResponseHeader(ln)) continue;
         if (result.headers.size() >= 64) continue;
         std::string value = out["headers"][name].isString()
                                 ? out["headers"][name].asString()
@@ -3185,12 +3159,49 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   // plaintext ever entering a JS variable.
   // The provider key is exposed only as an opaque token issued by the runtime;
   // JS cannot forge a reference to it or to any other secret.
-  std::string taskSecretToken;
   int timeoutMs = impl_->cfg.plugins.js_timeout_ms * 20;
   std::string authValue;
   if (!ctx.providerKey.empty()) {
     authValue = (ctx.authStyle == "x-api-key") ? ctx.providerKey
                                                 : ("Bearer " + ctx.providerKey);
+  }
+  // The provider key handle is bound to the task's configured target hosts
+  // (the check-in/balance URL and the template base URL): the key cannot be
+  // forwarded to any other host in the plugin's net_allowlist.
+  std::vector<std::string> authHosts;
+  auto addAuthHost = [&](const Json::Value& snapshot) {
+    if (!snapshot.isObject()) return;
+    for (const char* key : {"url", "template_base_url"}) {
+      if (!snapshot.isMember(key) || !snapshot[key].isString()) continue;
+      std::string scheme, host, path, err;
+      int port = 0;
+      if (parseHttpUrl(snapshot[key].asString(), scheme, host, port, path, err) &&
+          !host.empty()) {
+        if (std::find(authHosts.begin(), authHosts.end(), host) == authHosts.end()) {
+          authHosts.push_back(host);
+        }
+      }
+    }
+  };
+  addAuthHost(ctx.requestSnapshot);
+  // Fail closed: a task whose snapshot exposes no parseable target host must
+  // not let the provider key travel anywhere in the plugin allowlist.
+  if (authHosts.empty() && !authValue.empty()) {
+    authHosts.push_back("__auth_host_required__");
+  }
+  if (ctx.requestSnapshot.isObject() && ctx.requestSnapshot.isMember("headers") &&
+      ctx.requestSnapshot["headers"].isObject()) {
+    const auto& hs = ctx.requestSnapshot["headers"];
+    for (const auto& n : hs.getMemberNames()) {
+      if (!toLower(n).empty() && hs[n].isString()) {
+        std::string l = toLower(n);
+        if (l == "host") {
+          if (std::find(authHosts.begin(), authHosts.end(), hs[n].asString()) == authHosts.end()) {
+            authHosts.push_back(hs[n].asString());
+          }
+        }
+      }
+    }
   }
   struct TaskBox {
     bool ok = false;
@@ -3202,17 +3213,17 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   std::string taskType = ctx.taskType;
   Json::Value taskArg = arg;
   bool ran = prov->worker->run(
-      [prov, authValue, taskArg, taskType, timeoutMs, box]() {
+      [prov, authValue, taskArg, taskType, timeoutMs, box, authHosts]() {
         Json::Value arg = taskArg;
         if (!prov->js) return;
         TaskBox tb;
         if (prov->js->hasExport("onPluginTask")) {
           tb.ok = prov->js->callExportWithSecret("onPluginTask", {arg}, authValue, tb.out,
-                                                 tb.errCode, tb.errMsg, timeoutMs);
+                                                 tb.errCode, tb.errMsg, timeoutMs, authHosts);
         } else if (prov->js->hasExport(taskType)) {
           tb.ok = prov->js->callExportWithSecret(taskType, {arg, prov->lifecycleJson()},
                                                  authValue, tb.out, tb.errCode, tb.errMsg,
-                                                 timeoutMs);
+                                                 timeoutMs, authHosts);
         } else {
           tb.errCode = "plugin_task_unavailable";
           tb.errMsg = "plugin does not export onPluginTask or checkin/balance";

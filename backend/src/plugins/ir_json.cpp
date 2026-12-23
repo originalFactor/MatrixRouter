@@ -133,6 +133,11 @@ bool irEventFromJson(const Json::Value& j, IREvent& out, std::string& errorMessa
     auto clampUsage = [](const Json::Value& v) -> int64_t {
       constexpr int64_t kMax = 100000000LL; // 100M tokens per counter
       if (v.isBool() || !v.isNumeric()) return 0;
+      if (v.isUInt64()) {
+        uint64_t u = v.asUInt64();
+        if (u > static_cast<uint64_t>(kMax)) return kMax;
+        return static_cast<int64_t>(u);
+      }
       if (v.isIntegral()) {
         int64_t n = v.asInt64();
         if (n < 0) return 0;

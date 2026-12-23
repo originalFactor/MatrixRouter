@@ -99,6 +99,11 @@ struct PluginTaskOutcome {
   std::string error;
 };
 
+// True when a textual IP (canonical resolver output) is in a private,
+// loopback, link-local, CGNAT, multicast, unspecified, reserved or
+// documentation range. Unparseable values fail closed (return true).
+bool isPrivateOrReservedIpText(const std::string& ip);
+
 class PluginManager {
  public:
   PluginManager(SqliteDb& db, Config cfg, std::function<void(const std::string&)> log,

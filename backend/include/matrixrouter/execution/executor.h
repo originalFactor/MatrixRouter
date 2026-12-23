@@ -121,4 +121,8 @@ class GatewayExecutor {
   std::map<std::string, StoredResponseState> responseStates_;
 };
 
+// Backfills per-side missing/zero provider usage returns from the gateway
+// token estimates (used by billing; exposed for unit tests).
+Usage backfillUsageForBilling(const Usage& provider, int64_t estPrompt, int64_t estCompletion);
+
 } // namespace mr

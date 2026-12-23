@@ -213,7 +213,7 @@ void registerPluginRoutes() {
           // The requested method decides which route must exist; if the
           // request method is absent use the path's first public route.
           auto routes = state.plugins->listRoutes();
-          std::string reqMethod = upperStr(req->getHeader("access-control-request-method"));
+          std::string reqMethod = trim(upperStr(req->getHeader("access-control-request-method")));
           const PluginRouteInfo* pre = nullptr;
           for (const auto& r : routes) {
             if (r.path != fullPath || r.auth != "public") continue;
@@ -222,7 +222,17 @@ void registerPluginRoutes() {
             break;
           }
           if (!pre) {
-            cb(errorResponse(404, "not_found", "Not found"));
+            sendErr(404, "not_found", "Not found", true);
+            return;
+          }
+          // Preflight is rate limited with the same public bucket as the
+          // actual call (per caller IP): OPTIONS cannot be used as an
+          // unthrottled route probe.
+          std::string caller = peerIp(req);
+          if (caller.empty()) caller = "anonymous";
+          std::string rateKey = pre->pluginId + "|" + fullPath + "|OPTIONS|" + caller;
+          if (!checkRateLimit(rateKey, pre->rateLimitPerMinute)) {
+            sendErr(429, "rate_limited", "Too many requests", true);
             return;
           }
           auto resp = drogon::HttpResponse::newHttpResponse();
@@ -260,16 +270,18 @@ void registerPluginRoutes() {
           }
         }
         if (!match) {
-          cb(errorResponse(404, "not_found", "Not found"));
+          sendErr(404, "not_found", "Not found", opaqueOrigin);
           return;
         }
         const bool isPublic = match->auth == "public";
+        // 401 applies to admin/user routes only (never public), so these
+        // responses never carry the opaque-origin CORS grant.
         if (match->auth == "admin" && !user.isAdmin) {
-          sendErr(401, "unauthorized", "Authentication required", isPublic);
+          cb(errorResponse(401, "unauthorized", "Authentication required"));
           return;
         }
         if (match->auth == "user" && !user.ok) {
-          sendErr(401, "unauthorized", "Authentication required", isPublic);
+          cb(errorResponse(401, "unauthorized", "Authentication required"));
           return;
         }
         if (pr.body.size() > match->maxBodyBytes) {

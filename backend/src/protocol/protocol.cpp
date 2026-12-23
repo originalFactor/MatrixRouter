@@ -35,9 +35,17 @@ bool isNumeric(const Json::Value& v) { return v.isNumeric() && !v.isBool(); }
 
 // Token counters from upstream usage objects: clamp to [0, 100M] and never
 // trust a huge double cast (asInt64 on out-of-range doubles is UB).
+constexpr int64_t kUsageCounterMax = 100000000LL;
+
 int64_t clampUsageCount(const Json::Value& v) {
-  constexpr int64_t kMax = 100000000LL;
+  constexpr int64_t kMax = kUsageCounterMax;
   if (!isNumeric(v)) return 0;
+  if (v.isUInt64()) {
+    // uint64 values above INT64_MAX would wrap/overflow in asInt64().
+    uint64_t u = v.asUInt64();
+    if (u > static_cast<uint64_t>(kMax)) return kMax;
+    return static_cast<int64_t>(u);
+  }
   if (v.isIntegral()) {
     int64_t n = v.asInt64();
     if (n < 0) return 0;
@@ -2638,6 +2646,10 @@ Usage parseUsageForProtocol(Protocol protocol, const Json::Value& us) {
       u.hasCacheWrite = true;
       anyInput = true;
     }
+    // Anthropic reports input + cache_read + cache_creation separately; the
+    // combined prompt total must obey the same per-counter cap as every
+    // other protocol (no 300M total through three clamped 100M fields).
+    if (u.promptTokens > kUsageCounterMax) u.promptTokens = kUsageCounterMax;
     if (anyInput) u.hasPrompt = true;
     if (isNumeric(us["output_tokens"])) {
       u.completionTokens = clampUsageCount(us["output_tokens"]);

@@ -452,7 +452,10 @@ struct PluginJsRuntime::Impl {
   JSModuleDef* entryModule = nullptr;
   JSValue moduleNs = JS_UNDEFINED;
   bool loaded = false;
-  bool shuttingDown = false;
+  std::atomic<bool> shuttingDown{false};
+  // Thread that created/owns the JS runtime (the plugin's worker thread).
+  std::atomic<std::thread::id> jsThreadId{};
+  std::atomic<bool> jsThreadSet{false};
   // Thread-safe snapshots taken on the worker after load(): caller threads
   // never touch JSContext to discover hooks or exports.
   mutable std::shared_mutex hookMutex;
@@ -483,12 +486,35 @@ struct PluginJsRuntime::Impl {
   struct SecretRef {
     JSValue obj = JS_UNDEFINED;
     std::string plain;
+    std::string name; // secret name in the store (reused across secret() calls)
     std::vector<std::string> allowedHosts;   // empty = plugin net_allowlist
     std::vector<std::string> allowedSchemes; // empty = http/https
   };
   std::vector<SecretRef> secretRefs;
   std::unordered_map<void*, size_t> secretRefIndex;
+  std::unordered_map<std::string, size_t> secretNameIndex;
   static constexpr size_t kMaxSecretRefs = 256;
+  // Returns an existing handle for the same secret name when one is live
+  // (identical binding), otherwise creates a new one. Secret handles are
+  // therefore a bounded per-name cache, not a per-call growing table: repeated
+  // secret("x") calls share one handle and never exhaust the cap.
+  JSValue getOrNewNamedSecretRef(JSContext* ctx, const std::string& name, const std::string& plain,
+                                 std::vector<std::string> hosts = {},
+                                 std::vector<std::string> schemes = {}) {
+    auto nit = secretNameIndex.find(name);
+    if (nit != secretNameIndex.end() && nit->second < secretRefs.size()) {
+      const auto& existing = secretRefs[nit->second];
+      if (existing.allowedHosts == hosts && existing.allowedSchemes == schemes &&
+          existing.plain == plain) {
+        return JS_DupValue(ctx, existing.obj);
+      }
+    }
+    JSValue obj = newSecretRef(ctx, plain, std::move(hosts), std::move(schemes));
+    if (JS_IsException(obj)) return obj;
+    if (!secretRefs.empty()) secretRefs.back().name = name;
+    secretNameIndex[name] = secretRefs.size() - 1;
+    return obj;
+  }
   JSValue newSecretRef(JSContext* ctx, std::string plain,
                        std::vector<std::string> hosts = {},
                        std::vector<std::string> schemes = {}) {
@@ -514,6 +540,7 @@ struct PluginJsRuntime::Impl {
     }
     secretRefs.clear();
     secretRefIndex.clear();
+    secretNameIndex.clear();
   }
   std::string randomToken();
   std::atomic<bool> wakeupPending{false};
@@ -540,10 +567,15 @@ struct PluginJsRuntime::Impl {
     {
       std::lock_guard<std::mutex> lock(resumeMutex);
       pendingResumes.emplace_back(std::move(fs), result);
+      // Coalesce wakeups: at most one pump job is posted per pending burst so
+      // completions cannot flood the worker queue and crowd out policy hooks.
+      if (wakeupPending.exchange(true)) return;
     }
     if (wakeup) wakeup();
   }
 };
+
+static void snapshotExports(PluginJsRuntime::Impl* impl);
 
 namespace {
 
@@ -616,22 +648,36 @@ int64_t beginCall(PluginJsRuntime::Impl* impl, int timeoutMs) {
 
 // Marks the end of a top-level JS call started by beginCall(): no call is in
 // progress any more, so fetches owned by that call can be resumed as
-// fire-and-forget continuations.
+// fire-and-forget continuations. Re-snapshots hook/export membership so
+// hooks added or removed at runtime are visible to callers (the snapshot is
+// read from other threads and never touches JSContext).
 void endCall(PluginJsRuntime::Impl* impl) {
   impl->inCall.store(false);
   impl->activeCall.store(0);
+  if (impl && impl->ctx && impl->loaded && !JS_IsUndefined(impl->moduleNs) &&
+      !impl->shuttingDown.load()) {
+    // Snapshot reads JS properties; bound it so a hostile getter cannot hang
+    // the worker here (outside any call deadline).
+    int64_t savedDeadline = impl->deadlineMs.load();
+    bool savedTimedOut = impl->timedOut.load();
+    impl->timedOut.store(false);
+    impl->deadlineMs.store(monotonicMs() + impl->services.jsTimeoutMs);
+    snapshotExports(impl);
+    impl->deadlineMs.store(savedDeadline);
+    impl->timedOut.store(savedTimedOut);
+  }
 }
 
 // A top-level call ended: wake the worker so completed fire-and-forget fetches
 // are resumed promptly even when no further call ever arrives.
 void notifyAfterCall(PluginJsRuntime::Impl* impl) {
   if (!impl) return;
-  bool hasPending = false;
+  bool trigger = false;
   {
     std::lock_guard<std::mutex> lock(impl->resumeMutex);
-    hasPending = !impl->pendingResumes.empty();
+    trigger = !impl->pendingResumes.empty() && !impl->wakeupPending.exchange(true);
   }
-  if (hasPending && impl->wakeup) impl->wakeup();
+  if (trigger && impl->wakeup) impl->wakeup();
 }
 
 // RAII for a top-level call: clears the in-call state on every return path
@@ -950,7 +996,8 @@ JSValue jsSecretFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     hosts = bit->second.hosts;
     schemes = bit->second.schemes;
   }
-  JSValue ref = impl->newSecretRef(ctx, plain, std::move(hosts), std::move(schemes));
+  JSValue ref =
+      impl->getOrNewNamedSecretRef(ctx, name, plain, std::move(hosts), std::move(schemes));
   if (JS_IsException(ref)) {
     JSValue old = JS_GetException(ctx);
     JS_FreeValue(ctx, old);
@@ -961,10 +1008,18 @@ JSValue jsSecretFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 
 // Resolves a secret reference object to its plaintext (only used internally
 // when copying header values for fetch).
+struct SecretBindingView {
+  std::vector<std::string> hosts;
+  std::vector<std::string> schemes;
+  // True for a secret that may only go to the given hosts/schemes; a binding
+  // with empty hosts means "the plugin net_allowlist" and empty schemes means
+  // "https only (or any scheme with allow_private)".
+  bool requireHttpsByDefault = true;
+};
+
 bool resolveSecretRef(JSContext* ctx, PluginJsRuntime::Impl* impl, JSValueConst val,
                       std::string& out, std::string& errCode, std::string& errMsg,
-                      std::vector<std::string>* outHosts = nullptr,
-                      std::vector<std::string>* outSchemes = nullptr) {
+                      std::vector<SecretBindingView>* outBindings = nullptr) {
   (void)ctx;
   if (!JS_IsObject(val) || JS_IsNull(val)) return false;
   // Only an object created and registered by this runtime is a secret handle.
@@ -977,8 +1032,12 @@ bool resolveSecretRef(JSContext* ctx, PluginJsRuntime::Impl* impl, JSValueConst 
   }
   const auto& ref = impl->secretRefs[it->second];
   out = ref.plain;
-  if (outHosts) *outHosts = ref.allowedHosts;
-  if (outSchemes) *outSchemes = ref.allowedSchemes;
+  if (outBindings) {
+    SecretBindingView b;
+    b.hosts = ref.allowedHosts;
+    b.schemes = ref.allowedSchemes;
+    outBindings->push_back(std::move(b));
+  }
   return true;
 }
 
@@ -993,10 +1052,11 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   std::string method = "GET";
   std::map<std::string, std::string> headers;
   std::string body;
-  // Binding of every secret handle referenced by this request: the request
-  // may only target a host/scheme allowed by each referenced secret.
-  std::vector<std::string> secretHosts;
-  std::vector<std::string> secretSchemes;
+  // Binding of every secret handle referenced by this request. Each handle is
+  // validated independently against the fetch target (intersection, not
+  // union: A bound to a.com and B bound to b.com cannot both be sent to
+  // b.com, and B's http grant cannot relax A's https-only default).
+  std::vector<SecretBindingView> secretBindings;
   bool hasSecretRef = false;
   int timeoutMs = impl->services.defaultFetchTimeoutMs;
   if (argc > 1 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
@@ -1023,13 +1083,14 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
           bool wasRef = false;
           if (JS_IsObject(val) && !JS_IsNull(val)) {
             std::string secretValue;
-            std::vector<std::string> sh, ss;
-            wasRef = resolveSecretRef(ctx, impl, val, secretValue, errCode, errMsg, &sh, &ss);
+            std::vector<SecretBindingView> sb;
+            wasRef = resolveSecretRef(ctx, impl, val, secretValue, errCode, errMsg, &sb);
             if (wasRef) {
               value = secretValue;
-              hasSecretRef = true;
-              secretHosts.insert(secretHosts.end(), sh.begin(), sh.end());
-              secretSchemes.insert(secretSchemes.end(), ss.begin(), ss.end());
+              if (errCode != "secret_not_found") {
+                hasSecretRef = true;
+                for (auto& b : sb) secretBindings.push_back(std::move(b));
+              }
             }
           }
           if (wasRef && errCode == "secret_not_found") {
@@ -1051,16 +1112,15 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
       if (JS_IsObject(bv) && !JS_IsNull(bv)) {
         std::string errCode, errMsg;
         std::string secretValue;
-        std::vector<std::string> sh, ss;
-        if (resolveSecretRef(ctx, impl, bv, secretValue, errCode, errMsg, &sh, &ss)) {
+        std::vector<SecretBindingView> sb;
+        if (resolveSecretRef(ctx, impl, bv, secretValue, errCode, errMsg, &sb)) {
           if (errCode == "secret_not_found") {
             JS_FreeValue(ctx, bv);
             return throwCodedError(ctx, errCode, errMsg);
           }
           body = secretValue;
           hasSecretRef = true;
-          secretHosts.insert(secretHosts.end(), sh.begin(), sh.end());
-          secretSchemes.insert(secretSchemes.end(), ss.begin(), ss.end());
+          for (auto& b : sb) secretBindings.push_back(std::move(b));
         } else if (!bytesOfJsValue(ctx, bv, body)) {
           body = dumpJson(jsToJson(ctx, bv));
         }
@@ -1088,28 +1148,60 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
                            "private/loopback host denied (allow_private not granted): " + host);
   }
   if (hasSecretRef) {
-    // Every referenced secret must allow this target; a secret without an
-    // explicit scheme list may only be sent over https (plaintext http would
-    // expose it on the wire).
-    for (const auto& s : secretSchemes) {
-      if (s != scheme) {
+    // Every referenced secret handle is validated on its own: the fetch is
+    // allowed only when EACH handle's binding permits this host and scheme.
+    for (const auto& b : secretBindings) {
+      // Scheme: an explicit list must contain the actual scheme; without an
+      // explicit list, https is required (allow_private permits plaintext for
+      // local/loopback testing).
+      if (!b.schemes.empty()) {
+        bool schemeOk = false;
+        for (const auto& sc : b.schemes) {
+          if (sc == scheme) {
+            schemeOk = true;
+            break;
+          }
+        }
+        if (!schemeOk) {
+          return throwCodedError(ctx, "outbound_fetch_denied",
+                                 "secret is not allowed over scheme '" + scheme + "'");
+        }
+      } else if (scheme != "https" && !impl->services.allowPrivate) {
         return throwCodedError(ctx, "outbound_fetch_denied",
-                               "secret is not allowed over scheme '" + scheme + "'");
+                               "secret requires https (no plaintext http)");
       }
-    }
-    if (secretSchemes.empty() && scheme != "https" && !impl->services.allowPrivate) {
-      // Without an explicit scheme grant a secret may only travel over TLS;
-      // plaintext http is allowed only in an admin-approved private/loopback
-      // setup (allow_private), never to the public network by default.
-      return throwCodedError(ctx, "outbound_fetch_denied",
-                             "secret requires https (no plaintext http)");
-    }
-    if (!secretHosts.empty()) {
-      Json::Value binding(Json::arrayValue);
-      for (const auto& h : secretHosts) binding.append(h);
-      if (!hostAllowed(host, binding)) {
-        return throwCodedError(ctx, "outbound_fetch_denied",
-                               "secret is not allowed to be sent to host: " + host);
+      // Host: an explicit list restricts the target host; without a list the
+      // plugin net_allowlist (already checked above) applies.
+      if (!b.hosts.empty()) {
+        // Secret host binding is exact by default; a leading-dot pattern
+        // (or "*") is the only way to allow subdomains/siblings. The
+        // net_allowlist can be broader, a secret binding never is.
+        std::string hLower = toLower(host);
+        bool hostOk = false;
+        for (const auto& raw : b.hosts) {
+          std::string pat = toLower(raw);
+          if (pat == "*") {
+            hostOk = true;
+            break;
+          }
+          if (!pat.empty() && pat[0] == '.') {
+            if (hLower.size() > pat.size() && hLower.compare(hLower.size() - pat.size(), pat.size(), pat) == 0) {
+              hostOk = true;
+              break;
+            }
+            if (hLower == pat.substr(1)) {
+              hostOk = true;
+              break;
+            }
+          } else if (hLower == pat) {
+            hostOk = true;
+            break;
+          }
+        }
+        if (!hostOk) {
+          return throwCodedError(ctx, "outbound_fetch_denied",
+                                 "secret is not allowed to be sent to host: " + host);
+        }
       }
     }
   }
@@ -1169,9 +1261,13 @@ void resumeFetch(PluginJsRuntime::Impl* impl, std::shared_ptr<JsFetchState> fs,
   JSContext* ctx = impl->ctx;
   // Continuation rounds get the call's configured budget (not the small
   // hook js_timeout), so a chained `await fetch(); await fetch();` in a task
-  // or provider call is not cut off at 500ms per hop.
+  // or provider call is not cut off at 500ms per hop. Outside an active call
+  // (fire-and-forget pump, ended call), only the small js_timeout applies: a
+  // stale callTimeoutMs from an earlier task must not grant long budgets.
   int64_t roundBudget = impl->services.jsTimeoutMs;
-  if (impl->callTimeoutMs > roundBudget) roundBudget = impl->callTimeoutMs;
+  if (impl->inCall.load() && impl->callTimeoutMs > roundBudget) {
+    roundBudget = std::min<int64_t>(impl->callTimeoutMs, 20000);
+  }
   int64_t prev = beginDeadline(impl, static_cast<int>(roundBudget));
   if (res.isObject() && res.isMember("error")) {
     JSValue e = JS_NewError(ctx);
@@ -1837,6 +1933,11 @@ bool pumpResumesFor(PluginJsRuntime::Impl* impl, uint64_t callId) {
     if (impl->pendingResumes.empty()) return false;
     batch.swap(impl->pendingResumes);
   }
+  // Bound the work done in one pump: each resume can run arbitrary JS
+  // continuations; a burst of fire-and-forget completions must not hold the
+  // worker for an unbounded time in a single job.
+  constexpr size_t kMaxResumesPerPump = 8;
+  size_t resumedCount = 0;
   bool inCall = impl->inCall.load();
   bool resumed = false;
   for (auto& item : batch) {
@@ -1850,9 +1951,10 @@ bool pumpResumesFor(PluginJsRuntime::Impl* impl, uint64_t callId) {
       // never run under that call's request context.
       wanted = !inCall || item.first->ownerCall != callId;
     }
-    if (wanted) {
+    if (wanted && resumedCount < kMaxResumesPerPump) {
       resumeFetch(impl, item.first, item.second);
       resumed = true;
+      resumedCount++;
     } else {
       keep.push_back(std::move(item));
     }
@@ -1919,6 +2021,25 @@ JSValue findPhaseFunction(JSContext* ctx, PluginJsRuntime::Impl* impl, const Pha
 
 bool pumpResumes(PluginJsRuntime::Impl* impl);
 
+// Runs microtasks left queued by a finished call while the call's context is
+// still installed. Without this a leftover microtask (e.g. the tail of a
+// `.then` chain the hook did not await) would execute during the NEXT
+// request's settle, under that request's context and requestKv.
+// Bounded so a runaway chain cannot hang the worker.
+void drainLeftoverMicrotasks(PluginJsRuntime::Impl* impl) {
+  for (int i = 0; i < 256; ++i) {
+    JSContext* pctx = nullptr;
+    int r = JS_ExecutePendingJob(impl->rt, &pctx);
+    if (r <= 0) break;
+    impl->progress.fetch_add(1);
+    if (r < 0) {
+      JSValue exc = JS_GetException(pctx ? pctx : impl->ctx);
+      JS_FreeValue(impl->ctx, exc);
+    }
+    if (impl->timedOut.load()) break;
+  }
+}
+
 // Settles an exported function's return value (sync value or promise).
 bool settleCallResult(PluginJsRuntime::Impl* impl, JSValue result, Json::Value& outJson,
                       std::string& errorCode, std::string& errorMessage) {
@@ -1958,6 +2079,7 @@ bool settleCallResult(PluginJsRuntime::Impl* impl, JSValue result, Json::Value& 
         JS_FreeValue(ctx, val);
         JS_FreeValue(ctx, result);
         releaseAwaited();
+        drainLeftoverMicrotasks(impl);
         impl->activeState = savedState;
         impl->hasExplicitHost = savedHasExplicitHost;
         impl->explicitCtxHost = savedExplicitHost;
@@ -1981,6 +2103,7 @@ bool settleCallResult(PluginJsRuntime::Impl* impl, JSValue result, Json::Value& 
         JS_FreeValue(ctx, val);
         JS_FreeValue(ctx, result);
         releaseAwaited();
+        drainLeftoverMicrotasks(impl);
         impl->activeState = savedState;
         impl->hasExplicitHost = savedHasExplicitHost;
         impl->explicitCtxHost = savedExplicitHost;
@@ -1989,7 +2112,7 @@ bool settleCallResult(PluginJsRuntime::Impl* impl, JSValue result, Json::Value& 
       JSContext* pctx = nullptr;
       impl->awaitingExternal.store(false);
       int r = JS_ExecutePendingJob(impl->rt, &pctx);
-      impl->progress.fetch_add(1);
+      if (r > 0) impl->progress.fetch_add(1); // actual job executed, not an idle poll
       if (r < 0) {
         JSValue exc = JS_GetException(pctx ? pctx : ctx);
         errorCode = impl->timedOut.load() ? "plugin_timeout" : "plugin_error";
@@ -2035,6 +2158,7 @@ bool settleCallResult(PluginJsRuntime::Impl* impl, JSValue result, Json::Value& 
   }
   outJson = jsToJson(ctx, result);
   JS_FreeValue(ctx, result);
+  drainLeftoverMicrotasks(impl);
   return true;
 }
 
@@ -2068,6 +2192,8 @@ PluginJsRuntime::PluginJsRuntime(QuickJsHostServices services, const PluginPacka
 
 void PluginJsRuntime::initJs() {
   if (impl_->rt) return;
+  impl_->jsThreadId.store(std::this_thread::get_id());
+  impl_->jsThreadSet.store(true);
   JSRuntime* rt = JS_NewRuntime();
   if (!rt) return;
   impl_->rt = rt;
@@ -2092,11 +2218,23 @@ void PluginJsRuntime::setWorkerWakeup(std::function<void()> wakeup) {
 }
 
 void PluginJsRuntime::pumpPendingResumes() {
-  if (!impl_ || !impl_->ctx || !impl_->loaded || impl_->shuttingDown) return;
+  if (!impl_) return;
+  // Clear the coalescing flag before checking work so a completion arriving
+  // during this pump schedules another pump.
+  impl_->wakeupPending.store(false);
+  if (!impl_->ctx || !impl_->loaded || impl_->shuttingDown.load()) return;
   // A settle is awaiting a fetch on this worker: leave every fetch alone;
   // settleCallResult resumes the ones its own call owns, and anything else
   // stays queued for the next fire-and-forget pump or call.
-  if (impl_->awaitingExternal.load()) return;
+  if (impl_->awaitingExternal.load()) {
+    bool again = false;
+    {
+      std::lock_guard<std::mutex> lock(impl_->resumeMutex);
+      again = !impl_->pendingResumes.empty() && !impl_->wakeupPending.exchange(true);
+    }
+    if (again && impl_->wakeup) impl_->wakeup();
+    return;
+  }
   // Fire-and-forget pump: not a new call (no call id), so it can never
   // steal/claim an await-owned fetch or change the id later fetches get.
   int64_t prev = beginDeadline(impl_.get(), impl_->services.jsTimeoutMs);
@@ -2110,6 +2248,15 @@ void PluginJsRuntime::pumpPendingResumes() {
     }
   }
   endDeadline(impl_.get(), prev);
+  // Anything left over (batch cap, new completions) gets another pump.
+  {
+    bool again = false;
+    {
+      std::lock_guard<std::mutex> lock(impl_->resumeMutex);
+      again = !impl_->pendingResumes.empty() && !impl_->wakeupPending.exchange(true);
+    }
+    if (again && impl_->wakeup) impl_->wakeup();
+  }
 }
 
 uint64_t PluginJsRuntime::progressHeartbeat() const {
@@ -2120,9 +2267,25 @@ bool PluginJsRuntime::awaitingExternal() const {
   return impl_ && impl_->awaitingExternal.load();
 }
 
+bool PluginJsRuntime::onJsThread() const {
+  return !impl_ || !impl_->jsThreadSet.load() ||
+         impl_->jsThreadId.load() == std::this_thread::get_id();
+}
+
 void PluginJsRuntime::shutdown() {
-  if (!impl_ || impl_->shuttingDown) return;
-  impl_->shuttingDown = true;
+  if (!impl_) return;
+  // QuickJS objects are thread-affine: only the thread that created the
+  // JSRuntime/JSContext (the plugin worker) may free them. If shutdown is
+  // requested from any other thread (e.g. a caller whose worker->run(shutdown)
+  // timed out), leave the runtime alone — the owner call will free it on the
+  // worker thread, or the runtime leaks rather than racing a live JS thread.
+  if (!onJsThread()) {
+    // Not the owning thread: leave freeing to the worker. Do NOT mark
+    // shuttingDown here, otherwise the worker-thread shutdown() would skip
+    // the actual free.
+    return;
+  }
+  if (impl_->shuttingDown.exchange(true)) return;
   if (impl_->ctx) {
     for (auto& t : impl_->timers) {
       if (!JS_IsUndefined(t->callback)) JS_FreeValue(impl_->ctx, t->callback);
@@ -2180,8 +2343,6 @@ void PluginJsRuntime::shutdown() {
   }
   impl_->loaded = false;
 }
-
-static void snapshotExports(PluginJsRuntime::Impl* impl);
 
 bool PluginJsRuntime::load(std::string& errorCode, std::string& errorMessage) {
   errorCode.clear();
@@ -2605,20 +2766,7 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
               return out;
             }
             std::string ln = toLower(name);
-            if (ln == "content-length" || ln == "transfer-encoding" || ln == "set-cookie" ||
-                ln == "connection" || ln == "content-type" || ln == "cache-control" ||
-                ln == "content-security-policy" || ln == "x-frame-options" ||
-                ln == "x-content-type-options" || ln == "location" || ln == "refresh" ||
-                ln == "www-authenticate" || ln == "access-control-allow-origin" ||
-                ln == "access-control-allow-credentials" ||
-                ln == "access-control-allow-headers" || ln == "access-control-allow-methods" ||
-                ln == "access-control-expose-headers" || ln == "access-control-max-age" ||
-                ln == "strict-transport-security" || ln == "vary" ||
-                ln == "clear-site-data" || ln == "cross-origin-opener-policy" ||
-                ln == "cross-origin-resource-policy" || ln == "content-disposition" ||
-                ln == "public-key-pins" || ln == "report-to" || ln == "nel") {
-              continue;
-            }
+            if (isForbiddenResponseHeader(ln)) continue;
             if (resp.headers.size() >= 64) continue;
             bool dup = false;
             for (const auto& existing : resp.headers) {
@@ -2663,7 +2811,9 @@ bool PluginJsRuntime::callExportWithSecret(const std::string& name,
                                            const std::vector<Json::Value>& args,
                                            const std::string& authSecret, Json::Value& outJson,
                                            std::string& errorCode, std::string& errorMessage,
-                                           int timeoutMs) {
+                                           int timeoutMs,
+                                           std::vector<std::string> authSecretHosts,
+                                           std::vector<std::string> authSecretSchemes) {
   errorCode.clear();
   errorMessage.clear();
   if (!impl_ || !impl_->ctx || JS_IsUndefined(impl_->moduleNs) || !impl_->loaded) {
@@ -2697,7 +2847,8 @@ bool PluginJsRuntime::callExportWithSecret(const std::string& name,
   argv.reserve(args.size());
   for (const auto& a : args) argv.push_back(jsonToJs(ctx, a));
   if (!authSecret.empty() && !argv.empty() && JS_IsObject(argv[0])) {
-    JSValue ref = impl_->newSecretRef(ctx, authSecret);
+    JSValue ref = impl_->newSecretRef(ctx, authSecret, std::move(authSecretHosts),
+                                      std::move(authSecretSchemes));
     if (!JS_IsException(ref)) {
       JS_SetPropertyStr(ctx, argv[0], "auth_value", ref);
     }
@@ -3079,7 +3230,10 @@ PluginJsWorker::RunOutcome PluginJsWorker::runOutcome(
       bool extend = false;
       if (yieldable && progress && now < hardLimit && yieldable()) {
         uint64_t p = progress();
-        if (p != lastProgress || now - lastProgressAt < 200) {
+        // Real progress only: a value that keeps changing because the waiter
+        // polls (or an unconditional timer) must not hold the wait open. The
+        // heartbeat counter is advanced only when JS work actually executed.
+        if (p != lastProgress) {
           lastProgress = p;
           lastProgressAt = now;
           extend = true;
@@ -3087,16 +3241,18 @@ PluginJsWorker::RunOutcome PluginJsWorker::runOutcome(
       }
       if (!extend) {
         // Atomic claim/cancel: only cancel when the worker has not claimed the
-        // job yet. If the job was already claimed it is running (or about to);
-        // a timeout cannot stop it — report the timeout anyway, but the job is
-        // not left in a torn state.
+        // job yet. A job that never started (still queued) is "queued" — a
+        // capacity pressure, NOT the plugin's own failure, so it must not trip
+        // the breaker. If it was already claimed the plugin is executing and
+        // exceeded its deadline: that is a real timeout (trip allowed).
         int expected = 0;
         if (state->compare_exchange_strong(expected, 2)) {
           cancelled->store(true);
-          oc.timedOut = true;
+          oc.queued = true;
           return oc;
         }
-        oc.timedOut = true;
+        if (expected == 1) oc.timedOut = true;
+        else oc.queued = true;
         return oc;
       }
       waitUntil = now + 100;

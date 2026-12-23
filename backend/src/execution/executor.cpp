@@ -41,19 +41,11 @@ MergedUsage computeMergedUsage(const Usage& provider, int64_t estPrompt, int64_t
                                const PriceVersion& price) {
   MergedUsage m;
   m.usage = provider;
-  // Backfill estimates when the provider did not report a counter, and also
-  // when both prompt and completion are reported as zero for a non-empty
-  // request: a plugin provider must not be able to make a request free by
-  // reporting 0/0. (A truly empty exchange still estimates to 0.)
-  bool zeroReport = provider.hasPrompt && provider.hasCompletion &&
-                    provider.promptTokens == 0 && provider.completionTokens == 0;
-  bool hasEstimate = estPrompt > 0 || estCompletion > 0;
-  if (!m.usage.hasPrompt || (zeroReport && hasEstimate)) {
-    m.usage.promptTokens = std::max<int64_t>(0, estPrompt);
-  }
-  if (!m.usage.hasCompletion || (zeroReport && hasEstimate)) {
-    m.usage.completionTokens = std::max<int64_t>(0, estCompletion);
-  }
+  // Backfill estimates per side: when a provider did not report a counter, or
+  // reported that side as zero while the gateway estimate for it is positive
+  // (a plugin provider must not be able to make input or output free by
+  // reporting 0 on one side; `0/1` or `1/0` are backfilled independently).
+  m.usage = backfillUsageForBilling(provider, estPrompt, estCompletion);
   if (provider.hasAnyProviderUsage()) {
     m.usageSource = (provider.hasPrompt && provider.hasCompletion) ? "provider" : "mixed";
     Json::Value pu(Json::objectValue);
@@ -407,6 +399,21 @@ Json::Value buildBillingMetadata(const std::string& requestId, const std::string
 }
 
 } // namespace
+
+Usage backfillUsageForBilling(const Usage& provider, int64_t estPrompt,
+                              int64_t estCompletion) {
+  Usage out = provider;
+  int64_t ep = std::max<int64_t>(0, estPrompt);
+  int64_t ec = std::max<int64_t>(0, estCompletion);
+  if (!out.hasPrompt || (out.hasPrompt && out.promptTokens == 0 && ep > 0)) {
+    out.promptTokens = ep;
+    if (!out.hasPrompt) out.hasPrompt = false; // remain "not reported" semantics
+  }
+  if (!out.hasCompletion || (out.hasCompletion && out.completionTokens == 0 && ec > 0)) {
+    out.completionTokens = ec;
+  }
+  return out;
+}
 
 GatewayExecutor::GatewayExecutor(SqliteDb& db, const Config& cfg, MasterKey& masterKey,
                                  PluginManager& plugins)

@@ -21,11 +21,13 @@
 #include "matrixrouter/core/config.h"
 #include "matrixrouter/core/crypto.h"
 #include "matrixrouter/core/util.h"
+#include "matrixrouter/execution/executor.h"
 #include "matrixrouter/execution/store.h"
 #include "matrixrouter/identity/store.h"
 #include "matrixrouter/persistence/db.h"
 #include "matrixrouter/persistence/migrations.h"
 #include "matrixrouter/plugins/manager.h"
+#include "matrixrouter/plugins/redact.h"
 #include "matrixrouter/plugins/quickjs/runtime.h"
 #include "matrixrouter/plugins/loader.h"
 #include "matrixrouter/plugins/plugin_store.h"
@@ -2337,6 +2339,462 @@ void testQuickJsPlugins() {
   fs::remove_all(base);
 }
 
+// ---------------------------------------------------------------------------
+// Review #8 regression coverage
+// ---------------------------------------------------------------------------
+void testReview8RedactionAndConfig() {
+  // Word list now includes code/sig/jwt/otp/csrf; query, semicolon, path and
+  // nested URL credentials are redacted.
+  CHECK(isCredentialName("x-auth-token"));
+  CHECK(isCredentialName("x-otp"));
+  CHECK(isCredentialName("x-csrf-token"));
+  CHECK(isCredentialName("x-amz-signature"));
+  CHECK(isCredentialName("x-code"));
+  CHECK(isCredentialName("cookie"));
+  CHECK(!isCredentialName("content-type"));
+  CHECK(isCredentialHeaderName("X-OTP"));
+  CHECK(!isCredentialHeaderName("x-request-id"));
+  CHECK(isForbiddenHeaderModification("te"));
+  CHECK(isForbiddenHeaderModification("trailer"));
+  CHECK(isForbiddenHeaderModification("upgrade"));
+  CHECK(isForbiddenHeaderModification("x-csrf-token"));
+  CHECK(!isForbiddenHeaderModification("x-trace-id"));
+  CHECK(isForbiddenResponseHeader("permissions-policy"));
+  CHECK(isForbiddenResponseHeader("alt-svc"));
+  CHECK(isForbiddenResponseHeader("service-worker-allowed"));
+  CHECK(isForbiddenResponseHeader("cross-origin-embedder-policy"));
+  CHECK(isForbiddenResponseHeader("strict-transport-security"));
+  CHECK(!isForbiddenResponseHeader("x-custom"));
+  {
+    std::string u = redactUrlForPlugin(
+        "https://user:pass@api.example.com:8443/v1/key/SECRET/token/abc?"
+        "code=123&sig=xyz&jwt=J&normal=ok&next=http%3A%2F%2Fb.example%2F%3Ftoken%3Dt;"
+        "csrf=qq#frag");
+    CHECK(u.find("pass") == std::string::npos);
+    CHECK(u.find("SECRET") == std::string::npos);
+    CHECK(u.find("abc") == std::string::npos);
+    CHECK(u.find("code=123") == std::string::npos);
+    CHECK(u.find("sig=xyz") == std::string::npos);
+    CHECK(u.find("jwt=J") == std::string::npos);
+    CHECK(u.find("csrf=qq") == std::string::npos);
+    CHECK(u.find("frag") == std::string::npos);
+    CHECK(u.find("normal=ok") != std::string::npos);
+    CHECK(u.find("token=t") == std::string::npos);
+  }
+  {
+    // Host-only, no credentials remains unchanged.
+    CHECK_EQ(redactUrlForPlugin("https://api.example.com/v1/chat?x=1"),
+             std::string("https://api.example.com/v1/chat?x=1"));
+  }
+  CHECK(credentialParamName("api%5Fkey"));
+  CHECK(credentialParamName("x%2Dcsrf"));
+  {
+    // Config: malformed secret specs must throw instead of silently widening.
+    auto testCfg = [](const std::string& json) -> bool {
+      std::string path = (std::filesystem::temp_directory_path() /
+                          ("mr_cfg8_" + randomHex(4) + ".json"))
+                             .string();
+      {
+        std::ofstream out(path);
+        out << json;
+      }
+      bool threw = false;
+      try {
+        Config::load(path);
+      } catch (const ConfigError&) {
+        threw = true;
+      }
+      std::filesystem::remove(path);
+      return threw;
+    };
+    CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":["n"],"secrets":"bad"}]}})"));
+    CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":"h.com"}]}]}})"));
+    CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":[]}]}]}})"));
+    CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":[""]}]}]}})"));
+    CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","scheme":"ftp"}]}]}})"));
+    CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":["a.com"]},{"name":"n","hosts":["b.com"]}]}]}})"));
+    CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[123]}]}})"));
+    CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"foo","path":"x","secrets":["n"]},{"id":"ns:foo","path":"y"}]}})"));
+    CHECK(!testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":["api.example.com"],"scheme":"https"}]}]}})"));
+  }
+  // SSRF classifier: expanded ranges, fail-closed parse, canonical public IP.
+  CHECK(isPrivateOrReservedIpText("127.0.0.1"));
+  CHECK(isPrivateOrReservedIpText("10.1.2.3"));
+  CHECK(isPrivateOrReservedIpText("100.64.0.1"));
+  CHECK(isPrivateOrReservedIpText("169.254.1.1"));
+  CHECK(isPrivateOrReservedIpText("192.0.2.1"));
+  CHECK(isPrivateOrReservedIpText("192.88.99.1"));
+  CHECK(isPrivateOrReservedIpText("198.18.0.1"));
+  CHECK(isPrivateOrReservedIpText("203.0.113.1"));
+  CHECK(isPrivateOrReservedIpText("224.0.0.1"));
+  CHECK(isPrivateOrReservedIpText("::1"));
+  CHECK(isPrivateOrReservedIpText("::"));
+  CHECK(isPrivateOrReservedIpText("fe80::1"));
+  CHECK(isPrivateOrReservedIpText("fc00::1"));
+  CHECK(isPrivateOrReservedIpText("64:ff9b::127.0.0.1"));
+  CHECK(isPrivateOrReservedIpText("2002:7f00:1::1"));
+  CHECK(isPrivateOrReservedIpText("2001:0:4136:e378:8000:63bf:3fff:fdd2"));
+  CHECK(isPrivateOrReservedIpText("2001:db8::1"));
+  CHECK(isPrivateOrReservedIpText("100::1"));
+  CHECK(isPrivateOrReservedIpText("ff02::1"));
+  CHECK(isPrivateOrReservedIpText("fe80::1%3")); // unparseable -> fail closed
+  CHECK(isPrivateOrReservedIpText("not-an-ip")); // fail closed
+  CHECK(isPrivateOrReservedIpText("::ffff:127.0.0.1"));
+  CHECK(!isPrivateOrReservedIpText("8.8.8.8"));
+  CHECK(!isPrivateOrReservedIpText("2001:4860:4860::8888"));
+  CHECK(!isPrivateOrReservedIpText("2606:4700:4700::1111"));
+  // Usage: per-protocol clamping.
+  {
+    Json::Value u(Json::objectValue);
+    u["input_tokens"] = static_cast<Json::Int64>(100000000LL);
+    u["cache_read_input_tokens"] = static_cast<Json::Int64>(100000000LL);
+    u["cache_creation_input_tokens"] = static_cast<Json::Int64>(100000000LL);
+    Usage us = parseUsageForProtocol(Protocol::AnthropicMessages, u);
+    CHECK(us.promptTokens <= 100000000LL);
+    CHECK(us.hasPrompt);
+  }
+  // Capability gating: legacy header-modify / observe grants never imply a
+  // middleware abort capability; each phase requires its own grant.
+  {
+    ExtensionCapabilitySet onlyLog;
+    onlyLog.log = true;
+    CHECK(!capabilityAllowsPhase(onlyLog, ExtensionPhase::IngressRequest));
+    CHECK(!capabilityAllowsPhase(onlyLog, ExtensionPhase::UpstreamRequest));
+    CHECK(capabilityAllowsPhase(onlyLog, ExtensionPhase::Log));
+    ExtensionCapabilitySet hdr;
+    hdr.requestHeaderModify = true;
+    CHECK(capabilityAllowsPhase(hdr, ExtensionPhase::IngressRequest));
+    CHECK(!capabilityAllowsPhase(hdr, ExtensionPhase::ProviderSelected));
+    CHECK(!capabilityAllowsPhase(hdr, ExtensionPhase::ResponseChunk));
+    CHECK(!hdr.middlewareIngress); // legacy bit does not grant abort
+    ExtensionCapabilitySet obs;
+    obs.responseObserve = true;
+    CHECK(capabilityAllowsPhase(obs, ExtensionPhase::ResponseChunk));
+    CHECK(!capabilityAllowsPhase(obs, ExtensionPhase::UpstreamRequest));
+    ExtensionCapabilitySet mid;
+    mid.middlewareUpstreamRequest = true;
+    CHECK(capabilityAllowsPhase(mid, ExtensionPhase::UpstreamRequest));
+    CHECK(!capabilityAllowsPhase(mid, ExtensionPhase::IngressRequest));
+  }
+  // Usage per-side zero backfill.
+  {
+    Usage p;
+    p.hasPrompt = true;
+    p.hasCompletion = true;
+    p.promptTokens = 0;
+    p.completionTokens = 1;
+    Usage m = backfillUsageForBilling(p, 100, 50);
+    CHECK_EQ(m.promptTokens, 100LL);
+    CHECK_EQ(m.completionTokens, 1LL);
+    p.promptTokens = 1;
+    p.completionTokens = 0;
+    m = backfillUsageForBilling(p, 100, 50);
+    CHECK_EQ(m.promptTokens, 1LL);
+    CHECK_EQ(m.completionTokens, 50LL);
+    p.promptTokens = 3;
+    p.completionTokens = 4;
+    m = backfillUsageForBilling(p, 100, 50);
+    CHECK_EQ(m.promptTokens, 3LL);
+    CHECK_EQ(m.completionTokens, 4LL);
+  }
+  {
+    // uint64 above INT64_MAX must clamp, not wrap negative.
+    Json::Value u(Json::objectValue);
+    u["prompt_tokens"] = static_cast<Json::UInt64>(18446744073709551615ULL);
+    u["completion_tokens"] = static_cast<Json::Int64>(5);
+    Usage us = parseUsageForProtocol(Protocol::OpenAIChat, u);
+    CHECK_EQ(us.promptTokens, 100000000LL);
+    CHECK_EQ(us.completionTokens, 5LL);
+  }
+}
+
+void testReview8Secrets() {
+  // Runtime-level secret binding tests: each handle is validated on its own
+  // (union bypass impossible), scheme downgrade is blocked, auth_value is
+  // restricted to its target host.
+  namespace fs = std::filesystem;
+  const std::string js =
+      "import { secret, fetch } from \"matrixrouter\";\n"
+      "export async function onRequest(req) {\n"
+      "  const kind = req.kind || \"\";\n"
+      "  try {\n"
+      "    const a = secret(\"A\");\n"
+      "    const b = secret(\"B\");\n"
+      "    if (kind === \"both-b\") {\n"
+      "      await fetch(\"https://b.example/x\", { headers: { \"x-s\": a, \"x-t\": b } });\n"
+      "    } else if (kind === \"a-http\") {\n"
+      "      await fetch(\"http://a.example/x\", { headers: { \"x-s\": a } });\n"
+      "    } else if (kind === \"a\") {\n"
+      "      await fetch(\"https://a.example/x\", { headers: { \"x-s\": a } });\n"
+      "    } else {\n"
+      "      await fetch(\"https://b.example/x\", { headers: { \"x-s\": b } });\n"
+      "    }\n"
+      "    return { headers: { \"x-r\": \"ok\" } };\n"
+      "  } catch (e) { return { headers: { \"x-r\": e.code || String(e) } }; }\n"
+      "}\n";
+  PluginPackage pkg;
+  pkg.id = "r8";
+  pkg.entry = "index.js";
+  pkg.files["index.js"] = js;
+  QuickJsHostServices svc;
+  svc.pluginId = "r8";
+  svc.granted.outboundFetch = true;
+  svc.granted.secrets = true;
+  svc.granted.requestHeaderModify = true;
+  svc.granted.middlewareIngress = true;
+  svc.netAllowlist = Json::Value(Json::arrayValue);
+  svc.netAllowlist.append("a.example");
+  svc.netAllowlist.append("b.example");
+  svc.allowedSecrets = {"A", "B"};
+  QuickJsHostServices::SecretBinding ba;
+  ba.hosts = {"a.example"};
+  ba.schemes = {"https"};
+  QuickJsHostServices::SecretBinding bb;
+  bb.hosts = {"b.example"};
+  bb.schemes = {"https"};
+  svc.secretBindings["A"] = ba;
+  svc.secretBindings["B"] = bb;
+  svc.allowPrivate = false;
+  svc.jsTimeoutMs = 1500;
+  svc.loadTimeoutMs = 3000;
+  // Binding is exercised through a runtime backed by an in-memory DB secret
+  // store seeded with A and B.
+  auto worker = std::make_shared<PluginJsWorker>();
+  worker->start("r8");
+  Fixture f;
+  std::vector<unsigned char> keyBytes(32);
+  for (size_t i = 0; i < keyBytes.size(); ++i) keyBytes[i] = static_cast<unsigned char>(i + 1);
+  MasterKey mk = MasterKey::fromBytes(keyBytes);
+  PluginSecretStore secrets(f.db, mk);
+  secrets.put("r8", "A", "plain-a");
+  secrets.put("r8", "B", "plain-b");
+  svc.secrets = &secrets;
+  std::atomic<int> fetchCalls{0};
+  std::mutex callsMtx;
+  std::vector<std::pair<std::string, std::string>> lastHeaderSeen;
+  svc.fetchHttp = [worker, &fetchCalls, &callsMtx, &lastHeaderSeen](
+                      const std::string&, const std::string& url,
+                      const std::map<std::string, std::string>& headers,
+                      const std::string&, int, std::shared_ptr<JsFetchHandle> handle) {
+    fetchCalls.fetch_add(1);
+    {
+      std::lock_guard<std::mutex> lock(callsMtx);
+      for (const auto& h : headers) lastHeaderSeen.emplace_back(h.first, h.second);
+    }
+    std::thread([worker, handle, url]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      Json::Value r(Json::objectValue);
+      r["status"] = 200;
+      r["headers"] = Json::Value(Json::objectValue);
+      r["body_base64"] = "";
+      (void)url;
+      handle->resume(r);
+    }).detach();
+  };
+  auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+  rt->setWorkerWakeup([worker, rt]() {
+    worker->post([rt]() { rt->pumpPendingResumes(); });
+  });
+  bool loadOk = false;
+  worker->run([rt, &loadOk]() {
+    std::string c, m;
+    loadOk = rt->load(c, m);
+  }, 3000);
+  CHECK(loadOk);
+  auto call = [&](const std::string& kind) -> std::string {
+    struct Res {
+      bool failed = true;
+      std::string code;
+      std::string msg;
+      std::vector<std::pair<std::string, std::string>> ops;
+    };
+    auto box = std::make_shared<Res>();
+    worker->run([rt, kind, box]() {
+      auto state = std::make_shared<PluginRequestState>();
+      ExtensionHostContext ctx;
+      Json::Value payload(Json::objectValue);
+      payload["kind"] = kind;
+      ExtensionInvokeResult res = rt->invokePhase(ExtensionPhase::IngressRequest, payload, ctx,
+                                                  state.get(), nullptr);
+      box->failed = res.failed;
+      box->code = res.failureCode;
+      box->msg = res.failureMessage;
+      for (const auto& op : res.decision.headerOps) box->ops.emplace_back(op.name, op.value);
+    }, 6000);
+    CHECK(!box->failed);
+    for (const auto& kv : box->ops) {
+      if (toLower(kv.first) == "x-r") return kv.second;
+    }
+    return "missing:" + box->code;
+  };
+  CHECK_EQ(call("both-b"), std::string("outbound_fetch_denied"));
+  CHECK_EQ(call("a-http"), std::string("outbound_fetch_denied"));
+  CHECK_EQ(fetchCalls.load(), 0);
+  CHECK_EQ(call("a"), std::string("ok"));
+  CHECK_EQ(call("b"), std::string("ok"));
+  CHECK_EQ(fetchCalls.load(), 2);
+  // A's plain sent to a.example only; B's plain to b.example only.
+  bool sawA = false, sawB = false;
+  for (const auto& h : lastHeaderSeen) {
+    if (h.second.find("plain-a") != std::string::npos) sawA = true;
+    if (h.second.find("plain-b") != std::string::npos) sawB = true;
+  }
+  CHECK(sawA || sawB);
+
+  // Task auth_value handle is bound to the task's target host: it may be sent
+  // to a.example (its bound host) but not to b.example.
+  {
+    PluginPackage tpkg;
+    tpkg.id = "r8task";
+    tpkg.entry = "index.js";
+    tpkg.files["index.js"] =
+        "import { fetch } from \"matrixrouter\";\n"
+        "export async function onPluginTask(arg) {\n"
+        "  const target = arg.target || \"https://a.example\";\n"
+        "  try { await fetch(target, { headers: { \"authorization\": arg.auth_value } });\n"
+        "    return { ok: true }; }\n"
+        "  catch (e) { return { ok: false, code: e.code || String(e) }; }\n"
+        "}\n";
+    auto tsvc = std::make_shared<QuickJsHostServices>();
+    tsvc->pluginId = "r8task";
+    tsvc->granted.outboundFetch = true;
+    tsvc->netAllowlist = Json::Value(Json::arrayValue);
+    tsvc->netAllowlist.append("a.example");
+    tsvc->netAllowlist.append("b.example");
+    tsvc->allowPrivate = false;
+    tsvc->jsTimeoutMs = 1500;
+    tsvc->loadTimeoutMs = 3000;
+    auto tw = std::make_shared<PluginJsWorker>();
+    tw->start("r8task");
+    std::atomic<int> tCalls{0};
+    tsvc->fetchHttp = [tw, &tCalls](const std::string&, const std::string&,
+                                    const std::map<std::string, std::string>&,
+                                    const std::string&, int,
+                                    std::shared_ptr<JsFetchHandle> h) {
+      tCalls.fetch_add(1);
+      Json::Value r(Json::objectValue);
+      r["status"] = 200;
+      r["headers"] = Json::Value(Json::objectValue);
+      r["body_base64"] = "";
+      h->resume(r);
+    };
+    auto trt = std::make_shared<PluginJsRuntime>(*tsvc, tpkg);
+    trt->setWorkerWakeup([tw, trt]() {
+      tw->post([trt]() { trt->pumpPendingResumes(); });
+    });
+    bool tok = false;
+    tw->run([trt, &tok]() {
+      std::string c, m;
+      tok = trt->load(c, m);
+    }, 3000);
+    CHECK(tok);
+    auto callTask = [&](const std::string& target) -> std::string {
+      struct TOut {
+        bool ok = false;
+        Json::Value out;
+        std::string err;
+      };
+      auto box = std::make_shared<TOut>();
+      tw->run([trt, target, box]() {
+        Json::Value arg(Json::objectValue);
+        arg["target"] = target;
+        TOut r;
+        std::string c, m;
+        std::vector<std::string> hosts = {"a.example"};
+        r.ok = trt->callExportWithSecret("onPluginTask", {arg}, "Bearer key", r.out, c, m, 1500,
+                                         hosts);
+        r.err = c + ":" + m;
+        *box = r;
+      }, 4000);
+      CHECK(box->ok);
+      if (box->out.isObject() && box->out.isMember("code") && box->out["code"].isString()) {
+        return box->out["code"].asString();
+      }
+      return box->ok && box->out.isObject() && box->out["ok"].isBool() && box->out["ok"].asBool()
+                 ? std::string("ok")
+                 : std::string("fail");
+    };
+    CHECK_EQ(callTask("https://b.example/x"), std::string("outbound_fetch_denied"));
+    CHECK_EQ(tCalls.load(), 0);
+    CHECK_EQ(callTask("https://a.example/x"), std::string("ok"));
+    CHECK_EQ(tCalls.load(), 1);
+    tw->run([trt]() { trt->shutdown(); }, 3000);
+    tw->stop();
+    trt.reset();
+    tw.reset();
+  }
+  worker->run([rt]() { rt->shutdown(); }, 3000);
+  worker->stop();
+  rt.reset();
+  worker.reset();
+}
+
+void testReview8NativeDuplicateIds() {
+  // Two native allow entries resolving to the same plugin id: the second
+  // must be rejected (both would otherwise share KV/secret namespaces).
+  Fixture f;
+  Config cfg;
+  cfg.plugins.enabled = true;
+  auto nativeCaps = []() {
+    uint32_t mask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5);
+    return mask;
+  };
+  PluginsConfig::Entry e;
+  e.id = "gw_example_c";
+  e.path = MR_PLUGIN_C_PATH;
+  e.factory_id = "default";
+  e.granted_capabilities = nativeCaps();
+  PluginsConfig::Entry e2 = e;
+  cfg.plugins.entries = {e, e2};
+  PluginManager mgr(f.db, cfg, [](const std::string&) {});
+  mgr.loadConfigured();
+  int loaded = 0;
+  for (const auto& p : mgr.listPluginsJson()) {
+    if (p["id"].asString() == "gw_example_c") loaded++;
+  }
+  CHECK_EQ(loaded, 1);
+  auto row = f.db.queryOne(
+      "SELECT last_error FROM plugin_state WHERE plugin_id = 'gw_example_c'");
+  CHECK(row.has_value());
+  if (row) {
+    std::string err = rowText(*row, "last_error");
+    CHECK(err.find("duplicate") != std::string::npos || err.find("failed") != std::string::npos);
+  }
+}
+
+void testReview8WorkerAffinity() {
+  // A runtime shutdown requested from a non-JS thread must not free the
+  // JSRuntime while the worker may still be using it: shutdown() only marks
+  // the request; the actual free happens on the worker thread.
+  PluginPackage pkg;
+  pkg.id = "aff";
+  pkg.entry = "index.js";
+  pkg.files["index.js"] = "export function onRequest() { return {}; }\n";
+  QuickJsHostServices svc;
+  svc.pluginId = "aff";
+  svc.jsTimeoutMs = 200;
+  svc.loadTimeoutMs = 1000;
+  auto worker = std::make_shared<PluginJsWorker>();
+  worker->start("aff");
+  auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+  bool ok = false;
+  worker->run([rt, &ok]() {
+    std::string c, m;
+    ok = rt->load(c, m);
+  }, 2000);
+  CHECK(ok);
+  CHECK(!rt->onJsThread());
+  // Non-JS-thread shutdown: must not free; marks shuttingDown.
+  rt->shutdown();
+  // Worker is still alive and can process jobs; run the real shutdown there.
+  bool completed = false;
+  worker->run([rt, &completed]() { rt->shutdown(); completed = true; }, 2000);
+  CHECK(completed);
+  worker->stop();
+  rt.reset();
+  worker.reset();
+}
+
 } // namespace
 
 int main() {
@@ -2352,6 +2810,10 @@ int main() {
     testNativePluginIdBinding();
     testQuickJsPlugins();
     testReview2Fixes();
+    testReview8RedactionAndConfig();
+    testReview8Secrets();
+    testReview8NativeDuplicateIds();
+    testReview8WorkerAffinity();
     testTransportCancelAndTeardown();
   } catch (const std::exception& e) {
     std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";

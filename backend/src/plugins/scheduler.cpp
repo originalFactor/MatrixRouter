@@ -46,10 +46,32 @@ Json::Value buildTaskPayload(AppState& state, const ProviderAccount& account,
   snapshot["template_base_url"] = redactUrlForPlugin(tpl.baseUrl);
   if (cfgNode) {
     const Json::Value& n = *cfgNode;
-    if (n["url"].isString()) snapshot["url"] = n["url"];
+    if (n["url"].isString()) snapshot["url"] = redactUrlForPlugin(n["url"].asString());
     if (n["method"].isString()) snapshot["method"] = n["method"];
-    if (n["headers"].isObject()) snapshot["headers"] = n["headers"];
-    if (n["body"].isObject() || n["body"].isString()) snapshot["body"] = n["body"];
+    if (n["headers"].isObject()) {
+      Json::Value sh(Json::objectValue);
+      for (const auto& name : n["headers"].getMemberNames()) {
+        if (isCredentialName(toLower(name))) continue;
+        sh[name] = n["headers"][name];
+      }
+      snapshot["headers"] = sh;
+    }
+    if (n["body"].isObject() || n["body"].isString()) {
+      if (n["body"].isString()) {
+        // Body may embed a URL with credential query params; redact those.
+        std::string b = redactUrlForPlugin(n["body"].asString());
+        snapshot["body"] = b;
+      } else {
+        Json::Value sb(Json::objectValue);
+        for (const auto& name : n["body"].getMemberNames()) {
+          if (isCredentialName(toLower(name))) continue;
+          const auto& v = n["body"][name];
+          if (v.isString()) sb[name] = redactUrlForPlugin(v.asString());
+          else sb[name] = v;
+        }
+        snapshot["body"] = sb;
+      }
+    }
     if (n["response_path"].isString()) snapshot["response_path"] = n["response_path"];
     if (n["scale"].isNumeric()) snapshot["scale"] = n["scale"];
     if (n["currency"].isString()) snapshot["currency"] = n["currency"];

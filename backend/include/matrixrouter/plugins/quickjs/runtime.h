@@ -124,9 +124,14 @@ class PluginJsRuntime {
   // gets `auth_value` set to an opaque, host-registered secret handle (bound to
   // this runtime and cleared by clearSecretTokens()/shutdown). JS cannot read
   // or forge it; only fetch() resolves it.
+  // `authSecretHosts` binds the auth handle to those hosts (empty = plugin
+  // net_allowlist); `authSecretSchemes` similarly (empty = https, or any
+  // scheme with allow_private).
   bool callExportWithSecret(const std::string& name, const std::vector<Json::Value>& args,
                             const std::string& authSecret, Json::Value& outJson,
-                            std::string& errorCode, std::string& errorMessage, int timeoutMs);
+                            std::string& errorCode, std::string& errorMessage, int timeoutMs,
+                            std::vector<std::string> authSecretHosts = {},
+                            std::vector<std::string> authSecretSchemes = {});
 
   // Invokes a lifecycle-registered route handler by index.
   bool invokeRoute(int handlerIndex, const Json::Value& requestArg, Json::Value& outJson,
@@ -160,7 +165,11 @@ class PluginJsRuntime {
   uint64_t progressHeartbeat() const;
   // True while a call is blocked awaiting an external event (pending fetch).
   bool awaitingExternal() const;
+  // Frees the JS runtime. Safe to call from the worker thread; when called
+  // from another thread it only marks shutdown as requested (JS is freed by
+  // the owner thread, or leaked rather than freed concurrently).
   void shutdown();
+  bool onJsThread() const;
 
   uint64_t calls() const { return calls_.load(); }
   uint64_t errors() const { return errors_.load(); }

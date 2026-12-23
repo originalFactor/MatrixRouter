@@ -199,38 +199,80 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
         if (v.isString() && !v.asString().empty()) e.net_allowlist.push_back(v.asString());
       }
     }
-    if (item["secrets"].isArray()) {
+    if (item.isMember("secrets") && !item["secrets"].isNull()) {
+      if (!item["secrets"].isArray()) {
+        throw ConfigError("plugins.allow secrets must be an array");
+      }
       for (const auto& v : item["secrets"]) {
+        PluginsConfig::Entry::SecretSpec spec;
         if (v.isString()) {
-          e.secrets.push_back(v.asString());
-          PluginsConfig::Entry::SecretSpec spec;
           spec.name = v.asString();
-          e.secret_specs.push_back(std::move(spec));
-        } else if (v.isObject() && v["name"].isString()) {
-          e.secrets.push_back(v["name"].asString());
-          PluginsConfig::Entry::SecretSpec spec;
+          if (spec.name.empty()) {
+            throw ConfigError("plugins.allow secrets entry name must not be empty");
+          }
+        } else if (v.isObject()) {
+          if (!v.isMember("name") || !v["name"].isString() || v["name"].asString().empty()) {
+            throw ConfigError("plugins.allow secrets object requires a non-empty name");
+          }
           spec.name = v["name"].asString();
-          if (v["hosts"].isArray()) {
+          if (v.isMember("hosts") && !v["hosts"].isNull()) {
+            if (!v["hosts"].isArray() || v["hosts"].empty()) {
+              throw ConfigError("plugins.allow secrets hosts must be a non-empty array of hosts");
+            }
             for (const auto& h : v["hosts"]) {
-              if (h.isString() && !h.asString().empty()) spec.hosts.push_back(h.asString());
+              if (!h.isString() || h.asString().empty()) {
+                throw ConfigError(
+                    "plugins.allow secrets hosts entries must be non-empty strings");
+              }
+              spec.hosts.push_back(h.asString());
             }
           }
-          if (v["scheme"].isString()) spec.schemes.push_back(toLower(v["scheme"].asString()));
-          if (v["schemes"].isArray()) {
+          if (v.isMember("scheme") && !v["scheme"].isNull()) {
+            if (!v["scheme"].isString() ||
+                (v["scheme"].asString() != "http" && v["scheme"].asString() != "https")) {
+              throw ConfigError("plugins.allow secrets scheme must be http or https");
+            }
+            spec.schemes.push_back(toLower(v["scheme"].asString()));
+          }
+          if (v.isMember("schemes") && !v["schemes"].isNull()) {
+            if (!v["schemes"].isArray() || v["schemes"].empty()) {
+              throw ConfigError(
+                  "plugins.allow secrets schemes must be a non-empty array of http/https");
+            }
             for (const auto& sc : v["schemes"]) {
-              if (sc.isString()) spec.schemes.push_back(toLower(sc.asString()));
+              if (!sc.isString() ||
+                  (sc.asString() != "http" && sc.asString() != "https")) {
+                throw ConfigError("plugins.allow secrets schemes entries must be http or https");
+              }
+              spec.schemes.push_back(toLower(sc.asString()));
             }
           }
-          e.secret_specs.push_back(std::move(spec));
+        } else {
+          throw ConfigError("plugins.allow secrets entries must be strings or objects");
         }
+        for (const auto& prev : e.secret_specs) {
+          if (prev.name == spec.name) {
+            throw ConfigError("plugins.allow duplicate secret spec: " + spec.name);
+          }
+        }
+        e.secrets.push_back(spec.name);
+        e.secret_specs.push_back(std::move(spec));
       }
     }
     e.secret_env_prefix = jsonString(item, "secret_env_prefix");
     if (e.path.empty()) throw ConfigError("plugins.allow entry requires path");
     if (e.id.empty()) throw ConfigError("plugins.allow entry requires id");
-    for (const auto& prev : p.entries) {
-      if (prev.id == e.id) {
-        throw ConfigError("plugins.allow duplicate id: " + e.id);
+    {
+      auto boundId = [](std::string id) {
+        if (id.rfind("ns:", 0) == 0) id = id.substr(3);
+        return id;
+      };
+      std::string myBound = boundId(e.id);
+      if (myBound.empty()) throw ConfigError("plugins.allow entry id is empty");
+      for (const auto& prev : p.entries) {
+        if (boundId(prev.id) == myBound) {
+          throw ConfigError("plugins.allow duplicate id: " + e.id);
+        }
       }
     }
     p.entries.push_back(std::move(e));
