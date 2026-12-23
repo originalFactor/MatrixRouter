@@ -242,9 +242,47 @@ bool isValidHeaderField(const std::string& s, bool name) {
 
 bool isCredentialHeader(const std::string& name) {
   std::string ln = toLower(name);
-  return ln == "authorization" || ln == "x-api-key" || ln == "api-key" ||
-         ln == "proxy-authorization" || ln == "cookie" || ln == "set-cookie" ||
-         ln == "x-goog-api-key" || ln == "x-auth-token" || ln == "x-access-token";
+  if (ln == "authorization" || ln == "x-api-key" || ln == "api-key" ||
+      ln == "proxy-authorization" || ln == "cookie" || ln == "set-cookie" ||
+      ln == "x-goog-api-key" || ln == "x-auth-token" || ln == "x-access-token" ||
+      ln == "www-authenticate" || ln == "x-amz-security-token") {
+    return true;
+  }
+  // Heuristic: any header name carrying a credential word is redacted too
+  // (covers provider-specific auth headers such as Ocp-Apim-Subscription-Key,
+  // x-custom-secret, x-api-token ...).
+  static const char* kWords[] = {"auth", "token", "secret", "key", "credential",
+                                 "session", "signature", "password", "cookie"};
+  for (const char* w : kWords) {
+    if (ln.find(w) != std::string::npos) return true;
+  }
+  return false;
+}
+
+// Redacts credential-looking query parameter values from a URL before the URL
+// is exposed to plugins.
+std::string redactUrlCredentials(const std::string& url) {
+  size_t q = url.find('?');
+  if (q == std::string::npos) return url;
+  std::string out = url.substr(0, q + 1);
+  std::string query = url.substr(q + 1);
+  size_t pos = 0;
+  bool first = true;
+  while (pos <= query.size()) {
+    size_t amp = query.find('&', pos);
+    std::string pair = query.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+    if (!first) out += "&";
+    first = false;
+    size_t eq = pair.find('=');
+    if (eq != std::string::npos && isCredentialHeader(pair.substr(0, eq))) {
+      out += pair.substr(0, eq + 1) + "REDACTED";
+    } else {
+      out += pair;
+    }
+    if (amp == std::string::npos) break;
+    pos = amp + 1;
+  }
+  return out;
 }
 
 bool isAllowedHeaderModification(const std::string& lname) {
@@ -1363,7 +1401,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         upCtx.baseUrl = cand.tpl.baseUrl;
         Json::Value payload(Json::objectValue);
         payload["method"] = upstreamMethod;
-        payload["url"] = upstreamUrl;
+        payload["url"] = redactUrlCredentials(upstreamUrl);
         // Redact credential-bearing headers before handing the payload to
         // plugins: authorization / api keys must never enter JS or a plugin.
         Json::Value hdrJson(Json::objectValue);

@@ -231,10 +231,16 @@ void runPluginTaskScheduler(AppState& state) {
       } catch (const std::exception&) {
         continue;
       }
+      // The task must name the plugin that will receive the account's provider
+      // key; when exactly one plugin handles the task type it is inferred,
+      // otherwise the periodic scan skips (no implicit fallback).
+      std::string targetPlugin = state.plugins ? state.plugins->taskPluginId(taskType)
+                                               : std::string();
+      if (targetPlugin.empty()) continue;
       std::string idem = taskType + ":" + account.id + ":" + std::to_string(bucket);
       try {
-        std::string taskId = state.pluginTasks->enqueue("", account.id, taskType, idem,
-                                                        dumpJson(snapshot), now, 5);
+        std::string taskId = state.pluginTasks->enqueue(targetPlugin, account.id, taskType,
+                                                        idem, dumpJson(snapshot), now, 5);
         Json::Value detail(Json::objectValue);
         detail["type"] = taskType;
         detail["account_id"] = account.id;

@@ -177,6 +177,36 @@ void registerPluginRoutes() {
         }
         std::string method = upperMethod(req);
         std::string fullPath = "/" + ns + "/api/" + tail;
+        // Opaque-origin plugin frontends (sandboxed iframe) send `Origin: null`.
+        // Only that origin gets a CORS grant, and only on public routes.
+        std::string origin = req->getHeader("origin");
+        bool opaqueOrigin = origin == "null";
+        if (method == "OPTIONS") {
+          // Preflight for a public route (JSON POST from the plugin iframe).
+          auto routes = state.plugins->listRoutes();
+          const PluginRouteInfo* pre = nullptr;
+          for (const auto& r : routes) {
+            if (r.path == fullPath && r.auth == "public") {
+              pre = &r;
+              break;
+            }
+          }
+          if (!pre) {
+            cb(errorResponse(404, "not_found", "Not found"));
+            return;
+          }
+          auto resp = drogon::HttpResponse::newHttpResponse();
+          resp->setStatusCode(drogon::k204NoContent);
+          if (opaqueOrigin) {
+            resp->addHeader("Access-Control-Allow-Origin", "null");
+            resp->addHeader("Access-Control-Allow-Headers", "content-type");
+            resp->addHeader("Access-Control-Allow-Methods", pre->method);
+            resp->addHeader("Access-Control-Max-Age", "60");
+            resp->addHeader("Vary", "Origin");
+          }
+          cb(resp);
+          return;
+        }
         PluginRouteRequest pr;
         pr.method = method;
         pr.path = fullPath;
@@ -229,13 +259,10 @@ void registerPluginRoutes() {
             drogon::CT_CUSTOM, res.contentType.empty() ? "application/json" : res.contentType);
         resp->setBody(res.body);
         resp->addHeader("X-Content-Type-Options", "nosniff");
-        if (match->auth == "public") {
-          // Plugin frontends run in an opaque-origin sandboxed iframe; their
-          // fetch() of a public plugin route needs an explicit CORS grant
-          // (credential-less only: no Allow-Credentials / cookie access).
-          resp->addHeader("Access-Control-Allow-Origin", "*");
-          resp->addHeader("Access-Control-Allow-Headers", "content-type");
-          resp->addHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH");
+        if (match->auth == "public" && opaqueOrigin) {
+          // Only the opaque-origin (null) plugin iframe gets a CORS grant, and
+          // never with credentials: no Allow-Credentials / cookie access.
+          resp->addHeader("Access-Control-Allow-Origin", "null");
           resp->addHeader("Vary", "Origin");
         }
         for (const auto& kv : res.headers) {
@@ -243,7 +270,8 @@ void registerPluginRoutes() {
         }
         cb(resp);
       },
-      {drogon::Get, drogon::Post, drogon::Put, drogon::Delete, drogon::Patch});
+      {drogon::Get, drogon::Post, drogon::Put, drogon::Delete, drogon::Patch,
+       drogon::Options});
 }
 
 } // namespace mr

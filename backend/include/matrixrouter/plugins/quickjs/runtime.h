@@ -102,12 +102,8 @@ class PluginJsRuntime {
   // plugin tasks and route handlers).
   void setTaskContext(const Json::Value& ctxJson);
   void resetTaskContext();
-  // Registers a one-shot secret for the current task and returns an opaque
-  // token to pass as the task's auth_value reference. The plaintext is only
-  // resolvable by fetch() for this plugin; the token is random and bound to
-  // this runtime, so JS cannot forge a reference to other/other-task secrets.
-  std::string setTaskSecretValue(const std::string& value);
-  // Drops all secret tokens (end of task / unload).
+  // Drops all opaque secret handles issued by this runtime (end of task /
+  // unload).
   void clearSecretTokens();
   // Replaces the plugin config seen by config().
   void updateConfig(const Json::Value& config);
@@ -117,6 +113,13 @@ class PluginJsRuntime {
   bool callExport(const std::string& name, const std::vector<Json::Value>& args,
                   Json::Value& outJson, std::string& errorCode, std::string& errorMessage,
                   int timeoutMs);
+  // Like callExport, but if `authSecret` is non-empty the first object argument
+  // gets `auth_value` set to an opaque, host-registered secret handle (bound to
+  // this runtime and cleared by clearSecretTokens()/shutdown). JS cannot read
+  // or forge it; only fetch() resolves it.
+  bool callExportWithSecret(const std::string& name, const std::vector<Json::Value>& args,
+                            const std::string& authSecret, Json::Value& outJson,
+                            std::string& errorCode, std::string& errorMessage, int timeoutMs);
 
   // Invokes a lifecycle-registered route handler by index.
   bool invokeRoute(int handlerIndex, const Json::Value& requestArg, Json::Value& outJson,
@@ -184,9 +187,20 @@ class PluginJsWorker {
 
   // Runs fn on the worker thread and waits up to timeoutMs. Returns false on
   // timeout (the caller treats it as a plugin_timeout failure).
+  // Result of a run() attempt. `queued` means the job was discarded before it
+  // started (queue full, stop, or an earlier job still running): the caller
+  // must treat this as "busy/not started", not as the plugin's own failure.
+  struct RunOutcome {
+    bool completed = false; // fn finished (it may still have failed internally)
+    bool queued = false;    // never started (queue full / worker stopping)
+    bool timedOut = false;  // started but exceeded the wait deadline
+  };
   bool run(const std::function<void()>& fn, int timeoutMs,
            std::function<bool()> yieldable = nullptr,
            std::function<uint64_t()> progress = nullptr);
+  RunOutcome runOutcome(const std::function<void()>& fn, int timeoutMs,
+                        std::function<bool()> yieldable = nullptr,
+                        std::function<uint64_t()> progress = nullptr);
 
   // Posts an asynchronous job (does not wait). Used for timer callbacks.
   void post(std::function<void()> fn);

@@ -906,7 +906,7 @@ async function main() {
       observation_fail_policy: "fail_open",
       allow: [
         {
-          id: "example-c",
+          id: "gw_example_c",
           path: cDll.replace(/\\/g, "/"),
           factory_id: "default",
           sha256: sha256File(cDll),
@@ -914,7 +914,7 @@ async function main() {
           fail_policy: "fail_open",
         },
         {
-          id: "example-cpp",
+          id: "gw_example_cpp",
           path: cppDll.replace(/\\/g, "/"),
           factory_id: "default",
           sha256: sha256File(cppDll),

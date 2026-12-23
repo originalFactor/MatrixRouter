@@ -128,24 +128,32 @@ bool irEventFromJson(const Json::Value& j, IREvent& out, std::string& errorMessa
                      : 0;
   if (j.isMember("usage") && j["usage"].isObject()) {
     const Json::Value& u = j["usage"];
+    // Clamp every usage counter: a plugin provider must not be able to report
+    // negative or absurd token counts (free requests or gross overcharging).
+    auto clampUsage = [](int64_t v) {
+      constexpr int64_t kMax = 100000000LL; // 100M tokens per counter
+      if (v < 0) return static_cast<int64_t>(0);
+      if (v > kMax) return kMax;
+      return v;
+    };
     if (u.isMember("prompt_tokens") && u["prompt_tokens"].isNumeric()) {
-      out.usage.promptTokens = u["prompt_tokens"].asInt64();
+      out.usage.promptTokens = clampUsage(u["prompt_tokens"].asInt64());
       out.usage.hasPrompt = true;
     }
     if (u.isMember("completion_tokens") && u["completion_tokens"].isNumeric()) {
-      out.usage.completionTokens = u["completion_tokens"].asInt64();
+      out.usage.completionTokens = clampUsage(u["completion_tokens"].asInt64());
       out.usage.hasCompletion = true;
     }
     if (u.isMember("cache_read_tokens") && u["cache_read_tokens"].isNumeric()) {
-      out.usage.cacheReadTokens = u["cache_read_tokens"].asInt64();
+      out.usage.cacheReadTokens = clampUsage(u["cache_read_tokens"].asInt64());
       out.usage.hasCacheRead = true;
     }
     if (u.isMember("cache_write_tokens") && u["cache_write_tokens"].isNumeric()) {
-      out.usage.cacheWriteTokens = u["cache_write_tokens"].asInt64();
+      out.usage.cacheWriteTokens = clampUsage(u["cache_write_tokens"].asInt64());
       out.usage.hasCacheWrite = true;
     }
     if (u.isMember("reasoning_tokens") && u["reasoning_tokens"].isNumeric()) {
-      out.usage.reasoningTokens = u["reasoning_tokens"].asInt64();
+      out.usage.reasoningTokens = clampUsage(u["reasoning_tokens"].asInt64());
       out.usage.hasReasoning = true;
     }
   }

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -17,8 +18,11 @@ namespace mr {
 struct PluginRequestState {
   // extension id -> revision -> JSON snapshot (borrowed by plugins during hooks)
   std::map<std::string, std::map<uint32_t, std::string>> extensions;
-  // plugin id -> request-private KV
+  // plugin id -> request-private KV. Guarded by `kvMutex` because a worker job
+  // that outlived its hook deadline may still touch it from the worker thread
+  // while the executor advances on its own thread.
   std::unordered_map<std::string, std::unordered_map<std::string, std::string>> kv;
+  std::shared_ptr<std::mutex> kvMutex = std::make_shared<std::mutex>();
 
   void setExtension(const std::string& id, uint32_t revision, const std::string& data);
 };

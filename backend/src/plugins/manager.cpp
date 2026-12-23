@@ -288,6 +288,7 @@ int32_t nativeHostKvSet(void* ctx, const char* key, const char* value) {
   if (!key || !*key || std::strlen(key) > 128 || !value) return GW_ERR_INVALID_ARGUMENT;
   size_t valueLen = std::strlen(value);
   if (valueLen > 64 * 1024) return GW_ERR_INVALID_ARGUMENT;
+  std::lock_guard<std::mutex> kvLock(*state->kvMutex);
   auto& kv = state->kv[p->pluginId];
   size_t total = valueLen;
   for (const auto& e : kv) {
@@ -306,11 +307,16 @@ int32_t nativeHostKvGet(void* ctx, const char* key, char* outBuf, size_t* inoutL
   PluginRequestState* state = nativeCurrentState();
   if (!state) return GW_ERR_DENIED;
   if (!key || !inoutLen) return GW_ERR_INVALID_ARGUMENT;
-  auto it = state->kv.find(p->pluginId);
-  if (it == state->kv.end()) return GW_ERR_NOT_FOUND;
-  auto vit = it->second.find(key);
-  if (vit == it->second.end()) return GW_ERR_NOT_FOUND;
-  std::string r = copyToBuffer(vit->second, outBuf, inoutLen);
+  std::string value;
+  {
+    std::lock_guard<std::mutex> kvLock(*state->kvMutex);
+    auto it = state->kv.find(p->pluginId);
+    if (it == state->kv.end()) return GW_ERR_NOT_FOUND;
+    auto vit = it->second.find(key);
+    if (vit == it->second.end()) return GW_ERR_NOT_FOUND;
+    value = vit->second;
+  }
+  std::string r = copyToBuffer(value, outBuf, inoutLen);
   if (r == "ok") return GW_OK;
   if (r == "too_small") return GW_ERR_TOO_SMALL;
   return GW_ERR_INVALID_ARGUMENT;
@@ -323,8 +329,11 @@ int32_t nativeHostKvDelete(void* ctx, const char* key) {
   PluginRequestState* state = nativeCurrentState();
   if (!state) return GW_ERR_DENIED;
   if (!key) return GW_ERR_INVALID_ARGUMENT;
-  auto it = state->kv.find(p->pluginId);
-  if (it != state->kv.end()) it->second.erase(key);
+  {
+    std::lock_guard<std::mutex> kvLock(*state->kvMutex);
+    auto it = state->kv.find(p->pluginId);
+    if (it != state->kv.end()) it->second.erase(key);
+  }
   return GW_OK;
 }
 
@@ -472,6 +481,51 @@ int32_t nativeV2KvGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen
   if (!p || !key || !inoutLen) return GW_ERR_INVALID_ARGUMENT;
   if (!p->granted.persistentKv) return GW_ERR_DENIED;
   return GW_ERR_NOT_FOUND;
+}
+
+// True when a textual IP (as produced by the resolver) is in a private,
+// loopback, link-local, CGNAT, multicast, unspecified, reserved or
+// documentation range. Used to pin/filter resolved endpoints.
+bool isPrivateIpString(const std::string& ip) {
+  in_addr v4{};
+  in6_addr v6{};
+  if (inet_pton(AF_INET, ip.c_str(), &v4) == 1) {
+    unsigned int x = ntohl(v4.s_addr);
+    unsigned int a = (x >> 24) & 0xff, b = (x >> 16) & 0xff;
+    if (a == 0 || a == 10 || a == 127) return true;
+    if (a == 100 && b >= 64 && b <= 127) return true;
+    if (a == 169 && b == 254) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    if (a == 192 && b == 168) return true;
+    if (a == 192 && b == 0) return true;
+    if (a == 198 && (b == 18 || b == 19)) return true;
+    if (a == 198 && b == 51) return true;
+    if (a == 203 && b == 0) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (inet_pton(AF_INET6, ip.c_str(), &v6) == 1) {
+    const unsigned char* a = v6.s6_addr;
+    bool v4mapped = true;
+    for (int i = 0; i < 10; ++i) if (a[i] != 0) v4mapped = false;
+    if (v4mapped && a[10] == 0xff && a[11] == 0xff) {
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", a[12], a[13], a[14], a[15]);
+      return isPrivateIpString(buf);
+    }
+    bool allZero = true;
+    for (int i = 0; i < 16; ++i) if (a[i] != 0) allZero = false;
+    if (allZero) return true; // ::
+    if (a[0] == 0 && a[15] == 1) {
+      bool onlyOne = true;
+      for (int i = 0; i < 15; ++i) if (a[i] != 0) onlyOne = false;
+      if (onlyOne) return true; // ::1
+    }
+    if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) return true;
+    if ((a[0] & 0xfe) == 0xfc) return true;
+    return false;
+  }
+  return false;
 }
 
 // Best-effort DNS check: true if the host resolves to any loopback/private/
@@ -677,6 +731,12 @@ struct JsExtensionProvider : public ExtensionProvider,
       }
     }
     UpstreamConnection conn(transportOptions);
+    if (!job.allowPrivate) {
+      // Pin: the transport filters the freshly resolved endpoints with this
+      // predicate and connects using exactly the accepted list (no second
+      // resolution -> no DNS-rebinding window between check and connect).
+      conn.setIpFilter([](const std::string& ip) { return !isPrivateIpString(ip); });
+    }
     UpstreamRequest req;
     req.method = job.method;
     req.url = job.url;
@@ -1063,11 +1123,20 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
         }
       }
       if (pr.short_circuit_status > 0) {
+        if (pr.short_circuit_status < 100 || pr.short_circuit_status > 599) {
+          return fail("plugin_invalid_response", "short-circuit status out of range");
+        }
         PluginHttpResponse resp;
         resp.status = pr.short_circuit_status;
         resp.contentType = gwToStd(pr.short_circuit_content_type);
+        if (containsHeaderBreak(resp.contentType)) {
+          return fail("plugin_invalid_response", "short-circuit content-type contains CR/LF");
+        }
         if (resp.contentType.empty()) resp.contentType = "application/json";
         resp.body = gwToStd(pr.short_circuit_body);
+        if (resp.body.size() > 1024 * 1024) {
+          return fail("plugin_invalid_response", "short-circuit body too large");
+        }
         out.decision.shortCircuit = std::move(resp);
       }
       t_nativeInvocation = prevInv;
@@ -1213,14 +1282,19 @@ ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, Extensio
   auto resultBox = std::make_shared<ValueBox<ExtensionInvokeResult>>();
   auto self = shared_from_this();
   std::shared_ptr<PluginRequestState> reqStateOwner = call.stateRef;
-  if (!reqStateOwner && call.state) {
-    // Non-owning alias for callers that keep their state on the stack for the
-    // duration of the call (no deferred access can outlive them in tests).
-    reqStateOwner = std::shared_ptr<PluginRequestState>(call.state, [](PluginRequestState*) {});
+  PluginRequestState* callerState = call.state;
+  if (!reqStateOwner && callerState) {
+    // Own a copy for the worker job so no raw stack pointer can outlive the
+    // caller. The copy's kv is merged back after the wait (bounded: a job that
+    // already timed out is cancelled and will not run).
+    reqStateOwner = std::make_shared<PluginRequestState>();
+    std::lock_guard<std::mutex> lock(*callerState->kvMutex);
+    reqStateOwner->kv = callerState->kv;
+    reqStateOwner->extensions = callerState->extensions;
   }
   PluginRequestMeta meta = call.meta;
   int timeoutMs = services ? services->jsTimeoutMs : 500;
-  bool ran = worker->run(
+  auto outcome = worker->runOutcome(
       [self, phase, payload, hostCtx, reqStateOwner, meta, resultBox]() {
         if (!self->js) return;
         ExtensionInvokeResult r = self->js->invokePhase(
@@ -1236,14 +1310,32 @@ ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, Extensio
     std::lock_guard<std::mutex> lock(resultBox->mtx);
     result = resultBox->value;
   }
+  bool ran = outcome.completed;
   if (!ran) {
     out.failed = true;
-    out.failureCode = "plugin_timeout";
-    out.failureMessage = "plugin invocation exceeded worker timeout";
     errors.fetch_add(1);
-    breaker.trip(breakerSeconds, monotonicMs(), "plugin_timeout");
+    if (outcome.queued) {
+      // Never started (queue full / worker busy): not the plugin's own
+      // failure, so it must not trip the circuit breaker.
+      out.failureCode = "plugin_busy";
+      out.failureMessage = "plugin worker busy; hook not started";
+    } else {
+      out.failureCode = "plugin_timeout";
+      out.failureMessage = "plugin invocation exceeded worker timeout";
+      breaker.trip(breakerSeconds, monotonicMs(), "plugin_timeout");
+    }
   } else {
     out = result;
+    if (callerState && reqStateOwner.get() != callerState) {
+      // Copy-on-call path: fold the plugin's requestKv changes back into the
+      // caller's state (only for a completed call; a timed-out job is dropped
+      // by the worker claim and never observed here).
+      std::lock_guard<std::mutex> copyLock(*reqStateOwner->kvMutex);
+      std::lock_guard<std::mutex> callLock(*callerState->kvMutex);
+      for (const auto& pluginKv : reqStateOwner->kv) {
+        callerState->kv[pluginKv.first] = pluginKv.second;
+      }
+    }
     if (out.failed) {
       errors.fetch_add(1);
       if (out.failureCode == "plugin_timeout") {
@@ -1581,6 +1673,16 @@ struct PluginManager::Impl {
     std::string pluginId = gwToStd(desc->plugin_id);
     if (pluginId.empty() || pluginId.size() > 128) {
       recordFailure(configId, path, sha, "invalid plugin_id");
+      return nullptr;
+    }
+    // Native plugin id must be bound to the administrator's allowlist entry id
+    // just like QuickJS packages, so a library cannot claim another plugin's
+    // KV/secret/namespace.
+    if (!entry.id.empty() && !startsWith(entry.id, "ns:") && entry.id != pluginId) {
+      recordFailure(configId, path, sha,
+                    "native plugin_id '" + pluginId + "' does not match allowlist id '" +
+                        entry.id + "'",
+                    "plugin_id_mismatch");
       return nullptr;
     }
     uint32_t requested = desc->requested_capabilities;
@@ -2180,7 +2282,12 @@ PluginDecision PluginManager::invokePhase(ExtensionPhase phase,
     // Fail policy: policy phases fail closed; observation phases follow the
     // plugin's fail_policy.
     if (r.failed) {
-      bool failClosed = policyPhase || prov->descriptor().failPolicy == "fail_closed";
+      // "Busy" means the hook was never started (worker queue full): treat it
+      // as capacity pressure rather than a policy verdict, so a burst cannot
+      // turn a single slow hook into a full request outage.
+      bool busyDrop = r.failureCode == "plugin_busy";
+      bool failClosed = (policyPhase && !busyDrop) ||
+                        (prov->descriptor().failPolicy == "fail_closed" && !busyDrop);
       if (failClosed) {
         decision.abort = true;
         decision.errorCode = r.failureCode.empty() ? "plugin_error" : r.failureCode;
@@ -2685,12 +2792,21 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
   Json::Value hdrs(Json::objectValue);
   for (const auto& kv : request.headers) {
     std::string ln = toLower(kv.first);
-    // Never hand credential-bearing headers to the plugin handler.
-    if (ln == "authorization" || ln == "cookie" || ln == "proxy-authorization" ||
-        ln == "x-api-key" || ln == "api-key" || ln == "x-auth-token" ||
-        ln == "x-access-token" || ln == "x-goog-api-key") {
-      continue;
+    // Never hand credential-bearing headers to the plugin handler (same
+    // heuristic as the upstream hook payload: any auth/token/secret/key word).
+    bool cred = ln == "authorization" || ln == "cookie" || ln == "proxy-authorization" ||
+                ln == "www-authenticate";
+    static const char* kWords[] = {"auth", "token", "secret", "key", "credential",
+                                   "session", "signature", "password", "cookie"};
+    if (!cred) {
+      for (const char* w : kWords) {
+        if (ln.find(w) != std::string::npos) {
+          cred = true;
+          break;
+        }
+      }
     }
+    if (cred) continue;
     hdrs[kv.first] = kv.second;
   }
   reqArg["headers"] = hdrs;
@@ -2971,21 +3087,13 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
         Json::Value arg = taskArg;
         if (!prov->js) return;
         TaskBox tb;
-        std::string token;
-        if (!authValue.empty()) {
-          token = prov->js->setTaskSecretValue(authValue);
-          if (!token.empty() && arg.isObject()) {
-            Json::Value ref(Json::objectValue);
-            ref["__mr_secret_token"] = token;
-            arg["auth_value"] = ref;
-          }
-        }
         if (prov->js->hasExport("onPluginTask")) {
-          tb.ok = prov->js->callExport("onPluginTask", {arg}, tb.out, tb.errCode, tb.errMsg,
-                                       timeoutMs);
+          tb.ok = prov->js->callExportWithSecret("onPluginTask", {arg}, authValue, tb.out,
+                                                 tb.errCode, tb.errMsg, timeoutMs);
         } else if (prov->js->hasExport(taskType)) {
-          tb.ok = prov->js->callExport(taskType, {arg, prov->lifecycleJson()}, tb.out, tb.errCode,
-                                       tb.errMsg, timeoutMs);
+          tb.ok = prov->js->callExportWithSecret(taskType, {arg, prov->lifecycleJson()},
+                                                 authValue, tb.out, tb.errCode, tb.errMsg,
+                                                 timeoutMs);
         } else {
           tb.errCode = "plugin_task_unavailable";
           tb.errMsg = "plugin does not export onPluginTask or checkin/balance";

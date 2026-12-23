@@ -1,5 +1,7 @@
 // Backend unit and integration tests (no network listeners required).
+#include <atomic>
 #include <cmath>
+#include <map>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +26,7 @@
 #include "matrixrouter/persistence/db.h"
 #include "matrixrouter/persistence/migrations.h"
 #include "matrixrouter/plugins/manager.h"
+#include "matrixrouter/plugins/quickjs/runtime.h"
 #include "matrixrouter/plugins/loader.h"
 #include "matrixrouter/plugins/plugin_store.h"
 #include "matrixrouter/protocol/normalized.h"
@@ -1045,7 +1048,7 @@ void testPlugins() {
     Config badCfg;
     badCfg.plugins.enabled = true;
     PluginsConfig::Entry bad;
-    bad.id = "bad-header";
+    bad.id = "gw_test_bad_header";
     bad.path = MR_PLUGIN_BAD_HEADER_PATH;
     bad.factory_id = "default";
     bad.granted_capabilities = (1u << 4);
@@ -1072,13 +1075,13 @@ void testPlugins() {
       (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5);
 
   PluginsConfig::Entry cEntry;
-  cEntry.id = "example-c";
+  cEntry.id = "gw_example_c";
   cEntry.path = MR_PLUGIN_C_PATH;
   cEntry.factory_id = "default";
   cEntry.granted_capabilities = allCaps;
   cEntry.fail_policy = "fail_open";
   PluginsConfig::Entry cppEntry;
-  cppEntry.id = "example-cpp";
+  cppEntry.id = "gw_example_cpp";
   cppEntry.path = MR_PLUGIN_CPP_PATH;
   cppEntry.factory_id = "default";
   cppEntry.granted_capabilities = allCaps;
@@ -1136,7 +1139,7 @@ void testPlugins() {
   Config deniedCfg;
   deniedCfg.plugins.enabled = true;
   PluginsConfig::Entry denied = cEntry;
-  denied.id = "example-c-denied";
+  denied.id = "gw_example_c";
   denied.granted_capabilities = (1u << 0);
   deniedCfg.plugins.entries = {denied};
   PluginManager deniedManager(f.db, deniedCfg, [](const std::string&) {});
@@ -1408,6 +1411,28 @@ void writePluginDir(const std::string& dir, const std::string& manifestJson,
   { std::ofstream out(dir + "/index.js", std::ios::binary); out << indexJs; }
 }
 
+void testNativePluginIdBinding() {
+  Fixture f;
+  Config cfg;
+  cfg.plugins.enabled = true;
+  PluginsConfig::Entry e;
+  e.id = "some-other-name";
+  e.path = MR_PLUGIN_C_PATH;
+  e.factory_id = "default";
+  e.granted_capabilities = (1u << 0);
+  cfg.plugins.entries = {e};
+  PluginManager mgr(f.db, cfg, [](const std::string&) {});
+  mgr.loadConfigured();
+  CHECK(!mgr.hasPlugins());
+  auto row = f.db.queryOne(
+      "SELECT status, last_error FROM plugin_state WHERE plugin_id = 'some-other-name'");
+  CHECK(row.has_value());
+  if (row) {
+    CHECK_EQ(rowText(*row, "status"), std::string("failed"));
+    CHECK(rowText(*row, "last_error").find("does not match allowlist id") != std::string::npos);
+  }
+}
+
 void testQuickJsPlugins() {
   namespace fs = std::filesystem;
   const std::string base = (fs::temp_directory_path() / ("mr_qjs_" + randomHex(4))).string();
@@ -1438,7 +1463,9 @@ void testQuickJsPlugins() {
   auto loadJsPlugin = [&](Fixture& f, const std::string& id, const std::string& js,
                           const std::vector<std::string>& granted, int jsTimeoutMs = 500,
                           std::vector<std::string> allowlist = {}, bool allowPrivate = true,
-                          int memoryMb = 64) {
+                          int memoryMb = 64, std::vector<std::string> allowedSecrets = {},
+                          std::vector<std::pair<std::string, std::string>> secretSeed =
+                              {}) {
     std::string dir = base + "/" + id;
     std::string manifest = std::string(R"({"id":")") + id +
         R"(","name":")" + id + R"(","version":"1.0.0","entry":"index.js","type":"quickjs","capabilities":[)" +
@@ -1492,8 +1519,18 @@ void testQuickJsPlugins() {
       e.granted_capabilities_v2 = set.v2Mask();
     }
     for (const auto& a : allowlist) e.net_allowlist.push_back(a);
+    e.secrets = allowedSecrets;
     cfg.plugins.entries = {e};
-    auto mgr = std::make_unique<PluginManager>(f.db, cfg, [](const std::string&) {});
+    static MasterKey mk = []() {
+      std::vector<unsigned char> keyBytes(32);
+      for (size_t i = 0; i < keyBytes.size(); ++i) keyBytes[i] = static_cast<unsigned char>(i + 1);
+      return MasterKey::fromBytes(keyBytes);
+    }();
+    if (!secretSeed.empty()) {
+      PluginSecretStore seed(f.db, mk);
+      for (const auto& kv : secretSeed) seed.put(id, kv.first, kv.second);
+    }
+    auto mgr = std::make_unique<PluginManager>(f.db, cfg, [](const std::string&) {}, &mk);
     mgr->loadConfigured();
     return mgr;
   };
@@ -2032,6 +2069,151 @@ void testQuickJsPlugins() {
     mgr->shutdown();
   }
 
+  // 20. Chained awaits: `await fetch(); await fetch();` both complete.
+  // (Regression: resuming a continuation must not allocate a new call id,
+  // otherwise the second fetch is owned by a call that never settles it.)
+  {
+    PluginPackage pkg;
+    pkg.id = "chain";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] =
+        "import { fetch } from \"matrixrouter\";\n"
+        "export async function onRequest(req) {\n"
+        "  const a = await fetch(\"http://ok.example/one\");\n"
+        "  const b = await fetch(\"http://ok.example/two\");\n"
+        "  return { headers: { \"x-sum\": String(a.status + b.status) } };\n"
+        "}\n";
+    QuickJsHostServices svc;
+    svc.pluginId = "chain";
+    svc.granted.outboundFetch = true;
+    svc.granted.requestHeaderModify = true;
+    svc.granted.middlewareIngress = true;
+    svc.netAllowlist = Json::Value(Json::arrayValue);
+    svc.netAllowlist.append("ok.example");
+    svc.jsTimeoutMs = 1500;
+    svc.loadTimeoutMs = 3000;
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("chain");
+    std::atomic<int> inFlight{0};
+    svc.fetchHttp = [worker, &inFlight](const std::string&, const std::string& url,
+                                        const std::map<std::string, std::string>&,
+                                        const std::string&, int,
+                                        std::shared_ptr<JsFetchHandle> handle) {
+      inFlight.fetch_add(1);
+      std::thread([worker, url, handle]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        Json::Value r(Json::objectValue);
+        r["status"] = url.compare(url.size() - 3, 3, "two") == 0 ? 201 : 200;
+        r["headers"] = Json::Value(Json::objectValue);
+        r["body_base64"] = "";
+        // Same contract as the host fetch worker: resume from the fetch thread
+        // (marshal onto the JS worker via a wakeup).
+        handle->resume(r);
+      }).detach();
+    };
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    rt->setWorkerWakeup([worker, rt]() {
+      worker->post([rt]() { rt->pumpPendingResumes(); });
+    });
+    struct Out { bool ok = false; Json::Value json; std::string code; };
+    auto box = std::make_shared<Out>();
+    std::string loadErr;
+    worker->run([rt, box, &loadErr]() {
+      std::string code, msg;
+      box->ok = rt->load(code, msg);
+      loadErr = code + ":" + msg;
+    }, 3000);
+    CHECK(box->ok);
+    if (!box->ok) std::cerr << "chain load: " << loadErr << "\n";
+    auto state = std::make_shared<PluginRequestState>();
+    struct Res {
+      bool failed = true;
+      std::string code;
+      std::string msg;
+      std::vector<std::pair<std::string, std::string>> hdrOps;
+    };
+    auto resBox = std::make_shared<Res>();
+    worker->run([rt, state, resBox]() {
+      ExtensionHostContext ctx;
+      Json::Value payload(Json::objectValue);
+      ExtensionInvokeResult res =
+          rt->invokePhase(ExtensionPhase::IngressRequest, payload, ctx, state.get(), nullptr);
+      resBox->failed = res.failed;
+      resBox->code = res.failureCode;
+      resBox->msg = res.failureMessage;
+      for (const auto& op : res.decision.headerOps) {
+        resBox->hdrOps.emplace_back(op.name, op.value);
+      }
+    }, 6000);
+    CHECK(!resBox->failed);
+    CHECK_EQ(resBox->code, std::string(""));
+    CHECK_EQ(inFlight.load(), 2);
+    bool sumOk = false;
+    for (const auto& kv : resBox->hdrOps) {
+      if (toLower(kv.first) == "x-sum" && kv.second == "401") sumOk = true;
+    }
+    CHECK(sumOk);
+    if (!sumOk) std::cerr << "chain error: " << resBox->code << " " << resBox->msg << "\n";
+    // Shutdown the runtime on its worker thread, then stop the worker from
+    // this thread (stop() joins the thread, so it must not run on it).
+    worker->run([rt]() { rt->shutdown(); }, 3000);
+    worker->stop();
+    rt.reset();
+    worker.reset();
+  }
+
+  // 21. Secret handles are opaque host-registered objects: no readable key or
+  //     token property, JSON round-trip loses the handle, and admin
+  //     allow[].secrets limits which names secret() may resolve.
+  {
+    Fixture f;
+    const std::string js =
+        "import { secret, fetch } from \"matrixrouter\";\n"
+        "export async function onRequest(req) {\n"
+        "  let ref;\n"
+        "  try { ref = secret(\"api_key\"); }\n"
+        "  catch (e) { return { headers: { \"x-shape\": \"denied:\" + (e.code || e) } }; }\n"
+        "  const own = Object.getOwnPropertyNames(ref).length;\n"
+        "  const syms = Object.getOwnPropertySymbols(ref).length;\n"
+        "  const jsonText = JSON.stringify(ref);\n"
+        "  const cloned = { ...ref };\n"
+        "  let clonedErr = \"\";\n"
+        "  try {\n"
+        "    await fetch(\"http://ok.example/x\", { headers: { authorization: cloned } });\n"
+        "  } catch (e) { clonedErr = e.code || String(e); }\n"
+        "  let other = \"\";\n"
+        "  try { secret(\"other_key\"); other = \"allowed\"; }\n"
+        "  catch (e) { other = e.code || String(e); }\n"
+        "  return { headers: { \"x-own\": String(own), \"x-syms\": String(syms),\n"
+        "                     \"x-json\": jsonText, \"x-clone\": clonedErr,\n"
+        "                     \"x-other\": other } };\n"
+        "}\n";
+    auto mgr = loadJsPlugin(f, "qjs-secref", js, {"secrets", "outbound_fetch", "request_header_modify"},
+                            800, {"ok.example"}, false, 64, {"api_key"},
+                            {{"api_key", "sk-live-secret"}, {"other_key", "should-not-read"}});
+    CHECK(mgr->hasPlugins());
+    auto state = std::make_shared<PluginRequestState>();
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(!d.abort);
+    std::string own, syms, json, cloneErr, other;
+    for (const auto& op : d.headerOps) {
+      std::string n = toLower(op.name);
+      if (n == "x-own") own = op.value;
+      else if (n == "x-syms") syms = op.value;
+      else if (n == "x-json") json = op.value;
+      else if (n == "x-clone") cloneErr = op.value;
+      else if (n == "x-other") other = op.value;
+    }
+    CHECK_EQ(own, std::string("0"));
+    CHECK_EQ(syms, std::string("0"));
+    CHECK_EQ(json, std::string("{}"));
+    CHECK_EQ(cloneErr, std::string("secret_not_found"));
+    CHECK_EQ(other, std::string("secret_denied"));
+    mgr->shutdown();
+  }
+
   fs::remove_all(base);
 }
 
@@ -2039,7 +2221,7 @@ void testQuickJsPlugins() {
 
 int main() {
   try {
-    testUtilJsonCrypto();
+      testUtilJsonCrypto();
     testConfig();
     testPricing();
     testDatabaseAndMigrations();
@@ -2047,6 +2229,7 @@ int main() {
     testProtocolConversions();
     testStoresAndRouter();
     testPlugins();
+    testNativePluginIdBinding();
     testQuickJsPlugins();
     testReview2Fixes();
     testTransportCancelAndTeardown();

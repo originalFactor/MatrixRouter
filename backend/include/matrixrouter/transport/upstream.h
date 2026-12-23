@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -16,6 +17,10 @@ struct TransportOptions {
   size_t maxWebSocketFrameBytes = 8 * 1024 * 1024;
   std::string caBundlePath;
   bool insecureSkipTlsVerify = false;
+  // Optional outbound address filter applied to freshly resolved endpoints
+  // before connecting (IP pinning: the connection may only use addresses this
+  // predicate accepted). When empty every address is allowed.
+  std::function<bool(const std::string& ip)> ipFilter;
 };
 
 struct UpstreamRequest {
@@ -73,6 +78,9 @@ class UpstreamConnection {
   void sendWebSocketClose();
 
   void cancel();
+  // Installs an outbound address filter applied to every resolved endpoint
+  // before connecting (IP pinning). Must be called before openHttp/upgrade.
+  void setIpFilter(std::function<bool(const std::string& ip)> filter);
   bool cancelled() const;
 
  private:

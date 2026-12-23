@@ -61,11 +61,11 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
          registerRoute, registerFrontend, defineProvider } from "matrixrouter";
 ```
 
-- `fetch(url, { method, headers, body, timeoutMs })`：宿主 `UpstreamConnection` 执行（不在 JS 线程阻塞），受**管理员** `allow[].net_allowlist` 约束（manifest `net_allowlist` 与之取真交集，只能收窄，不能放宽）；回环/私网地址需管理员授予 `allow_private`：字面量（含十进制/十六进制/八进制/短形式 IPv4、IPv4-mapped IPv6、`localhost.`）与 DNS 解析结果都会检查，拒绝解析到私网的 host（连接层无 IP pinning，见文末已知缺口）；超时会被钳制到当前调用剩余 deadline（≤120s）。返回 `{status, ok, headers, text(), json(), bytes()}`。
+- `fetch(url, { method, headers, body, timeoutMs })`：宿主 `UpstreamConnection` 执行（不在 JS 线程阻塞），受**管理员** `allow[].net_allowlist` 约束（manifest `net_allowlist` 与之取真交集，只能收窄，不能放宽）；回环/私网地址需管理员授予 `allow_private`：字面量（含十进制/十六进制/八进制/短形式 IPv4、IPv4-mapped IPv6、`localhost.`）会检查；未授予 `allow_private` 时连接层对解析结果做 **IP pinning**——解析后按 `TransportOptions::ipFilter` 过滤端点（拒绝回环/私网/链路本地/CGNAT/组播/保留/文档等区间），仅连接被接受的地址列表，不再二次解析（无 DNS rebinding 检查—连接 TOCTOU）；超时会被钳制到当前调用剩余 deadline（≤120s）。返回 `{status, ok, headers, text(), json(), bytes()}`。
 - `kv.get/set/delete/list`：持久 KV（`plugin_kv`，需 `persistent_kv`）。
 - `requestKv.get/set/delete`：请求期 KV（需 `request_kv`，仅钩子内有效）。
 - `log.debug/info/warn/error`，`metric(name, value, labels?)`，`config(key?)`。
-- `secret(name)`：需 `secrets` 能力；管理员 `allow[].secrets` 非空时只允许其中的 name（否则 `secret_denied`）。立即按名字解析（未配置抛 `secret_not_found`），返回**不透明 token 对象**（16 字节随机 token，`__mr_secret_token` 为不可枚举属性，仅本运行时内可解析）。任务 `auth_value` 同样以不透明 token 下发给 JS；JS 手写对象或猜测 token 均无法解析任何密钥（`secret_not_found`），明文只在 `fetch` 填充请求头/体时于宿主侧出现。token 无按秘钥的目标/过期绑定（allowlist 内任意 host/header/body 仍可携带，见文末已知缺口）。
+- `secret(name)`：需 `secrets` 能力；管理员 `allow[].secrets` 非空时只允许其中的 name（否则 `secret_denied`）。立即按名字解析（未配置抛 `secret_not_found`），返回**不透明句柄对象**（冻结空对象、无任何自有属性/Symbol，既不可枚举也不可读出任何 token）；宿主按该 JS 对象身份登记句柄，只有原对象本身能在 `fetch` 请求头/体中解析为明文，`JSON.stringify` 得 `{}`，`{...ref}` 等克隆/伪造对象一律 `secret_not_found`。任务 `auth_value` 同样以宿登记的不透明句柄下发给 JS（`callExportWithSecret` 注入第一个对象参数）。句柄在 `clearSecretTokens`（任务结束）/卸载时失效；当前无按秘钥的目标/过期绑定（allowlist 内任意 host/header/body 仍可携带，见文末已知缺口）。
 - `timer.setTimeout/setInterval/clear/cron(expr, cb)`：宿主调度，重入时跳过并记 `timer_overlap`。`cron` 支持完整 5 字段 UTC cron（分/时/日/月/周，`*`、列表、范围、步长），表达式非法在注册时抛 `invalid_argument`。
 - `ctx`：当前调用上下文（`requestId, attemptNo, userId, model, protocol, stream, sessionId, provider?`），`user_context`/`provider_context` 门控。
 - `host.getUser/getUsageSummary/listProviderAccounts/getProviderAccount/reportCheckin/reportBalance`。
@@ -119,7 +119,7 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
 
 ## 已知加固缺口（低权限信任仍不满足）
 
-- `fetch` 的私网拦截检查字面量与解析结果，连接层无 IP pinning（DNS rebinding TOCTOU 窗口仍存在）；`allow_private` 仅管理员可授予。
+- `fetch` 的出站 IP pinning：只在未授予 `allow_private` 时启用（未启用时解析结果不限）；`allow_private` 仅管理员可授予。secret 句柄可被同一插件在其存活期内转存到任意 allowlist 内 host（无 per-secret 目标绑定）。
 - 任务/`secret()` token 无 `{pluginId, taskId, purpose, expiry, allowedHosts}` 绑定；`allow[].secrets` 只限定 name。
 - 原生 C ABI `gw_host_api_v2` 多数函数仍为占位（`host.*` 在 JS 侧返回 null）；原生插件无法注册路由/前端资源。
 - `registerRoute` 的 `auth:"user"` 仅覆盖管理后台登录用户；`public` 档限流以空用户 id 聚合全站匿名桶。

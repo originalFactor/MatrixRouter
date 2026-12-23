@@ -437,10 +437,25 @@ struct UpstreamConnection::Impl {
       err = "DNS resolution failed";
       return false;
     }
+    // IP pinning: filter the resolved endpoints with the caller's predicate and
+    // connect using exactly the accepted list (no second resolution -> no
+    // DNS-rebinding TOCTOU between check and connect).
+    std::vector<tcp::endpoint> endpoints;
+    endpoints.reserve(results->size());
+    for (const auto& entry : *results) {
+      const tcp::endpoint& ep = entry.endpoint();
+      if (options.ipFilter && !options.ipFilter(ep.address().to_string())) continue;
+      endpoints.push_back(ep);
+    }
+    if (endpoints.empty()) {
+      category = "connect";
+      err = "outbound address rejected by policy";
+      return false;
+    }
     tcp = std::make_unique<beast::tcp_stream>(ioc);
     auto connectOp = std::make_shared<PendingOp>();
     active = connectOp;
-    tcp->async_connect(*results, [connectOp](error_code e, const tcp::endpoint&) {
+    tcp->async_connect(endpoints, [connectOp](error_code e, const tcp::endpoint&) {
       connectOp->finish(e);
     });
     track(connectOp);
@@ -689,6 +704,10 @@ UpstreamConnection::UpstreamConnection(TransportOptions options)
 UpstreamConnection::~UpstreamConnection() = default;
 
 void UpstreamConnection::cancel() { impl_->cancel(); }
+
+void UpstreamConnection::setIpFilter(std::function<bool(const std::string& ip)> filter) {
+  impl_->options.ipFilter = std::move(filter);
+}
 bool UpstreamConnection::cancelled() const { return impl_->cancelled.load(); }
 
 int UpstreamConnection::statusCode() const { return impl_->statusCode; }
