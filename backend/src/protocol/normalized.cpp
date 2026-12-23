@@ -14,6 +14,8 @@ Json::Value partToJson(const Part& part) {
     case PartType::Thinking:
       v["type"] = "thinking";
       v["text"] = part.text;
+      if (!part.signature.empty()) v["signature"] = part.signature;
+      if (!part.redactedData.empty()) v["redacted_data"] = part.redactedData;
       break;
     case PartType::Image:
       v["type"] = "image";
@@ -47,6 +49,8 @@ Part partFromJson(const Json::Value& v) {
   } else if (type == "thinking") {
     p.type = PartType::Thinking;
     p.text = jsonString(v, "text");
+    p.signature = jsonString(v, "signature");
+    p.redactedData = jsonString(v, "redacted_data");
   } else if (type == "image") {
     p.type = PartType::Image;
     p.imageUrl = jsonString(v, "image_url");

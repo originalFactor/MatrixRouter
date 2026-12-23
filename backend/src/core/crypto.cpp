@@ -273,6 +273,18 @@ int passwordHashIterations(const std::string& stored) {
   }
 }
 
+namespace {
+
+void runPbkdf2(const std::string& password, const std::string& salt, int iterations) {
+  std::vector<unsigned char> out(32);
+  PKCS5_PBKDF2_HMAC(password.data(), static_cast<int>(password.size()),
+                    reinterpret_cast<const unsigned char*>(salt.data()),
+                    static_cast<int>(salt.size()), std::max(1, iterations), EVP_sha256(), 32,
+                    out.data());
+}
+
+} // namespace
+
 bool verifyPassword(const std::string& password, const std::string& stored) {
   auto parts = split(stored, '$');
   if (parts.size() != 4 || parts[0] != "pbkdf2-sha256") return false;
@@ -300,6 +312,26 @@ bool verifyPassword(const std::string& password, const std::string& stored) {
   }
   std::string actual(reinterpret_cast<const char*>(out.data()), out.size());
   return constantTimeEquals(actual, expected);
+}
+
+bool verifyPasswordPadded(const std::string& password, const std::string& stored,
+                          int targetIterations) {
+  bool ok = verifyPassword(password, stored);
+  int storedIterations = passwordHashIterations(stored);
+  // Invalid/malformed hashes spend zero PBKDF2 work in verifyPassword; pad the
+  // whole target cost so all failure paths take the same time.
+  int extra = storedIterations >= 1000 ? targetIterations - storedIterations : targetIterations;
+  if (extra > 0) runPbkdf2(password, "matrixrouter-timing-pad-salt", extra);
+  return ok;
+}
+
+const std::string& dummyPasswordHash() {
+  static const std::string hash = [] {
+    std::vector<unsigned char> filler(32);
+    RAND_bytes(filler.data(), static_cast<int>(filler.size()));
+    return passwordHash("dummy-" + base64Encode(filler.data(), filler.size()));
+  }();
+  return hash;
 }
 
 ApiKeyMaterial generateApiKey() {

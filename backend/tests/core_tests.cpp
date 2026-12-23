@@ -28,6 +28,7 @@
 #include "matrixrouter/session/compaction.h"
 #include "matrixrouter/session/store.h"
 #include "matrixrouter/sidecar/store.h"
+#include "matrixrouter/transport/upstream.h"
 
 using namespace mr;
 
@@ -1157,6 +1158,198 @@ void testPlugins() {
   deniedManager.shutdown();
 }
 
+void testReview2Fixes() {
+  // 1. Anthropic stream aggregation rebuilds raw blocks: non-streaming
+  //    same-protocol output must carry full tool input and thinking signature.
+  {
+    StreamDecoder dec(Protocol::AnthropicMessages);
+    std::string body;
+    body += "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\","
+            "\"model\":\"claude-x\",\"usage\":{\"input_tokens\":8,\"output_tokens\":0}}}\n\n";
+    body += "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,"
+            "\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n";
+    body += "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,"
+            "\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n";
+    body += "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,"
+            "\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-9\"}}\n\n";
+    body += "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+    body += "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,"
+            "\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup\","
+            "\"input\":{}}}\n\n";
+    body += "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,"
+            "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":1}\"}}\n\n";
+    body += "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n";
+    body += "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{"
+            "\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":4}}\n\n";
+    body += "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    auto evs = dec.feed(body.data(), body.size());
+    IRStreamAccumulator acc;
+    for (const auto& ev : evs) acc.onEvent(ev);
+    IRResponse resp = acc.response();
+    Json::Value out = encodeResponse(Protocol::AnthropicMessages, resp, "claude-x", "r1");
+    CHECK(out["content"].isArray() && out["content"].size() == 2);
+    if (out["content"].isArray() && out["content"].size() == 2) {
+      CHECK_EQ(jsonString(out["content"][0], "type"), std::string("thinking"));
+      CHECK_EQ(jsonString(out["content"][0], "signature"), std::string("sig-9"));
+      CHECK_EQ(jsonString(out["content"][0], "thinking"), std::string("plan"));
+      CHECK_EQ(jsonString(out["content"][1], "type"), std::string("tool_use"));
+      CHECK(out["content"][1]["input"].isObject());
+      CHECK_EQ(jsonInt64(out["content"][1]["input"], "q", 0), static_cast<int64_t>(1));
+    }
+  }
+
+  // 2. Streaming Anthropic reasoning without a signature downgrades to text.
+  {
+    StreamEncoder enc(Protocol::AnthropicMessages, "claude-x", "r2", "", false);
+    IREvent started;
+    started.type = IREventType::ResponseStarted;
+    enc.encode(started);
+    IREvent rs;
+    rs.type = IREventType::ReasoningDelta;
+    rs.itemId = "rs_1";
+    rs.delta = "hmm";
+    auto outs = enc.encode(rs);
+    // Buffered: no content_block yet.
+    bool sawDelta = false;
+    for (const auto& o : outs) {
+      if (o.sse.find("content_block") != std::string::npos) sawDelta = true;
+    }
+    CHECK(!sawDelta);
+    IREvent done;
+    done.type = IREventType::ItemCompleted;
+    done.itemId = "rs_1";
+    done.item.type = IRItemType::Reasoning;
+    done.item.text = "hmm";
+    auto outs2 = enc.encode(done);
+    std::string all;
+    for (const auto& o : outs2) all += o.sse;
+    CHECK(all.find("\"type\":\"text\"") != std::string::npos);
+    CHECK(all.find("thinking") == std::string::npos);
+  }
+
+  // 3. Anthropic streaming parallel tool calls do not interleave open blocks.
+  {
+    StreamEncoder enc(Protocol::AnthropicMessages, "claude-x", "r3", "", false);
+    IREvent st;
+    st.type = IREventType::ResponseStarted;
+    enc.encode(st);
+    IREvent a;
+    a.type = IREventType::ItemStarted;
+    a.itemId = "fc_1";
+    a.item.type = IRItemType::FunctionCall;
+    enc.encode(a);
+    IREvent b;
+    b.type = IREventType::ItemStarted;
+    b.itemId = "fc_2";
+    b.item.type = IRItemType::FunctionCall;
+    auto outs = enc.encode(b);
+    bool opened = false;
+    for (const auto& o : outs) {
+      if (o.sse.find("content_block_start") != std::string::npos) opened = true;
+    }
+    CHECK(!opened);
+  }
+
+  // 4. Stream failure closes open items before ResponseFailed.
+  {
+    StreamDecoder dec(Protocol::OpenAIChat);
+    std::string body =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+    auto first = dec.feed(body.data(), body.size());
+    std::string bad = "data: {not json}\n\n";
+    auto err = dec.feed(bad.data(), bad.size());
+    int started = 0, completed = 0;
+    for (const auto& ev : first) {
+      if (ev.type == IREventType::ItemStarted) started++;
+    }
+    bool failed = false;
+    for (const auto& ev : err) {
+      if (ev.type == IREventType::ItemCompleted) completed++;
+      if (ev.type == IREventType::ResponseFailed) failed = true;
+    }
+    CHECK(failed);
+    CHECK_EQ(completed, started);
+  }
+
+  // 5. Legacy Part round-trip preserves thinking signature / redacted data.
+  {
+    Part p;
+    p.type = PartType::Thinking;
+    p.text = "t";
+    p.signature = "sig";
+    p.redactedData = "red";
+    Part back = partFromJson(partToJson(p));
+    CHECK_EQ(back.signature, std::string("sig"));
+    CHECK_EQ(back.redactedData, std::string("red"));
+  }
+
+  // 6. Template nonsecret headers reject CRLF.
+  {
+    Fixture f;
+    ProviderStore store(f.db);
+    ProviderTemplate t;
+    t.name = "bad-hdr";
+    t.protocol = "openai_chat";
+    t.baseUrl = "http://127.0.0.1:1/v1";
+    t.authStyle = "bearer";
+    t.nonsecretHeadersJson = "{\"x-test\":\"ok\\r\\nX-Injected: 1\"}";
+    CHECK_API_ERROR(store.createTemplate(t), "invalid_header");
+  }
+
+  // 7. Anthropic disable_parallel_tool_use maps to parallel_tool_calls=false
+  //    on Chat upstream.
+  {
+    Json::Value body = parseJson(R"({
+      "model":"claude","max_tokens":32,
+      "messages":[{"role":"user","content":"hi"}],
+      "tools":[{"name":"t","input_schema":{"type":"object"}}],
+      "tool_choice":{"type":"auto","disable_parallel_tool_use":true}
+    })");
+    IRRequest req = parseRequest(Protocol::AnthropicMessages, body);
+    Json::Value up = encodeRequest(Protocol::OpenAIChat, req, "chat-m", true);
+    CHECK(up["parallel_tool_calls"].isBool() && !up["parallel_tool_calls"].asBool());
+  }
+
+  // 8. effort=none with disabled thinking does not emit output_config.effort.
+  {
+    Json::Value body = parseJson(R"({
+      "model":"claude","max_tokens":32,
+      "messages":[{"role":"user","content":"hi"}],
+      "thinking":{"type":"disabled","effort":"none"}
+    })");
+    IRRequest req = parseRequest(Protocol::AnthropicMessages, body);
+    Json::Value up = encodeRequest(Protocol::AnthropicMessages, req, "claude", true);
+    CHECK(!up["output_config"].isObject() || !up["output_config"].isMember("effort"));
+  }
+
+  // 9. Transport header validation rejects CRLF and non-token names.
+  {
+    CHECK(isValidHeaderField("X-Test", "value"));
+    CHECK(!isValidHeaderField("X-Test", "a\r\nb"));
+    CHECK(!isValidHeaderField("X Test", "value"));
+    CHECK(!isValidHeaderField("X-Test", std::string("a\0b", 3)));
+    CHECK(!isValidHeaderField("X-Test:", "value"));
+  }
+
+  // 10. Template capabilities are not inherited from the default template.
+  {
+    ProviderTemplate def;
+    def.id = "default";
+    def.baseUrl = "http://localhost";
+    def.authStyle = "bearer";
+    def.capabilitiesJson =
+        R"({"stream":true,"tools":true,"json_mode":true,"vision":true,"reasoning":true,"websocket":true})";
+    ProviderTemplate t;
+    t.id = "t1";
+    t.capabilitiesJson = R"({"stream":true})";
+    ProviderTemplate resolved = Router::resolveTemplate(t, &def);
+    Json::Value caps = Router::parseCapabilitiesJson(resolved.capabilitiesJson);
+    CHECK(!caps.isMember("vision"));
+    CHECK(!caps.isMember("reasoning"));
+    CHECK(caps.isMember("stream"));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1169,6 +1362,7 @@ int main() {
     testProtocolConversions();
     testStoresAndRouter();
     testPlugins();
+    testReview2Fixes();
   } catch (const std::exception& e) {
     std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
     return 2;

@@ -300,10 +300,12 @@ void handleLogin(const drogon::HttpRequestPtr& req, HttpCallback reply) {
     std::string password = reqStr(body, "password");
     auto user = state.identity->findUserByUsername(username);
     bool canLogin = user && user->canLogin();
-    // Run a full PBKDF2 verification even when the user does not exist so that
-    // response timing cannot be used to enumerate valid usernames.
-    std::string storedHash = canLogin ? user->passwordHash : passwordHash("dummy-verify-" + username);
-    bool valid = verifyPassword(password, storedHash) && canLogin;
+    // Verify against a stored hash for real users and against a precomputed
+    // constant dummy hash otherwise, padding the PBKDF2 work so unknown,
+    // disabled and legacy-hash users all cost one target verification
+    // (no username enumeration by response timing, and no double hashing).
+    const std::string& storedHash = canLogin ? user->passwordHash : dummyPasswordHash();
+    bool valid = verifyPasswordPadded(password, storedHash, kPasswordHashIterations) && canLogin;
     if (!valid) {
       state.audit->record("anonymous", ip, "admin_login_failed", "user", username, "{}");
       reply(errorResponse(401, "invalid_credentials", "Invalid username or password"));

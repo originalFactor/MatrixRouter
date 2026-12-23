@@ -1272,7 +1272,7 @@ IRRequest parseAnthropicRequest(const Json::Value& body) {
 
   bool present = false;
   int64_t maxTokens = 0;
-  if (!optionalIntField(body, "max_tokens", 0, present, maxTokens)) {
+  if (!optionalIntField(body, "max_tokens", 1, present, maxTokens)) {
     badRequest("max_tokens is required for Anthropic Messages");
   }
   req.maxOutputTokens = maxTokens;
@@ -1482,7 +1482,10 @@ bool chatPartToJson(const IRPart& p, Json::Value& out) {
     out["file"] = file;
     return true;
   }
-  if (p.raw.isObject()) {
+  // Unknown part types: only round-trip raw JSON from the same source
+  // protocol. A raw block from another protocol (e.g. Anthropic thinking)
+  // would be invalid here and must not leak through.
+  if (p.raw.isObject() && p.rawProtocol == "openai_chat") {
     out = p.raw;
     return true;
   }
@@ -1740,7 +1743,12 @@ Json::Value encodeChatRequest(const IRRequest& req, const std::string& upstreamM
       out["tool_choice"] = tc;
     }
   }
-  if (req.parallelToolCalls.has_value()) out["parallel_tool_calls"] = *req.parallelToolCalls;
+  if (req.toolChoice.hasDisableParallel && req.toolChoice.disableParallel &&
+      !req.parallelToolCalls.has_value()) {
+    out["parallel_tool_calls"] = false;
+  } else if (req.parallelToolCalls.has_value()) {
+    out["parallel_tool_calls"] = *req.parallelToolCalls;
+  }
   if (req.maxOutputTokens) {
     out["max_completion_tokens"] = static_cast<Json::Int64>(*req.maxOutputTokens);
   }
@@ -1858,7 +1866,7 @@ bool responsesPartToJson(const IRPart& part, const std::string& role, Json::Valu
     if (!part.audioFormat.empty()) out["format"] = part.audioFormat;
     return true;
   }
-  if (part.raw.isObject()) {
+  if (part.raw.isObject() && part.rawProtocol == "openai_responses") {
     out = part.raw;
     return true;
   }
@@ -2043,7 +2051,12 @@ Json::Value encodeResponsesRequest(const IRRequest& req, const std::string& upst
       out["tool_choice"] = tc;
     }
   }
-  if (req.parallelToolCalls.has_value()) out["parallel_tool_calls"] = *req.parallelToolCalls;
+  if (req.toolChoice.hasDisableParallel && req.toolChoice.disableParallel &&
+      !req.parallelToolCalls.has_value()) {
+    out["parallel_tool_calls"] = false;
+  } else if (req.parallelToolCalls.has_value()) {
+    out["parallel_tool_calls"] = *req.parallelToolCalls;
+  }
   if (req.maxOutputTokens) {
     out["max_output_tokens"] = static_cast<Json::Int64>(*req.maxOutputTokens);
   }
@@ -2503,7 +2516,17 @@ Json::Value encodeAnthropicRequest(const IRRequest& req, const std::string& upst
     outputConfig["format"] = fmt;
   }
   if (req.reasoning && !req.reasoning->effort.empty()) {
-    outputConfig["effort"] = mapEffortToAnthropic(req.reasoning->effort);
+    const std::string& effort = req.reasoning->effort;
+    const bool disabled = effort == "none" || effort == "disabled" ||
+                          (req.reasoning->rawProtocol == "anthropic_messages" &&
+                           req.reasoning->type == "disabled");
+    if (disabled) {
+      // thinking:{type:disabled} and output_config.effort are contradictory;
+      // do not emit an effort when reasoning is turned off.
+      outputConfig.removeMember("effort");
+    } else {
+      outputConfig["effort"] = mapEffortToAnthropic(effort);
+    }
   }
   if (!outputConfig.empty()) out["output_config"] = outputConfig;
 

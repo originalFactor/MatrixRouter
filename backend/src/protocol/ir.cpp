@@ -369,6 +369,8 @@ std::vector<IRItem> irItemsFromMessages(const std::vector<Message>& msgs) {
           IRItem item;
           item.type = IRItemType::Reasoning;
           item.text = p.text;
+          item.signature = p.signature;
+          item.redactedData = p.redactedData;
           out.push_back(std::move(item));
         } else if (p.type == PartType::ToolUse) {
           flushAssistant();
@@ -454,9 +456,14 @@ std::vector<Message> irItemsToMessages(const std::vector<IRItem>& items) {
         break;
       }
       case IRItemType::Reasoning: {
-        if (item.text.empty() && item.summary.empty()) break;
+        if (item.text.empty() && item.summary.empty() && item.signature.empty() &&
+            item.redactedData.empty()) {
+          break;
+        }
         Part p;
         p.type = PartType::Thinking;
+        p.signature = item.signature;
+        p.redactedData = item.redactedData;
         if (!item.text.empty()) {
           p.text = item.text;
         } else {
@@ -534,7 +541,11 @@ Message irResponseToAssistantMessage(const IRResponse& resp) {
         }
       }
       if (!p.text.empty() || !item.signature.empty() || !item.redactedData.empty()) {
-        if (p.text.empty() && !item.redactedData.empty()) p.text = item.redactedData;
+        p.signature = item.signature;
+        p.redactedData = item.redactedData;
+        if (p.text.empty() && !item.redactedData.empty() && p.redactedData.empty()) {
+          p.text = item.redactedData;
+        }
         m.parts.push_back(std::move(p));
       }
     } else if (item.type == IRItemType::FunctionCall) {

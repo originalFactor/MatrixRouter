@@ -54,15 +54,17 @@ ProviderTemplate Router::resolveTemplate(const ProviderTemplate& t,
   if (r.baseUrl.empty() || r.baseUrl == "http://localhost") r.baseUrl = defaultTpl->baseUrl;
   if (r.authStyle.empty()) r.authStyle = defaultTpl->authStyle;
 
-  Json::Value mergedCaps(Json::objectValue);
-  if (tryParseJson(defaultTpl->capabilitiesJson, mergedCaps) && !mergedCaps.isObject()) {
-    mergedCaps = Json::Value(Json::objectValue);
+  // Capabilities are never inherited from the default template: a template
+  // that does not declare a capability must not silently gain it (the default
+  // seed enables vision/reasoning/websocket etc., which would defeat gating).
+  {
+    Json::Value caps;
+    if (tryParseJson(t.capabilitiesJson, caps) && caps.isObject()) {
+      r.capabilitiesJson = dumpJson(caps);
+    } else {
+      r.capabilitiesJson = "{}";
+    }
   }
-  Json::Value caps;
-  if (tryParseJson(t.capabilitiesJson, caps) && caps.isObject()) {
-    for (const auto& name : caps.getMemberNames()) mergedCaps[name] = caps[name];
-  }
-  r.capabilitiesJson = dumpJson(mergedCaps);
 
   Json::Value mergedMapping(Json::objectValue);
   if (tryParseJson(defaultTpl->modelMappingJson, mergedMapping) && !mergedMapping.isObject()) {

@@ -285,6 +285,22 @@ Config Config::load(const std::string& path) {
   if (cfg.gateway.connect_timeout_ms < 100) {
     throw ConfigError("gateway.connect_timeout_ms must be >= 100");
   }
+  if (cfg.gateway.ttft_timeout_ms < 1) {
+    throw ConfigError("gateway.ttft_timeout_ms must be >= 1");
+  }
+  if (cfg.gateway.idle_timeout_ms < 1) {
+    throw ConfigError("gateway.idle_timeout_ms must be >= 1");
+  }
+  if (cfg.gateway.max_upstream_chunk_bytes < 1024 ||
+      cfg.gateway.max_upstream_chunk_bytes > 64 * 1024 * 1024) {
+    throw ConfigError("gateway.max_upstream_chunk_bytes must be in 1024..67108864");
+  }
+  if (cfg.gateway.max_upstream_response_bytes < 1024) {
+    throw ConfigError("gateway.max_upstream_response_bytes must be >= 1024");
+  }
+  if (cfg.gateway.max_sse_queue_chunks > 1000000) {
+    throw ConfigError("gateway.max_sse_queue_chunks must be <= 1000000");
+  }
   if (cfg.session.ttl_hours < 1) throw ConfigError("session.ttl_hours must be >= 1");
   if (cfg.session.compaction_threshold_tokens < 256) {
     throw ConfigError("session.compaction_threshold_tokens must be >= 256");

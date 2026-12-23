@@ -1,6 +1,9 @@
 #include "matrixrouter/execution/stream_sink.h"
 
+#include <algorithm>
 #include <chrono>
+
+#include "matrixrouter/core/util.h"
 
 namespace mr {
 
@@ -15,7 +18,19 @@ bool BoundedStreamQueue::push(const std::string& data) {
     if (data.size() > maxBytes_) return false;
     while (!consumerClosed_ && !aborted_ &&
            (bytes_ + data.size() > maxBytes_ || queue_.size() >= maxChunks_)) {
-      cv_.wait_for(lock, std::chrono::milliseconds(50));
+      if (pushDeadlineMs_ > 0) {
+        int64_t remaining = pushDeadlineMs_ - nowMs();
+        if (remaining <= 0) {
+          consumerClosed_ = true;
+          aborted_ = true;
+          queue_.clear();
+          bytes_ = 0;
+          break;
+        }
+        cv_.wait_for(lock, std::chrono::milliseconds(std::min<int64_t>(50, remaining)));
+      } else {
+        cv_.wait_for(lock, std::chrono::milliseconds(50));
+      }
       if (!consumerClosed_ && !aborted_ && livenessCheck_ && !livenessCheck_()) {
         consumerClosed_ = true;
         aborted_ = true;
@@ -114,6 +129,11 @@ void BoundedStreamQueue::setOnDataAvailable(std::function<void()> callback) {
 void BoundedStreamQueue::setLivenessCheck(std::function<bool()> check) {
   std::lock_guard<std::mutex> lock(mutex_);
   livenessCheck_ = std::move(check);
+}
+
+void BoundedStreamQueue::setPushDeadlineMs(int64_t deadlineMs) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  pushDeadlineMs_ = deadlineMs;
 }
 
 } // namespace mr

@@ -158,6 +158,32 @@ bool parseHttpUrl(const std::string& url, std::string& scheme, std::string& host
   return true;
 }
 
+static bool isHttpToken(const std::string& s) {
+  if (s.empty()) return false;
+  for (unsigned char c : s) {
+    if (c <= 0x20 || c >= 0x7f) return false;
+    switch (c) {
+      case '(': case ')': case '<': case '>': case '@': case ',': case ';': case ':':
+      case '\\': case '"': case '/': case '[': case ']': case '?': case '=': case '{':
+      case '}':
+        return false;
+      default:
+        break;
+    }
+  }
+  return true;
+}
+
+bool isValidHeaderField(const std::string& name, const std::string& value) {
+  if (!isHttpToken(name)) return false;
+  for (unsigned char c : value) {
+    if (c == '\r' || c == '\n' || c == '\0') return false;
+  }
+  return true;
+}
+
+bool isValidHttpToken(const std::string& s) { return isHttpToken(s); }
+
 std::string urlHostHeader(const std::string& host, int port, const std::string& scheme) {
   bool defaultPort = (scheme == "http" || scheme == "ws") ? port == 80
                                                           : (port == 443);
@@ -172,6 +198,21 @@ enum WaitStatus {
   kWaited = 1,   // operation completed (its error_code is authoritative)
   kTimedOut = 0, // the wait deadline elapsed while still in flight
   kCancelled = -2,
+};
+
+// Shared state of one in-flight composed operation. It lives on the heap so
+// an asio handler that outlives a wait (timeout, cancellation) only ever
+// touches this state, never a caller stack frame or a caller-owned buffer.
+struct PendingOp {
+  bool done = false;
+  error_code ec;
+  std::unique_ptr<std::string> buffer;
+
+  void finish(error_code e) {
+    ec = e;
+    done = true;
+  }
+  void finish(error_code e, std::size_t) { finish(e); }
 };
 
 struct UpstreamConnection::Impl {
@@ -203,15 +244,21 @@ struct UpstreamConnection::Impl {
   int statusCode = 0;
   std::map<std::string, std::string> responseHeaders;
 
+  std::string tlsInitError;
+
   explicit Impl(TransportOptions opts) : options(std::move(opts)) {
     if (options.insecureSkipTlsVerify) {
       sslCtx.set_verify_mode(asio::ssl::verify_none);
     } else {
       sslCtx.set_verify_mode(asio::ssl::verify_peer);
-      if (!options.caBundlePath.empty()) {
-        sslCtx.load_verify_file(options.caBundlePath);
-      } else {
-        sslCtx.set_default_verify_paths();
+      try {
+        if (!options.caBundlePath.empty()) {
+          sslCtx.load_verify_file(options.caBundlePath);
+        } else {
+          sslCtx.set_default_verify_paths();
+        }
+      } catch (const std::exception& e) {
+        tlsInitError = e.what();
       }
     }
   }
@@ -241,44 +288,105 @@ struct UpstreamConnection::Impl {
     wsOpen = false;
   }
 
+  // May be called from any thread. Only touches atomics and io_context::stop
+  // (thread-safe); the owning worker thread closes the socket as soon as the
+  // current wait slice observes the flag. An in-flight read keeps its op in
+  // pendingRead/pendingWsRead until the worker resumes and aborts it.
   void cancel() {
     cancelled.store(true);
     ioc.stop();
   }
 
+  std::shared_ptr<PendingOp> active;
+
+  // Cancels the in-flight socket operation (if any) so its handler runs with
+  // an error and the heap state is released. Used for every wait that ends
+  // before completion (timeout, cancellation, shutdown).
+  void abortActive() {
+    if (!active) return;
+    error_code ignored;
+    if (tlsStream) beast::get_lowest_layer(*tlsStream).socket().close(ignored);
+    if (tcp) tcp->socket().close(ignored);
+    if (wsTls) beast::get_lowest_layer(*wsTls).socket().close(ignored);
+    if (wsPlain) beast::get_lowest_layer(*wsPlain).socket().close(ignored);
+  }
+
   // Waits for an in-flight asynchronous operation until it completes, the
   // deadline passes, or cancellation is observed. Pumps the io_context on the
-  // calling worker thread in short slices.
-  WaitStatus awaitOp(const std::function<bool()>& done, int64_t deadline) {
-    while (!done()) {
-      if (cancelled.load()) return kCancelled;
+  // calling worker thread in short slices. On timeout or cancellation the
+  // operation is aborted (socket closed) and the handler is drained before
+  // returning, so no handler can reference the connection or its state after
+  // this call returns.
+  WaitStatus awaitOp(const std::shared_ptr<PendingOp>& op, int64_t deadline) {
+    while (!op->done) {
+      if (cancelled.load()) {
+        abortActive();
+        drain(op);
+        return kCancelled;
+      }
       int64_t remaining = deadline - monotonicMs();
-      if (remaining <= 0) return kTimedOut;
+      if (remaining <= 0) {
+        abortActive();
+        drain(op);
+        return kTimedOut;
+      }
+      int64_t waitMs = std::min<int64_t>(remaining, kIoSlice.count());
+      if (tcp) {
+        int64_t idle = options.idleTimeoutMs > 0 ? options.idleTimeoutMs : 60000;
+        if (idle < waitMs) waitMs = idle;
+      }
       ioc.restart();
-      ioc.run_for(std::chrono::milliseconds(std::min<int64_t>(remaining, kIoSlice.count())));
+      ioc.run_for(std::chrono::milliseconds(waitMs));
     }
     return kWaited;
   }
 
+  void drain(const std::shared_ptr<PendingOp>& op) {
+    // Closing the socket completes the pending handler asynchronously; run
+    // the io_context until it fires so `op` is no longer referenced.
+    while (!op->done) {
+      ioc.restart();
+      ioc.run_for(std::chrono::milliseconds(50));
+    }
+  }
+
   bool connect(int timeoutMs, std::string& category, std::string& err) {
     category.clear();
+    if (!tlsInitError.empty() && (scheme == "https" || scheme == "wss")) {
+      category = "tls";
+      err = "TLS configuration error: " + tlsInitError;
+      return false;
+    }
     int64_t deadline = makeDeadline(timeoutMs, options.connectTimeoutMs);
     error_code ec;
-    tcp::resolver resolver(ioc);
-    auto results = resolver.resolve(host, std::to_string(port), ec);
-    if (ec || results.empty()) {
+    auto resolver = std::make_shared<tcp::resolver>(ioc);
+    auto results = std::make_shared<tcp::resolver::results_type>();
+    auto resolveOp = std::make_shared<PendingOp>();
+    resolver->async_resolve(host, std::to_string(port),
+                            [results, resolveOp, resolver](error_code e,
+                                                           tcp::resolver::results_type r) {
+                              *results = std::move(r);
+                              resolveOp->finish(e);
+                            });
+    WaitStatus rst = awaitOp(resolveOp, deadline);
+    if (rst != kWaited) {
+      category = rst == kCancelled ? "cancelled" : "connect";
+      err = rst == kCancelled ? "cancelled" : "DNS resolution timeout";
+      return false;
+    }
+    if (resolveOp->ec || results->empty()) {
       category = "connect";
       err = "DNS resolution failed";
       return false;
     }
     tcp = std::make_unique<beast::tcp_stream>(ioc);
-    bool done = false;
-    error_code connectEc;
-    tcp->async_connect(results, [&](error_code e, const tcp::endpoint&) {
-      connectEc = e;
-      done = true;
+    auto connectOp = std::make_shared<PendingOp>();
+    active = connectOp;
+    tcp->async_connect(*results, [connectOp](error_code e, const tcp::endpoint&) {
+      connectOp->finish(e);
     });
-    WaitStatus st = awaitOp([&] { return done; }, deadline);
+    WaitStatus st = awaitOp(connectOp, deadline);
+    active.reset();
     if (st == kTimedOut) {
       error_code ignored;
       tcp->socket().close(ignored);
@@ -293,9 +401,9 @@ struct UpstreamConnection::Impl {
       err = "cancelled";
       return false;
     }
-    if (connectEc) {
+    if (connectOp->ec) {
       category = "connect";
-      err = connectEc.message();
+      err = connectOp->ec.message();
       return false;
     }
     tcp->socket().set_option(tcp::no_delay(true), ec);
@@ -310,13 +418,13 @@ struct UpstreamConnection::Impl {
         SSL_set_tlsext_host_name(tlsStream->native_handle(), host.c_str());
       }
       int64_t tlsDeadline = makeDeadline(timeoutMs, options.connectTimeoutMs);
-      done = false;
-      error_code handshakeEc;
-      tlsStream->async_handshake(asio::ssl::stream_base::client, [&](error_code e) {
-        handshakeEc = e;
-        done = true;
+      auto hsOp = std::make_shared<PendingOp>();
+      active = hsOp;
+      tlsStream->async_handshake(asio::ssl::stream_base::client, [hsOp](error_code e) {
+        hsOp->finish(e);
       });
-      st = awaitOp([&] { return done; }, tlsDeadline);
+      st = awaitOp(hsOp, tlsDeadline);
+      active.reset();
       if (st == kTimedOut) {
         error_code ignored;
         beast::get_lowest_layer(*tlsStream).socket().close(ignored);
@@ -331,9 +439,9 @@ struct UpstreamConnection::Impl {
         err = "cancelled";
         return false;
       }
-      if (handshakeEc) {
+      if (hsOp->ec) {
         category = "tls";
-        err = "TLS handshake failed: " + handshakeEc.message();
+        err = "TLS handshake failed: " + hsOp->ec.message();
         return false;
       }
     }
@@ -344,18 +452,19 @@ struct UpstreamConnection::Impl {
   // 0 timeout, -2 cancelled, -1 error.
   int writeBytes(const std::string& data, int64_t deadline, std::string& err) {
     if (data.empty()) return 1;
-    bool done = false;
-    error_code writeEc;
-    auto onDone = [&](error_code e, std::size_t) {
-      writeEc = e;
-      done = true;
-    };
+    // The buffer must outlive the composed write: a handler that finishes
+    // after a timeout would otherwise touch a dead local.
+    auto op = std::make_shared<PendingOp>();
+    op->buffer = std::make_unique<std::string>(data);
+    active = op;
+    auto onDone = [op](error_code e, std::size_t) { op->finish(e); };
     if (tlsStream) {
-      asio::async_write(*tlsStream, asio::buffer(data), onDone);
+      asio::async_write(*tlsStream, asio::buffer(*op->buffer), onDone);
     } else {
-      asio::async_write(*tcp, asio::buffer(data), onDone);
+      asio::async_write(*tcp, asio::buffer(*op->buffer), onDone);
     }
-    WaitStatus st = awaitOp([&] { return done; }, deadline);
+    WaitStatus st = awaitOp(op, deadline);
+    active.reset();
     if (st == kTimedOut) {
       err = "socket write timeout";
       return 0;
@@ -364,8 +473,8 @@ struct UpstreamConnection::Impl {
       err = "cancelled";
       return -2;
     }
-    if (writeEc) {
-      err = writeEc.message();
+    if (op->ec) {
+      err = op->ec.message();
       return -1;
     }
     return 1;
@@ -378,18 +487,19 @@ struct UpstreamConnection::Impl {
         std::min<size_t>(options.maxHeaderBytes, std::numeric_limits<std::uint32_t>::max())));
     parser.body_limit(boost::none);
     bodyDone = false;
-    bool done = false;
-    ec.clear();
-    auto onDone = [&](error_code e, std::size_t) {
-      ec = e;
-      done = true;
-    };
+    auto op = std::make_shared<PendingOp>();
+    active = op;
     if (tlsStream) {
-      http::async_read_header(*tlsStream, buffer, parser, onDone);
+      http::async_read_header(*tlsStream, buffer, parser,
+                              [op](error_code e, std::size_t) { op->finish(e); });
     } else {
-      http::async_read_header(*tcp, buffer, parser, onDone);
+      http::async_read_header(*tcp, buffer, parser,
+                              [op](error_code e, std::size_t) { op->finish(e); });
     }
-    return awaitOp([&] { return done; }, deadline);
+    WaitStatus st = awaitOp(op, deadline);
+    active.reset();
+    ec = op->ec;
+    return st;
   }
 
   void captureResponseMeta() {
@@ -408,54 +518,86 @@ struct UpstreamConnection::Impl {
   // Cancelled or Error. Buffer-body semantics: the caller-provided buffer is
   // filled up to capacity; need_buffer means the destination was too small for
   // the buffered bytes, so they are returned now and parsing resumes next call.
+  // A body read may be kept pending across caller slices: the composed read
+  // and its destination buffer live in `pendingRead` until the handler fires.
+  // A slice timeout returns Timeout without touching the socket; the next
+  // call resumes waiting on the same operation. Cancellation aborts it.
+  std::shared_ptr<PendingOp> pendingRead;
+  size_t pendingReadCapacity = 0;
+  std::shared_ptr<PendingOp> pendingWsRead;
+
+  void abortPendingWsRead() {
+    if (!pendingWsRead) return;
+    error_code ignored;
+    if (wsTls) beast::get_lowest_layer(*wsTls).socket().close(ignored);
+    if (wsPlain) beast::get_lowest_layer(*wsPlain).socket().close(ignored);
+    auto op = pendingWsRead;
+    while (!op->done) {
+      ioc.restart();
+      ioc.run_for(std::chrono::milliseconds(50));
+    }
+    pendingWsRead.reset();
+    active.reset();
+    wsClosed = true;
+  }
+
+  void startRead(size_t maxBytes) {
+    auto& body = parser.get().body();
+    auto op = std::make_shared<PendingOp>();
+    op->buffer = std::make_unique<std::string>(maxBytes, '\0');
+    body.data = &(*op->buffer)[0];
+    body.size = op->buffer->size();
+    pendingRead = op;
+    pendingReadCapacity = maxBytes;
+    active = op;
+    if (tlsStream) {
+      http::async_read_some(*tlsStream, buffer, parser,
+                            [op](error_code e, std::size_t) { op->finish(e); });
+    } else {
+      http::async_read_some(*tcp, buffer, parser,
+                            [op](error_code e, std::size_t) { op->finish(e); });
+    }
+  }
+
   ReadResult readDecoded(std::string& out, size_t maxBytes, int64_t deadline,
                          std::string& err) {
     out.clear();
     if (bodyDone) return ReadResult::Eof;
     if (maxBytes == 0) maxBytes = 1;
-    error_code ec;
-
-    auto& body = parser.get().body();
-    body.data = nullptr;
-    body.size = 0;
     for (;;) {
-      if (cancelled.load()) return ReadResult::Cancelled;
-      if (parser.is_done()) {
+      if (cancelled.load()) {
+        abortPendingRead();
+        return ReadResult::Cancelled;
+      }
+      if (parser.is_done() && !pendingRead) {
         bodyDone = true;
         return ReadResult::Eof;
       }
-      out.resize(maxBytes);
-      body.data = out.data();
-      body.size = out.size();
-      bool done = false;
-      auto cb = [&](error_code e, std::size_t) {
-        ec = e;
-        done = true;
-      };
-      if (tlsStream) {
-        http::async_read_some(*tlsStream, buffer, parser, cb);
-      } else {
-        http::async_read_some(*tcp, buffer, parser, cb);
-      }
-      WaitStatus st = awaitOp([&] { return done; }, deadline);
+      if (!pendingRead) startRead(maxBytes);
+      auto op = pendingRead;
+      WaitStatus st = awaitSoft(op, deadline);
       if (st == kTimedOut) {
         out.clear();
         return ReadResult::Timeout;
       }
       if (st == kCancelled) {
-        out.clear();
+        abortPendingRead();
         return ReadResult::Cancelled;
       }
-      size_t produced = maxBytes - body.size;
+      pendingRead.reset();
+      active.reset();
+      auto& body = parser.get().body();
+      size_t produced = pendingReadCapacity - body.size;
+      out = std::move(*op->buffer);
+      out.resize(produced);
+      error_code ec = op->ec;
       body.data = nullptr;
       body.size = 0;
       if (ec == http::error::need_buffer) {
-        out.resize(produced);
         return produced > 0 ? ReadResult::Data : ReadResult::Eof;
       }
       if (ec == asio::error::eof) {
         bodyDone = true;
-        out.resize(produced);
         return out.empty() ? ReadResult::Eof : ReadResult::Data;
       }
       if (ec) {
@@ -464,14 +606,45 @@ struct UpstreamConnection::Impl {
         err = ec.message();
         return ReadResult::Error;
       }
-      out.resize(produced);
       if (produced == 0 && parser.is_done()) {
         bodyDone = true;
         return ReadResult::Eof;
       }
       if (produced > 0) return ReadResult::Data;
-      // Zero bytes with no error (e.g. interim data): keep reading.
+      // Zero bytes with no error: keep reading.
     }
+  }
+
+  void abortPendingRead() {
+    if (!pendingRead) return;
+    error_code ignored;
+    if (tlsStream) beast::get_lowest_layer(*tlsStream).socket().close(ignored);
+    if (tcp) tcp->socket().close(ignored);
+    auto op = pendingRead;
+    while (!op->done) {
+      ioc.restart();
+      ioc.run_for(std::chrono::milliseconds(50));
+    }
+    pendingRead.reset();
+    active.reset();
+    auto& body = parser.get().body();
+    body.data = nullptr;
+    body.size = 0;
+    bodyDone = true;
+  }
+
+  // Waits for a pending read op up to `deadline`. On deadline expiry the op
+  // stays in flight (returns kTimedOut); on cancellation the op is aborted.
+  WaitStatus awaitSoft(const std::shared_ptr<PendingOp>& op, int64_t deadline) {
+    while (!op->done) {
+      if (cancelled.load()) return kCancelled;
+      int64_t remaining = deadline - monotonicMs();
+      if (remaining <= 0) return kTimedOut;
+      int64_t waitMs = std::min<int64_t>(remaining, kIoSlice.count());
+      ioc.restart();
+      ioc.run_for(std::chrono::milliseconds(waitMs));
+    }
+    return kWaited;
   }
 };
 
@@ -497,6 +670,12 @@ std::string UpstreamConnection::responseHeader(const std::string& lowerName) con
 bool UpstreamConnection::openHttp(const UpstreamRequest& req, std::string& errorCategory,
                                   std::string& errorMessage, bool& sentAnyBodyBytes,
                                   int responseTimeoutMs) {
+  return openHttp(req, errorCategory, errorMessage, sentAnyBodyBytes, responseTimeoutMs, 0);
+}
+
+bool UpstreamConnection::openHttp(const UpstreamRequest& req, std::string& errorCategory,
+                                 std::string& errorMessage, bool& sentAnyBodyBytes,
+                                 int responseTimeoutMs, int64_t deadlineMs) {
   sentAnyBodyBytes = false;
   std::string parseErr;
   if (!parseHttpUrl(req.url, impl_->scheme, impl_->host, impl_->port, impl_->path, parseErr)) {
@@ -504,14 +683,39 @@ bool UpstreamConnection::openHttp(const UpstreamRequest& req, std::string& error
     errorMessage = parseErr;
     return false;
   }
+  if (!isValidHttpToken(req.method)) {
+    errorCategory = "invalid_request";
+    errorMessage = "invalid HTTP method";
+    return false;
+  }
+  auto clampDeadline = [deadlineMs](int64_t d) {
+    return deadlineMs > 0 ? std::min(d, deadlineMs) : d;
+  };
   impl_->tls = impl_->scheme == "https" || impl_->scheme == "wss";
-  if (!impl_->connect(impl_->options.connectTimeoutMs, errorCategory, errorMessage)) {
+  int connectMs = impl_->options.connectTimeoutMs;
+  if (deadlineMs > 0) {
+    int64_t rem = deadlineMs - monotonicMs();
+    if (rem <= 0) {
+      errorCategory = "timeout";
+      errorMessage = "request deadline exceeded";
+      return false;
+    }
+    connectMs = static_cast<int>(std::min<int64_t>(connectMs, rem));
+  }
+  if (!impl_->connect(connectMs, errorCategory, errorMessage)) {
     if (impl_->cancelled.load()) errorCategory = "cancelled";
     return false;
   }
 
   http::request<http::empty_body> head;
   head.method_string(req.method);
+  if (impl_->path.empty() || impl_->path[0] != '/' ||
+      impl_->path.find_first_of("\r\n") != std::string::npos ||
+      impl_->path.find('\0') != std::string::npos) {
+    errorCategory = "invalid_url";
+    errorMessage = "invalid request target";
+    return false;
+  }
   head.target(impl_->path);
   head.version(11);
   head.set(http::field::host, urlHostHeader(impl_->host, impl_->port, impl_->scheme));
@@ -522,6 +726,11 @@ bool UpstreamConnection::openHttp(const UpstreamRequest& req, std::string& error
     if (lk == "host" || lk == "connection" || lk == "content-length" ||
         lk == "transfer-encoding") {
       continue;
+    }
+    if (!isValidHeaderField(kv.first, kv.second)) {
+      errorCategory = "invalid_request";
+      errorMessage = "invalid upstream header field";
+      return false;
     }
     if (lk == "user-agent") hasUserAgent = true;
     head.set(kv.first, kv.second);
@@ -536,7 +745,7 @@ bool UpstreamConnection::openHttp(const UpstreamRequest& req, std::string& error
     os << head;
     headText = os.str();
   }
-  int64_t writeDeadline = makeDeadline(0, impl_->options.idleTimeoutMs);
+  int64_t writeDeadline = clampDeadline(makeDeadline(0, impl_->options.idleTimeoutMs));
   std::string writeErr;
   int wr = impl_->writeBytes(headText, writeDeadline, writeErr);
   if (wr == 1 && !req.body.empty()) {
@@ -559,7 +768,8 @@ bool UpstreamConnection::openHttp(const UpstreamRequest& req, std::string& error
 
   int headTimeout = responseTimeoutMs > 0 ? responseTimeoutMs : impl_->options.idleTimeoutMs;
   error_code headEc;
-  WaitStatus st = impl_->readHead(makeDeadline(headTimeout, impl_->options.idleTimeoutMs), headEc);
+  WaitStatus st = impl_->readHead(
+      clampDeadline(makeDeadline(headTimeout, impl_->options.idleTimeoutMs)), headEc);
   if (st == kTimedOut) {
     errorCategory = "timeout";
     errorMessage = "timed out waiting for response headers";
@@ -586,7 +796,13 @@ bool UpstreamConnection::openHttp(const UpstreamRequest& req, std::string& error
 
 ReadResult UpstreamConnection::readBody(std::string& out, size_t maxBytes, int timeoutMs,
                                         std::string& errorMessage) {
+  return readBodyUntil(out, maxBytes, timeoutMs, 0, errorMessage);
+}
+
+ReadResult UpstreamConnection::readBodyUntil(std::string& out, size_t maxBytes, int timeoutMs,
+                                             int64_t deadlineMs, std::string& errorMessage) {
   int64_t deadline = makeDeadline(timeoutMs, impl_->options.idleTimeoutMs);
+  if (deadlineMs > 0 && deadlineMs < deadline) deadline = deadlineMs;
   return impl_->readDecoded(out, maxBytes, deadline, errorMessage);
 }
 
@@ -598,6 +814,7 @@ ReadResult UpstreamConnection::readAll(std::string& out, size_t maxTotalBytes, i
   while (true) {
     size_t remaining = maxTotalBytes > out.size() ? maxTotalBytes - out.size() : 0;
     if (remaining == 0) {
+      if (impl_->bodyDone || impl_->parser.is_done()) return ReadResult::Eof;
       errorMessage = "upstream response exceeds size limit";
       return ReadResult::Error;
     }
@@ -627,6 +844,13 @@ bool UpstreamConnection::upgradeWebSocket(const UpstreamRequest& req, std::strin
     errorMessage = "WebSocket upgrade requires ws:// or wss:// URL";
     return false;
   }
+  if (impl_->path.empty() || impl_->path[0] != '/' ||
+      impl_->path.find_first_of("\r\n") != std::string::npos ||
+      impl_->path.find('\0') != std::string::npos) {
+    errorCategory = "invalid_url";
+    errorMessage = "invalid request target";
+    return false;
+  }
   impl_->tls = impl_->scheme == "wss";
   if (!impl_->connect(impl_->options.connectTimeoutMs, errorCategory, errorMessage)) {
     if (impl_->cancelled.load()) errorCategory = "cancelled";
@@ -634,10 +858,6 @@ bool UpstreamConnection::upgradeWebSocket(const UpstreamRequest& req, std::strin
   }
   int hsTimeout = timeoutMs > 0 ? timeoutMs : impl_->options.connectTimeoutMs;
 
-  // Run the WebSocket opening handshake with the same request head we built
-  // for the HTTP path: host, Authorization, custom headers, plus the Upgrade
-  // fields Beast requires. The decorator injects our headers into Beast's
-  // own handshake request so Sec-WebSocket-Key/Accept validation stays intact.
   http::request<http::empty_body> upper;
   upper.method(http::verb::get);
   upper.target(impl_->path);
@@ -650,10 +870,14 @@ bool UpstreamConnection::upgradeWebSocket(const UpstreamRequest& req, std::strin
         lk == "sec-websocket-version" || lk == "sec-websocket-extensions") {
       continue;
     }
+    if (!isValidHeaderField(kv.first, kv.second)) {
+      errorCategory = "invalid_request";
+      errorMessage = "invalid upstream header field";
+      return false;
+    }
     upper.set(kv.first, kv.second);
   }
 
-  // Plain ws:// keeps the connected tcp_stream; wss:// moves the SSL stream.
   if (impl_->tls) {
     impl_->wsTls = std::make_unique<TlsWs>(std::move(*impl_->tlsStream));
     impl_->tlsStream.reset();
@@ -672,18 +896,16 @@ bool UpstreamConnection::upgradeWebSocket(const UpstreamRequest& req, std::strin
   if (impl_->wsTls) checks(*impl_->wsTls);
   else checks(*impl_->wsPlain);
 
-  bool done = false;
-  error_code hsEc;
+  auto hsOp = std::make_shared<PendingOp>();
+  impl_->active = hsOp;
   auto start = [&](auto& ws) {
     ws.async_handshake(urlHostHeader(impl_->host, impl_->port, impl_->scheme), impl_->path,
-                       [&](error_code e) {
-                         hsEc = e;
-                         done = true;
-                       });
+                       [hsOp](error_code e) { hsOp->finish(e); });
   };
   if (impl_->wsTls) start(*impl_->wsTls);
   else start(*impl_->wsPlain);
-  WaitStatus st = impl_->awaitOp([&] { return done; }, makeDeadline(hsTimeout, hsTimeout));
+  WaitStatus st = impl_->awaitOp(hsOp, makeDeadline(hsTimeout, hsTimeout));
+  impl_->active.reset();
   if (st == kTimedOut) {
     errorCategory = "timeout";
     errorMessage = "WebSocket handshake timeout";
@@ -694,9 +916,9 @@ bool UpstreamConnection::upgradeWebSocket(const UpstreamRequest& req, std::strin
     errorMessage = "cancelled";
     return false;
   }
-  if (hsEc) {
+  if (hsOp->ec) {
     errorCategory = "websocket_handshake";
-    errorMessage = "WebSocket handshake failed: " + hsEc.message();
+    errorMessage = "WebSocket handshake failed: " + hsOp->ec.message();
     return false;
   }
   impl_->wsOpen = true;
@@ -709,19 +931,18 @@ bool UpstreamConnection::sendWebSocketFrame(const std::string& payload, bool isT
     errorMessage = "WebSocket is closed";
     return false;
   }
-  bool done = false;
-  error_code writeEc;
+  auto op = std::make_shared<PendingOp>();
+  op->buffer = std::make_unique<std::string>(payload);
+  impl_->active = op;
   auto send = [&](auto& ws) {
     ws.text(isText);
-    ws.async_write(asio::buffer(payload), [&](error_code e, std::size_t) {
-      writeEc = e;
-      done = true;
-    });
+    ws.async_write(asio::buffer(*op->buffer),
+                   [op](error_code e, std::size_t) { op->finish(e); });
   };
   if (impl_->wsTls) send(*impl_->wsTls);
   else send(*impl_->wsPlain);
-  WaitStatus st = impl_->awaitOp([&] { return done; },
-                                 makeDeadline(timeoutMs, impl_->options.idleTimeoutMs));
+  WaitStatus st = impl_->awaitOp(op, makeDeadline(timeoutMs, impl_->options.idleTimeoutMs));
+  impl_->active.reset();
   if (st == kTimedOut) {
     errorMessage = "WebSocket write timeout";
     return false;
@@ -730,8 +951,8 @@ bool UpstreamConnection::sendWebSocketFrame(const std::string& payload, bool isT
     errorMessage = "cancelled";
     return false;
   }
-  if (writeEc) {
-    errorMessage = writeEc.message();
+  if (op->ec) {
+    errorMessage = op->ec.message();
     return false;
   }
   return true;
@@ -739,6 +960,12 @@ bool UpstreamConnection::sendWebSocketFrame(const std::string& payload, bool isT
 
 ReadResult UpstreamConnection::readWebSocketFrame(std::string& payload, bool& isText,
                                                   int timeoutMs, std::string& errorMessage) {
+  return readWebSocketFrameUntil(payload, isText, timeoutMs, 0, errorMessage);
+}
+
+ReadResult UpstreamConnection::readWebSocketFrameUntil(std::string& payload, bool& isText,
+                                                       int timeoutMs, int64_t deadlineMs,
+                                                       std::string& errorMessage) {
   payload.clear();
   isText = true;
   if (!impl_->wsOpen || (!impl_->wsTls && !impl_->wsPlain)) {
@@ -747,50 +974,59 @@ ReadResult UpstreamConnection::readWebSocketFrame(std::string& payload, bool& is
   }
   if (impl_->wsClosed) return ReadResult::Eof;
   int64_t deadline = makeDeadline(timeoutMs, impl_->options.idleTimeoutMs);
-  for (;;) {
-    if (impl_->cancelled.load()) return ReadResult::Cancelled;
-    if (impl_->wsClosed) return ReadResult::Eof;
+  if (deadlineMs > 0 && deadlineMs < deadline) deadline = deadlineMs;
+  if (impl_->cancelled.load()) {
+    impl_->abortPendingWsRead();
+    return ReadResult::Cancelled;
+  }
+  if (!impl_->pendingWsRead) {
     impl_->buffer.consume(impl_->buffer.size());
-    bool done = false;
-    error_code readEc;
+    auto op = std::make_shared<PendingOp>();
+    impl_->pendingWsRead = op;
+    impl_->active = op;
     auto read = [&](auto& ws) {
-      ws.async_read(impl_->buffer, [&](error_code e, std::size_t) {
-        readEc = e;
-        done = true;
-      });
+      ws.async_read(impl_->buffer, [op](error_code e, std::size_t) { op->finish(e); });
     };
     if (impl_->wsTls) read(*impl_->wsTls);
     else read(*impl_->wsPlain);
-    WaitStatus st = impl_->awaitOp([&] { return done; }, deadline);
-    if (st == kTimedOut) return ReadResult::Timeout;
-    if (st == kCancelled) return ReadResult::Cancelled;
-    if (readEc) {
-      if (readEc == websocket::error::closed || readEc == asio::error::eof) {
-        impl_->wsClosed = true;
-        return ReadResult::Eof;
-      }
-      errorMessage = readEc.message();
-      return ReadResult::Error;
-    }
-    bool text = impl_->wsTls ? impl_->wsTls->got_text() : impl_->wsPlain->got_text();
-    isText = text;
-    payload = beast::buffers_to_string(impl_->buffer.data());
-    impl_->buffer.consume(impl_->buffer.size());
-    return ReadResult::Data;
   }
+  auto op = impl_->pendingWsRead;
+  WaitStatus st = impl_->awaitSoft(op, deadline);
+  if (st == kTimedOut) return ReadResult::Timeout;
+  if (st == kCancelled) {
+    impl_->abortPendingWsRead();
+    return ReadResult::Cancelled;
+  }
+  impl_->pendingWsRead.reset();
+  impl_->active.reset();
+  if (op->ec) {
+    if (op->ec == websocket::error::closed || op->ec == asio::error::eof) {
+      impl_->wsClosed = true;
+      return ReadResult::Eof;
+    }
+    errorMessage = op->ec.message();
+    return ReadResult::Error;
+  }
+  bool text = impl_->wsTls ? impl_->wsTls->got_text() : impl_->wsPlain->got_text();
+  isText = text;
+  payload = beast::buffers_to_string(impl_->buffer.data());
+  impl_->buffer.consume(impl_->buffer.size());
+  return ReadResult::Data;
 }
 
 void UpstreamConnection::sendWebSocketClose() {
   if ((!impl_->wsTls && !impl_->wsPlain) || impl_->wsClosed) return;
   impl_->wsClosed = true;
-  bool done = false;
-  auto onClose = [&](error_code) { done = true; };
+  auto op = std::make_shared<PendingOp>();
+  impl_->active = op;
+  auto onClose = [op](error_code) { op->finish({}); };
   if (impl_->wsTls) {
     impl_->wsTls->async_close(websocket::close_code::normal, onClose);
   } else {
     impl_->wsPlain->async_close(websocket::close_code::normal, onClose);
   }
-  impl_->awaitOp([&] { return done; }, monotonicMs() + 50);
+  impl_->awaitOp(op, monotonicMs() + 50);
+  impl_->active.reset();
   error_code ignored;
   if (impl_->wsTls) {
     beast::get_lowest_layer(*impl_->wsTls).socket().close(ignored);

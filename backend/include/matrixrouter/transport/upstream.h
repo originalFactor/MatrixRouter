@@ -41,15 +41,24 @@ class UpstreamConnection {
   // a valid HTTP response head was received (any status). On transport/protocol
   // failure returns false and fills errorCategory/errorMessage. sentAnyBodyBytes
   // is set when any byte of the request body was written to the socket.
+  // responseTimeoutMs bounds the wait for the response head (0 = idle timeout).
   bool openHttp(const UpstreamRequest& req, std::string& errorCategory,
                 std::string& errorMessage, bool& sentAnyBodyBytes,
                 int responseTimeoutMs = 0);
+  // Same as above with an absolute monotonic deadline (milliseconds, from
+  // nowMs()/steady clock) and one overall operation timeout for connect + TLS
+  // + write + response head. deadlineMs == 0 means no absolute cap.
+  bool openHttp(const UpstreamRequest& req, std::string& errorCategory,
+                std::string& errorMessage, bool& sentAnyBodyBytes,
+                int responseTimeoutMs, int64_t deadlineMs);
 
   int statusCode() const;
   const std::map<std::string, std::string>& responseHeaders() const;
   std::string responseHeader(const std::string& lowerName) const;
 
   ReadResult readBody(std::string& out, size_t maxBytes, int timeoutMs, std::string& errorMessage);
+  ReadResult readBodyUntil(std::string& out, size_t maxBytes, int timeoutMs, int64_t deadlineMs,
+                           std::string& errorMessage);
   ReadResult readAll(std::string& out, size_t maxTotalBytes, int timeoutMs,
                      std::string& errorMessage);
 
@@ -57,6 +66,8 @@ class UpstreamConnection {
                         std::string& errorMessage, int timeoutMs = 0);
   ReadResult readWebSocketFrame(std::string& payload, bool& isText, int timeoutMs,
                                 std::string& errorMessage);
+  ReadResult readWebSocketFrameUntil(std::string& payload, bool& isText, int timeoutMs,
+                                     int64_t deadlineMs, std::string& errorMessage);
   bool sendWebSocketFrame(const std::string& payload, bool isText, int timeoutMs,
                           std::string& errorMessage);
   void sendWebSocketClose();
@@ -73,5 +84,11 @@ class UpstreamConnection {
 bool parseHttpUrl(const std::string& url, std::string& scheme, std::string& host, int& port,
                   std::string& path, std::string& error);
 std::string urlHostHeader(const std::string& host, int port, const std::string& scheme);
+
+// True when `name` is a valid RFC 7230 header field name (token) and neither
+// `name` nor `value` contains CR, LF or NUL. Every HTTP/WS request assembled
+// by the transport is checked against this before touching Beast fields.
+bool isValidHeaderField(const std::string& name, const std::string& value);
+bool isValidHttpToken(const std::string& s);
 
 } // namespace mr

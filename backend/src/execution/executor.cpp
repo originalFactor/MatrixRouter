@@ -1104,7 +1104,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
             std::string ln = toLower(name);
             if (ln == "host" || ln == "connection" || ln == "content-length" ||
                 ln == "transfer-encoding" || ln == "authorization" || ln == "x-api-key" ||
-                ln == "cookie") {
+                ln == "cookie" || ln == "proxy-authorization") {
               continue;
             }
             setHeaderCaseInsensitive(upHeaders, name, hdrs[name].asString());
@@ -1182,6 +1182,10 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       };
 
       // ================= UPSTREAM STREAM CONNECT =================
+      // Transport deadlines use a monotonic clock; translate the wall-clock
+      // request deadline once per attempt.
+      const int64_t requestDeadlineSteadyMs =
+          steadyNowMs() + std::max<int64_t>(0, requestDeadlineMs - nowMs());
       const bool wsUpstream = cand.useWebSocket;
       int httpStatus = 0;
       if (wsUpstream) {
@@ -1255,7 +1259,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         int64_t remMs = requestDeadlineMs - nowMs();
         int headTimeout = static_cast<int>(
             std::min<int64_t>(cfg_.gateway.ttft_timeout_ms, std::max<int64_t>(200, remMs)));
-        if (!conn->openHttp(ureq, ec, em, sentBody, headTimeout)) {
+        if (!conn->openHttp(ureq, ec, em, sentBody, headTimeout, requestDeadlineSteadyMs)) {
           bool cancelledByClient = ec == "cancelled" || (req.clientAlive && !req.clientAlive());
           bool canRetry = !cancelledByClient && !sentBody &&
                           (ec == "connect" || ec == "tls" || ec == "network" ||
@@ -1409,6 +1413,9 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           sink = startStream(200, streamHeaders);
         } catch (...) {
           sink = nullptr;
+        }
+        if (auto bounded = std::dynamic_pointer_cast<BoundedStreamQueue>(sink)) {
+          bounded->setPushDeadlineMs(requestDeadlineMs);
         }
         if (!sink) {
           conn->cancel();
@@ -1611,7 +1618,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           if (wsUpstream) {
             std::string frame;
             bool isText = false;
-            rr = conn->readWebSocketFrame(frame, isText, static_cast<int>(slice), rerr);
+            rr = conn->readWebSocketFrameUntil(frame, isText, static_cast<int>(slice),
+                                               requestDeadlineSteadyMs, rerr);
             if (rr == ReadResult::Data) {
               if (!isText) {
                 upstreamErrorCode = "invalid_upstream_stream";
@@ -1630,8 +1638,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
             }
           } else {
             std::string chunk;
-            rr = conn->readBody(chunk, cfg_.gateway.max_upstream_chunk_bytes,
-                                static_cast<int>(slice), rerr);
+            rr = conn->readBodyUntil(chunk, cfg_.gateway.max_upstream_chunk_bytes,
+                                     static_cast<int>(slice), requestDeadlineSteadyMs, rerr);
             if (rr == ReadResult::Data) {
               try {
                 events = decoder.feed(chunk.data(), chunk.size());

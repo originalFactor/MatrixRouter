@@ -4,6 +4,7 @@
 
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/protocol/normalized.h"
+#include "matrixrouter/transport/upstream.h"
 
 namespace mr {
 namespace {
@@ -117,6 +118,19 @@ void validateTemplate(const ProviderTemplate& t) {
   validateUrl(t.baseUrl, "base_url");
   if (t.authStyle != "bearer" && t.authStyle != "x-api-key") {
     throw ApiError(400, "invalid_argument", "auth_style must be bearer or x-api-key");
+  }
+  Json::Value headers;
+  if (tryParseJson(t.nonsecretHeadersJson, headers)) {
+    if (!headers.isObject()) {
+      throw ApiError(400, "invalid_argument", "nonsecret_headers must be a JSON object");
+    }
+    for (const auto& name : headers.getMemberNames()) {
+      if (!headers[name].isString() ||
+          !isValidHeaderField(name, headers[name].asString())) {
+        throw ApiError(400, "invalid_header",
+                       "nonsecret_headers contains an invalid header name or value");
+      }
+    }
   }
 }
 

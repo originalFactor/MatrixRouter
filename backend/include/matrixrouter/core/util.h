@@ -29,6 +29,9 @@ struct ConfigError : std::runtime_error {
 };
 
 int64_t nowMs();
+// Monotonic clock in milliseconds; use with deadline APIs that reject
+// wall-clock jumps (transport deadlines).
+int64_t steadyNowMs();
 std::string isoFromMs(int64_t ms);
 std::string nowIso();
 std::string isoAfterSeconds(int seconds);

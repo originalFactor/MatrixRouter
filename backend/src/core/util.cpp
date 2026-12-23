@@ -23,6 +23,11 @@ int64_t nowMs() {
   return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
 
+int64_t steadyNowMs() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 std::string isoFromMs(int64_t ms) {
   std::time_t seconds = static_cast<std::time_t>(ms / 1000);
   int millis = static_cast<int>(ms % 1000);

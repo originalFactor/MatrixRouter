@@ -20,6 +20,8 @@ enum class PartType { Text, Image, ToolUse, ToolResult, Thinking };
 struct Part {
   PartType type = PartType::Text;
   std::string text;      // Text, Thinking
+  std::string signature; // Anthropic thinking signature (preserved across sessions)
+  std::string redactedData; // Anthropic redacted_thinking data
   std::string imageUrl;  // Image URL (http/https/data URI)
   std::string mediaType; // Image media type
   std::string imageData; // Image base64 payload

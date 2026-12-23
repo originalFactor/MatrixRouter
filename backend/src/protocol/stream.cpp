@@ -56,6 +56,53 @@ IRItem cloneItemForCompleted(const IRItem& src, const std::string& itemId) {
   return item;
 }
 
+// The Responses raw item captured at output_item.added is an initial shell
+// (empty arguments/content). When the stream never sent output_item.done,
+// rebuild the raw item from the accumulated fields so same-protocol output
+// is complete.
+void rebuildResponsesRaw(IRItem& item) {
+  if (item.rawProtocol != "openai_responses" || !item.raw.isObject()) return;
+  if (item.type == IRItemType::FunctionCall) {
+    Json::Value raw = item.raw;
+    raw["arguments"] = item.arguments.empty() ? "{}" : item.arguments;
+    raw["name"] = item.name;
+    raw["call_id"] = item.callId.empty() ? raw["call_id"] : Json::Value(item.callId);
+    item.raw = raw;
+  } else if (item.type == IRItemType::Message) {
+    Json::Value raw = item.raw;
+    Json::Value content(Json::arrayValue);
+    for (const auto& p : item.parts) {
+      Json::Value c(Json::objectValue);
+      if (p.type == "refusal") {
+        c["type"] = "refusal";
+        c["refusal"] = p.text;
+      } else {
+        c["type"] = "output_text";
+        c["text"] = p.text;
+        c["annotations"] = Json::Value(Json::arrayValue);
+      }
+      content.append(c);
+    }
+    raw["content"] = content;
+    raw["status"] = "completed";
+    item.raw = raw;
+  } else if (item.type == IRItemType::Reasoning) {
+    if (!item.text.empty() || !item.encryptedContent.empty()) {
+      Json::Value raw = item.raw;
+      if (!item.encryptedContent.empty()) raw["encrypted_content"] = item.encryptedContent;
+      Json::Value summary(Json::arrayValue);
+      if (!item.text.empty()) {
+        Json::Value s(Json::objectValue);
+        s["type"] = "summary_text";
+        s["text"] = item.text;
+        summary.append(s);
+      }
+      raw["summary"] = summary;
+      item.raw = raw;
+    }
+  }
+}
+
 } // namespace
 
 // ============================== StreamDecoder ==============================
@@ -79,6 +126,18 @@ void StreamDecoder::ensureStarted(std::vector<IREvent>& out) {
 std::vector<IREvent> StreamDecoder::emitError(const std::string& message, const std::string& code,
                                               int status) {
   if (failed_) return {};
+  std::vector<IREvent> out;
+  // Close any open items first so the event stream keeps its nesting
+  // invariant (ItemStarted is always followed by ItemCompleted).
+  if (protocol_ == Protocol::OpenAIChat) {
+    chatCloseText(out);
+    chatCloseReasoning(out);
+    chatCloseTools(out);
+  } else if (protocol_ == Protocol::OpenAIResponses) {
+    responsesCloseAllOpen(out, nullptr);
+  } else {
+    anthropicCloseAll(out);
+  }
   failed_ = true;
   terminated_ = true;
   errorMessage_ = sanitizeForLog(message, 400);
@@ -92,7 +151,8 @@ std::vector<IREvent> StreamDecoder::emitError(const std::string& message, const 
   ev.error.code = code;
   ev.error.message = errorMessage_;
   ev.error.retryable = status >= 500;
-  return {std::move(ev)};
+  out.push_back(std::move(ev));
+  return out;
 }
 
 std::vector<IREvent> StreamDecoder::emitFinish() {
@@ -434,6 +494,7 @@ void StreamDecoder::responsesCloseAllOpen(std::vector<IREvent>& out,
       done.itemId = key;
       done.outputIndex = st.outputIndex;
       done.item = cloneItemForCompleted(st.item, key);
+      rebuildResponsesRaw(done.item);
       out.push_back(std::move(done));
     }
     st.completed = true;
@@ -475,6 +536,7 @@ std::vector<IREvent> StreamDecoder::processResponsesJson(const std::string& even
     }
     int status = j["status"].isIntegral() ? j["status"].asInt() : 502;
     ensureStarted(out);
+    responsesCloseAllOpen(out, nullptr);
     failed_ = true;
     terminated_ = true;
     errorMessage_ = sanitizeForLog(msg, 400);
@@ -720,9 +782,33 @@ void StreamDecoder::anthropicCloseBlock(int index, std::vector<IREvent>& out) {
     IRItem item = st.item;
     if (item.id.empty()) item.id = st.itemId;
     if (item.type == IRItemType::FunctionCall && item.arguments.empty()) item.arguments = "{}";
-    if (item.type == IRItemType::Reasoning && item.text.empty() && item.summary.empty() &&
-        item.signature.empty() && item.redactedData.empty()) {
-      // keep empty thinking block signature if present in raw
+    // Rebuild the Anthropic raw block from the accumulated fields. The raw
+    // captured at content_block_start is only the initial shell (empty
+    // thinking/text, input:{}); same-protocol non-streaming clients read raw
+    // directly, so it must hold the final block content.
+    if (item.rawProtocol == "anthropic_messages" && item.raw.isObject()) {
+      if (st.kind == "text") {
+        Json::Value block = item.raw;
+        block["text"] = item.parts.empty() ? std::string() : item.parts.front().text;
+        item.raw = block;
+      } else if (st.kind == "thinking") {
+        Json::Value block = item.raw;
+        block["thinking"] = item.text;
+        block["signature"] = item.signature;
+        item.raw = block;
+      } else if (st.kind == "tool_use") {
+        Json::Value block = item.raw;
+        Json::Value input(Json::objectValue);
+        Json::Value parsed;
+        if (!item.arguments.empty() && tryParseJson(item.arguments, parsed) &&
+            parsed.isObject()) {
+          input = parsed;
+        }
+        block["input"] = input;
+        block["id"] = item.callId;
+        block["name"] = item.name;
+        item.raw = block;
+      }
     }
     IREvent done;
     done.type = IREventType::ItemCompleted;
@@ -768,6 +854,7 @@ std::vector<IREvent> StreamDecoder::processAnthropicJson(const std::string& even
       }
     }
     ensureStarted(out);
+    anthropicCloseAll(out);
     failed_ = true;
     terminated_ = true;
     errorMessage_ = sanitizeForLog(msg, 400);
@@ -1747,17 +1834,12 @@ std::vector<StreamEncoder::Output> StreamEncoder::encodeAnthropic(const IREvent&
       if (itemId.empty()) itemId = generateItemId("item_");
       AnthropicItemState& st = anthropicItems_[itemId];
       if (ev.item.type == IRItemType::FunctionCall) {
+        // Open the tool_use block on the first argument delta (or on
+        // ItemCompleted) rather than ItemStarted: parallel tool calls emit
+        // all ItemStarted events up front and Anthropic allows only one open
+        // content block at a time.
         sawToolCall_ = true;
-        if (st.blockIndex < 0) {
-          Json::Value block(Json::objectValue);
-          block["type"] = "tool_use";
-          block["id"] = ev.item.callId.empty() ? (ev.item.id.empty() ? itemId : ev.item.id)
-                                               : ev.item.callId;
-          block["name"] = ev.item.name;
-          block["input"] = Json::Value(Json::objectValue);
-          startBlock(st, block);
-          st.kind = "tool_use";
-        }
+        st.kind = "tool_use";
       } else if (ev.item.type == IRItemType::Reasoning && !ev.item.redactedData.empty()) {
         Json::Value block(Json::objectValue);
         block["type"] = "redacted_thinking";
@@ -1804,22 +1886,11 @@ std::vector<StreamEncoder::Output> StreamEncoder::encodeAnthropic(const IREvent&
       std::string itemId = ev.itemId;
       if (itemId.empty()) itemId = "rs_" + std::to_string(ev.outputIndex);
       AnthropicItemState& st = anthropicItems_[itemId];
-      if (st.blockIndex < 0) {
-        Json::Value block(Json::objectValue);
-        block["type"] = "thinking";
-        block["thinking"] = "";
-        block["signature"] = "";
-        startBlock(st, block);
-        st.kind = "thinking";
-      }
+      // Buffer reasoning text until ItemCompleted: the signature only arrives
+      // with the completed item, and Anthropic thinking blocks without a
+      // signature are rejected by clients on replay. If no signature arrives,
+      // ItemCompleted emits the buffered text as a plain text block.
       st.text += ev.delta;
-      Json::Value d(Json::objectValue);
-      d["type"] = "thinking_delta";
-      d["thinking"] = ev.delta;
-      Json::Value p(Json::objectValue);
-      p["index"] = st.blockIndex;
-      p["delta"] = d;
-      evt("content_block_delta", p);
       return out;
     }
     case IREventType::FunctionCallArgsDelta: {
@@ -1887,20 +1958,40 @@ std::vector<StreamEncoder::Output> StreamEncoder::encodeAnthropic(const IREvent&
             startBlock(st, block);
             st.kind = "redacted_thinking";
           } else if (!text.empty() || !item.signature.empty()) {
-            Json::Value block(Json::objectValue);
-            block["type"] = "thinking";
-            block["thinking"] = "";
-            block["signature"] = "";
-            startBlock(st, block);
-            st.kind = "thinking";
-            if (!text.empty()) {
-              Json::Value d(Json::objectValue);
-              d["type"] = "thinking_delta";
-              d["thinking"] = text;
-              Json::Value p(Json::objectValue);
-              p["index"] = st.blockIndex;
-              p["delta"] = d;
-              evt("content_block_delta", p);
+            if (item.signature.empty()) {
+              // No signature: Anthropic clients reject thinking blocks
+              // without one on replay, so emit the buffered text as plain
+              // text (matching the non-streaming encoder's downgrade).
+              Json::Value block(Json::objectValue);
+              block["type"] = "text";
+              block["text"] = "";
+              startBlock(st, block);
+              st.kind = "text";
+              if (!text.empty()) {
+                Json::Value d(Json::objectValue);
+                d["type"] = "text_delta";
+                d["text"] = text;
+                Json::Value p(Json::objectValue);
+                p["index"] = st.blockIndex;
+                p["delta"] = d;
+                evt("content_block_delta", p);
+              }
+            } else {
+              Json::Value block(Json::objectValue);
+              block["type"] = "thinking";
+              block["thinking"] = "";
+              block["signature"] = "";
+              startBlock(st, block);
+              st.kind = "thinking";
+              if (!text.empty()) {
+                Json::Value d(Json::objectValue);
+                d["type"] = "thinking_delta";
+                d["thinking"] = text;
+                Json::Value p(Json::objectValue);
+                p["index"] = st.blockIndex;
+                p["delta"] = d;
+                evt("content_block_delta", p);
+              }
             }
           }
         }

@@ -50,6 +50,15 @@ constexpr int kPasswordHashIterations = 600000;
 std::string passwordHash(const std::string& password, int iterations = kPasswordHashIterations);
 bool verifyPassword(const std::string& password, const std::string& stored);
 int passwordHashIterations(const std::string& stored);
+// Verifies and then performs extra PBKDF2 work so the call costs at least
+// `targetIterations` total iterations regardless of the stored hash cost or
+// whether the stored hash is malformed. Used by login to equalize timing for
+// unknown users, legacy hashes and corrupt hashes. Returns the verify result.
+bool verifyPasswordPadded(const std::string& password, const std::string& stored,
+                          int targetIterations = kPasswordHashIterations);
+// A precomputed valid hash of an unguessable random password, verified once for
+// unknown/unloginable users so the timing matches a real lookup.
+const std::string& dummyPasswordHash();
 
 ApiKeyMaterial generateApiKey();
 std::string hashApiKey(const std::string& fullKey);

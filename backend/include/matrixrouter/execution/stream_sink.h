@@ -2,6 +2,7 @@
 
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -44,6 +45,9 @@ class BoundedStreamQueue : public StreamSink, public std::enable_shared_from_thi
   void setOnDataAvailable(std::function<void()> callback);
   // Optional liveness probe checked while a producer is blocked on a full queue.
   void setLivenessCheck(std::function<bool()> check);
+  // Absolute monotonic deadline (nowMs()) after which a blocked push() gives up
+  // and returns false. 0 disables the deadline.
+  void setPushDeadlineMs(int64_t deadlineMs);
 
  private:
   mutable std::mutex mutex_;
@@ -55,6 +59,7 @@ class BoundedStreamQueue : public StreamSink, public std::enable_shared_from_thi
   bool finished_ = false;
   bool aborted_ = false;
   bool consumerClosed_ = false;
+  int64_t pushDeadlineMs_ = 0;
   std::function<void()> onData_;
   std::function<bool()> livenessCheck_;
 };
