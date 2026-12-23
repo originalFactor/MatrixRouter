@@ -201,13 +201,38 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
     }
     if (item["secrets"].isArray()) {
       for (const auto& v : item["secrets"]) {
-        if (v.isString()) e.secrets.push_back(v.asString());
-        else if (v.isObject() && v["name"].isString()) e.secrets.push_back(v["name"].asString());
+        if (v.isString()) {
+          e.secrets.push_back(v.asString());
+          PluginsConfig::Entry::SecretSpec spec;
+          spec.name = v.asString();
+          e.secret_specs.push_back(std::move(spec));
+        } else if (v.isObject() && v["name"].isString()) {
+          e.secrets.push_back(v["name"].asString());
+          PluginsConfig::Entry::SecretSpec spec;
+          spec.name = v["name"].asString();
+          if (v["hosts"].isArray()) {
+            for (const auto& h : v["hosts"]) {
+              if (h.isString() && !h.asString().empty()) spec.hosts.push_back(h.asString());
+            }
+          }
+          if (v["scheme"].isString()) spec.schemes.push_back(toLower(v["scheme"].asString()));
+          if (v["schemes"].isArray()) {
+            for (const auto& sc : v["schemes"]) {
+              if (sc.isString()) spec.schemes.push_back(toLower(sc.asString()));
+            }
+          }
+          e.secret_specs.push_back(std::move(spec));
+        }
       }
     }
     e.secret_env_prefix = jsonString(item, "secret_env_prefix");
     if (e.path.empty()) throw ConfigError("plugins.allow entry requires path");
-    if (e.id.empty()) e.id = e.path;
+    if (e.id.empty()) throw ConfigError("plugins.allow entry requires id");
+    for (const auto& prev : p.entries) {
+      if (prev.id == e.id) {
+        throw ConfigError("plugins.allow duplicate id: " + e.id);
+      }
+    }
     p.entries.push_back(std::move(e));
   }
 }

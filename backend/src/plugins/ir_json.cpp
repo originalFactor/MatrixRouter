@@ -130,32 +130,30 @@ bool irEventFromJson(const Json::Value& j, IREvent& out, std::string& errorMessa
     const Json::Value& u = j["usage"];
     // Clamp every usage counter: a plugin provider must not be able to report
     // negative or absurd token counts (free requests or gross overcharging).
-    auto clampUsage = [](int64_t v) {
+    auto clampUsage = [](const Json::Value& v) -> int64_t {
       constexpr int64_t kMax = 100000000LL; // 100M tokens per counter
-      if (v < 0) return static_cast<int64_t>(0);
-      if (v > kMax) return kMax;
-      return v;
+      if (v.isBool() || !v.isNumeric()) return 0;
+      if (v.isIntegral()) {
+        int64_t n = v.asInt64();
+        if (n < 0) return 0;
+        if (n > kMax) return kMax;
+        return n;
+      }
+      double d = v.asDouble();
+      if (!(d > 0)) return 0; // NaN / negative / zero
+      if (d > static_cast<double>(kMax)) return kMax;
+      return static_cast<int64_t>(d);
     };
-    if (u.isMember("prompt_tokens") && u["prompt_tokens"].isNumeric()) {
-      out.usage.promptTokens = clampUsage(u["prompt_tokens"].asInt64());
-      out.usage.hasPrompt = true;
-    }
-    if (u.isMember("completion_tokens") && u["completion_tokens"].isNumeric()) {
-      out.usage.completionTokens = clampUsage(u["completion_tokens"].asInt64());
-      out.usage.hasCompletion = true;
-    }
-    if (u.isMember("cache_read_tokens") && u["cache_read_tokens"].isNumeric()) {
-      out.usage.cacheReadTokens = clampUsage(u["cache_read_tokens"].asInt64());
-      out.usage.hasCacheRead = true;
-    }
-    if (u.isMember("cache_write_tokens") && u["cache_write_tokens"].isNumeric()) {
-      out.usage.cacheWriteTokens = clampUsage(u["cache_write_tokens"].asInt64());
-      out.usage.hasCacheWrite = true;
-    }
-    if (u.isMember("reasoning_tokens") && u["reasoning_tokens"].isNumeric()) {
-      out.usage.reasoningTokens = clampUsage(u["reasoning_tokens"].asInt64());
-      out.usage.hasReasoning = true;
-    }
+    auto readCounter = [&](const char* name, int64_t& outVal, bool& has) {
+      if (!u.isMember(name) || !u[name].isNumeric() || u[name].isBool()) return;
+      outVal = clampUsage(u[name]);
+      has = true;
+    };
+    readCounter("prompt_tokens", out.usage.promptTokens, out.usage.hasPrompt);
+    readCounter("completion_tokens", out.usage.completionTokens, out.usage.hasCompletion);
+    readCounter("cache_read_tokens", out.usage.cacheReadTokens, out.usage.hasCacheRead);
+    readCounter("cache_write_tokens", out.usage.cacheWriteTokens, out.usage.hasCacheWrite);
+    readCounter("reasoning_tokens", out.usage.reasoningTokens, out.usage.hasReasoning);
   }
   if (j.isMember("error") && j["error"].isObject()) {
     const Json::Value& e = j["error"];

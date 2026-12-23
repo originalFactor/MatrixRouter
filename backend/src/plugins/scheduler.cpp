@@ -10,6 +10,7 @@
 #include "matrixrouter/audit/store.h"
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/plugins/plugin_store.h"
+#include "matrixrouter/plugins/redact.h"
 #include "matrixrouter/provider/store.h"
 
 namespace mr {
@@ -42,7 +43,7 @@ Json::Value buildTaskPayload(AppState& state, const ProviderAccount& account,
   snapshot["provider_key_id"] = firstActiveKeyId(state, account.id);
   snapshot["auth_style"] = tpl.authStyle;
   snapshot["template_protocol"] = tpl.protocol;
-  snapshot["template_base_url"] = tpl.baseUrl;
+  snapshot["template_base_url"] = redactUrlForPlugin(tpl.baseUrl);
   if (cfgNode) {
     const Json::Value& n = *cfgNode;
     if (n["url"].isString()) snapshot["url"] = n["url"];

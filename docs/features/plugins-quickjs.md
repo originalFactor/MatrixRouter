@@ -65,8 +65,8 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
 - `kv.get/set/delete/list`：持久 KV（`plugin_kv`，需 `persistent_kv`）。
 - `requestKv.get/set/delete`：请求期 KV（需 `request_kv`，仅钩子内有效）。
 - `log.debug/info/warn/error`，`metric(name, value, labels?)`，`config(key?)`。
-- `secret(name)`：需 `secrets` 能力；管理员 `allow[].secrets` 非空时只允许其中的 name（否则 `secret_denied`）。立即按名字解析（未配置抛 `secret_not_found`），返回**不透明句柄对象**（冻结空对象、无任何自有属性/Symbol，既不可枚举也不可读出任何 token）；宿主按该 JS 对象身份登记句柄，只有原对象本身能在 `fetch` 请求头/体中解析为明文，`JSON.stringify` 得 `{}`，`{...ref}` 等克隆/伪造对象一律 `secret_not_found`。任务 `auth_value` 同样以宿登记的不透明句柄下发给 JS（`callExportWithSecret` 注入第一个对象参数）。句柄在 `clearSecretTokens`（任务结束）/卸载时失效；当前无按秘钥的目标/过期绑定（allowlist 内任意 host/header/body 仍可携带，见文末已知缺口）。
-- `timer.setTimeout/setInterval/clear/cron(expr, cb)`：宿主调度，重入时跳过并记 `timer_overlap`。`cron` 支持完整 5 字段 UTC cron（分/时/日/月/周，`*`、列表、范围、步长），表达式非法在注册时抛 `invalid_argument`。
+- `secret(name)`：需 `secrets` 能力；**默认拒绝**——管理员 `allow[].secrets` 必须显式列出 name（否则 `secret_denied`，空名单不允许任何 secret）。`secrets` 条目可为字符串或 `{name, hosts?, scheme?/schemes?}`：配置了 `hosts` 时该 secret 只能发往这些 host（空=插件 net_allowlist），配置了 scheme 时只能走该 scheme；无 scheme 配置时默认只允许 `https`（`allow_private` 环境可用明文 http）。立即按名字解析（未配置抛 `secret_not_found`），返回**不透明句柄对象**（冻结空对象、无任何自有属性/Symbol，既不可枚举也不可读出任何 token）；宿主按该 JS 对象身份登记句柄，只有原对象本身能在 `fetch` 请求头/体中解析为明文，`JSON.stringify` 得 `{}`，`{...ref}` 等克隆/伪造对象一律 `secret_not_found`。任务 `auth_value` 同样以宿登记的不透明句柄下发给 JS（`callExportWithSecret` 注入第一个对象参数）。句柄在 `clearSecretTokens`（任务结束）/卸载时失效；当前无按秘钥的目标/过期绑定（allowlist 内任意 host/header/body 仍可携带，见文末已知缺口）。
+- `timer.setTimeout/setInterval/clear/cron(expr, cb)`：宿主调度，重入时跳过并记 `timer_overlap`。`cron` 支持完整 5 字段 UTC cron（分/时/日/月/周，`*`、列表、范围、步长），表达式非法在注册时抛 `invalid_argument`；`*` 与 `*/1` 视为不限制，`*/n`（n>1）参与日/周 OR 规则。
 - `ctx`：当前调用上下文（`requestId, attemptNo, userId, model, protocol, stream, sessionId, provider?`），`user_context`/`provider_context` 门控。
 - `host.getUser/getUsageSummary/listProviderAccounts/getProviderAccount/reportCheckin/reportBalance`。
 - `registerRoute(method, path, [options,] handler)`：仅模块加载期调用、需 `route_register`；路径必须在 `/<ns>/api/` 下。`options = { auth?: "admin"|"user"|"public"（默认 admin）, rateLimitPerMinute?, maxBodyBytes? }`，非法 `auth` 使加载失败。Handler 返回 `{status, contentType?, headers?, body}`，status 限于 100–599；header 名须为合法 RFC 7230 字段名（禁止 CR/LF/冒号/控制符），响应头禁止 `content-length/transfer-encoding/set-cookie/connection/content-type/cache-control/CSP/XFO/nosniff/location/refresh/www-authenticate/ACAO/ACAC`，值禁止 CR/LF。传给 handler 的请求头已剔除 `Authorization/Cookie/Proxy-Authorization/x-api-key/api-key/x-auth-token/x-access-token/x-goog-api-key`。`public` 档路由响应带 `Access-Control-Allow-Origin: *`（无 Allow-Credentials）；`user` 档仅接受管理会话登录用户。路由路径正则允许 id 含 `.` 与 `_`。
@@ -119,9 +119,9 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
 
 ## 已知加固缺口（低权限信任仍不满足）
 
-- `fetch` 的出站 IP pinning：只在未授予 `allow_private` 时启用（未启用时解析结果不限）；`allow_private` 仅管理员可授予。secret 句柄可被同一插件在其存活期内转存到任意 allowlist 内 host（无 per-secret 目标绑定）。
-- 任务/`secret()` token 无 `{pluginId, taskId, purpose, expiry, allowedHosts}` 绑定；`allow[].secrets` 只限定 name。
+- `fetch` 的出站 IP pinning：只在未授予 `allow_private` 时启用（未启用时解析结果不限）；`allow_private` 仅管理员可授予。未配置 `hosts` 的 secret 仍可在存活期内发往插件 net_allowlist 内 host；未配置过期/任务绑定（任务结束或卸载时全部失效）。
+- 脱敏为启发式（header 名含 auth/token/secret/key/credential/session/signature/password 等词即剔除；URL query 参数名含同类词即打码；userinfo 打码、fragment 移除），ctx `provider.endpoint/baseUrl` 与 provider reqCtx/transform ctx 同样脱敏。
 - 原生 C ABI `gw_host_api_v2` 多数函数仍为占位（`host.*` 在 JS 侧返回 null）；原生插件无法注册路由/前端资源。
-- `registerRoute` 的 `auth:"user"` 仅覆盖管理后台登录用户；`public` 档限流以空用户 id 聚合全站匿名桶。
+- `registerRoute` 的 `auth:"user"` 仅覆盖管理后台登录用户；`public` 档限流按调用方 IP 分桶。
 - 钩子 deadline 仍为 `js_timeout_ms`（默认 500ms）；`drainJobs` 超过 10000 个 pending job 视为失败。
 - 重载/卸载在管理 API 请求线程执行（join 可能等待 worker/fetch）。

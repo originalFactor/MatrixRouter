@@ -4,6 +4,8 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <atomic>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -36,9 +38,14 @@ struct QuickJsHostServices {
   Json::Value configSchema = Json::Value(Json::objectValue);
   Json::Value netAllowlist = Json::Value(Json::arrayValue);
   bool allowPrivate = false;
-  // When non-empty, secret(name) may only name entries from this list
-  // (administrator allow[].secrets).
+  // Administrator allow[].secrets: secret(name) may only name entries from
+  // this list. Empty means NO secret may be resolved (default deny).
   std::vector<std::string> allowedSecrets;
+  struct SecretBinding {
+    std::vector<std::string> hosts;   // empty = plugin net_allowlist
+    std::vector<std::string> schemes; // empty = http + https
+  };
+  std::map<std::string, SecretBinding> secretBindings;
   std::string failPolicy;
   int priority = 100;
   std::string displayName;
@@ -155,18 +162,27 @@ class PluginJsRuntime {
   bool awaitingExternal() const;
   void shutdown();
 
-  uint64_t calls() const { return calls_; }
-  uint64_t errors() const { return errors_; }
-  const std::string& lastError() const { return lastError_; }
+  uint64_t calls() const { return calls_.load(); }
+  uint64_t errors() const { return errors_.load(); }
+  std::string lastError() const {
+    std::lock_guard<std::mutex> lock(errorMutex_);
+    return lastError_;
+  }
+  void setLastError(const std::string& msg) {
+    std::lock_guard<std::mutex> lock(errorMutex_);
+    lastError_ = msg;
+  }
 
   // Implementation detail shared with the translation unit's anonymous helpers.
   struct Impl;
 
  private:
+  void initJs();
   std::unique_ptr<Impl> impl_;
   ExtensionDescriptor descriptor_;
-  uint64_t calls_ = 0;
-  uint64_t errors_ = 0;
+  std::atomic<uint64_t> calls_{0};
+  std::atomic<uint64_t> errors_{0};
+  mutable std::mutex errorMutex_;
   std::string lastError_;
   friend struct PluginJsRuntimeImplAccess;
 };

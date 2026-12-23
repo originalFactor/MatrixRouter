@@ -14,6 +14,7 @@
 #include "matrixrouter/identity/store.h"
 #include "matrixrouter/protocol/protocol.h"
 #include "matrixrouter/plugins/ir_json.h"
+#include "matrixrouter/plugins/redact.h"
 #include "matrixrouter/protocol/stream.h"
 #include "matrixrouter/provider/store.h"
 #include "matrixrouter/routing/router.h"
@@ -40,8 +41,19 @@ MergedUsage computeMergedUsage(const Usage& provider, int64_t estPrompt, int64_t
                                const PriceVersion& price) {
   MergedUsage m;
   m.usage = provider;
-  if (!m.usage.hasPrompt) m.usage.promptTokens = std::max<int64_t>(0, estPrompt);
-  if (!m.usage.hasCompletion) m.usage.completionTokens = std::max<int64_t>(0, estCompletion);
+  // Backfill estimates when the provider did not report a counter, and also
+  // when both prompt and completion are reported as zero for a non-empty
+  // request: a plugin provider must not be able to make a request free by
+  // reporting 0/0. (A truly empty exchange still estimates to 0.)
+  bool zeroReport = provider.hasPrompt && provider.hasCompletion &&
+                    provider.promptTokens == 0 && provider.completionTokens == 0;
+  bool hasEstimate = estPrompt > 0 || estCompletion > 0;
+  if (!m.usage.hasPrompt || (zeroReport && hasEstimate)) {
+    m.usage.promptTokens = std::max<int64_t>(0, estPrompt);
+  }
+  if (!m.usage.hasCompletion || (zeroReport && hasEstimate)) {
+    m.usage.completionTokens = std::max<int64_t>(0, estCompletion);
+  }
   if (provider.hasAnyProviderUsage()) {
     m.usageSource = (provider.hasPrompt && provider.hasCompletion) ? "provider" : "mixed";
     Json::Value pu(Json::objectValue);
@@ -241,55 +253,17 @@ bool isValidHeaderField(const std::string& s, bool name) {
 }
 
 bool isCredentialHeader(const std::string& name) {
-  std::string ln = toLower(name);
-  if (ln == "authorization" || ln == "x-api-key" || ln == "api-key" ||
-      ln == "proxy-authorization" || ln == "cookie" || ln == "set-cookie" ||
-      ln == "x-goog-api-key" || ln == "x-auth-token" || ln == "x-access-token" ||
-      ln == "www-authenticate" || ln == "x-amz-security-token") {
-    return true;
-  }
-  // Heuristic: any header name carrying a credential word is redacted too
-  // (covers provider-specific auth headers such as Ocp-Apim-Subscription-Key,
-  // x-custom-secret, x-api-token ...).
-  static const char* kWords[] = {"auth", "token", "secret", "key", "credential",
-                                 "session", "signature", "password", "cookie"};
-  for (const char* w : kWords) {
-    if (ln.find(w) != std::string::npos) return true;
-  }
-  return false;
+  return isCredentialHeaderName(toLower(name));
 }
 
 // Redacts credential-looking query parameter values from a URL before the URL
 // is exposed to plugins.
 std::string redactUrlCredentials(const std::string& url) {
-  size_t q = url.find('?');
-  if (q == std::string::npos) return url;
-  std::string out = url.substr(0, q + 1);
-  std::string query = url.substr(q + 1);
-  size_t pos = 0;
-  bool first = true;
-  while (pos <= query.size()) {
-    size_t amp = query.find('&', pos);
-    std::string pair = query.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
-    if (!first) out += "&";
-    first = false;
-    size_t eq = pair.find('=');
-    if (eq != std::string::npos && isCredentialHeader(pair.substr(0, eq))) {
-      out += pair.substr(0, eq + 1) + "REDACTED";
-    } else {
-      out += pair;
-    }
-    if (amp == std::string::npos) break;
-    pos = amp + 1;
-  }
-  return out;
+  return redactUrlForPlugin(url);
 }
 
 bool isAllowedHeaderModification(const std::string& lname) {
-  return !(lname == "authorization" || lname == "x-api-key" || lname == "host" ||
-           lname == "content-length" || lname == "connection" ||
-           lname == "transfer-encoding" || lname == "cookie" ||
-           lname == "proxy-authorization");
+  return !isForbiddenHeaderModification(lname);
 }
 
 void applyPluginHeaders(std::map<std::string, std::string>& headers,
@@ -1027,7 +1001,11 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
                                              std::vector<std::string>& models,
                                              std::string& endpointTemplate) -> bool {
       for (const auto& def : plugins_.listProviderDefs()) {
-        if (def.id != protocolId && def.pluginId != protocolId) continue;
+        // Resolve by the provider definition id only (the exact id used by
+        // templates at runtime); matching on pluginId would let a provider
+        // definition of one plugin shadow another definition with the same
+        // protocol id. The first definition wins (listProviderDefs order).
+        if (def.id != protocolId) continue;
         Protocol p;
         if (def.customProtocol) {
           // Custom protocols bypass built-in encode/decode; the wire protocol
@@ -1240,8 +1218,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         reqCtx["protocol"] = protoName;
         reqCtx["accountId"] = cand.account.id;
         reqCtx["templateId"] = cand.tpl.id;
-        reqCtx["baseUrl"] = cand.tpl.baseUrl;
-        reqCtx["endpoint"] = cand.account.endpoint;
+        reqCtx["baseUrl"] = redactUrlCredentials(cand.tpl.baseUrl);
+        reqCtx["endpoint"] = redactUrlCredentials(cand.account.endpoint);
         Json::Value irReqJson = irRequestSummaryToJson(effectiveReq);
         irReqJson["upstream_model"] = cand.upstreamModel;
         Json::Value built;
@@ -1322,8 +1300,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         trCtx["protocol"] = protoName;
         trCtx["accountId"] = cand.account.id;
         trCtx["templateId"] = cand.tpl.id;
-        trCtx["endpoint"] = upstreamUrl;
-        trCtx["baseUrl"] = cand.tpl.baseUrl;
+        trCtx["endpoint"] = redactUrlCredentials(upstreamUrl);
+        trCtx["baseUrl"] = redactUrlCredentials(cand.tpl.baseUrl);
         Json::Value irJson(Json::objectValue);
         irJson["model"] = cand.upstreamModel;
         irJson["messages"] = dumpJson(upBody);

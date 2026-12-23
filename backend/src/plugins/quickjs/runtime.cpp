@@ -31,6 +31,7 @@
 #include <thread>
 
 #include <quickjs.h>
+#include "matrixrouter/plugins/redact.h"
 
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/plugins/plugin_store.h"
@@ -378,16 +379,18 @@ bool parseCron(const std::string& expr, CronSpec& spec) {
   if (!parseCronField(fields[1], 0, 23, vals)) return false;
   for (int v : vals) spec.hours[v] = true;
   vals.clear();
-  // Only a literal "*" is unrestricted; "*/n" (n>1) is a restriction for the
-  // dom/dow OR rule (so `0 0 */2 * 1` means every 2nd day OR Monday).
-  spec.domRestricted = fields[2] != "*";
+  // A field is unrestricted when it is "*" or matches every value in its
+  // range (e.g. "*/1"). "*/n" with n>1 genuinely restricts the dom/dow OR
+  // rule (so `0 0 */2 * 1` means every 2nd day OR Monday); `0 0 */1 * 1` is
+  // dom-unrestricted, i.e. every Monday.
+  spec.domRestricted = fields[2] != "*" && fields[2] != "*/1";
   if (!parseCronField(fields[2], 1, 31, vals)) return false;
   for (int v : vals) spec.dom[v] = true;
   vals.clear();
   if (!parseCronField(fields[3], 1, 12, vals)) return false;
   for (int v : vals) spec.month[v] = true;
   vals.clear();
-  spec.dowRestricted = fields[4] != "*";
+  spec.dowRestricted = fields[4] != "*" && fields[4] != "*/1";
   if (!parseCronField(fields[4], 0, 7, vals)) return false;
   for (int v : vals) spec.dow[v % 7] = true; // 7 == Sunday
   return true;
@@ -480,16 +483,28 @@ struct PluginJsRuntime::Impl {
   struct SecretRef {
     JSValue obj = JS_UNDEFINED;
     std::string plain;
+    std::vector<std::string> allowedHosts;   // empty = plugin net_allowlist
+    std::vector<std::string> allowedSchemes; // empty = http/https
   };
   std::vector<SecretRef> secretRefs;
   std::unordered_map<void*, size_t> secretRefIndex;
-  JSValue newSecretRef(JSContext* ctx, std::string plain) {
+  static constexpr size_t kMaxSecretRefs = 256;
+  JSValue newSecretRef(JSContext* ctx, std::string plain,
+                       std::vector<std::string> hosts = {},
+                       std::vector<std::string> schemes = {}) {
+    // Bounded: a script cannot grow the host handle table without limit.
+    if (secretRefs.size() >= kMaxSecretRefs) return JS_EXCEPTION;
     JSValue obj = JS_NewObject(ctx);
-    if (JS_IsException(obj)) return JS_UNDEFINED;
+    if (JS_IsException(obj)) return obj;
     // Freeze so JS cannot attach properties or replace the identity.
     JS_FreezeObject(ctx, obj);
     size_t idx = secretRefs.size();
-    secretRefs.push_back(SecretRef{JS_DupValue(ctx, obj), std::move(plain)});
+    SecretRef ref;
+    ref.obj = JS_DupValue(ctx, obj);
+    ref.plain = std::move(plain);
+    ref.allowedHosts = std::move(hosts);
+    ref.allowedSchemes = std::move(schemes);
+    secretRefs.push_back(std::move(ref));
     secretRefIndex[JS_VALUE_GET_PTR(obj)] = idx;
     return obj;
   }
@@ -506,6 +521,13 @@ struct PluginJsRuntime::Impl {
   std::atomic<bool> awaitingExternal{false};
   std::atomic<uint64_t> callSeq{0};
   std::atomic<uint64_t> activeCall{0};
+  // Timeout budget of the current top-level call (set by beginCall).
+  int callTimeoutMs = 0;
+  // True while a top-level JS call (hook/export/route/timer/provider callback)
+  // is running. Cleared when the call ends: fetches that belong to the finished
+  // call (fire-and-forget, Promise.race losers, late completions) are then
+  // resumed by the fire-and-forget pump instead of being stranded forever.
+  std::atomic<bool> inCall{false};
   // Request context saved around an in-flight call so resumes performed inside
   // settleCallResult run under that call's context.
   PluginRequestState* savedState = nullptr;
@@ -587,8 +609,45 @@ int64_t beginDeadline(PluginJsRuntime::Impl* impl, int timeoutMs) {
 // in the same call), so resumeFetch uses beginDeadline, not beginCall.
 int64_t beginCall(PluginJsRuntime::Impl* impl, int timeoutMs) {
   impl->activeCall.store(impl->callSeq.fetch_add(1) + 1);
+  impl->inCall.store(true);
+  impl->callTimeoutMs = timeoutMs;
   return beginDeadline(impl, timeoutMs);
 }
+
+// Marks the end of a top-level JS call started by beginCall(): no call is in
+// progress any more, so fetches owned by that call can be resumed as
+// fire-and-forget continuations.
+void endCall(PluginJsRuntime::Impl* impl) {
+  impl->inCall.store(false);
+  impl->activeCall.store(0);
+}
+
+// A top-level call ended: wake the worker so completed fire-and-forget fetches
+// are resumed promptly even when no further call ever arrives.
+void notifyAfterCall(PluginJsRuntime::Impl* impl) {
+  if (!impl) return;
+  bool hasPending = false;
+  {
+    std::lock_guard<std::mutex> lock(impl->resumeMutex);
+    hasPending = !impl->pendingResumes.empty();
+  }
+  if (hasPending && impl->wakeup) impl->wakeup();
+}
+
+// RAII for a top-level call: clears the in-call state on every return path
+// (including timeouts/errors) and wakes the worker so nothing completed during
+// the call stays stranded when the call ends.
+struct CallScope {
+  PluginJsRuntime::Impl* impl = nullptr;
+  explicit CallScope(PluginJsRuntime::Impl* i) : impl(i) {}
+  ~CallScope() {
+    if (!impl) return;
+    endCall(impl);
+    notifyAfterCall(impl);
+  }
+  CallScope(const CallScope&) = delete;
+  CallScope& operator=(const CallScope&) = delete;
+};
 
 void endDeadline(PluginJsRuntime::Impl* impl, int64_t prev) {
   impl->deadlineMs.store(prev);
@@ -864,18 +923,18 @@ JSValue jsSecretFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     return throwCodedError(ctx, "capability_denied", "capability 'secrets' not granted");
   }
   std::string name = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
-  if (!impl->services.allowedSecrets.empty()) {
-    bool allowed = false;
-    for (const auto& n : impl->services.allowedSecrets) {
-      if (n == name) {
-        allowed = true;
-        break;
-      }
+  // Default deny: a secret name must be explicitly granted by the
+  // administrator (allow[].secrets). An empty list allows nothing.
+  bool allowed = false;
+  for (const auto& n : impl->services.allowedSecrets) {
+    if (n == name) {
+      allowed = true;
+      break;
     }
-    if (!allowed) {
-      return throwCodedError(ctx, "secret_denied",
-                             "secret '" + name + "' is not in the plugin's allowed secrets");
-    }
+  }
+  if (!allowed) {
+    return throwCodedError(ctx, "secret_denied",
+                           "secret '" + name + "' is not in the plugin's allowed secrets");
   }
   bool found = false;
   std::string plain;
@@ -885,13 +944,27 @@ JSValue jsSecretFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   if (!found) {
     return throwCodedError(ctx, "secret_not_found", "secret not found: " + name);
   }
-  return impl->newSecretRef(ctx, plain);
+  std::vector<std::string> hosts, schemes;
+  auto bit = impl->services.secretBindings.find(name);
+  if (bit != impl->services.secretBindings.end()) {
+    hosts = bit->second.hosts;
+    schemes = bit->second.schemes;
+  }
+  JSValue ref = impl->newSecretRef(ctx, plain, std::move(hosts), std::move(schemes));
+  if (JS_IsException(ref)) {
+    JSValue old = JS_GetException(ctx);
+    JS_FreeValue(ctx, old);
+    return throwCodedError(ctx, "resource_exhausted", "too many open secret handles");
+  }
+  return ref;
 }
 
 // Resolves a secret reference object to its plaintext (only used internally
 // when copying header values for fetch).
 bool resolveSecretRef(JSContext* ctx, PluginJsRuntime::Impl* impl, JSValueConst val,
-                      std::string& out, std::string& errCode, std::string& errMsg) {
+                      std::string& out, std::string& errCode, std::string& errMsg,
+                      std::vector<std::string>* outHosts = nullptr,
+                      std::vector<std::string>* outSchemes = nullptr) {
   (void)ctx;
   if (!JS_IsObject(val) || JS_IsNull(val)) return false;
   // Only an object created and registered by this runtime is a secret handle.
@@ -902,7 +975,10 @@ bool resolveSecretRef(JSContext* ctx, PluginJsRuntime::Impl* impl, JSValueConst 
     errMsg = "secret reference not resolved";
     return true;
   }
-  out = impl->secretRefs[it->second].plain;
+  const auto& ref = impl->secretRefs[it->second];
+  out = ref.plain;
+  if (outHosts) *outHosts = ref.allowedHosts;
+  if (outSchemes) *outSchemes = ref.allowedSchemes;
   return true;
 }
 
@@ -917,6 +993,11 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   std::string method = "GET";
   std::map<std::string, std::string> headers;
   std::string body;
+  // Binding of every secret handle referenced by this request: the request
+  // may only target a host/scheme allowed by each referenced secret.
+  std::vector<std::string> secretHosts;
+  std::vector<std::string> secretSchemes;
+  bool hasSecretRef = false;
   int timeoutMs = impl->services.defaultFetchTimeoutMs;
   if (argc > 1 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
     JSValue mv = JS_GetPropertyStr(ctx, argv[1], "method");
@@ -942,8 +1023,14 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
           bool wasRef = false;
           if (JS_IsObject(val) && !JS_IsNull(val)) {
             std::string secretValue;
-            wasRef = resolveSecretRef(ctx, impl, val, secretValue, errCode, errMsg);
-            if (wasRef) value = secretValue;
+            std::vector<std::string> sh, ss;
+            wasRef = resolveSecretRef(ctx, impl, val, secretValue, errCode, errMsg, &sh, &ss);
+            if (wasRef) {
+              value = secretValue;
+              hasSecretRef = true;
+              secretHosts.insert(secretHosts.end(), sh.begin(), sh.end());
+              secretSchemes.insert(secretSchemes.end(), ss.begin(), ss.end());
+            }
           }
           if (wasRef && errCode == "secret_not_found") {
             JS_FreeValue(ctx, val);
@@ -964,12 +1051,16 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
       if (JS_IsObject(bv) && !JS_IsNull(bv)) {
         std::string errCode, errMsg;
         std::string secretValue;
-        if (resolveSecretRef(ctx, impl, bv, secretValue, errCode, errMsg)) {
+        std::vector<std::string> sh, ss;
+        if (resolveSecretRef(ctx, impl, bv, secretValue, errCode, errMsg, &sh, &ss)) {
           if (errCode == "secret_not_found") {
             JS_FreeValue(ctx, bv);
             return throwCodedError(ctx, errCode, errMsg);
           }
           body = secretValue;
+          hasSecretRef = true;
+          secretHosts.insert(secretHosts.end(), sh.begin(), sh.end());
+          secretSchemes.insert(secretSchemes.end(), ss.begin(), ss.end());
         } else if (!bytesOfJsValue(ctx, bv, body)) {
           body = dumpJson(jsToJson(ctx, bv));
         }
@@ -995,6 +1086,32 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   if (!impl->services.allowPrivate && isPrivateHostLiteral(host)) {
     return throwCodedError(ctx, "outbound_fetch_denied",
                            "private/loopback host denied (allow_private not granted): " + host);
+  }
+  if (hasSecretRef) {
+    // Every referenced secret must allow this target; a secret without an
+    // explicit scheme list may only be sent over https (plaintext http would
+    // expose it on the wire).
+    for (const auto& s : secretSchemes) {
+      if (s != scheme) {
+        return throwCodedError(ctx, "outbound_fetch_denied",
+                               "secret is not allowed over scheme '" + scheme + "'");
+      }
+    }
+    if (secretSchemes.empty() && scheme != "https" && !impl->services.allowPrivate) {
+      // Without an explicit scheme grant a secret may only travel over TLS;
+      // plaintext http is allowed only in an admin-approved private/loopback
+      // setup (allow_private), never to the public network by default.
+      return throwCodedError(ctx, "outbound_fetch_denied",
+                             "secret requires https (no plaintext http)");
+    }
+    if (!secretHosts.empty()) {
+      Json::Value binding(Json::arrayValue);
+      for (const auto& h : secretHosts) binding.append(h);
+      if (!hostAllowed(host, binding)) {
+        return throwCodedError(ctx, "outbound_fetch_denied",
+                               "secret is not allowed to be sent to host: " + host);
+      }
+    }
   }
   for (const auto& h : headers) {
     if (!isValidHeaderField(h.first, h.second)) {
@@ -1029,11 +1146,16 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   // indefinitely.
   int64_t d = impl->deadlineMs.load();
   if (d > 0) {
+    // Always clamp to the remaining call deadline, even when it is already
+    // past: a fetch started after the deadline must not get a fresh full
+    // timeout (it would outlive the call it belongs to).
     int64_t remaining = d - monotonicMs();
-    if (remaining > 0) timeoutMs = static_cast<int>(std::min<int64_t>(timeoutMs, remaining));
+    if (remaining < 50) remaining = 50;
+    timeoutMs = static_cast<int>(std::min<int64_t>(timeoutMs, remaining));
   }
   if (timeoutMs <= 0) timeoutMs = 100;
   timeoutMs = std::min(timeoutMs, 120000);
+
   impl->services.fetchHttp(method, url, headers, body, timeoutMs,
                            std::static_pointer_cast<JsFetchHandle>(fs));
   return promise;
@@ -1045,7 +1167,12 @@ void resumeFetch(PluginJsRuntime::Impl* impl, std::shared_ptr<JsFetchState> fs,
                  const Json::Value& res) {
   if (!impl || !impl->ctx || fs->done.exchange(true)) return;
   JSContext* ctx = impl->ctx;
-  int64_t prev = beginDeadline(impl, impl->services.jsTimeoutMs);
+  // Continuation rounds get the call's configured budget (not the small
+  // hook js_timeout), so a chained `await fetch(); await fetch();` in a task
+  // or provider call is not cut off at 500ms per hop.
+  int64_t roundBudget = impl->services.jsTimeoutMs;
+  if (impl->callTimeoutMs > roundBudget) roundBudget = impl->callTimeoutMs;
+  int64_t prev = beginDeadline(impl, static_cast<int>(roundBudget));
   if (res.isObject() && res.isMember("error")) {
     JSValue e = JS_NewError(ctx);
     JS_SetPropertyStr(ctx, e, "message", JS_NewString(ctx, res["error"].asString().c_str()));
@@ -1111,11 +1238,25 @@ void resumeFetch(PluginJsRuntime::Impl* impl, std::shared_ptr<JsFetchState> fs,
     JS_FreeValue(ctx, obj);
   }
   drainJobs(impl);
-  // Release promise callbacks.
+  // Release promise callbacks and drop the fetch state from the live list so
+  // fire-and-forget fetches do not accumulate forever.
   JS_FreeValue(ctx, fs->resolve);
   JS_FreeValue(ctx, fs->reject);
   fs->resolve = JS_UNDEFINED;
   fs->reject = JS_UNDEFINED;
+  if (!JS_IsUndefined(fs->promiseObj)) {
+    JS_FreeValue(ctx, fs->promiseObj);
+    fs->promiseObj = JS_UNDEFINED;
+  }
+  {
+    std::lock_guard<std::mutex> lock(impl->fetchMutex);
+    for (auto it = impl->fetches.begin(); it != impl->fetches.end(); ++it) {
+      if (it->get() == fs.get()) {
+        impl->fetches.erase(it);
+        break;
+      }
+    }
+  }
   endDeadline(impl, prev);
   // If a hook was waiting on this fetch, its timeout deadline has already
   // expired while pending; the continued job execution is bounded by this
@@ -1696,14 +1837,18 @@ bool pumpResumesFor(PluginJsRuntime::Impl* impl, uint64_t callId) {
     if (impl->pendingResumes.empty()) return false;
     batch.swap(impl->pendingResumes);
   }
-  const uint64_t active = impl->activeCall.load();
+  bool inCall = impl->inCall.load();
   bool resumed = false;
   for (auto& item : batch) {
     bool wanted;
     if (callId != 0) {
       wanted = item.first->ownerCall == callId;
     } else {
-      wanted = item.first->ownerCall != active;
+      // Fire-and-forget: when no top-level call is active every completed
+      // fetch (including those of the last finished call) is resumed. While a
+      // call is active only fetches not owned by it are resumed, so they can
+      // never run under that call's request context.
+      wanted = !inCall || item.first->ownerCall != callId;
     }
     if (wanted) {
       resumeFetch(impl, item.first, item.second);
@@ -1917,8 +2062,15 @@ PluginJsRuntime::PluginJsRuntime(QuickJsHostServices services, const PluginPacka
   descriptor_.failPolicy = impl_->services.failPolicy;
   descriptor_.priority = impl_->services.priority;
 
-  impl_->rt = JS_NewRuntime();
-  if (!impl_->rt) return;
+  // JSRuntime/JSContext creation is deferred to load() so it runs on the
+  // plugin's JS worker thread (QuickJS objects keep thread affinity).
+}
+
+void PluginJsRuntime::initJs() {
+  if (impl_->rt) return;
+  JSRuntime* rt = JS_NewRuntime();
+  if (!rt) return;
+  impl_->rt = rt;
   JS_SetRuntimeOpaque(impl_->rt, impl_.get());
   if (impl_->services.memoryLimitBytes > 0) {
     JS_SetMemoryLimit(impl_->rt, impl_->services.memoryLimitBytes);
@@ -1985,13 +2137,16 @@ void PluginJsRuntime::shutdown() {
       for (auto& fn : *impl_->providerDefs) JS_FreeValue(impl_->ctx, fn);
       impl_->providerDefs.reset();
     }
+    impl_->clearSecretRefs();
     {
       std::lock_guard<std::mutex> lock(impl_->fetchMutex);
       for (auto& f : impl_->fetches) {
         if (!JS_IsUndefined(f->resolve)) JS_FreeValue(impl_->ctx, f->resolve);
         if (!JS_IsUndefined(f->reject)) JS_FreeValue(impl_->ctx, f->reject);
+        if (!JS_IsUndefined(f->promiseObj)) JS_FreeValue(impl_->ctx, f->promiseObj);
         f->resolve = JS_UNDEFINED;
         f->reject = JS_UNDEFINED;
+        f->promiseObj = JS_UNDEFINED;
       }
       impl_->fetches.clear();
     }
@@ -2031,7 +2186,8 @@ static void snapshotExports(PluginJsRuntime::Impl* impl);
 bool PluginJsRuntime::load(std::string& errorCode, std::string& errorMessage) {
   errorCode.clear();
   errorMessage.clear();
-  lastError_.clear();
+  setLastError(std::string());
+  initJs(); // on the worker thread
   if (!impl_->ctx || !impl_->rt) {
     errorCode = "runtime_init_failed";
     errorMessage = "failed to initialize QuickJS runtime";
@@ -2039,6 +2195,7 @@ bool PluginJsRuntime::load(std::string& errorCode, std::string& errorMessage) {
   }
   JSContext* ctx = impl_->ctx;
   int64_t prev = beginCall(impl_.get(), impl_->services.loadTimeoutMs);
+  CallScope callScope(impl_.get());
   impl_->loading = true;
   auto entryIt = impl_->pkg.files.find(impl_->pkg.entry);
   if (entryIt == impl_->pkg.files.end()) {
@@ -2266,6 +2423,7 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
   // The deadline must cover the property lookups too: a getter on `default`
   // can run arbitrary script.
   int64_t prev = beginCall(impl_.get(), impl_->services.jsTimeoutMs);
+  CallScope callScope(impl_.get());
   JSValue fn = findPhaseFunction(ctx, impl_.get(), phaseNames(phase));
   if (JS_IsUndefined(fn) || JS_IsException(fn)) {
     endDeadline(impl_.get(), prev);
@@ -2297,8 +2455,8 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
     if (!hostCtx.templateId.empty()) prov["templateId"] = hostCtx.templateId;
     if (!hostCtx.providerProtocol.empty()) prov["protocol"] = hostCtx.providerProtocol;
     if (!hostCtx.providerModel.empty()) prov["model"] = hostCtx.providerModel;
-    if (!hostCtx.endpoint.empty()) prov["endpoint"] = hostCtx.endpoint;
-    if (!hostCtx.baseUrl.empty()) prov["baseUrl"] = hostCtx.baseUrl;
+    if (!hostCtx.endpoint.empty()) prov["endpoint"] = redactUrlForPlugin(hostCtx.endpoint);
+    if (!hostCtx.baseUrl.empty()) prov["baseUrl"] = redactUrlForPlugin(hostCtx.baseUrl);
     if (!prov.empty()) ctxJson["provider"] = prov;
   }
   JS_SetPropertyStr(ctx, arg, "ctx", jsonToJs(ctx, ctxJson));
@@ -2332,7 +2490,7 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
   impl_->activeState = nullptr;
   if (!ok) {
     errors_++;
-    lastError_ = errMsg;
+    setLastError(errMsg);
     out.failed = true;
     out.failureCode = errCode;
     out.failureMessage = errMsg;
@@ -2422,7 +2580,7 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
         int status = sc.isMember("status") && sc["status"].isInt() ? sc["status"].asInt() : 200;
         if (status < 100 || status > 599) {
           errors_++;
-          lastError_ = "shortCircuit status out of range";
+          setLastError("shortCircuit status out of range");
           out.hookFound = false;
           out.failed = true;
           out.failureCode = "plugin_invalid_status";
@@ -2439,7 +2597,7 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
           for (const auto& name : sc["headers"].getMemberNames()) {
             if (!isHeaderFieldNameLocal(name) || containsHeaderBreakLocal(name)) {
               errors_++;
-              lastError_ = "shortCircuit header name invalid";
+              setLastError("shortCircuit header name invalid");
               out.hookFound = false;
               out.failed = true;
               out.failureCode = "plugin_forbidden_header";
@@ -2452,9 +2610,21 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
                 ln == "content-security-policy" || ln == "x-frame-options" ||
                 ln == "x-content-type-options" || ln == "location" || ln == "refresh" ||
                 ln == "www-authenticate" || ln == "access-control-allow-origin" ||
-                ln == "access-control-allow-credentials") {
+                ln == "access-control-allow-credentials" ||
+                ln == "access-control-allow-headers" || ln == "access-control-allow-methods" ||
+                ln == "access-control-expose-headers" || ln == "access-control-max-age" ||
+                ln == "strict-transport-security" || ln == "vary" ||
+                ln == "clear-site-data" || ln == "cross-origin-opener-policy" ||
+                ln == "cross-origin-resource-policy" || ln == "content-disposition" ||
+                ln == "public-key-pins" || ln == "report-to" || ln == "nel") {
               continue;
             }
+            if (resp.headers.size() >= 64) continue;
+            bool dup = false;
+            for (const auto& existing : resp.headers) {
+              if (toLower(existing.first) == ln) dup = true;
+            }
+            if (dup) continue;
             std::string val = sc["headers"][name].isString() ? sc["headers"][name].asString()
                                                              : dumpJson(sc["headers"][name]);
             if (containsHeaderBreakLocal(val) || val.size() > 4096) {
@@ -2503,6 +2673,7 @@ bool PluginJsRuntime::callExportWithSecret(const std::string& name,
   }
   JSContext* ctx = impl_->ctx;
   int64_t prev = beginCall(impl_.get(), timeoutMs);
+  CallScope callScope(impl_.get());
   JSValue fn = JS_GetPropertyStr(ctx, impl_->moduleNs, name.c_str());
   if (JS_IsException(fn) || !JS_IsFunction(ctx, fn)) {
     JS_FreeValue(ctx, fn);
@@ -2544,7 +2715,7 @@ bool PluginJsRuntime::callExportWithSecret(const std::string& name,
   endDeadline(impl_.get(), prev);
   if (!ok) {
     errors_++;
-    lastError_ = errorMessage;
+    setLastError(errorMessage);
   }
   return ok;
 }
@@ -2589,6 +2760,7 @@ bool PluginJsRuntime::invokeRoute(int handlerIndex, const Json::Value& requestAr
   JSValue fn = JS_DupValue(ctx, (*impl_->routeHandlers)[static_cast<size_t>(handlerIndex)]);
   JSValue arg = jsonToJs(ctx, requestArg);
   int64_t prev = beginCall(impl_.get(), impl_->services.jsTimeoutMs);
+  CallScope callScope(impl_.get());
   JSValue result = JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg);
   JS_FreeValue(ctx, arg);
   JS_FreeValue(ctx, fn);
@@ -2601,7 +2773,7 @@ bool PluginJsRuntime::invokeRoute(int handlerIndex, const Json::Value& requestAr
   endDeadline(impl_.get(), prev);
   if (!ok) {
     errors_++;
-    lastError_ = errorMessage;
+    setLastError(errorMessage);
   }
   return ok;
 }
@@ -2620,6 +2792,7 @@ bool PluginJsRuntime::invokeProviderDef(int defIndex, const std::string& member,
   }
   JSContext* ctx = impl_->ctx;
   int64_t prev = beginCall(impl_.get(), timeoutMs);
+  CallScope callScope(impl_.get());
   JSValue def = JS_DupValue(ctx, (*impl_->providerDefs)[static_cast<size_t>(defIndex)]);
   JSValue fn = JS_GetPropertyStr(ctx, def, member.c_str());
   if (JS_IsException(fn) || !JS_IsFunction(ctx, fn)) {
@@ -2647,7 +2820,7 @@ bool PluginJsRuntime::invokeProviderDef(int defIndex, const std::string& member,
   endDeadline(impl_.get(), prev);
   if (!ok) {
     errors_++;
-    lastError_ = errorMessage;
+    setLastError(errorMessage);
   }
   return ok;
 }
@@ -2669,6 +2842,7 @@ bool PluginJsRuntime::invokeTimer(uint64_t timerId, std::string& errorMessage) {
   }
   target->running = true;
   int64_t prev = beginCall(impl_.get(), impl_->services.jsTimeoutMs);
+  CallScope callScope(impl_.get());
   JSValue result = JS_Call(ctx, target->callback, JS_UNDEFINED, 0, nullptr);
   Json::Value ignored;
   std::string errCode, errMsg;
@@ -2705,7 +2879,7 @@ bool PluginJsRuntime::invokeTimer(uint64_t timerId, std::string& errorMessage) {
   }
   if (!ok) {
     errors_++;
-    lastError_ = errMsg;
+    setLastError(errMsg);
     errorMessage = errCode + ": " + errMsg;
     if (impl_->services.log) {
       impl_->services.log(2, "timer callback failed: " + sanitizeForLog(errorMessage, 300));
@@ -2743,6 +2917,9 @@ struct PluginJsWorker::Impl : std::enable_shared_from_this<PluginJsWorker::Impl>
     std::shared_ptr<std::atomic<bool>> done;      // fn completed
     std::shared_ptr<std::atomic<bool>> cancelled; // never started (timeout / stop)
     std::shared_ptr<std::atomic<bool>> dropped;   // discarded by stop(): did NOT run
+    // 0 = queued, 1 = claimed by the worker (will run), 2 = cancelled by caller.
+    // A single CAS makes "start vs cancel" mutually exclusive.
+    std::shared_ptr<std::atomic<int>> state;
     bool detached = false;
     std::function<bool()> yieldable;   // true while blocked awaiting an event
     std::function<uint64_t()> progress; // monotonically increasing heartbeat
@@ -2789,9 +2966,20 @@ void PluginJsWorker::start(const std::string& pluginId) {
         job = std::move(shared->queue.front());
         shared->queue.pop_front();
       }
-      // Atomic claim: a job cancelled (caller timed out) before it started is
-      // never executed. Once claimed here the caller's `cancelled` store can
-      // no longer stop it; the cancellation flag is checked again below.
+      // Atomic claim via CAS on `state`: either the worker claims the job
+      // (0 -> 1) or a caller cancels it (0 -> 2); never both. A cancelled job
+      // is never executed; a claimed job cannot be cancelled anymore.
+      if (job.state) {
+        int expected = 0;
+        bool claimed = job.state->compare_exchange_strong(expected, 1);
+        if (!claimed && expected == 2) {
+          // Caller cancelled the job before it started: never execute it.
+          if (job.done) job.done->store(true);
+          continue;
+        }
+        // expected == 1 would mean someone else claimed it (unreachable: one
+        // worker thread); proceed.
+      }
       if (job.cancelled && job.cancelled->load()) {
         if (job.done) job.done->store(true);
         continue;
@@ -2821,6 +3009,10 @@ void PluginJsWorker::stop() {
       // would make the caller read an uninitialised result and let a policy
       // hook appear to have succeeded). A cancelled/dropped job stays
       // un-run; the waiter observes a failure via its `dropped` flag.
+      if (job.state) {
+        int expected = 0;
+        job.state->compare_exchange_strong(expected, 2);
+      }
       if (job.cancelled) job.cancelled->store(true);
       if (job.dropped) job.dropped->store(true);
     }
@@ -2850,13 +3042,14 @@ PluginJsWorker::RunOutcome PluginJsWorker::runOutcome(
   auto done = std::make_shared<std::atomic<bool>>(false);
   auto cancelled = std::make_shared<std::atomic<bool>>(false);
   auto dropped = std::make_shared<std::atomic<bool>>(false);
+  auto state = std::make_shared<std::atomic<int>>(0);
   {
     std::lock_guard<std::mutex> lock(shared->mutex);
     if (shared->stop || shared->queue.size() >= Impl::kMaxQueue) {
       oc.queued = true;
       return oc;
     }
-    shared->queue.push_back(Impl::Job{fn, done, cancelled, dropped, false,
+    shared->queue.push_back(Impl::Job{fn, done, cancelled, dropped, state, false,
                                       std::move(yieldable), std::move(progress)});
   }
   shared->cv.notify_one();
@@ -2893,7 +3086,16 @@ PluginJsWorker::RunOutcome PluginJsWorker::runOutcome(
         }
       }
       if (!extend) {
-        cancelled->store(true);
+        // Atomic claim/cancel: only cancel when the worker has not claimed the
+        // job yet. If the job was already claimed it is running (or about to);
+        // a timeout cannot stop it — report the timeout anyway, but the job is
+        // not left in a torn state.
+        int expected = 0;
+        if (state->compare_exchange_strong(expected, 2)) {
+          cancelled->store(true);
+          oc.timedOut = true;
+          return oc;
+        }
         oc.timedOut = true;
         return oc;
       }
@@ -2915,7 +3117,9 @@ void PluginJsWorker::post(std::function<void()> fn) {
   {
     std::lock_guard<std::mutex> lock(shared->mutex);
     if (shared->stop || shared->queue.size() >= Impl::kMaxQueue) return;
-    shared->queue.push_back(Impl::Job{std::move(fn), nullptr, cancelled, nullptr, true, nullptr, nullptr});
+    shared->queue.push_back(Impl::Job{std::move(fn), nullptr, cancelled, nullptr,
+                                      std::make_shared<std::atomic<int>>(0), true, nullptr,
+                                      nullptr});
   }
   shared->cv.notify_one();
 }

@@ -68,6 +68,16 @@ struct PluginsConfig {
     std::vector<std::string> net_allowlist;
     bool allow_private = false;
     std::vector<std::string> secrets; // secret names injected from env at startup
+    // Per-secret outbound binding: for a secret named in `secrets`, `hosts`
+    // restricts which hosts fetch() may send its value to (empty = the
+    // plugin's net_allowlist). `schemes` restricts http/https (empty = both;
+    // "https" rejects plaintext http for that secret).
+    struct SecretSpec {
+      std::string name;
+      std::vector<std::string> hosts;
+      std::vector<std::string> schemes;
+    };
+    std::vector<SecretSpec> secret_specs;
     std::string secret_env_prefix;    // optional env prefix override
   };
   bool enabled = false;

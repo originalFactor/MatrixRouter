@@ -33,6 +33,23 @@ std::string requireStringField(const Json::Value& obj, const char* key,
 
 bool isNumeric(const Json::Value& v) { return v.isNumeric() && !v.isBool(); }
 
+// Token counters from upstream usage objects: clamp to [0, 100M] and never
+// trust a huge double cast (asInt64 on out-of-range doubles is UB).
+int64_t clampUsageCount(const Json::Value& v) {
+  constexpr int64_t kMax = 100000000LL;
+  if (!isNumeric(v)) return 0;
+  if (v.isIntegral()) {
+    int64_t n = v.asInt64();
+    if (n < 0) return 0;
+    if (n > kMax) return kMax;
+    return n;
+  }
+  double d = v.asDouble();
+  if (!(d > 0)) return 0; // NaN / negative / zero
+  if (d > static_cast<double>(kMax)) return kMax;
+  return static_cast<int64_t>(d);
+}
+
 int64_t parseIntegerValue(const Json::Value& v, const char* key) {
   if (v.isIntegral()) return v.asInt64();
   if (v.isDouble() && std::floor(v.asDouble()) == v.asDouble()) {
@@ -2559,77 +2576,77 @@ Usage parseUsageForProtocol(Protocol protocol, const Json::Value& us) {
   u.raw = us;
   if (protocol == Protocol::OpenAIChat) {
     if (isNumeric(us["prompt_tokens"])) {
-      u.promptTokens = us["prompt_tokens"].asInt64();
+      u.promptTokens = clampUsageCount(us["prompt_tokens"]);
       u.hasPrompt = true;
     }
     if (isNumeric(us["completion_tokens"])) {
-      u.completionTokens = us["completion_tokens"].asInt64();
+      u.completionTokens = clampUsageCount(us["completion_tokens"]);
       u.hasCompletion = true;
     }
     if (us["prompt_tokens_details"].isObject()) {
       const auto& d = us["prompt_tokens_details"];
       if (isNumeric(d["cached_tokens"])) {
-        u.cacheReadTokens = d["cached_tokens"].asInt64();
+        u.cacheReadTokens = clampUsageCount(d["cached_tokens"]);
         u.hasCacheRead = true;
       }
     }
     if (us["completion_tokens_details"].isObject()) {
       const auto& d = us["completion_tokens_details"];
       if (isNumeric(d["reasoning_tokens"])) {
-        u.reasoningTokens = d["reasoning_tokens"].asInt64();
+        u.reasoningTokens = clampUsageCount(d["reasoning_tokens"]);
         u.hasReasoning = true;
       }
     }
   } else if (protocol == Protocol::OpenAIResponses) {
     if (isNumeric(us["input_tokens"])) {
-      u.promptTokens = us["input_tokens"].asInt64();
+      u.promptTokens = clampUsageCount(us["input_tokens"]);
       u.hasPrompt = true;
     }
     if (isNumeric(us["output_tokens"])) {
-      u.completionTokens = us["output_tokens"].asInt64();
+      u.completionTokens = clampUsageCount(us["output_tokens"]);
       u.hasCompletion = true;
     }
     if (us["input_tokens_details"].isObject()) {
       const auto& d = us["input_tokens_details"];
       if (isNumeric(d["cached_tokens"])) {
-        u.cacheReadTokens = d["cached_tokens"].asInt64();
+        u.cacheReadTokens = clampUsageCount(d["cached_tokens"]);
         u.hasCacheRead = true;
       }
     }
     if (us["output_tokens_details"].isObject()) {
       const auto& d = us["output_tokens_details"];
       if (isNumeric(d["reasoning_tokens"])) {
-        u.reasoningTokens = d["reasoning_tokens"].asInt64();
+        u.reasoningTokens = clampUsageCount(d["reasoning_tokens"]);
         u.hasReasoning = true;
       }
     }
   } else {
     bool anyInput = false;
     if (isNumeric(us["input_tokens"])) {
-      u.promptTokens += us["input_tokens"].asInt64();
+      u.promptTokens += clampUsageCount(us["input_tokens"]);
       anyInput = true;
     }
     if (isNumeric(us["cache_read_input_tokens"])) {
-      u.cacheReadTokens = us["cache_read_input_tokens"].asInt64();
+      u.cacheReadTokens = clampUsageCount(us["cache_read_input_tokens"]);
       u.promptTokens += u.cacheReadTokens;
       u.hasCacheRead = true;
       anyInput = true;
     }
     if (isNumeric(us["cache_creation_input_tokens"])) {
-      u.cacheWriteTokens = us["cache_creation_input_tokens"].asInt64();
+      u.cacheWriteTokens = clampUsageCount(us["cache_creation_input_tokens"]);
       u.promptTokens += u.cacheWriteTokens;
       u.hasCacheWrite = true;
       anyInput = true;
     }
     if (anyInput) u.hasPrompt = true;
     if (isNumeric(us["output_tokens"])) {
-      u.completionTokens = us["output_tokens"].asInt64();
+      u.completionTokens = clampUsageCount(us["output_tokens"]);
       u.hasCompletion = true;
     }
     if (us["output_tokens_details"].isObject()) {
       const auto& d = us["output_tokens_details"];
       if (isNumeric(d["thinking_tokens"])) {
-        u.reasoningTokens = d["thinking_tokens"].asInt64();
+        u.reasoningTokens = clampUsageCount(d["thinking_tokens"]);
         u.hasReasoning = true;
       }
     }

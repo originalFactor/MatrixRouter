@@ -1,4 +1,5 @@
 #include "matrixrouter/plugins/manager.h"
+#include "matrixrouter/plugins/redact.h"
 
 #include <algorithm>
 #include <atomic>
@@ -93,10 +94,31 @@ std::string copyToBuffer(const std::string& value, char* outBuf, size_t* inoutLe
 }
 
 bool isAllowedHeaderModification(const std::string& lname) {
-  return !(lname == "authorization" || lname == "x-api-key" || lname == "host" ||
-           lname == "content-length" || lname == "connection" ||
-           lname == "transfer-encoding" || lname == "cookie" ||
-           lname == "proxy-authorization");
+  return !isForbiddenHeaderModification(lname);
+}
+
+// Redacts credential-looking query parameters from a raw query string before
+// it is handed to a plugin route handler.
+std::string redactQueryCredentials(const std::string& query) {
+  if (query.empty()) return query;
+  std::string out;
+  size_t pos = 0;
+  bool first = true;
+  while (pos <= query.size()) {
+    size_t amp = query.find('&', pos);
+    std::string pair = query.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+    if (!first) out += "&";
+    first = false;
+    size_t eq = pair.find('=');
+    if (eq != std::string::npos && credentialParamName(pair.substr(0, eq))) {
+      out += pair.substr(0, eq + 1) + "REDACTED";
+    } else {
+      out += pair;
+    }
+    if (amp == std::string::npos) break;
+    pos = amp + 1;
+  }
+  return out;
 }
 
 bool isHeaderFieldName(const std::string& name) {
@@ -461,8 +483,8 @@ int nativeV2RequestContext(void* ctx, char* outBuf, size_t* inoutLen) {
     prov["templateId"] = inv->hostCtx->templateId;
     prov["protocol"] = inv->hostCtx->providerProtocol;
     prov["model"] = inv->hostCtx->providerModel;
-    prov["endpoint"] = inv->hostCtx->endpoint;
-    prov["baseUrl"] = inv->hostCtx->baseUrl;
+    prov["endpoint"] = redactUrlForPlugin(inv->hostCtx->endpoint);
+    prov["baseUrl"] = redactUrlForPlugin(inv->hostCtx->baseUrl);
     j["provider"] = prov;
   }
   j["requestId"] = inv->hostCtx->requestId;
@@ -486,46 +508,76 @@ int32_t nativeV2KvGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen
 // True when a textual IP (as produced by the resolver) is in a private,
 // loopback, link-local, CGNAT, multicast, unspecified, reserved or
 // documentation range. Used to pin/filter resolved endpoints.
+bool isPrivateIpv4Octets(unsigned int a, unsigned int b, unsigned int c, unsigned int d) {
+  (void)d;
+  if (a == 0 || a == 10 || a == 127) return true;
+  if (a == 100 && b >= 64 && b <= 127) return true;              // CGNAT
+  if (a == 169 && b == 254) return true;                          // link-local
+  if (a == 172 && b >= 16 && b <= 31) return true;                // private
+  if (a == 192 && b == 168) return true;                          // private
+  if (a == 192 && b == 0 && c == 0) return true;                  // 192.0.0.0/24
+  if (a == 192 && b == 0 && c == 2) return true;                  // TEST-NET-1
+  if (a == 192 && b == 88 && c == 99) return true;                // 6to4 relay anycast
+  if (a == 198 && (b == 18 || b == 19)) return true;              // benchmarking
+  if (a == 198 && b == 51 && c == 100) return true;               // TEST-NET-2
+  if (a == 203 && b == 0 && c == 113) return true;                // TEST-NET-3
+  if (a >= 224) return true;                                      // multicast/reserved/broadcast
+  return false;
+}
+
+// True when `ip` (canonical textual IP produced by the resolver) is in a
+// private, loopback, link-local, CGNAT, multicast, unspecified, reserved or
+// documentation range. Fails closed: an unparseable value is treated as
+// disallowed (never connects to an address the filter could not classify).
 bool isPrivateIpString(const std::string& ip) {
   in_addr v4{};
   in6_addr v6{};
   if (inet_pton(AF_INET, ip.c_str(), &v4) == 1) {
     unsigned int x = ntohl(v4.s_addr);
-    unsigned int a = (x >> 24) & 0xff, b = (x >> 16) & 0xff;
-    if (a == 0 || a == 10 || a == 127) return true;
-    if (a == 100 && b >= 64 && b <= 127) return true;
-    if (a == 169 && b == 254) return true;
-    if (a == 172 && b >= 16 && b <= 31) return true;
-    if (a == 192 && b == 168) return true;
-    if (a == 192 && b == 0) return true;
-    if (a == 198 && (b == 18 || b == 19)) return true;
-    if (a == 198 && b == 51) return true;
-    if (a == 203 && b == 0) return true;
-    if (a >= 224) return true;
-    return false;
+    return isPrivateIpv4Octets((x >> 24) & 0xff, (x >> 16) & 0xff, (x >> 8) & 0xff, x & 0xff);
   }
   if (inet_pton(AF_INET6, ip.c_str(), &v6) == 1) {
     const unsigned char* a = v6.s6_addr;
-    bool v4mapped = true;
-    for (int i = 0; i < 10; ++i) if (a[i] != 0) v4mapped = false;
-    if (v4mapped && a[10] == 0xff && a[11] == 0xff) {
-      char buf[32];
-      std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", a[12], a[13], a[14], a[15]);
-      return isPrivateIpString(buf);
-    }
+    auto v4Private = [&](int off) {
+      return isPrivateIpv4Octets(a[off], a[off + 1], a[off + 2], a[off + 3]);
+    };
     bool allZero = true;
     for (int i = 0; i < 16; ++i) if (a[i] != 0) allZero = false;
     if (allZero) return true; // ::
-    if (a[0] == 0 && a[15] == 1) {
-      bool onlyOne = true;
-      for (int i = 0; i < 15; ++i) if (a[i] != 0) onlyOne = false;
-      if (onlyOne) return true; // ::1
+    if (a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0 && a[4] == 0 && a[5] == 0 &&
+        a[6] == 0 && a[7] == 0 && a[8] == 0 && a[9] == 0 && a[10] == 0 && a[11] == 0 &&
+        a[12] == 0 && a[13] == 0 && a[14] == 0 && a[15] == 1) {
+      return true; // ::1
     }
-    if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) return true;
+    // IPv4-mapped ::ffff:a.b.c.d
+    bool mapped = true;
+    for (int i = 0; i < 10; ++i) if (a[i] != 0) mapped = false;
+    if (mapped && a[10] == 0xff && a[11] == 0xff) return v4Private(12);
+    // IPv4-compatible ::a.b.c.d (deprecated but still routed by some stacks)
+    if (mapped) return v4Private(12);
+    // NAT64 64:ff9b::/96 (well-known prefix)
+    if (a[0] == 0x00 && a[1] == 0x64 && a[2] == 0xff && a[3] == 0x9b) return true;
+    // 6to4 2002::/16 embeds an IPv4 address in bytes 2..5
+    if (a[0] == 0x20 && a[1] == 0x02) return v4Private(2);
+    // Teredo 2001:0000::/32 embeds an IPv4 address (obfuscated) in bytes 12..15
+    if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x00 && a[3] == 0x00) return true;
+    // Documentation 2001:db8::/32
+    if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x0d && a[3] == 0xb8) return true;
+    // Discard 100::/64
+    if (a[0] == 0x01 && a[1] == 0x00 && a[2] == 0 && a[3] == 0 && a[4] == 0 && a[5] == 0 &&
+        a[6] == 0 && a[7] == 0) {
+      return true;
+    }
+    // ULA fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8
     if ((a[0] & 0xfe) == 0xfc) return true;
+    if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) return true;
+    if (a[0] == 0xfe && (a[1] & 0xc0) == 0xc0) return true;
+    if (a[0] == 0xff) return true;
     return false;
   }
-  return false;
+  // Could not parse as an IP (e.g. a zone-scoped literal like fe80::1%3):
+  // fail closed rather than allowing an address we cannot classify.
+  return true;
 }
 
 // Best-effort DNS check: true if the host resolves to any loopback/private/
@@ -894,7 +946,14 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       int32_t rc = p.hooks->on_request(p.instance, &info, &res);
       if (monotonicMs() - startedAt > 50) p.slowCalls.fetch_add(1);
       if (rc != 0) return fail("plugin_error", "plugin " + p.pluginId + " on_request failed");
+      // Decision fields are capability-scoped: a legacy header-modify grant
+      // does not let a plugin abort requests, and an abort verdict requires
+      // the ingress middleware capability.
       if (res.decision == GW_DECISION_ABORT) {
+        if (!p.granted.middlewareIngress) {
+          return fail("plugin_capability_denied",
+                      "plugin attempted to abort without middleware_ingress capability");
+        }
         out.decision.abort = true;
         out.decision.errorCode = gwToStd(res.error_code);
         if (out.decision.errorCode.empty()) out.decision.errorCode = "request_rejected";
@@ -982,6 +1041,10 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
         return fail("plugin_error", "plugin " + p.pluginId + " on_upstream_select failed");
       }
       if (res.decision == GW_DECISION_ABORT) {
+        if (!p.granted.middlewareProviderSelected) {
+          return fail("plugin_capability_denied",
+                      "plugin attempted to abort without middleware_provider_selected capability");
+        }
         out.decision.abort = true;
         out.decision.errorCode = gwToStd(res.error_code);
         if (out.decision.errorCode.empty()) out.decision.errorCode = "upstream_selection_aborted";
@@ -1024,6 +1087,10 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
         return fail("plugin_error", "plugin " + p.pluginId + " on_response_chunk failed");
       }
       if (res.decision == GW_DECISION_ABORT) {
+        if (!p.granted.middlewareResponseChunk) {
+          return fail("plugin_capability_denied",
+                      "plugin attempted to abort the stream without middleware_response_chunk capability");
+        }
         out.decision.abort = true;
         out.decision.errorCode = gwToStd(res.error_code);
         if (out.decision.errorCode.empty()) out.decision.errorCode = "response_aborted";
@@ -1097,6 +1164,10 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
         return fail("plugin_error", "plugin " + p.pluginId + " invoke_phase failed");
       }
       if (pr.decision == GW_DECISION_ABORT) {
+        if (phase == ExtensionPhase::UpstreamRequest && !p.granted.middlewareUpstreamRequest) {
+          return fail("plugin_capability_denied",
+                      "plugin attempted to abort without middleware_upstream_request capability");
+        }
         out.decision.abort = true;
         out.decision.errorCode = gwToStd(pr.error_code);
         if (out.decision.errorCode.empty()) out.decision.errorCode = "request_rejected";
@@ -1123,6 +1194,10 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
         }
       }
       if (pr.short_circuit_status > 0) {
+        if (phase == ExtensionPhase::UpstreamRequest && !p.granted.middlewareUpstreamRequest) {
+          return fail("plugin_capability_denied",
+                      "plugin attempted short-circuit without middleware_upstream_request capability");
+        }
         if (pr.short_circuit_status < 100 || pr.short_circuit_status > 599) {
           return fail("plugin_invalid_response", "short-circuit status out of range");
         }
@@ -1351,11 +1426,16 @@ ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, Extensio
 void JsExtensionProvider::shutdown() {
   if (stopping.exchange(true)) return;
   stopFetchThread();
-  if (worker) worker->stop();
   if (js) {
-    js->shutdown();
+    // Free the JSRuntime/JSContext on the worker thread that owns them.
+    if (worker) {
+      auto jsPtr = js.get();
+      worker->run([jsPtr]() { jsPtr->shutdown(); }, 2000);
+    }
+    js->shutdown(); // no-op if the worker call completed
     js.reset();
   }
+  if (worker) worker->stop();
   if (services) services->fetchHttp = nullptr;
   loaded.store(false);
 }
@@ -1677,13 +1757,17 @@ struct PluginManager::Impl {
     }
     // Native plugin id must be bound to the administrator's allowlist entry id
     // just like QuickJS packages, so a library cannot claim another plugin's
-    // KV/secret/namespace.
-    if (!entry.id.empty() && !startsWith(entry.id, "ns:") && entry.id != pluginId) {
-      recordFailure(configId, path, sha,
-                    "native plugin_id '" + pluginId + "' does not match allowlist id '" +
-                        entry.id + "'",
-                    "plugin_id_mismatch");
-      return nullptr;
+    // KV/secret/namespace. The "ns:<id>" form must still match the plugin id.
+    {
+      bool nsForm = startsWith(entry.id, "ns:");
+      std::string boundId = nsForm ? entry.id.substr(3) : entry.id;
+      if (boundId != pluginId) {
+        recordFailure(configId, path, sha,
+                      "native plugin_id '" + pluginId + "' does not match allowlist id '" +
+                          entry.id + "'",
+                      "plugin_id_mismatch");
+        return nullptr;
+      }
     }
     uint32_t requested = desc->requested_capabilities;
     ExtensionCapabilitySet grantedSet =
@@ -1818,14 +1902,21 @@ struct PluginManager::Impl {
       recordFailure(configId, path, "", errorMessage, "plugin_load_failed", "quickjs");
       return nullptr;
     }
-    // The package id must match the administrator's allowlist entry id (unless
-    // the entry id is an explicit "ns:<namespace>" override). This binds the
-    // plugin's KV/secret/config/task namespace to the authorized entry.
-    if (!entry.id.empty() && !startsWith(entry.id, "ns:") && entry.id != pkg.id) {
-      recordFailure(pkg.id, path, pkg.sha256,
-                    "package id '" + pkg.id + "' does not match allowlist id '" + entry.id + "'",
-                    "plugin_id_mismatch", "quickjs");
-      return nullptr;
+    // The package id must match the administrator's allowlist entry id. The
+    // legacy "ns:<id>" form is only accepted when its id equals the package id
+    // (it overrides the route namespace, never the identity binding). This
+    // binds the plugin's KV/secret/config/task namespace to the authorized
+    // entry.
+    {
+      bool nsForm = startsWith(entry.id, "ns:");
+      std::string boundId = nsForm ? entry.id.substr(3) : entry.id;
+      if (boundId != pkg.id) {
+        recordFailure(pkg.id, path, pkg.sha256,
+                      "package id '" + pkg.id + "' does not match allowlist id '" + entry.id +
+                          "'",
+                      "plugin_id_mismatch", "quickjs");
+        return nullptr;
+      }
     }
     if (!entry.sha256.empty() && toLower(entry.sha256) != pkg.sha256) {
       recordFailure(pkg.id, path, pkg.sha256, "sha256 does not match allowlist",
@@ -1925,6 +2016,12 @@ struct PluginManager::Impl {
       }
       svc.allowPrivate = entry.allow_private;
     svc.allowedSecrets = entry.secrets;
+    for (const auto& spec : entry.secret_specs) {
+      QuickJsHostServices::SecretBinding b;
+      b.hosts = spec.hosts;
+      b.schemes = spec.schemes;
+      svc.secretBindings[spec.name] = std::move(b);
+    }
     }
     svc.failPolicy = entry.fail_policy.empty()
                          ? (pkg.failPolicy.empty() ? cfg.plugins.observation_fail_policy
@@ -2036,7 +2133,7 @@ struct PluginManager::Impl {
     }
     provider->loaded.store(true);
     std::string ns = "p-" + pkg.id;
-    if (startsWith(entry.id, "ns:") && entry.id.size() > 3) ns = entry.id.substr(3);
+    if (startsWith(entry.id, "ns:")) ns = pkg.id;
     provider->registeredNamespace = ns;
     provider->registeredPath = path;
     persistPluginState(pkg.id, pkg.name, pkg.version, path, pkg.sha256,
@@ -2120,6 +2217,12 @@ struct PluginManager::Impl {
                                                              : prov->registeredNamespace;
     if (replaceId.empty()) {
       for (const auto& existing : jsProviders) {
+        if (existing->descInfo.id == id) {
+          error = "duplicate plugin id: " + id;
+          return false;
+        }
+      }
+      for (const auto& existing : nativeProviders) {
         if (existing->descInfo.id == id) {
           error = "duplicate plugin id: " + id;
           return false;
@@ -2282,12 +2385,11 @@ PluginDecision PluginManager::invokePhase(ExtensionPhase phase,
     // Fail policy: policy phases fail closed; observation phases follow the
     // plugin's fail_policy.
     if (r.failed) {
-      // "Busy" means the hook was never started (worker queue full): treat it
-      // as capacity pressure rather than a policy verdict, so a burst cannot
-      // turn a single slow hook into a full request outage.
-      bool busyDrop = r.failureCode == "plugin_busy";
-      bool failClosed = (policyPhase && !busyDrop) ||
-                        (prov->descriptor().failPolicy == "fail_closed" && !busyDrop);
+      // A policy phase must fail closed whenever the hook did not produce a
+      // verdict, including when the worker was too busy to start it: otherwise
+      // flooding a plugin's queue would silently bypass a fail_closed policy
+      // plugin. Observation phases follow the plugin's fail_policy.
+      bool failClosed = policyPhase || prov->descriptor().failPolicy == "fail_closed";
       if (failClosed) {
         decision.abort = true;
         decision.errorCode = r.failureCode.empty() ? "plugin_error" : r.failureCode;
@@ -2788,7 +2890,7 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
   Json::Value reqArg(Json::objectValue);
   reqArg["method"] = request.method;
   reqArg["path"] = request.path;
-  reqArg["query"] = request.query;
+  reqArg["query"] = redactQueryCredentials(request.query);
   Json::Value hdrs(Json::objectValue);
   for (const auto& kv : request.headers) {
     std::string ln = toLower(kv.first);
@@ -2873,13 +2975,27 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
             ln == "content-security-policy" || ln == "x-frame-options" ||
             ln == "x-content-type-options" || ln == "location" || ln == "refresh" ||
             ln == "www-authenticate" || ln == "access-control-allow-origin" ||
-            ln == "access-control-allow-credentials") {
+            ln == "access-control-allow-credentials" ||
+            ln == "access-control-allow-headers" || ln == "access-control-allow-methods" ||
+            ln == "access-control-expose-headers" || ln == "access-control-max-age" ||
+            ln == "strict-transport-security" || ln == "vary" ||
+            ln == "clear-site-data" || ln == "cross-origin-opener-policy" ||
+            ln == "cross-origin-resource-policy" || ln == "content-disposition" ||
+            ln == "public-key-pins" || ln == "report-to" || ln == "nel") {
           continue;
         }
+        if (result.headers.size() >= 64) continue;
         std::string value = out["headers"][name].isString()
                                 ? out["headers"][name].asString()
                                 : dumpJson(out["headers"][name]);
         if (containsHeaderBreak(value) || value.size() > 4096) continue;
+        // Case-insensitive duplicate: the plugin cannot smuggle a second header
+        // with a different casing.
+        bool dup = false;
+        for (const auto& existing : result.headers) {
+          if (toLower(existing.first) == ln) dup = true;
+        }
+        if (dup) continue;
         result.headers[name] = value;
       }
     }
@@ -2974,9 +3090,12 @@ std::vector<PluginProviderDef> PluginManager::listProviderDefs() const {
 
 bool PluginManager::hasProviderProtocol(const std::string& protocol) const {
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  // Only the provider definition's own (namespaced) id resolves, matching
+  // the executor's lookup. The wire protocol name in `protocol` is not a
+  // provider id alias.
   for (const auto& kv : impl_->providersByPlugin) {
     for (const auto& def : kv.second) {
-      if (def.id == protocol || def.protocol == protocol) return true;
+      if (def.id == protocol) return true;
     }
   }
   return false;

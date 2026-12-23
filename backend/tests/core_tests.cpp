@@ -2048,11 +2048,11 @@ void testQuickJsPlugins() {
         "  try { secret(\"other\"); return { headers: { \"x-s\": \"ok\" } }; }\n"
         "  catch (e) { return { headers: { \"x-s\": e.code || String(e) } }; }\n"
         "}\n";
-    // Store a secret first via the secret store's constructor API.
-    auto mgr = loadJsPlugin(f, "qjs-sec2", js, {"request_header_modify", "secrets"});
+    // No allow[].secrets configured: default deny (secret_denied), even if the
+    // secret store would have a value for that name.
+    auto mgr = loadJsPlugin(f, "qjs-sec2", js, {"request_header_modify", "secrets"}, 500,
+                            {}, true, 64, {}, {{"other", "stored-secret"}});
     CHECK(mgr->hasPlugins());
-    // No allow[].secrets configured: secret name resolves against the store only
-    // (unknown name -> secret_not_found), never a fabricated value.
     auto state = std::make_shared<PluginRequestState>();
     PluginRequestMeta meta;
     meta.requestId = "r1";
@@ -2062,11 +2062,37 @@ void testQuickJsPlugins() {
     for (const auto& op : d.headerOps) {
       if (toLower(op.name) == "x-s") {
         got = true;
-        CHECK_EQ(op.value, std::string("secret_not_found"));
+        CHECK_EQ(op.value, std::string("secret_denied"));
       }
     }
     CHECK(got);
     mgr->shutdown();
+
+    // With allow[].secrets naming the secret, secret() resolves it (handle
+    // path works end to end: empty-frozen object, no readable properties).
+    const std::string js2 =
+        "import { secret } from \"matrixrouter\";\n"
+        "export async function onRequest(req) {\n"
+        "  try {\n"
+        "    const ref = secret(\"other\");\n"
+        "    return { headers: { \"x-s\": String(Object.getOwnPropertyNames(ref).length) } };\n"
+        "  } catch (e) { return { headers: { \"x-s\": e.code || String(e) } }; }\n"
+        "}\n";
+    auto mgr2 = loadJsPlugin(f, "qjs-sec3", js2, {"request_header_modify", "secrets"}, 500,
+                             {}, true, 64, {"other"}, {{"other", "stored-secret"}});
+    CHECK(mgr2->hasPlugins());
+    auto state2 = std::make_shared<PluginRequestState>();
+    PluginDecision d2 = mgr2->onRequest(state2, meta);
+    CHECK(!d2.abort);
+    bool got2 = false;
+    for (const auto& op : d2.headerOps) {
+      if (toLower(op.name) == "x-s") {
+        got2 = true;
+        CHECK_EQ(op.value, std::string("0"));
+      }
+    }
+    CHECK(got2);
+    mgr2->shutdown();
   }
 
   // 20. Chained awaits: `await fetch(); await fetch();` both complete.
@@ -2212,6 +2238,100 @@ void testQuickJsPlugins() {
     CHECK_EQ(cloneErr, std::string("secret_not_found"));
     CHECK_EQ(other, std::string("secret_denied"));
     mgr->shutdown();
+  }
+
+  // 22. Fire-and-forget fetch: a fetch NOT awaited by the hook still gets its
+  //     continuation resumed after the call ends (no stranded call id), and a
+  //     second hook call afterwards does not see it leaking into its context.
+  {
+    PluginPackage pkg;
+    pkg.id = "ff";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] =
+        "import { fetch } from \"matrixrouter\";\n"
+        "let doneFlag = \"\";\n"
+        "export async function onRequest(req) {\n"
+        "  if (req && req.kind === \"first\") {\n"
+        "    fetch(\"http://ff.example/late\").then(() => { doneFlag = \"1\"; }).catch(() => {});\n"
+        "    return { headers: { \"x-step\": \"first\" } };\n"
+        "  }\n"
+        "  return { headers: { \"x-done\": doneFlag } };\n"
+        "}\n";
+    QuickJsHostServices svc;
+    svc.pluginId = "ff";
+    svc.granted.outboundFetch = true;
+    svc.granted.requestKv = true;
+    svc.granted.requestHeaderModify = true;
+    svc.granted.middlewareIngress = true;
+    svc.netAllowlist.append("ff.example");
+    svc.allowPrivate = true;
+    svc.jsTimeoutMs = 1500;
+    svc.loadTimeoutMs = 3000;
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("ff");
+    std::atomic<bool> released{false};
+    svc.fetchHttp = [&released](const std::string&, const std::string&,
+                                const std::map<std::string, std::string>&, const std::string&,
+                                int, std::shared_ptr<JsFetchHandle> handle) {
+      std::thread([&released, handle]() {
+        for (int i = 0; i < 200 && !released.load(); ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        Json::Value r(Json::objectValue);
+        r["status"] = 200;
+        r["headers"] = Json::Value(Json::objectValue);
+        r["body_base64"] = "";
+        handle->resume(r);
+      }).detach();
+    };
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    rt->setWorkerWakeup([worker, rt]() {
+      worker->post([rt]() { rt->pumpPendingResumes(); });
+    });
+    struct Out { bool ok = false; std::string err; };
+    auto box = std::make_shared<Out>();
+    worker->run([rt, box]() {
+      std::string code, msg;
+      box->ok = rt->load(code, msg);
+      box->err = code + ":" + msg;
+    }, 3000);
+    CHECK(box->ok);
+    auto state = std::make_shared<PluginRequestState>();
+    auto runHook = [&](const std::string& kind, std::vector<std::pair<std::string, std::string>>& ops) {
+      auto resBox = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
+      auto failed = std::make_shared<bool>(false);
+      worker->run([rt, state, kind, resBox, failed]() {
+        ExtensionHostContext ctx;
+        Json::Value payload(Json::objectValue);
+        payload["kind"] = kind;
+        ExtensionInvokeResult res =
+            rt->invokePhase(ExtensionPhase::IngressRequest, payload, ctx, state.get(), nullptr);
+        *failed = res.failed;
+        for (const auto& op : res.decision.headerOps) {
+          resBox->emplace_back(op.name, op.value);
+        }
+      }, 4000);
+      CHECK(!*failed);
+      ops = *resBox;
+    };
+    std::vector<std::pair<std::string, std::string>> ops;
+    runHook("first", ops);
+    // The un-awaited fetch completes after the hook call returned.
+    released.store(true);
+    // Not explicitly pumping from the test: the wakeup posts pumpPendingResumes
+    // onto the worker. Give it time, then check the kv in a second hook run.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    std::vector<std::pair<std::string, std::string>> ops2;
+    runHook("second", ops2);
+    bool done = false;
+    for (const auto& kv : ops2) {
+      if (toLower(kv.first) == "x-done" && kv.second == "1") done = true;
+    }
+    CHECK(done);
+    worker->run([rt]() { rt->shutdown(); }, 3000);
+    worker->stop();
+    rt.reset();
+    worker.reset();
   }
 
   fs::remove_all(base);

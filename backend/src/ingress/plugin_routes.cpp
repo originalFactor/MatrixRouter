@@ -23,14 +23,25 @@ struct RateBucket {
   int count = 0;
 };
 
-// Per (plugin, route, user) fixed-window rate limiting for plugin routes.
+// Per (plugin, route, user/IP) fixed-window rate limiting for plugin routes.
 std::mutex g_rateMutex;
 std::map<std::string, RateBucket> g_rate;
+int64_t g_lastRateSweep = 0;
+
+void sweepRateMapLocked(int64_t now) {
+  if (now - g_lastRateSweep < 60000) return;
+  g_lastRateSweep = now;
+  for (auto it = g_rate.begin(); it != g_rate.end();) {
+    if (now - it->second.windowStart >= 120000) it = g_rate.erase(it);
+    else ++it;
+  }
+}
 
 bool checkRateLimit(const std::string& key, int perMinute) {
   if (perMinute <= 0) return true;
   std::lock_guard<std::mutex> lock(g_rateMutex);
   int64_t now = nowMs();
+  sweepRateMapLocked(now);
   auto& b = g_rate[key];
   if (b.windowStart == 0 || now - b.windowStart >= 60000) {
     b.windowStart = now;
@@ -41,11 +52,14 @@ bool checkRateLimit(const std::string& key, int perMinute) {
   return true;
 }
 
-std::string upperMethod(const drogon::HttpRequestPtr& req) {
-  std::string m = req->methodString();
+std::string upperStr(std::string m) {
   std::transform(m.begin(), m.end(), m.begin(),
                  [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
   return m;
+}
+
+std::string upperMethod(const drogon::HttpRequestPtr& req) {
+  return upperStr(req->methodString());
 }
 
 struct AuthUser {
@@ -181,15 +195,31 @@ void registerPluginRoutes() {
         // Only that origin gets a CORS grant, and only on public routes.
         std::string origin = req->getHeader("origin");
         bool opaqueOrigin = origin == "null";
+        // Sends an error response; public routes echo the CORS grant so the
+        // plugin iframe can observe the error (401/413/429) instead of a
+        // generic network failure.
+        auto sendErr = [&](int status, const std::string& code, const std::string& msg,
+                           bool publicRoute) {
+          auto resp = errorResponse(status, code, msg);
+          if (publicRoute && opaqueOrigin) {
+            resp->addHeader("Access-Control-Allow-Origin", "null");
+            resp->addHeader("Vary", "Origin");
+          }
+          cb(resp);
+          return;
+        };
         if (method == "OPTIONS") {
           // Preflight for a public route (JSON POST from the plugin iframe).
+          // The requested method decides which route must exist; if the
+          // request method is absent use the path's first public route.
           auto routes = state.plugins->listRoutes();
+          std::string reqMethod = upperStr(req->getHeader("access-control-request-method"));
           const PluginRouteInfo* pre = nullptr;
           for (const auto& r : routes) {
-            if (r.path == fullPath && r.auth == "public") {
-              pre = &r;
-              break;
-            }
+            if (r.path != fullPath || r.auth != "public") continue;
+            if (!reqMethod.empty() && r.method != reqMethod) continue;
+            pre = &r;
+            break;
           }
           if (!pre) {
             cb(errorResponse(404, "not_found", "Not found"));
@@ -202,7 +232,7 @@ void registerPluginRoutes() {
             resp->addHeader("Access-Control-Allow-Headers", "content-type");
             resp->addHeader("Access-Control-Allow-Methods", pre->method);
             resp->addHeader("Access-Control-Max-Age", "60");
-            resp->addHeader("Vary", "Origin");
+            resp->addHeader("Vary", "Origin, Access-Control-Request-Method");
           }
           cb(resp);
           return;
@@ -233,21 +263,29 @@ void registerPluginRoutes() {
           cb(errorResponse(404, "not_found", "Not found"));
           return;
         }
+        const bool isPublic = match->auth == "public";
         if (match->auth == "admin" && !user.isAdmin) {
-          cb(errorResponse(401, "unauthorized", "Authentication required"));
+          sendErr(401, "unauthorized", "Authentication required", isPublic);
           return;
         }
         if (match->auth == "user" && !user.ok) {
-          cb(errorResponse(401, "unauthorized", "Authentication required"));
+          sendErr(401, "unauthorized", "Authentication required", isPublic);
           return;
         }
         if (pr.body.size() > match->maxBodyBytes) {
-          cb(errorResponse(413, "payload_too_large", "Request body too large"));
+          sendErr(413, "payload_too_large", "Request body too large", isPublic);
           return;
         }
-        std::string rateKey = match->pluginId + "|" + fullPath + "|" + user.id;
+        // Anonymous (public) routes are bucketed per caller IP so one client
+        // cannot exhaust the shared bucket for everyone.
+        std::string caller = user.id;
+        if (caller.empty()) {
+          std::string clientIp = peerIp(req);
+          caller = clientIp.empty() ? "anonymous" : clientIp;
+        }
+        std::string rateKey = match->pluginId + "|" + fullPath + "|" + caller;
         if (!checkRateLimit(rateKey, match->rateLimitPerMinute)) {
-          cb(errorResponse(429, "rate_limited", "Too many requests"));
+          sendErr(429, "rate_limited", "Too many requests", isPublic);
           return;
         }
         // Dispatches to the plugin JS worker; the caller thread waits at most
@@ -259,7 +297,7 @@ void registerPluginRoutes() {
             drogon::CT_CUSTOM, res.contentType.empty() ? "application/json" : res.contentType);
         resp->setBody(res.body);
         resp->addHeader("X-Content-Type-Options", "nosniff");
-        if (match->auth == "public" && opaqueOrigin) {
+        if (isPublic && opaqueOrigin) {
           // Only the opaque-origin (null) plugin iframe gets a CORS grant, and
           // never with credentials: no Allow-Credentials / cookie access.
           resp->addHeader("Access-Control-Allow-Origin", "null");
