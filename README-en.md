@@ -179,6 +179,8 @@ docs/           Spec, plan, decisions, protocol matrix, state machine, transport
 
 > Detailed documentation under [`docs/`](docs/) is currently written in Simplified Chinese.
 
+- [`docs/features/README.md`](docs/features/README.md) — feature documentation index (admin API, gateway API, protocols, routing, billing, providers, sessions, sidecar, plugins, security, admin UI)
+- [`docs/tutorials/README.md`](docs/tutorials/README.md) — step-by-step tutorials (first start, providers, users, first request, streaming/WebSocket, routing, sessions, sidecar, plugins)
 - [`docs/spec.md`](docs/spec.md) — system specification and design baseline
 - [`docs/plan.md`](docs/plan.md) — phased implementation and acceptance plan
 - [`docs/decisions.md`](docs/decisions.md) — frozen design decisions

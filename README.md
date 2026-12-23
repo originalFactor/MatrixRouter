@@ -197,6 +197,8 @@ docs/           规格、计划、决策、协议矩阵、状态机、传输、�
 
 ## 文档
 
+- [`docs/features/README.md`](docs/features/README.md) — 功能文档索引（管理 API、网关 API、协议、路由、计费、供应商、会话、sidecar、插件、安全、后台 UI）
+- [`docs/tutorials/README.md`](docs/tutorials/README.md) — 分步教程（从首次启动到供应商、用户、首次请求、流式/WebSocket、路由、会话、sidecar、插件）
 - [`docs/spec.md`](docs/spec.md) — 系统规格与设计基线
 - [`docs/plan.md`](docs/plan.md) — 分阶段实施与验收计划
 - [`docs/decisions.md`](docs/decisions.md) — 冻结的设计决策

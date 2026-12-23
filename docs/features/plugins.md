@@ -1,0 +1,86 @@
+# 原生插件（C ABI v1）
+
+插件以进程内动态库形式运行，通过冻结的 C ABI v1 与网关交互。头文件与示例见 `plugin-sdk/`。实现见 `backend/src/plugins/manager.cpp`。
+
+## 1. ABI 概况
+
+- 头文件：`plugin-sdk/include/mr/gw_plugin.h`
+- ABI 主版本 1；工厂通过 `gw_entry(factory_id, abi_major, abi_minor, &factory)` 交付钩子与元数据。
+- 边界内不使用 STL/异常/RTTI；字符串/字节以 `gw_string`/`gw_bytes` 传递。
+- 钩子同步执行，可被并发调用；借用指针仅在钩子调用期间有效。
+- 钩子返回 `GW_*` 错误码，**不得**跨越 ABI 抛出异常。
+
+## 2. 能力位
+
+| 能力 | 位 | 用途 |
+|---|---|---|
+| `GW_CAP_LOG` | 1<<0 | 写日志 |
+| `GW_CAP_METRICS` | 1<<1 | 上报指标 |
+| `GW_CAP_REQUEST_KV` | 1<<2 | 请求键值扩展 |
+| `GW_CAP_CANDIDATE_SELECT` | 1<<3 | 修改上游候选选择 |
+| `GW_CAP_REQUEST_HEADER_MODIFY` | 1<<4 | 增删上游请求头（白名单限制） |
+| `GW_CAP_RESPONSE_OBSERVE` | 1<<5 | 观察响应 |
+
+能力位**不是**安全沙箱：插件在进程内运行，拥有宿主进程全部权限。能力位仅用于声明与校验。
+
+## 3. 配置与加载
+
+`plugins` 配置段：
+
+```json
+{
+  "plugins": {
+    "enabled": true,
+    "slow_hook_warn_ms": 50,
+    "timeout_ms": 500,
+    "observation_fail_policy": "fail_open",
+    "allow": [
+      {
+        "id": "example_c",
+        "path": "plugins/gw_example_c.dll",
+        "sha256": "<64-hex>",
+        "factory_id": "default",
+        "granted_capabilities": ["log", "request_kv"],
+        "fail_policy": "fail_open",
+        "config": {}
+      }
+    ]
+  }
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 配置标识（默认取 `path`） |
+| `path` | 动态库路径，必填 |
+| `sha256` | 可选，非空则强制校验库哈希，不匹配拒绝加载 |
+| `factory_id` | 传入 `gw_entry` 的工厂 ID |
+| `granted_capabilities` | 授权能力位：字符串名 `log` / `metrics` / `request_kv` / `candidate_select` / `request_header_modify` / `response_observe`（别名 `kv`、`header_modify`、`observe`），或位掩码整数 |
+| `fail_policy` | 观察类钩子失败策略：`fail_open` / `fail_closed`；缺省取全局 `observation_fail_policy` |
+| `config` | 插件配置 JSON |
+
+加载规则：
+
+- 仅加载 `plugins.allow[]` 白名单中的库；`plugins.enabled=false` 时全部不加载。
+- hash 不匹配、请求能力超出授权、ABI 不符、工厂缺失 → 拒绝加载并记录审计事件，其他插件继续加载。
+- 策略类钩子（`on_request`、`on_upstream_select`）失败 **fail closed**（拒绝请求/按插件错误处理）；观察类钩子遵循 `fail_policy` 或全局 `observation_fail_policy`。
+- 只在启动/受控重启加载，**不提供热加载/热卸载**；禁用通过修改配置后重启完成并写审计。
+- `slow_hook_warn_ms` 触发慢钩子告警，`timeout_ms` 为钩子超时预算。
+
+## 4. 钩子
+
+| 钩子 | 类别 | 说明 |
+|---|---|---|
+| `on_request` | 策略（fail closed） | 执行前、路由前；可拒绝请求、添加请求头（`GW_CAP_REQUEST_HEADER_MODIFY`）、读写请求 KV |
+| `on_upstream_select` | 策略（fail closed） | 候选生成后；可修改候选索引（`GW_CAP_CANDIDATE_SELECT`，索引须 `< candidate_count`），不能扩大候选集或绕过策略 |
+| `on_response_chunk` | 观察（按 `fail_policy`） | 流式/响应阶段观察响应内容（`GW_CAP_RESPONSE_OBSERVE`） |
+| `on_log` | 观察（按 `fail_policy`） | 写日志（`GW_CAP_LOG`） |
+
+`on_request` 请求头修改被宿主限制：拒绝修改 `authorization`、`x-api-key`、`host`、`content-length`、`cookie`。
+
+## 5. 开发与测试
+
+- 示例：`plugin-sdk/examples/c_plugin/gw_example_c.c`、`cpp_plugin/`。
+- 编译测试：`plugin-sdk/tests/abi_header_test.c`（编译期 ABI 头检查，作为对象目标参与构建）。
+- 运行时验证：`node scripts\e2e_test.mjs` 覆盖插件加载与钩子执行；管理后台 `/admin/plugins` 与 `GET /admin/api/plugins` 查看加载状态与指标（hook 调用/错误/慢调用计数）。
+- ABI v1 冻结、仅可追加；修改头文件须同步 `plugin-sdk/tests/abi_header_test.c` 并在 `docs/decisions.md` 记录。
