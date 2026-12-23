@@ -1,8 +1,30 @@
 <script setup>
 import { onMounted, reactive, ref } from "vue";
+import { RefreshCwIcon } from "@lucide/vue";
 import { api, fmtTime } from "../api.js";
 import { enumLabel, t } from "../i18n.js";
 import { toast } from "../store.js";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableEmpty,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import CodeBlock from "../components/CodeBlock.vue";
 
 const events = ref([]);
 const filters = reactive({ action: "", limit: 200 });
@@ -51,112 +73,132 @@ onMounted(loadAudit);
 </script>
 
 <template>
-  <div class="grid">
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h2>{{ t("audit.events") }}</h2>
-          <div class="card-sub">{{ t("audit.eventsSubtitle") }}</div>
+  <div class="grid gap-6">
+    <Card>
+      <CardHeader>
+        <CardTitle>{{ t("audit.events") }}</CardTitle>
+        <CardDescription>{{ t("audit.eventsSubtitle") }}</CardDescription>
+        <CardAction>
+          <Button variant="outline" size="sm" :disabled="loading" @click="loadAudit">
+            <RefreshCwIcon :class="{ 'animate-spin': loading }" />
+            {{ t("common.refresh") }}
+          </Button>
+        </CardAction>
+      </CardHeader>
+      <CardContent class="grid gap-4">
+        <div class="flex flex-wrap items-end gap-3">
+          <div class="grid min-w-52 gap-2">
+            <Label for="audit-action">{{ t("audit.actionFilter") }}</Label>
+            <Input
+              id="audit-action"
+              v-model="filters.action"
+              :placeholder="t('audit.actionPlaceholder')"
+            />
+          </div>
+          <div class="grid w-28 gap-2">
+            <Label for="audit-limit">{{ t("common.limit") }}</Label>
+            <Input id="audit-limit" v-model="filters.limit" type="number" min="1" max="500" />
+          </div>
+          <Button @click="loadAudit">{{ t("common.apply") }}</Button>
         </div>
-        <button class="btn small" :disabled="loading" @click="loadAudit">{{ t("common.refresh") }}</button>
-      </div>
-      <div class="toolbar">
-        <div class="field">
-          <label>{{ t("audit.actionFilter") }}</label>
-          <input v-model="filters.action" class="input" :placeholder="t('audit.actionPlaceholder')" />
-        </div>
-        <div class="field">
-          <label>{{ t("common.limit") }}</label>
-          <input v-model.number="filters.limit" type="number" min="1" max="500" class="input" />
-        </div>
-        <button class="btn" @click="loadAudit">{{ t("common.apply") }}</button>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>{{ t("common.time") }}</th>
-              <th>{{ t("common.actor") }}</th>
-              <th>{{ t("common.action") }}</th>
-              <th>{{ t("common.object") }}</th>
-              <th class="num">{{ t("audit.configVersion") }}</th>
-              <th>{{ t("common.detail") }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="e in events" :key="e.id">
-              <td class="nowrap">{{ fmtTime(e.created_at) }}</td>
-              <td class="small">
-                {{ enumLabel("role", e.actor_type) }}<span v-if="e.actor_id" class="mono"> · {{ e.actor_id }}</span>
-              </td>
-              <td><strong>{{ e.action }}</strong></td>
-              <td class="mono small">{{ e.object_type }} · {{ e.object_id }}</td>
-              <td class="num">{{ e.config_version ?? "-" }}</td>
-              <td><pre class="inline-json" style="max-height: 120px">{{ JSON.stringify(e.detail, null, 2) }}</pre></td>
-            </tr>
-            <tr v-if="!events.length">
-              <td colspan="6" class="empty">{{ t("audit.noEvents") }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
 
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h2>{{ t("audit.versionHistory") }}</h2>
-          <div class="card-sub">{{ t("audit.versionSubtitle") }}</div>
+        <div class="rounded-lg border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{{ t("common.time") }}</TableHead>
+                <TableHead>{{ t("common.actor") }}</TableHead>
+                <TableHead>{{ t("common.action") }}</TableHead>
+                <TableHead>{{ t("common.object") }}</TableHead>
+                <TableHead class="text-right">{{ t("audit.configVersion") }}</TableHead>
+                <TableHead>{{ t("common.detail") }}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow v-for="e in events" :key="e.id" class="align-top">
+                <TableCell class="align-top">{{ fmtTime(e.created_at) }}</TableCell>
+                <TableCell class="align-top text-xs whitespace-normal">
+                  {{ enumLabel("role", e.actor_type) }}
+                  <span v-if="e.actor_id" class="font-mono">· {{ e.actor_id }}</span>
+                </TableCell>
+                <TableCell class="align-top font-medium">{{ e.action }}</TableCell>
+                <TableCell class="align-top font-mono text-xs whitespace-normal">
+                  {{ e.object_type }} · {{ e.object_id }}
+                </TableCell>
+                <TableCell class="align-top text-right tabular-nums">{{ e.config_version ?? "-" }}</TableCell>
+                <TableCell class="min-w-[260px] align-top whitespace-normal">
+                  <CodeBlock class="max-h-[120px]">{{ JSON.stringify(e.detail, null, 2) }}</CodeBlock>
+                </TableCell>
+              </TableRow>
+              <TableEmpty v-if="!events.length" :colspan="6">{{ t("audit.noEvents") }}</TableEmpty>
+            </TableBody>
+          </Table>
         </div>
-      </div>
-      <div class="toolbar">
-        <div class="field">
-          <label>{{ t("audit.entityType") }}</label>
-          <input
-            v-model="versionQuery.entity_type"
-            class="input"
-            placeholder="provider_account"
-            list="entity-types"
-          />
-          <datalist id="entity-types">
-            <option value="provider_template"></option>
-            <option value="provider_account"></option>
-            <option value="routing_policy"></option>
-            <option value="price_version"></option>
-            <option value="quota_policy"></option>
-          </datalist>
+      </CardContent>
+    </Card>
+
+    <Card>
+      <CardHeader>
+        <CardTitle>{{ t("audit.versionHistory") }}</CardTitle>
+        <CardDescription>{{ t("audit.versionSubtitle") }}</CardDescription>
+      </CardHeader>
+      <CardContent class="grid gap-4">
+        <div class="flex flex-wrap items-end gap-3">
+          <div class="grid min-w-52 gap-2">
+            <Label for="audit-entity-type">{{ t("audit.entityType") }}</Label>
+            <Input
+              id="audit-entity-type"
+              v-model="versionQuery.entity_type"
+              placeholder="provider_account"
+              list="entity-types"
+            />
+            <datalist id="entity-types">
+              <option value="provider_template"></option>
+              <option value="provider_account"></option>
+              <option value="routing_policy"></option>
+              <option value="price_version"></option>
+              <option value="quota_policy"></option>
+            </datalist>
+          </div>
+          <div class="grid min-w-52 gap-2">
+            <Label for="audit-entity-id">{{ t("audit.entityId") }}</Label>
+            <Input
+              id="audit-entity-id"
+              v-model="versionQuery.entity_id"
+              :placeholder="t('audit.entityIdPlaceholder')"
+            />
+          </div>
+          <Button :disabled="versionLoading" @click="loadVersions">
+            {{ t("audit.loadVersions") }}
+          </Button>
         </div>
-        <div class="field">
-          <label>{{ t("audit.entityId") }}</label>
-          <input v-model="versionQuery.entity_id" class="input" :placeholder="t('audit.entityIdPlaceholder')" />
+
+        <div class="rounded-lg border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead class="text-right">{{ t("audit.version") }}</TableHead>
+                <TableHead>{{ t("common.created") }}</TableHead>
+                <TableHead>{{ t("common.actor") }}</TableHead>
+                <TableHead>{{ t("common.note") }}</TableHead>
+                <TableHead>{{ t("audit.snapshot") }}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow v-for="v in versions" :key="v.id" class="align-top">
+                <TableCell class="align-top text-right tabular-nums">{{ v.config_version }}</TableCell>
+                <TableCell class="align-top">{{ fmtTime(v.created_at) }}</TableCell>
+                <TableCell class="align-top font-mono text-xs">{{ v.actor_id }}</TableCell>
+                <TableCell class="align-top whitespace-normal">{{ v.note || "-" }}</TableCell>
+                <TableCell class="min-w-[260px] align-top whitespace-normal">
+                  <CodeBlock>{{ JSON.stringify(v.snapshot, null, 2) }}</CodeBlock>
+                </TableCell>
+              </TableRow>
+              <TableEmpty v-if="!versions.length" :colspan="5">{{ t("audit.noVersions") }}</TableEmpty>
+            </TableBody>
+          </Table>
         </div>
-        <button class="btn" :disabled="versionLoading" @click="loadVersions">{{ t("audit.loadVersions") }}</button>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th class="num">{{ t("audit.version") }}</th>
-              <th>{{ t("common.created") }}</th>
-              <th>{{ t("common.actor") }}</th>
-              <th>{{ t("common.note") }}</th>
-              <th>{{ t("audit.snapshot") }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="v in versions" :key="v.id">
-              <td class="num">{{ v.config_version }}</td>
-              <td class="nowrap">{{ fmtTime(v.created_at) }}</td>
-              <td class="mono small">{{ v.actor_id }}</td>
-              <td>{{ v.note || "-" }}</td>
-              <td><pre class="inline-json">{{ JSON.stringify(v.snapshot, null, 2) }}</pre></td>
-            </tr>
-            <tr v-if="!versions.length">
-              <td colspan="5" class="empty">{{ t("audit.noVersions") }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
+      </CardContent>
+    </Card>
   </div>
 </template>

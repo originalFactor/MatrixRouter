@@ -4,6 +4,7 @@ export default {
   "app.loading": "Loading…",
   "app.signedInAs": "signed in as",
   "app.signOut": "Sign out",
+  "app.menu": "Open navigation",
 
   // Common
   "common.language": "Language",
@@ -12,6 +13,7 @@ export default {
   "common.refresh": "Refresh",
   "common.apply": "Apply",
   "common.cancel": "Cancel",
+  "common.confirm": "Confirm",
   "common.edit": "Edit",
   "common.delete": "Delete",
   "common.copy": "Copy",

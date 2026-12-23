@@ -1,24 +1,17 @@
 import { reactive } from "vue";
+import { toast as sonnerToast } from "vue-sonner";
 
 export const store = reactive({
   user: null,
   ready: false,
   path: window.location.pathname,
   query: new URLSearchParams(window.location.search),
-  toasts: [],
 });
 
-let toastId = 0;
-
 export function toast(message, type = "info") {
-  const id = ++toastId;
-  store.toasts.push({ id, message, type });
-  window.setTimeout(() => dismissToast(id), 4500);
-}
-
-export function dismissToast(id) {
-  const idx = store.toasts.findIndex((t) => t.id === id);
-  if (idx >= 0) store.toasts.splice(idx, 1);
+  if (type === "error") sonnerToast.error(message);
+  else if (type === "success") sonnerToast.success(message);
+  else sonnerToast.info(message);
 }
 
 export function routeName() {
@@ -47,15 +40,15 @@ export function isAdmin() {
 }
 
 export const NAV_ITEMS = [
-  { name: "dashboard", labelKey: "nav.dashboard", icon: "▦", admin: true },
-  { name: "users", labelKey: "nav.users", icon: "◉", admin: true },
-  { name: "providers", labelKey: "nav.providers", icon: "⚙", admin: true },
-  { name: "routing", labelKey: "nav.routing", icon: "⇄", admin: true },
-  { name: "pricing", labelKey: "nav.pricing", icon: "▤", admin: true },
-  { name: "requests", labelKey: "nav.requests", icon: "≡", admin: true },
-  { name: "sessions", labelKey: "nav.sessions", icon: "◫", admin: true },
-  { name: "sidecar", labelKey: "nav.sidecar", icon: "◈", admin: true },
-  { name: "plugins", labelKey: "nav.plugins", icon: "◆", admin: true },
-  { name: "audit", labelKey: "nav.audit", icon: "✓", admin: true },
-  { name: "account", labelKey: "nav.account", icon: "☺", admin: false },
+  { name: "dashboard", labelKey: "nav.dashboard", icon: "LayoutDashboard", admin: true },
+  { name: "users", labelKey: "nav.users", icon: "Users", admin: true },
+  { name: "providers", labelKey: "nav.providers", icon: "Server", admin: true },
+  { name: "routing", labelKey: "nav.routing", icon: "Route", admin: true },
+  { name: "pricing", labelKey: "nav.pricing", icon: "Tags", admin: true },
+  { name: "requests", labelKey: "nav.requests", icon: "ListChecks", admin: true },
+  { name: "sessions", labelKey: "nav.sessions", icon: "MessagesSquare", admin: true },
+  { name: "sidecar", labelKey: "nav.sidecar", icon: "RadioTower", admin: true },
+  { name: "plugins", labelKey: "nav.plugins", icon: "Puzzle", admin: true },
+  { name: "audit", labelKey: "nav.audit", icon: "ScrollText", admin: true },
+  { name: "account", labelKey: "nav.account", icon: "UserCircle", admin: false },
 ];

@@ -4,6 +4,7 @@ export default {
   "app.loading": "加载中…",
   "app.signedInAs": "当前登录",
   "app.signOut": "退出登录",
+  "app.menu": "打开导航",
 
   // Common
   "common.language": "语言",
@@ -12,6 +13,7 @@ export default {
   "common.refresh": "刷新",
   "common.apply": "应用",
   "common.cancel": "取消",
+  "common.confirm": "确认",
   "common.edit": "编辑",
   "common.delete": "删除",
   "common.copy": "复制",

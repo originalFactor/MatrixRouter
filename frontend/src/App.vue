@@ -1,16 +1,17 @@
 <script setup>
-import { computed, onMounted } from "vue";
+import { computed, onMounted, ref } from "vue";
+import { Loader2Icon, MenuIcon } from "@lucide/vue";
 import { api } from "./api.js";
-import { enumLabel, t } from "./i18n.js";
-import {
-  NAV_ITEMS,
-  dismissToast,
-  isAdmin,
-  navigate,
-  routeName,
-  store,
-} from "./store.js";
+import { t } from "./i18n.js";
+import { NAV_ITEMS, isAdmin, navigate, routeName, store } from "./store.js";
+import { theme } from "./lib/theme.js";
+import { Button } from "@/components/ui/button";
+import { Separator } from "@/components/ui/separator";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Toaster } from "@/components/ui/sonner";
 import LanguageSwitcher from "./components/LanguageSwitcher.vue";
+import ConfirmDialog from "./components/ConfirmDialog.vue";
+import SidebarNav from "./components/SidebarNav.vue";
 import LoginView from "./views/LoginView.vue";
 import InviteView from "./views/InviteView.vue";
 import DashboardView from "./views/DashboardView.vue";
@@ -39,6 +40,7 @@ const VIEWS = {
   account: AccountView,
 };
 
+const mobileNavOpen = ref(false);
 const route = computed(() => routeName());
 const admin = computed(() => isAdmin());
 const showInvite = computed(() => route.value === "invite");
@@ -53,10 +55,14 @@ const activeLabel = computed(() => {
   const item = NAV_ITEMS.find((i) => i.name === effectiveRoute.value);
   return item ? t(item.labelKey) : t("nav.dashboard");
 });
-const visibleNav = computed(() => NAV_ITEMS.filter((i) => (i.admin ? admin.value : true)));
 
 function go(item) {
   navigate(item.name === "dashboard" ? "/admin/" : `/admin/${item.name}`);
+}
+
+function onMobileNavigate(item) {
+  mobileNavOpen.value = false;
+  go(item);
 }
 
 function onLoggedIn(user) {
@@ -65,6 +71,7 @@ function onLoggedIn(user) {
 }
 
 async function logout() {
+  mobileNavOpen.value = false;
   try {
     await api("/admin/api/auth/logout", { method: "POST" });
   } catch {
@@ -93,54 +100,56 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div v-if="!store.ready" class="loading">{{ t("app.loading") }}</div>
+  <div v-if="!store.ready" class="grid h-full place-items-center text-muted-foreground">
+    <div class="flex items-center gap-2 text-sm">
+      <Loader2Icon class="size-4 animate-spin" />
+      {{ t("app.loading") }}
+    </div>
+  </div>
   <InviteView v-else-if="showInvite" />
   <LoginView v-else-if="showLogin" @logged-in="onLoggedIn" />
-  <div v-else class="layout">
-    <aside class="sidebar">
-      <div class="brand"><span class="brand-mark">M</span><span>MatrixRouter</span></div>
-      <nav class="nav">
-        <button
-          v-for="item in visibleNav"
-          :key="item.name"
-          :class="{ active: effectiveRoute === item.name }"
-          type="button"
-          @click="go(item)"
-        >
-          <span class="icon">{{ item.icon }}</span><span class="label">{{ t(item.labelKey) }}</span>
-        </button>
-      </nav>
-      <div class="sidebar-foot">
-        <div class="sidebar-user">
-          <strong>{{ store.user.username }}</strong>
-          <span class="badge neutral">{{ enumLabel("role", store.user.role) }}</span>
-        </div>
-        <button class="btn small" type="button" @click="logout">{{ t("app.signOut") }}</button>
-      </div>
+  <div v-else class="flex h-full overflow-hidden bg-muted/30">
+    <aside class="hidden w-60 shrink-0 border-r border-sidebar-border bg-sidebar md:block">
+      <SidebarNav :active="effectiveRoute" @navigate="go" @logout="logout" />
     </aside>
-    <div class="main">
-      <header class="topbar">
-        <h1>{{ activeLabel }}</h1>
-        <div class="topbar-right">
-          <span>{{ t("app.signedInAs") }}</span>
-          <strong>{{ store.user.username }}</strong>
+
+    <Sheet v-model:open="mobileNavOpen">
+      <SheetContent side="left" class="w-72 p-0 sm:max-w-72" :show-close-button="false">
+        <SheetHeader class="sr-only">
+          <SheetTitle>MatrixRouter</SheetTitle>
+        </SheetHeader>
+        <SidebarNav :active="effectiveRoute" @navigate="onMobileNavigate" @logout="logout" />
+      </SheetContent>
+    </Sheet>
+
+    <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <header class="flex h-14 shrink-0 items-center justify-between gap-3 border-b bg-background px-4 md:px-6">
+        <div class="flex min-w-0 items-center gap-2">
+          <Button
+            variant="ghost"
+            size="icon"
+            class="md:hidden"
+            :aria-label="t('app.menu')"
+            @click="mobileNavOpen = true"
+          >
+            <MenuIcon class="size-5" />
+          </Button>
+          <h1 class="truncate text-lg font-semibold tracking-tight">{{ activeLabel }}</h1>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <span class="hidden text-xs text-muted-foreground sm:inline">{{ t("app.signedInAs") }}</span>
+          <span class="hidden text-sm font-medium sm:inline">{{ store.user.username }}</span>
+          <Separator orientation="vertical" class="mx-1 hidden h-5 sm:block" />
           <LanguageSwitcher />
         </div>
       </header>
-      <main class="content">
-        <component :is="currentView" :key="effectiveRoute" />
+      <main class="flex-1 overflow-y-auto p-4 md:p-6">
+        <div class="mx-auto w-full max-w-[1440px]">
+          <component :is="currentView" :key="effectiveRoute" />
+        </div>
       </main>
     </div>
   </div>
-  <div class="toasts">
-    <div
-      v-for="t in store.toasts"
-      :key="t.id"
-      class="toast"
-      :class="t.type"
-      @click="dismissToast(t.id)"
-    >
-      {{ t.message }}
-    </div>
-  </div>
+  <Toaster :theme="theme" position="bottom-right" rich-colors />
+  <ConfirmDialog />
 </template>

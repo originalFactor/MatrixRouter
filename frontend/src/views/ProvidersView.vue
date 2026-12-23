@@ -1,8 +1,39 @@
 <script setup>
 import { onMounted, reactive, ref } from "vue";
-import { api, fmtMicros, fmtTime, parseJsonText, protocolLabel, statusClass } from "../api.js";
+import { RefreshCwIcon } from "@lucide/vue";
+import { api, fmtMicros, fmtTime, parseJsonText, protocolLabel } from "../api.js";
 import { enumLabel, t } from "../i18n.js";
 import { toast } from "../store.js";
+import { confirmDialog } from "../lib/confirm.js";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableEmpty,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { Textarea } from "@/components/ui/textarea";
+import StatusBadge from "../components/StatusBadge.vue";
 
 const templates = ref([]);
 const accounts = ref([]);
@@ -131,7 +162,11 @@ async function saveTemplate() {
 }
 
 async function deleteTemplate(tpl) {
-  if (!window.confirm(t("providers.templateDeleteConfirm", { name: tpl.name }))) return;
+  const ok = await confirmDialog({
+    title: t("providers.templateDeleteConfirm", { name: tpl.name }),
+    confirmText: t("common.delete"),
+  });
+  if (!ok) return;
   try {
     await api(`/admin/api/provider-templates/${tpl.id}`, { method: "DELETE" });
     toast(t("providers.templateDeleted"), "success");
@@ -187,7 +222,11 @@ async function saveAccount() {
 }
 
 async function deleteAccount(a) {
-  if (!window.confirm(t("providers.accountDeleteConfirm", { name: a.name }))) return;
+  const ok = await confirmDialog({
+    title: t("providers.accountDeleteConfirm", { name: a.name }),
+    confirmText: t("common.delete"),
+  });
+  if (!ok) return;
   try {
     await api(`/admin/api/provider-accounts/${a.id}`, { method: "DELETE" });
     toast(t("providers.accountDeleted"), "success");
@@ -234,7 +273,11 @@ async function setKeyStatus(k, status) {
 }
 
 async function deleteKey(k) {
-  if (!window.confirm(t("providers.keyDeleteConfirm", { name: k.name, prefix: k.prefix }))) return;
+  const ok = await confirmDialog({
+    title: t("providers.keyDeleteConfirm", { name: k.name, prefix: k.prefix }),
+    confirmText: t("common.delete"),
+  });
+  if (!ok) return;
   try {
     await api(`/admin/api/provider-keys/${k.id}`, { method: "DELETE" });
     toast(t("providers.keyDeleted"), "success");
@@ -270,284 +313,398 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="grid">
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h2>{{ t("providers.templates") }}</h2>
-          <div class="card-sub">{{ t("providers.templatesSubtitle") }}</div>
+  <div class="grid gap-6">
+    <Card>
+      <CardHeader>
+        <CardTitle>{{ t("providers.templates") }}</CardTitle>
+        <CardDescription>{{ t("providers.templatesSubtitle") }}</CardDescription>
+        <CardAction>
+          <Button variant="outline" size="sm" @click="resetTemplateForm">
+            {{ t("providers.newTemplate") }}
+          </Button>
+        </CardAction>
+      </CardHeader>
+      <CardContent class="grid gap-4">
+        <div class="rounded-lg border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{{ t("common.name") }}</TableHead>
+                <TableHead>{{ t("common.protocol") }}</TableHead>
+                <TableHead>{{ t("providers.baseUrl") }}</TableHead>
+                <TableHead>{{ t("providers.auth") }}</TableHead>
+                <TableHead>{{ t("providers.capabilities") }}</TableHead>
+                <TableHead class="text-right">{{ t("providers.version") }}</TableHead>
+                <TableHead class="text-right"></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow
+                v-for="tpl in templates"
+                :key="tpl.id"
+                :class="tplForm.id === tpl.id ? 'bg-muted/70' : ''"
+              >
+                <TableCell class="font-medium">{{ tpl.name }}</TableCell>
+                <TableCell>{{ protocolLabel(tpl.protocol) }}</TableCell>
+                <TableCell class="font-mono text-xs">{{ tpl.base_url }}</TableCell>
+                <TableCell>{{ tpl.auth_style }}</TableCell>
+                <TableCell class="max-w-[260px] truncate font-mono text-xs">
+                  {{ JSON.stringify(tpl.capabilities) }}
+                </TableCell>
+                <TableCell class="text-right tabular-nums">{{ tpl.config_version }}</TableCell>
+                <TableCell class="text-right">
+                  <div class="flex justify-end gap-2">
+                    <Button variant="outline" size="sm" @click="editTemplate(tpl)">
+                      {{ t("common.edit") }}
+                    </Button>
+                    <Button variant="destructive" size="sm" @click="deleteTemplate(tpl)">
+                      {{ t("common.delete") }}
+                    </Button>
+                  </div>
+                </TableCell>
+              </TableRow>
+              <TableEmpty v-if="!templates.length" :colspan="7">
+                {{ t("providers.noTemplates") }}
+              </TableEmpty>
+            </TableBody>
+          </Table>
         </div>
-        <button class="btn small" @click="resetTemplateForm">{{ t("providers.newTemplate") }}</button>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>{{ t("common.name") }}</th>
-              <th>{{ t("common.protocol") }}</th>
-              <th>{{ t("providers.baseUrl") }}</th>
-              <th>{{ t("providers.auth") }}</th>
-              <th>{{ t("providers.capabilities") }}</th>
-              <th class="num">{{ t("providers.version") }}</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="tpl in templates" :key="tpl.id" :class="{ selected: tplForm.id === tpl.id }">
-              <td><strong>{{ tpl.name }}</strong></td>
-              <td>{{ protocolLabel(tpl.protocol) }}</td>
-              <td class="mono">{{ tpl.base_url }}</td>
-              <td>{{ tpl.auth_style }}</td>
-              <td class="mono">{{ JSON.stringify(tpl.capabilities) }}</td>
-              <td class="num">{{ tpl.config_version }}</td>
-              <td class="nowrap">
-                <button class="btn small" @click="editTemplate(tpl)">{{ t("common.edit") }}</button>
-                <button class="btn small danger" @click="deleteTemplate(tpl)">{{ t("common.delete") }}</button>
-              </td>
-            </tr>
-            <tr v-if="!templates.length">
-              <td colspan="7" class="empty">{{ t("providers.noTemplates") }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
 
-      <form class="form" style="margin-top: 14px" @submit.prevent="saveTemplate">
-        <h3>{{ tplForm.id ? t("providers.editTemplate") : t("providers.createTemplate") }}</h3>
-        <div class="form-row">
-          <div class="field">
-            <label>{{ t("common.name") }}</label>
-            <input v-model="tplForm.name" class="input" :placeholder="t('providers.namePlaceholder')" required />
+        <form class="grid gap-4 rounded-lg border p-4" @submit.prevent="saveTemplate">
+          <h3 class="font-medium">
+            {{ tplForm.id ? t("providers.editTemplate") : t("providers.createTemplate") }}
+          </h3>
+          <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+            <div class="grid gap-2">
+              <Label for="tpl-name">{{ t("common.name") }}</Label>
+              <Input
+                id="tpl-name"
+                v-model="tplForm.name"
+                :placeholder="t('providers.namePlaceholder')"
+                required
+              />
+            </div>
+            <div class="grid gap-2">
+              <Label for="tpl-protocol">{{ t("common.protocol") }}</Label>
+              <Select v-model="tplForm.protocol">
+                <SelectTrigger id="tpl-protocol" class="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="openai_chat">OpenAI Chat Completions</SelectItem>
+                  <SelectItem value="openai_responses">OpenAI Responses</SelectItem>
+                  <SelectItem value="anthropic_messages">Anthropic Messages</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div class="grid gap-2">
+              <Label for="tpl-base-url">{{ t("providers.baseUrl") }}</Label>
+              <Input
+                id="tpl-base-url"
+                v-model="tplForm.base_url"
+                :placeholder="t('providers.baseUrlPlaceholder')"
+                required
+              />
+            </div>
+            <div class="grid gap-2">
+              <Label for="tpl-auth-style">{{ t("providers.authStyle") }}</Label>
+              <Select v-model="tplForm.auth_style">
+                <SelectTrigger id="tpl-auth-style" class="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="bearer">bearer</SelectItem>
+                  <SelectItem value="x-api-key">x-api-key</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
           </div>
-          <div class="field">
-            <label>{{ t("common.protocol") }}</label>
-            <select v-model="tplForm.protocol" class="input">
-              <option value="openai_chat">OpenAI Chat Completions</option>
-              <option value="openai_responses">OpenAI Responses</option>
-              <option value="anthropic_messages">Anthropic Messages</option>
-            </select>
+          <div class="grid gap-3 lg:grid-cols-3">
+            <div class="grid gap-2">
+              <Label for="tpl-model-mapping">{{ t("providers.modelMapping") }}</Label>
+              <Textarea
+                id="tpl-model-mapping"
+                v-model="tplForm.model_mapping"
+                rows="3"
+                class="font-mono text-xs"
+              />
+            </div>
+            <div class="grid gap-2">
+              <Label for="tpl-capabilities">{{ t("providers.capabilitiesLabel") }}</Label>
+              <Textarea
+                id="tpl-capabilities"
+                v-model="tplForm.capabilities"
+                rows="3"
+                class="font-mono text-xs"
+              />
+            </div>
+            <div class="grid gap-2">
+              <Label for="tpl-headers">{{ t("providers.nonsecretHeaders") }}</Label>
+              <Textarea
+                id="tpl-headers"
+                v-model="tplForm.nonsecret_headers"
+                rows="3"
+                class="font-mono text-xs"
+              />
+            </div>
           </div>
-          <div class="field">
-            <label>{{ t("providers.baseUrl") }}</label>
-            <input
-              v-model="tplForm.base_url"
-              class="input"
-              :placeholder="t('providers.baseUrlPlaceholder')"
+          <div class="flex flex-wrap gap-2">
+            <Button type="submit" :disabled="busy">
+              {{ tplForm.id ? t("providers.saveTemplate") : t("providers.createTemplateAction") }}
+            </Button>
+            <Button v-if="tplForm.id" type="button" variant="outline" @click="resetTemplateForm">
+              {{ t("common.cancel") }}
+            </Button>
+          </div>
+        </form>
+      </CardContent>
+    </Card>
+
+    <Card>
+      <CardHeader>
+        <CardTitle>{{ t("providers.accounts") }}</CardTitle>
+        <CardDescription>{{ t("providers.accountsSubtitle") }}</CardDescription>
+        <CardAction>
+          <Button variant="outline" size="sm" @click="load">
+            <RefreshCwIcon />
+            {{ t("common.refresh") }}
+          </Button>
+        </CardAction>
+      </CardHeader>
+      <CardContent>
+        <div class="rounded-lg border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{{ t("common.name") }}</TableHead>
+                <TableHead>{{ t("common.template") }}</TableHead>
+                <TableHead>{{ t("common.endpoint") }}</TableHead>
+                <TableHead class="text-right">{{ t("providers.priorityWeight") }}</TableHead>
+                <TableHead>{{ t("common.status") }}</TableHead>
+                <TableHead class="text-right">{{ t("providers.balance") }}</TableHead>
+                <TableHead>{{ t("providers.lastCheckin") }}</TableHead>
+                <TableHead class="text-right"></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow
+                v-for="a in accounts"
+                :key="a.id"
+                class="cursor-pointer"
+                :class="a.id === selectedId ? 'bg-muted/70' : ''"
+                @click="selectAccount(a.id)"
+              >
+                <TableCell class="font-medium">{{ a.name }}</TableCell>
+                <TableCell>{{ a.template_name || a.template_id }}</TableCell>
+                <TableCell class="font-mono text-xs">{{ a.endpoint || "-" }}</TableCell>
+                <TableCell class="text-right tabular-nums">{{ a.priority }} / {{ a.weight }}</TableCell>
+                <TableCell>
+                  <StatusBadge :status="a.status" :label="enumLabel('status', a.status)" />
+                </TableCell>
+                <TableCell class="text-right tabular-nums">
+                  {{ a.balance_micros == null ? "-" : fmtMicros(a.balance_micros, a.balance_currency) }}
+                </TableCell>
+                <TableCell>{{ a.last_checkin_at ? fmtTime(a.last_checkin_at) : "-" }}</TableCell>
+                <TableCell class="text-right">
+                  <Button variant="destructive" size="sm" @click.stop="deleteAccount(a)">
+                    {{ t("common.delete") }}
+                  </Button>
+                </TableCell>
+              </TableRow>
+              <TableEmpty v-if="!accounts.length" :colspan="8">
+                {{ t("providers.noAccounts") }}
+              </TableEmpty>
+            </TableBody>
+          </Table>
+        </div>
+      </CardContent>
+    </Card>
+
+    <Card>
+      <CardHeader>
+        <CardTitle>
+          {{
+            accountForm.id
+              ? t("providers.accountTitle", { name: accountForm.name })
+              : t("providers.createAccountTitle")
+          }}
+        </CardTitle>
+        <CardDescription>{{ t("providers.accountSubtitle") }}</CardDescription>
+        <CardAction v-if="accountForm.id">
+          <Button variant="outline" size="sm" @click="resetAccountForm">
+            {{ t("providers.newAccount") }}
+          </Button>
+        </CardAction>
+      </CardHeader>
+      <CardContent>
+        <form class="grid gap-4" @submit.prevent="saveAccount">
+          <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            <div class="grid gap-2">
+              <Label for="acct-template">{{ t("common.template") }}</Label>
+              <Select v-model="accountForm.template_id">
+                <SelectTrigger id="acct-template" class="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem v-for="tpl in templates" :key="tpl.id" :value="tpl.id">
+                    {{ tpl.name }} ({{ protocolLabel(tpl.protocol) }})
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div class="grid gap-2">
+              <Label for="acct-name">{{ t("common.name") }}</Label>
+              <Input id="acct-name" v-model="accountForm.name" placeholder="account-1" required />
+            </div>
+            <div class="grid gap-2">
+              <Label for="acct-endpoint">{{ t("providers.endpointOverride") }}</Label>
+              <Input
+                id="acct-endpoint"
+                v-model="accountForm.endpoint"
+                :placeholder="t('common.optional')"
+              />
+            </div>
+            <div class="grid gap-2">
+              <Label for="acct-priority">{{ t("common.priority") }}</Label>
+              <Input id="acct-priority" v-model="accountForm.priority" type="number" />
+            </div>
+            <div class="grid gap-2">
+              <Label for="acct-weight">{{ t("common.weight") }}</Label>
+              <Input id="acct-weight" v-model="accountForm.weight" type="number" min="1" />
+            </div>
+            <div class="grid gap-2">
+              <Label for="acct-status">{{ t("common.status") }}</Label>
+              <Select v-model="accountForm.status">
+                <SelectTrigger id="acct-status" class="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="active">{{ enumLabel("status", "active") }}</SelectItem>
+                  <SelectItem value="disabled">{{ enumLabel("status", "disabled") }}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <div class="grid gap-2">
+            <Label for="acct-nonsecret">{{ t("providers.nonsecretConfig") }}</Label>
+            <Textarea
+              id="acct-nonsecret"
+              v-model="accountForm.nonsecret_config"
+              rows="5"
+              class="font-mono text-xs"
+            />
+          </div>
+          <div>
+            <Button type="submit" :disabled="busy">
+              {{ accountForm.id ? t("providers.saveAccount") : t("providers.createAccount") }}
+            </Button>
+          </div>
+        </form>
+      </CardContent>
+    </Card>
+
+    <Card v-if="detail">
+      <CardHeader>
+        <CardTitle>{{ t("providers.keyPoolTitle", { name: detail.name }) }}</CardTitle>
+        <CardDescription>
+          {{ t("providers.keyPoolSubtitle", { auth: detail.template?.auth_style || "bearer" }) }}
+        </CardDescription>
+        <CardAction>
+          <div class="flex flex-wrap justify-end gap-2">
+            <Button variant="outline" size="sm" @click="enqueueTask('checkin')">
+              {{ t("providers.enqueueCheckin") }}
+            </Button>
+            <Button variant="outline" size="sm" @click="enqueueTask('balance')">
+              {{ t("providers.enqueueBalance") }}
+            </Button>
+          </div>
+        </CardAction>
+      </CardHeader>
+      <CardContent class="grid gap-4">
+        <div class="rounded-lg border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{{ t("common.name") }}</TableHead>
+                <TableHead>{{ t("common.prefix") }}</TableHead>
+                <TableHead>{{ t("common.status") }}</TableHead>
+                <TableHead class="text-right">{{ t("common.weight") }}</TableHead>
+                <TableHead class="text-right">{{ t("providers.failures") }}</TableHead>
+                <TableHead>{{ t("providers.cooldown") }}</TableHead>
+                <TableHead>{{ t("common.lastUsed") }}</TableHead>
+                <TableHead>{{ t("providers.lastError") }}</TableHead>
+                <TableHead class="text-right"></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow v-for="k in detail.keys || []" :key="k.id">
+                <TableCell>{{ k.name }}</TableCell>
+                <TableCell class="font-mono text-xs">{{ k.prefix }}</TableCell>
+                <TableCell>
+                  <StatusBadge :status="k.status" :label="enumLabel('status', k.status)" />
+                </TableCell>
+                <TableCell class="text-right tabular-nums">{{ k.weight }}</TableCell>
+                <TableCell class="text-right tabular-nums">{{ k.consecutive_failures }}</TableCell>
+                <TableCell>
+                  {{
+                    k.cooldown_until && k.cooldown_until > new Date().toISOString()
+                      ? fmtTime(k.cooldown_until)
+                      : "-"
+                  }}
+                </TableCell>
+                <TableCell>{{ k.last_used_at ? fmtTime(k.last_used_at) : "-" }}</TableCell>
+                <TableCell class="max-w-[240px] truncate font-mono text-xs" :title="k.last_error || ''">
+                  {{ k.last_error || "-" }}
+                </TableCell>
+                <TableCell class="text-right">
+                  <div class="flex justify-end gap-2">
+                    <Button
+                      v-if="k.status === 'active'"
+                      variant="outline"
+                      size="sm"
+                      @click="setKeyStatus(k, 'disabled')"
+                    >
+                      {{ t("providers.disable") }}
+                    </Button>
+                    <Button v-else variant="outline" size="sm" @click="setKeyStatus(k, 'active')">
+                      {{ t("providers.enable") }}
+                    </Button>
+                    <Button variant="destructive" size="sm" @click="deleteKey(k)">
+                      {{ t("common.delete") }}
+                    </Button>
+                  </div>
+                </TableCell>
+              </TableRow>
+              <TableEmpty v-if="!(detail.keys || []).length" :colspan="9">
+                {{ t("providers.noKeys") }}
+              </TableEmpty>
+            </TableBody>
+          </Table>
+        </div>
+
+        <form class="flex flex-wrap items-end gap-3 rounded-lg border p-4" @submit.prevent="addKey">
+          <div class="grid min-w-40 gap-2">
+            <Label for="key-name">{{ t("providers.keyName") }}</Label>
+            <Input id="key-name" v-model="keyForm.name" placeholder="default" />
+          </div>
+          <div class="grid min-w-56 flex-1 gap-2">
+            <Label for="key-secret">{{ t("providers.secret") }}</Label>
+            <Input
+              id="key-secret"
+              v-model="keyForm.secret"
+              type="password"
+              autocomplete="off"
+              placeholder="sk-..."
               required
             />
           </div>
-          <div class="field">
-            <label>{{ t("providers.authStyle") }}</label>
-            <select v-model="tplForm.auth_style" class="input">
-              <option value="bearer">bearer</option>
-              <option value="x-api-key">x-api-key</option>
-            </select>
+          <div class="grid w-24 gap-2">
+            <Label for="key-weight">{{ t("common.weight") }}</Label>
+            <Input id="key-weight" v-model="keyForm.weight" type="number" min="1" />
           </div>
-        </div>
-        <div class="form-row">
-          <div class="field">
-            <label>{{ t("providers.modelMapping") }}</label>
-            <textarea v-model="tplForm.model_mapping" class="input" rows="3"></textarea>
-          </div>
-          <div class="field">
-            <label>{{ t("providers.capabilitiesLabel") }}</label>
-            <textarea v-model="tplForm.capabilities" class="input" rows="3"></textarea>
-          </div>
-          <div class="field">
-            <label>{{ t("providers.nonsecretHeaders") }}</label>
-            <textarea v-model="tplForm.nonsecret_headers" class="input" rows="3"></textarea>
-          </div>
-        </div>
-        <div class="btn-row">
-          <button class="btn primary" type="submit" :disabled="busy">
-            {{ tplForm.id ? t("providers.saveTemplate") : t("providers.createTemplateAction") }}
-          </button>
-          <button v-if="tplForm.id" class="btn" type="button" @click="resetTemplateForm">
-            {{ t("common.cancel") }}
-          </button>
-        </div>
-      </form>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h2>{{ t("providers.accounts") }}</h2>
-          <div class="card-sub">{{ t("providers.accountsSubtitle") }}</div>
-        </div>
-        <button class="btn small" @click="load">{{ t("common.refresh") }}</button>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>{{ t("common.name") }}</th>
-              <th>{{ t("common.template") }}</th>
-              <th>{{ t("common.endpoint") }}</th>
-              <th class="num">{{ t("providers.priorityWeight") }}</th>
-              <th>{{ t("common.status") }}</th>
-              <th class="num">{{ t("providers.balance") }}</th>
-              <th>{{ t("providers.lastCheckin") }}</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="a in accounts"
-              :key="a.id"
-              class="clickable"
-              :class="{ selected: a.id === selectedId }"
-              @click="selectAccount(a.id)"
-            >
-              <td><strong>{{ a.name }}</strong></td>
-              <td>{{ a.template_name || a.template_id }}</td>
-              <td class="mono">{{ a.endpoint || "-" }}</td>
-              <td class="num">{{ a.priority }} / {{ a.weight }}</td>
-              <td><span :class="statusClass(a.status)">{{ enumLabel("status", a.status) }}</span></td>
-              <td class="num">{{ a.balance_micros == null ? "-" : fmtMicros(a.balance_micros, a.balance_currency) }}</td>
-              <td class="nowrap">{{ a.last_checkin_at ? fmtTime(a.last_checkin_at) : "-" }}</td>
-              <td>
-                <button class="btn small danger" @click.stop="deleteAccount(a)">{{ t("common.delete") }}</button>
-              </td>
-            </tr>
-            <tr v-if="!accounts.length">
-              <td colspan="8" class="empty">{{ t("providers.noAccounts") }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h2>{{ accountForm.id ? t("providers.accountTitle", { name: accountForm.name }) : t("providers.createAccountTitle") }}</h2>
-          <div class="card-sub">{{ t("providers.accountSubtitle") }}</div>
-        </div>
-        <button v-if="accountForm.id" class="btn small" @click="resetAccountForm">{{ t("providers.newAccount") }}</button>
-      </div>
-      <form class="form" @submit.prevent="saveAccount">
-        <div class="form-row">
-          <div class="field">
-            <label>{{ t("common.template") }}</label>
-            <select v-model="accountForm.template_id" class="input">
-              <option v-for="tpl in templates" :key="tpl.id" :value="tpl.id">
-                {{ tpl.name }} ({{ protocolLabel(tpl.protocol) }})
-              </option>
-            </select>
-          </div>
-          <div class="field">
-            <label>{{ t("common.name") }}</label>
-            <input v-model="accountForm.name" class="input" placeholder="account-1" required />
-          </div>
-          <div class="field">
-            <label>{{ t("providers.endpointOverride") }}</label>
-            <input v-model="accountForm.endpoint" class="input" :placeholder="t('common.optional')" />
-          </div>
-          <div class="field">
-            <label>{{ t("common.priority") }}</label>
-            <input v-model.number="accountForm.priority" type="number" class="input" />
-          </div>
-          <div class="field">
-            <label>{{ t("common.weight") }}</label>
-            <input v-model.number="accountForm.weight" type="number" min="1" class="input" />
-          </div>
-          <div class="field">
-            <label>{{ t("common.status") }}</label>
-            <select v-model="accountForm.status" class="input">
-              <option value="active">{{ enumLabel("status", "active") }}</option>
-              <option value="disabled">{{ enumLabel("status", "disabled") }}</option>
-            </select>
-          </div>
-        </div>
-        <div class="field">
-          <label>{{ t("providers.nonsecretConfig") }}</label>
-          <textarea v-model="accountForm.nonsecret_config" class="input" rows="5"></textarea>
-        </div>
-        <div class="btn-row">
-          <button class="btn primary" type="submit" :disabled="busy">
-            {{ accountForm.id ? t("providers.saveAccount") : t("providers.createAccount") }}
-          </button>
-        </div>
-      </form>
-    </div>
-
-    <div v-if="detail" class="card">
-      <div class="card-head">
-        <div>
-          <h2>{{ t("providers.keyPoolTitle", { name: detail.name }) }}</h2>
-          <div class="card-sub">
-            {{ t("providers.keyPoolSubtitle", { auth: detail.template?.auth_style || "bearer" }) }}
-          </div>
-        </div>
-        <div class="btn-row">
-          <button class="btn small" @click="enqueueTask('checkin')">{{ t("providers.enqueueCheckin") }}</button>
-          <button class="btn small" @click="enqueueTask('balance')">{{ t("providers.enqueueBalance") }}</button>
-        </div>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>{{ t("common.name") }}</th>
-              <th>{{ t("common.prefix") }}</th>
-              <th>{{ t("common.status") }}</th>
-              <th class="num">{{ t("common.weight") }}</th>
-              <th class="num">{{ t("providers.failures") }}</th>
-              <th>{{ t("providers.cooldown") }}</th>
-              <th>{{ t("common.lastUsed") }}</th>
-              <th>{{ t("providers.lastError") }}</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="k in detail.keys || []" :key="k.id">
-              <td>{{ k.name }}</td>
-              <td class="mono">{{ k.prefix }}</td>
-              <td><span :class="statusClass(k.status)">{{ enumLabel("status", k.status) }}</span></td>
-              <td class="num">{{ k.weight }}</td>
-              <td class="num">{{ k.consecutive_failures }}</td>
-              <td class="nowrap">{{ k.cooldown_until && k.cooldown_until > new Date().toISOString() ? fmtTime(k.cooldown_until) : "-" }}</td>
-              <td class="nowrap">{{ k.last_used_at ? fmtTime(k.last_used_at) : "-" }}</td>
-              <td class="mono small">{{ k.last_error || "-" }}</td>
-              <td class="nowrap">
-                <button
-                  v-if="k.status === 'active'"
-                  class="btn small"
-                  @click="setKeyStatus(k, 'disabled')"
-                >{{ t("providers.disable") }}</button>
-                <button
-                  v-else
-                  class="btn small"
-                  @click="setKeyStatus(k, 'active')"
-                >{{ t("providers.enable") }}</button>
-                <button class="btn small danger" @click="deleteKey(k)">{{ t("common.delete") }}</button>
-              </td>
-            </tr>
-            <tr v-if="!(detail.keys || []).length">
-              <td colspan="9" class="empty">{{ t("providers.noKeys") }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <form class="form-row" style="margin-top: 12px" @submit.prevent="addKey">
-        <div class="field">
-          <label>{{ t("providers.keyName") }}</label>
-          <input v-model="keyForm.name" class="input" placeholder="default" />
-        </div>
-        <div class="field">
-          <label>{{ t("providers.secret") }}</label>
-          <input v-model="keyForm.secret" class="input" type="password" autocomplete="off" placeholder="sk-..." required />
-        </div>
-        <div class="field">
-          <label>{{ t("common.weight") }}</label>
-          <input v-model.number="keyForm.weight" type="number" min="1" class="input" />
-        </div>
-        <div class="field">
-          <label>&nbsp;</label>
-          <button class="btn primary" type="submit" :disabled="busy">{{ t("providers.addEncryptedKey") }}</button>
-        </div>
-      </form>
-    </div>
+          <Button type="submit" :disabled="busy">{{ t("providers.addEncryptedKey") }}</Button>
+        </form>
+      </CardContent>
+    </Card>
   </div>
 </template>

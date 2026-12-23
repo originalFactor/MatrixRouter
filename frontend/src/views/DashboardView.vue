@@ -1,8 +1,21 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from "vue";
+import { CircleAlertIcon, RefreshCwIcon } from "@lucide/vue";
 import { api, fmtClock, fmtMicros, fmtNumber } from "../api.js";
 import { t } from "../i18n.js";
 import { toast } from "../store.js";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import StatCard from "../components/StatCard.vue";
 import LineChart from "../components/LineChart.vue";
 
 const rangeHours = ref(24);
@@ -68,6 +81,8 @@ const marginMicros = computed(() => {
   return Number(s.revenue_micros || 0) - Number(s.provider_cost_micros || 0);
 });
 
+const chartLoading = computed(() => loading.value && !buckets.value.length);
+
 async function load() {
   loading.value = true;
   error.value = "";
@@ -102,122 +117,142 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="grid">
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h2>{{ t("dashboard.trafficOverview") }}</h2>
-          <div class="card-sub">{{ subtitle }}</div>
-        </div>
-        <div class="btn-row">
-          <button
-            v-for="opt in rangeOptions"
-            :key="opt.hours"
-            class="btn small"
-            :class="{ primary: rangeHours === opt.hours }"
-            @click="selectRange(opt.hours)"
-          >
-            {{ t(opt.labelKey) }}
-          </button>
-          <button class="btn small" :disabled="loading" @click="load">{{ t("common.refresh") }}</button>
-        </div>
-      </div>
-      <div class="muted small">
-        {{ lastUpdatedText }}
-      </div>
-      <div v-if="error" class="error-box" style="margin-top: 10px">{{ error }}</div>
-    </div>
+  <div class="grid gap-6">
+    <Card>
+      <CardHeader>
+        <CardTitle>{{ t("dashboard.trafficOverview") }}</CardTitle>
+        <CardDescription>{{ subtitle }}</CardDescription>
+        <CardAction>
+          <div class="flex flex-wrap items-center justify-end gap-2">
+            <Button
+              v-for="opt in rangeOptions"
+              :key="opt.hours"
+              size="sm"
+              :variant="rangeHours === opt.hours ? 'default' : 'outline'"
+              @click="selectRange(opt.hours)"
+            >
+              {{ t(opt.labelKey) }}
+            </Button>
+            <Button variant="outline" size="sm" :disabled="loading" @click="load">
+              <RefreshCwIcon :class="{ 'animate-spin': loading }" />
+              {{ t("common.refresh") }}
+            </Button>
+          </div>
+        </CardAction>
+      </CardHeader>
+      <CardContent class="grid gap-3">
+        <div class="text-xs text-muted-foreground">{{ lastUpdatedText }}</div>
+        <Alert v-if="error" variant="destructive">
+          <CircleAlertIcon />
+          <AlertDescription>{{ error }}</AlertDescription>
+        </Alert>
+      </CardContent>
+    </Card>
 
-    <div class="grid stats">
-      <div class="stat">
-        <div class="label">{{ t("dashboard.requests") }}</div>
-        <div class="value">{{ fmtNumber(summary?.requests) }}</div>
-        <div class="hint">{{ t("dashboard.lastRange", { hours: rangeHours }) }}</div>
-      </div>
-      <div class="stat">
-        <div class="label">{{ t("dashboard.successRate") }}</div>
-        <div class="value">{{ successRate }}</div>
-        <div class="hint">{{ t("dashboard.succeeded", { count: fmtNumber(summary?.succeeded) }) }}</div>
-      </div>
-      <div class="stat">
-        <div class="label">{{ t("dashboard.failedCancelled") }}</div>
-        <div class="value">
-          {{ fmtNumber(summary?.failed) }} / {{ fmtNumber(summary?.cancelled) }}
-        </div>
-        <div class="hint">{{ t("dashboard.partial", { count: fmtNumber(summary?.partial) }) }}</div>
-      </div>
-      <div class="stat">
-        <div class="label">{{ t("dashboard.totalTokens") }}</div>
-        <div class="value">{{ fmtNumber(summary?.total_tokens) }}</div>
-        <div class="hint">
-          {{ t("dashboard.promptCompletion", {
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(180px,1fr))] gap-4">
+      <StatCard
+        :label="t('dashboard.requests')"
+        :value="fmtNumber(summary?.requests)"
+        :hint="t('dashboard.lastRange', { hours: rangeHours })"
+      />
+      <StatCard
+        :label="t('dashboard.successRate')"
+        :value="successRate"
+        :hint="t('dashboard.succeeded', { count: fmtNumber(summary?.succeeded) })"
+      />
+      <StatCard
+        :label="t('dashboard.failedCancelled')"
+        :value="`${fmtNumber(summary?.failed)} / ${fmtNumber(summary?.cancelled)}`"
+        :hint="t('dashboard.partial', { count: fmtNumber(summary?.partial) })"
+      />
+      <StatCard
+        :label="t('dashboard.totalTokens')"
+        :value="fmtNumber(summary?.total_tokens)"
+        :hint="
+          t('dashboard.promptCompletion', {
             prompt: fmtNumber(summary?.prompt_tokens),
             completion: fmtNumber(summary?.completion_tokens),
-          }) }}
-        </div>
-      </div>
-      <div class="stat">
-        <div class="label">{{ t("dashboard.revenue") }}</div>
-        <div class="value">{{ fmtMicros(summary?.revenue_micros) }}</div>
-        <div class="hint">{{ t("dashboard.settledBilling") }}</div>
-      </div>
-      <div class="stat">
-        <div class="label">{{ t("dashboard.providerCost") }}</div>
-        <div class="value">{{ fmtMicros(summary?.provider_cost_micros) }}</div>
-        <div class="hint">{{ t("dashboard.margin", { margin: fmtMicros(marginMicros) }) }}</div>
-      </div>
-    </div>
-
-    <div class="grid two">
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>{{ t("dashboard.requestsOverTime") }}</h2>
-            <div class="card-sub">{{ t("dashboard.countPerBucket", { minutes: bucketMinutes }) }}</div>
-          </div>
-        </div>
-        <div class="chart-legend">
-          <span v-for="s in requestSeries" :key="s.name">
-            <span class="swatch" :style="{ background: s.color }"></span>{{ s.name }}
-          </span>
-        </div>
-        <LineChart :labels="labels" :series="requestSeries" :format-value="fmtNumber" :format-axis="fmtNumber" />
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>{{ t("dashboard.tokensOverTime") }}</h2>
-            <div class="card-sub">{{ t("dashboard.tokensPerBucket") }}</div>
-          </div>
-        </div>
-        <div class="chart-legend">
-          <span v-for="s in tokenSeries" :key="s.name">
-            <span class="swatch" :style="{ background: s.color }"></span>{{ s.name }}
-          </span>
-        </div>
-        <LineChart :labels="labels" :series="tokenSeries" :format-value="fmtNumber" :format-axis="fmtNumber" />
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h2>{{ t("dashboard.revenueVsCost") }}</h2>
-          <div class="card-sub">{{ t("dashboard.microsNote") }}</div>
-        </div>
-      </div>
-      <div class="chart-legend">
-        <span v-for="s in moneySeries" :key="s.name">
-          <span class="swatch" :style="{ background: s.color }"></span>{{ s.name }}
-        </span>
-      </div>
-      <LineChart
-        :labels="labels"
-        :series="moneySeries"
-        :format-value="(v) => fmtMicros(v)"
-        :format-axis="(v) => fmtNumber(Math.round(v))"
+          })
+        "
+      />
+      <StatCard
+        :label="t('dashboard.revenue')"
+        :value="fmtMicros(summary?.revenue_micros)"
+        :hint="t('dashboard.settledBilling')"
+      />
+      <StatCard
+        :label="t('dashboard.providerCost')"
+        :value="fmtMicros(summary?.provider_cost_micros)"
+        :hint="t('dashboard.margin', { margin: fmtMicros(marginMicros) })"
       />
     </div>
+
+    <div class="grid gap-6 lg:grid-cols-2">
+      <Card>
+        <CardHeader>
+          <CardTitle>{{ t("dashboard.requestsOverTime") }}</CardTitle>
+          <CardDescription>{{ t("dashboard.countPerBucket", { minutes: bucketMinutes }) }}</CardDescription>
+        </CardHeader>
+        <CardContent class="grid gap-3">
+          <div class="flex flex-wrap gap-4 text-xs text-muted-foreground">
+            <span v-for="s in requestSeries" :key="s.name" class="inline-flex items-center gap-1.5">
+              <span class="size-2.5 rounded-sm" :style="{ background: s.color }"></span>{{ s.name }}
+            </span>
+          </div>
+          <Skeleton v-if="chartLoading" class="h-[210px] w-full" />
+          <LineChart
+            v-else
+            :labels="labels"
+            :series="requestSeries"
+            :format-value="fmtNumber"
+            :format-axis="fmtNumber"
+          />
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>{{ t("dashboard.tokensOverTime") }}</CardTitle>
+          <CardDescription>{{ t("dashboard.tokensPerBucket") }}</CardDescription>
+        </CardHeader>
+        <CardContent class="grid gap-3">
+          <div class="flex flex-wrap gap-4 text-xs text-muted-foreground">
+            <span v-for="s in tokenSeries" :key="s.name" class="inline-flex items-center gap-1.5">
+              <span class="size-2.5 rounded-sm" :style="{ background: s.color }"></span>{{ s.name }}
+            </span>
+          </div>
+          <Skeleton v-if="chartLoading" class="h-[210px] w-full" />
+          <LineChart
+            v-else
+            :labels="labels"
+            :series="tokenSeries"
+            :format-value="fmtNumber"
+            :format-axis="fmtNumber"
+          />
+        </CardContent>
+      </Card>
+    </div>
+
+    <Card>
+      <CardHeader>
+        <CardTitle>{{ t("dashboard.revenueVsCost") }}</CardTitle>
+        <CardDescription>{{ t("dashboard.microsNote") }}</CardDescription>
+      </CardHeader>
+      <CardContent class="grid gap-3">
+        <div class="flex flex-wrap gap-4 text-xs text-muted-foreground">
+          <span v-for="s in moneySeries" :key="s.name" class="inline-flex items-center gap-1.5">
+            <span class="size-2.5 rounded-sm" :style="{ background: s.color }"></span>{{ s.name }}
+          </span>
+        </div>
+        <Skeleton v-if="chartLoading" class="h-[210px] w-full" />
+        <LineChart
+          v-else
+          :labels="labels"
+          :series="moneySeries"
+          :format-value="(v) => fmtMicros(v)"
+          :format-axis="(v) => fmtNumber(Math.round(v))"
+        />
+      </CardContent>
+    </Card>
   </div>
 </template>

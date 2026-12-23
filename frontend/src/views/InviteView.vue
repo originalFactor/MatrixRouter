@@ -1,8 +1,14 @@
 <script setup>
 import { reactive, ref } from "vue";
+import { CircleAlertIcon, Loader2Icon } from "@lucide/vue";
 import { api } from "../api.js";
 import { t } from "../i18n.js";
 import { navigate, store, toast } from "../store.js";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import LanguageSwitcher from "../components/LanguageSwitcher.vue";
 
 const token = store.query.get("token") || "";
@@ -43,45 +49,60 @@ async function submit() {
 </script>
 
 <template>
-  <div class="login-wrap">
-    <div class="login-card">
-      <div class="login-top">
-        <div class="brand" style="color: var(--text); padding: 0">
-          <span class="brand-mark">M</span><span>MatrixRouter</span>
+  <div class="grid min-h-full place-items-center p-4 sm:p-6">
+    <Card class="w-full max-w-sm gap-5 shadow-lg">
+      <CardHeader class="gap-4">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2.5">
+            <span
+              class="grid size-8 place-items-center rounded-lg bg-gradient-to-br from-blue-500 to-violet-500 text-sm font-bold text-white shadow-sm"
+            >
+              M
+            </span>
+            <span class="font-semibold tracking-tight">MatrixRouter</span>
+          </div>
+          <LanguageSwitcher />
         </div>
-        <LanguageSwitcher />
-      </div>
-      <h1>{{ t("invite.heading") }}</h1>
-      <p class="muted small">{{ t("invite.subtitle") }}</p>
-      <form v-if="!done" class="form" @submit.prevent="submit">
-        <div class="field">
-          <label for="invite-password">{{ t("invite.passwordLabel") }}</label>
-          <input
-            id="invite-password"
-            v-model="form.password"
-            class="input"
-            type="password"
-            autocomplete="new-password"
-            required
-          />
+        <div class="grid gap-1">
+          <CardTitle class="text-xl">{{ t("invite.heading") }}</CardTitle>
+          <CardDescription>{{ t("invite.subtitle") }}</CardDescription>
         </div>
-        <div class="field">
-          <label for="invite-confirm">{{ t("invite.confirmLabel") }}</label>
-          <input
-            id="invite-confirm"
-            v-model="form.confirm"
-            class="input"
-            type="password"
-            autocomplete="new-password"
-            required
-          />
+      </CardHeader>
+      <CardContent>
+        <form v-if="!done" class="grid gap-4" @submit.prevent="submit">
+          <div class="grid gap-2">
+            <Label for="invite-password">{{ t("invite.passwordLabel") }}</Label>
+            <Input
+              id="invite-password"
+              v-model="form.password"
+              type="password"
+              autocomplete="new-password"
+              required
+            />
+          </div>
+          <div class="grid gap-2">
+            <Label for="invite-confirm">{{ t("invite.confirmLabel") }}</Label>
+            <Input
+              id="invite-confirm"
+              v-model="form.confirm"
+              type="password"
+              autocomplete="new-password"
+              required
+            />
+          </div>
+          <Alert v-if="error" variant="destructive">
+            <CircleAlertIcon />
+            <AlertDescription>{{ error }}</AlertDescription>
+          </Alert>
+          <Button type="submit" class="w-full" :disabled="busy">
+            <Loader2Icon v-if="busy" class="animate-spin" />
+            {{ busy ? t("invite.activating") : t("invite.activate") }}
+          </Button>
+        </form>
+        <div v-else class="py-6 text-center text-sm text-muted-foreground">
+          {{ t("invite.redirecting") }}
         </div>
-        <div v-if="error" class="error-box">{{ error }}</div>
-        <button class="btn primary" type="submit" :disabled="busy">
-          {{ busy ? t("invite.activating") : t("invite.activate") }}
-        </button>
-      </form>
-      <div v-else class="empty">{{ t("invite.redirecting") }}</div>
-    </div>
+      </CardContent>
+    </Card>
   </div>
 </template>

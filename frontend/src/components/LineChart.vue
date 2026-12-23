@@ -82,11 +82,15 @@ const hasData = computed(() => props.series.some((s) => (s.values || []).some((v
 
 <template>
   <div>
-    <div v-if="!labels.length" class="empty">{{ t("chart.noData") }}</div>
-    <svg v-else :viewBox="`0 0 ${W} ${height}`" class="line-chart" role="img">
-      <g v-for="t in ticks" :key="t.value">
-        <line class="grid-line" :x1="padL" :x2="W - padR" :y1="t.y" :y2="t.y" />
-        <text :x="padL - 8" :y="t.y + 3" text-anchor="end">{{ formatAxis(t.value) }}</text>
+    <div v-if="!labels.length" class="grid h-[210px] place-items-center text-sm text-muted-foreground">
+      {{ t("chart.noData") }}
+    </div>
+    <svg v-else :viewBox="`0 0 ${W} ${height}`" class="block h-auto w-full" role="img">
+      <g v-for="tick in ticks" :key="tick.value">
+        <line class="stroke-border" :x1="padL" :x2="W - padR" :y1="tick.y" :y2="tick.y" stroke-width="1" />
+        <text :x="padL - 8" :y="tick.y + 3" text-anchor="end" class="fill-muted-foreground text-[10px]">
+          {{ formatAxis(tick.value) }}
+        </text>
       </g>
       <text
         v-for="l in xLabels"
@@ -94,6 +98,7 @@ const hasData = computed(() => props.series.some((s) => (s.values || []).some((v
         :x="l.x"
         :y="height - 7"
         :text-anchor="l.i === 0 ? 'start' : l.i === labels.length - 1 ? 'end' : 'middle'"
+        class="fill-muted-foreground text-[10px]"
       >
         {{ l.text }}
       </text>
@@ -113,7 +118,13 @@ const hasData = computed(() => props.series.some((s) => (s.values || []).some((v
           </circle>
         </template>
       </g>
-      <text v-if="!hasData" :x="padL + plotW / 2" :y="padT + plotH / 2" text-anchor="middle">
+      <text
+        v-if="!hasData"
+        :x="padL + plotW / 2"
+        :y="padT + plotH / 2"
+        text-anchor="middle"
+        class="fill-muted-foreground text-[11px]"
+      >
         {{ t("chart.noActivity") }}
       </text>
     </svg>

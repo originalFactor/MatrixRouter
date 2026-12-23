@@ -1,8 +1,29 @@
 <script setup>
 import { onMounted, ref } from "vue";
-import { api, fmtMicros, fmtNumber, fmtTime, protocolLabel, statusClass } from "../api.js";
+import { RefreshCwIcon } from "@lucide/vue";
+import { api, fmtMicros, fmtNumber, fmtTime, protocolLabel } from "../api.js";
 import { enumLabel, t } from "../i18n.js";
 import { toast } from "../store.js";
+import { confirmDialog } from "../lib/confirm.js";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableEmpty,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import SecretBox from "../components/SecretBox.vue";
+import StatCard from "../components/StatCard.vue";
+import StatusBadge from "../components/StatusBadge.vue";
 
 const me = ref(null);
 const keys = ref([]);
@@ -57,7 +78,11 @@ async function createKey() {
 }
 
 async function revokeKey(k) {
-  if (!window.confirm(t("account.revokeConfirm"))) return;
+  const ok = await confirmDialog({
+    title: t("account.revokeConfirm"),
+    confirmText: t("account.revoke"),
+  });
+  if (!ok) return;
   try {
     await api(`/admin/api/me/api-keys/${k.id}`, { method: "DELETE" });
     toast(t("account.keyRevoked"), "success");
@@ -68,7 +93,11 @@ async function revokeKey(k) {
 }
 
 async function deleteSession(s) {
-  if (!window.confirm(t("account.deleteSessionConfirm"))) return;
+  const ok = await confirmDialog({
+    title: t("account.deleteSessionConfirm"),
+    confirmText: t("common.delete"),
+  });
+  if (!ok) return;
   try {
     await api(`/admin/api/me/sessions/${s.id}`, { method: "DELETE" });
     toast(t("account.sessionDeleted"), "success");
@@ -78,253 +107,275 @@ async function deleteSession(s) {
   }
 }
 
-async function copySecret() {
-  try {
-    await navigator.clipboard.writeText(secretResult.value);
-    toast(t("account.copied"), "success");
-  } catch {
-    toast(t("account.clipboardUnavailable"), "error");
-  }
-}
-
 onMounted(load);
 </script>
 
 <template>
-  <div v-if="me" class="grid">
-    <div class="grid stats">
-      <div class="stat">
-        <div class="label">{{ t("common.account") }}</div>
-        <div class="value" style="font-size: 18px">{{ me.user.username }}</div>
-        <div class="hint">
-          {{ enumLabel("role", me.user.role) }} ·
-          <span :class="statusClass(me.user.status)">{{ enumLabel("status", me.user.status) }}</span>
-        </div>
-      </div>
-      <div class="stat">
-        <div class="label">{{ t("account.walletBalance") }}</div>
-        <div class="value">{{ fmtMicros(me.wallet?.balance_micros, me.wallet?.currency) }}</div>
-        <div class="hint">{{ t("account.prepaidHint") }}</div>
-      </div>
-      <div class="stat">
-        <div class="label">{{ t("account.apiKeys") }}</div>
-        <div class="value">{{ keys.filter((k) => k.status === "active").length }}</div>
-        <div class="hint">{{ t("account.activeKeysHint") }}</div>
-      </div>
-      <div class="stat">
-        <div class="label">{{ t("account.sessions") }}</div>
-        <div class="value">{{ sessions.length }}</div>
-        <div class="hint">{{ t("account.sessionsHint") }}</div>
-      </div>
+  <div v-if="me" class="grid gap-6">
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(180px,1fr))] gap-4">
+      <StatCard :label="t('common.account')" :value="me.user.username">
+        <template #hint>
+          <span class="inline-flex flex-wrap items-center gap-1.5">
+            <Badge variant="secondary">{{ enumLabel("role", me.user.role) }}</Badge>
+            <StatusBadge :status="me.user.status" :label="enumLabel('status', me.user.status)" />
+          </span>
+        </template>
+      </StatCard>
+      <StatCard
+        :label="t('account.walletBalance')"
+        :value="fmtMicros(me.wallet?.balance_micros, me.wallet?.currency)"
+        :hint="t('account.prepaidHint')"
+      />
+      <StatCard
+        :label="t('account.apiKeys')"
+        :value="keys.filter((k) => k.status === 'active').length"
+        :hint="t('account.activeKeysHint')"
+      />
+      <StatCard
+        :label="t('account.sessions')"
+        :value="sessions.length"
+        :hint="t('account.sessionsHint')"
+      />
     </div>
 
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h2>{{ t("account.myApiKeys") }}</h2>
-          <div class="card-sub">{{ t("account.keysUsageHint") }}</div>
+    <Card>
+      <CardHeader>
+        <CardTitle>{{ t("account.myApiKeys") }}</CardTitle>
+        <CardDescription>{{ t("account.keysUsageHint") }}</CardDescription>
+        <CardAction>
+          <Button variant="outline" size="sm" @click="load">
+            <RefreshCwIcon />
+            {{ t("common.refresh") }}
+          </Button>
+        </CardAction>
+      </CardHeader>
+      <CardContent class="grid gap-4">
+        <form class="flex flex-wrap items-end gap-3" @submit.prevent="createKey">
+          <div class="grid min-w-48 gap-2">
+            <Label for="account-key-label">{{ t("account.newKeyLabel") }}</Label>
+            <Input
+              id="account-key-label"
+              v-model="keyLabel"
+              :placeholder="t('account.keyLabelPlaceholder')"
+            />
+          </div>
+          <Button type="submit" :disabled="busy">{{ t("account.createApiKey") }}</Button>
+        </form>
+
+        <SecretBox
+          v-if="secretResult"
+          :title="t('account.newKeyShownOnce')"
+          :value="secretResult"
+          copied-key="account.copied"
+          clipboard-key="account.clipboardUnavailable"
+        />
+
+        <div class="rounded-lg border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{{ t("common.label") }}</TableHead>
+                <TableHead>{{ t("common.prefix") }}</TableHead>
+                <TableHead>{{ t("common.status") }}</TableHead>
+                <TableHead>{{ t("common.created") }}</TableHead>
+                <TableHead>{{ t("common.lastUsed") }}</TableHead>
+                <TableHead class="text-right"></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow v-for="k in keys" :key="k.id">
+                <TableCell>{{ k.label }}</TableCell>
+                <TableCell class="font-mono text-xs">{{ k.prefix }}</TableCell>
+                <TableCell>
+                  <StatusBadge :status="k.status" :label="enumLabel('status', k.status)" />
+                </TableCell>
+                <TableCell>{{ fmtTime(k.created_at) }}</TableCell>
+                <TableCell>{{ k.last_used_at ? fmtTime(k.last_used_at) : "-" }}</TableCell>
+                <TableCell class="text-right">
+                  <Button
+                    v-if="k.status === 'active'"
+                    variant="destructive"
+                    size="sm"
+                    @click="revokeKey(k)"
+                  >
+                    {{ t("account.revoke") }}
+                  </Button>
+                </TableCell>
+              </TableRow>
+              <TableEmpty v-if="!keys.length" :colspan="6">{{ t("account.noKeys") }}</TableEmpty>
+            </TableBody>
+          </Table>
         </div>
-        <button class="btn small" @click="load">{{ t("common.refresh") }}</button>
-      </div>
-      <div class="form-row" style="margin-bottom: 10px">
-        <div class="field">
-          <label>{{ t("account.newKeyLabel") }}</label>
-          <input v-model="keyLabel" class="input" :placeholder="t('account.keyLabelPlaceholder')" />
-        </div>
-        <div class="field">
-          <label>&nbsp;</label>
-          <button class="btn primary" :disabled="busy" @click="createKey">{{ t("account.createApiKey") }}</button>
-        </div>
-      </div>
-      <div v-if="secretResult" class="secret-box">
-        <div>
-          <strong>{{ t("account.newKeyShownOnce") }}</strong>
-          <div class="mono" style="margin-top: 4px">{{ secretResult }}</div>
-        </div>
-        <button class="btn small" @click="copySecret">{{ t("common.copy") }}</button>
-      </div>
-      <div class="table-wrap" style="margin-top: 10px">
-        <table>
-          <thead>
-            <tr>
-              <th>{{ t("common.label") }}</th>
-              <th>{{ t("common.prefix") }}</th>
-              <th>{{ t("common.status") }}</th>
-              <th>{{ t("common.created") }}</th>
-              <th>{{ t("common.lastUsed") }}</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="k in keys" :key="k.id">
-              <td>{{ k.label }}</td>
-              <td class="mono">{{ k.prefix }}</td>
-              <td><span :class="statusClass(k.status)">{{ enumLabel("status", k.status) }}</span></td>
-              <td class="nowrap">{{ fmtTime(k.created_at) }}</td>
-              <td class="nowrap">{{ k.last_used_at ? fmtTime(k.last_used_at) : "-" }}</td>
-              <td>
-                <button v-if="k.status === 'active'" class="btn small danger" @click="revokeKey(k)">
-                  {{ t("account.revoke") }}
-                </button>
-              </td>
-            </tr>
-            <tr v-if="!keys.length">
-              <td colspan="6" class="empty">{{ t("account.noKeys") }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
+      </CardContent>
+    </Card>
 
-    <div class="card">
-      <div class="btn-row" style="margin-bottom: 12px">
-        <button class="btn small" :class="{ primary: tab === 'ledger' }" @click="tab = 'ledger'">
-          {{ t("account.tab.ledger") }}
-        </button>
-        <button class="btn small" :class="{ primary: tab === 'billing' }" @click="tab = 'billing'">
-          {{ t("account.tab.billing") }}
-        </button>
-        <button class="btn small" :class="{ primary: tab === 'usage' }" @click="tab = 'usage'">
-          {{ t("account.tab.usage") }}
-        </button>
-        <button class="btn small" :class="{ primary: tab === 'requests' }" @click="tab = 'requests'">
-          {{ t("account.tab.requests") }}
-        </button>
-        <button class="btn small" :class="{ primary: tab === 'sessions' }" @click="tab = 'sessions'">
-          {{ t("account.tab.sessions") }}
-        </button>
-      </div>
+    <Card>
+      <CardContent>
+        <Tabs v-model="tab" class="gap-4">
+          <TabsList class="max-w-full overflow-x-auto">
+            <TabsTrigger value="ledger">{{ t("account.tab.ledger") }}</TabsTrigger>
+            <TabsTrigger value="billing">{{ t("account.tab.billing") }}</TabsTrigger>
+            <TabsTrigger value="usage">{{ t("account.tab.usage") }}</TabsTrigger>
+            <TabsTrigger value="requests">{{ t("account.tab.requests") }}</TabsTrigger>
+            <TabsTrigger value="sessions">{{ t("account.tab.sessions") }}</TabsTrigger>
+          </TabsList>
 
-      <div v-if="tab === 'ledger'" class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>{{ t("common.time") }}</th>
-              <th>{{ t("common.type") }}</th>
-              <th class="num">{{ t("common.amount") }}</th>
-              <th class="num">{{ t("common.balanceAfter") }}</th>
-              <th>{{ t("common.request") }}</th>
-              <th>{{ t("common.idempotencyKey") }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="e in ledger" :key="e.id">
-              <td class="nowrap">{{ fmtTime(e.created_at) }}</td>
-              <td>{{ enumLabel("ledgerType", e.type) }}</td>
-              <td class="num">{{ fmtMicros(e.amount_micros, e.currency) }}</td>
-              <td class="num">{{ fmtMicros(e.balance_after_micros, e.currency) }}</td>
-              <td class="mono small">{{ e.request_id || "-" }}</td>
-              <td class="mono small">{{ e.idempotency_key }}</td>
-            </tr>
-            <tr v-if="!ledger.length"><td colspan="6" class="empty">{{ t("account.noLedger") }}</td></tr>
-          </tbody>
-        </table>
-      </div>
+          <TabsContent value="ledger" class="rounded-lg border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{{ t("common.time") }}</TableHead>
+                  <TableHead>{{ t("common.type") }}</TableHead>
+                  <TableHead class="text-right">{{ t("common.amount") }}</TableHead>
+                  <TableHead class="text-right">{{ t("common.balanceAfter") }}</TableHead>
+                  <TableHead>{{ t("common.request") }}</TableHead>
+                  <TableHead>{{ t("common.idempotencyKey") }}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                <TableRow v-for="e in ledger" :key="e.id">
+                  <TableCell>{{ fmtTime(e.created_at) }}</TableCell>
+                  <TableCell>{{ enumLabel("ledgerType", e.type) }}</TableCell>
+                  <TableCell class="text-right tabular-nums">
+                    {{ fmtMicros(e.amount_micros, e.currency) }}
+                  </TableCell>
+                  <TableCell class="text-right tabular-nums">
+                    {{ fmtMicros(e.balance_after_micros, e.currency) }}
+                  </TableCell>
+                  <TableCell class="font-mono text-xs">{{ e.request_id || "-" }}</TableCell>
+                  <TableCell class="font-mono text-xs">{{ e.idempotency_key }}</TableCell>
+                </TableRow>
+                <TableEmpty v-if="!ledger.length" :colspan="6">{{ t("account.noLedger") }}</TableEmpty>
+              </TableBody>
+            </Table>
+          </TabsContent>
 
-      <div v-else-if="tab === 'billing'" class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>{{ t("common.time") }}</th>
-              <th>{{ t("common.request") }}</th>
-              <th class="num">{{ t("common.amount") }}</th>
-              <th>{{ t("common.status") }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="b in billing" :key="b.id">
-              <td class="nowrap">{{ fmtTime(b.created_at) }}</td>
-              <td class="mono small">{{ b.request_id }}</td>
-              <td class="num">{{ fmtMicros(b.amount_micros, b.currency) }}</td>
-              <td><span :class="statusClass(b.status)">{{ enumLabel("status", b.status) }}</span></td>
-            </tr>
-            <tr v-if="!billing.length"><td colspan="4" class="empty">{{ t("account.noBilling") }}</td></tr>
-          </tbody>
-        </table>
-      </div>
+          <TabsContent value="billing" class="rounded-lg border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{{ t("common.time") }}</TableHead>
+                  <TableHead>{{ t("common.request") }}</TableHead>
+                  <TableHead class="text-right">{{ t("common.amount") }}</TableHead>
+                  <TableHead>{{ t("common.status") }}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                <TableRow v-for="b in billing" :key="b.id">
+                  <TableCell>{{ fmtTime(b.created_at) }}</TableCell>
+                  <TableCell class="font-mono text-xs">{{ b.request_id }}</TableCell>
+                  <TableCell class="text-right tabular-nums">
+                    {{ fmtMicros(b.amount_micros, b.currency) }}
+                  </TableCell>
+                  <TableCell>
+                    <StatusBadge :status="b.status" :label="enumLabel('status', b.status)" />
+                  </TableCell>
+                </TableRow>
+                <TableEmpty v-if="!billing.length" :colspan="4">{{ t("account.noBilling") }}</TableEmpty>
+              </TableBody>
+            </Table>
+          </TabsContent>
 
-      <div v-else-if="tab === 'usage'" class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>{{ t("common.time") }}</th>
-              <th>{{ t("common.request") }}</th>
-              <th>{{ t("common.source") }}</th>
-              <th class="num">{{ t("account.prompt") }}</th>
-              <th class="num">{{ t("account.completion") }}</th>
-              <th class="num">{{ t("account.total") }}</th>
-              <th class="num">{{ t("account.providerCost") }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="u in usage" :key="u.id">
-              <td class="nowrap">{{ fmtTime(u.created_at) }}</td>
-              <td class="mono small">{{ u.request_id }}</td>
-              <td>{{ enumLabel("usageSource", u.usage_source) }}</td>
-              <td class="num">{{ fmtNumber(u.prompt_tokens) }}</td>
-              <td class="num">{{ fmtNumber(u.completion_tokens) }}</td>
-              <td class="num">{{ fmtNumber(u.total_tokens) }}</td>
-              <td class="num">{{ fmtMicros(u.provider_cost_micros, u.currency) }}</td>
-            </tr>
-            <tr v-if="!usage.length"><td colspan="7" class="empty">{{ t("account.noUsage") }}</td></tr>
-          </tbody>
-        </table>
-      </div>
+          <TabsContent value="usage" class="rounded-lg border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{{ t("common.time") }}</TableHead>
+                  <TableHead>{{ t("common.request") }}</TableHead>
+                  <TableHead>{{ t("common.source") }}</TableHead>
+                  <TableHead class="text-right">{{ t("account.prompt") }}</TableHead>
+                  <TableHead class="text-right">{{ t("account.completion") }}</TableHead>
+                  <TableHead class="text-right">{{ t("account.total") }}</TableHead>
+                  <TableHead class="text-right">{{ t("account.providerCost") }}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                <TableRow v-for="u in usage" :key="u.id">
+                  <TableCell>{{ fmtTime(u.created_at) }}</TableCell>
+                  <TableCell class="font-mono text-xs">{{ u.request_id }}</TableCell>
+                  <TableCell>{{ enumLabel("usageSource", u.usage_source) }}</TableCell>
+                  <TableCell class="text-right tabular-nums">{{ fmtNumber(u.prompt_tokens) }}</TableCell>
+                  <TableCell class="text-right tabular-nums">{{ fmtNumber(u.completion_tokens) }}</TableCell>
+                  <TableCell class="text-right tabular-nums">{{ fmtNumber(u.total_tokens) }}</TableCell>
+                  <TableCell class="text-right tabular-nums">
+                    {{ fmtMicros(u.provider_cost_micros, u.currency) }}
+                  </TableCell>
+                </TableRow>
+                <TableEmpty v-if="!usage.length" :colspan="7">{{ t("account.noUsage") }}</TableEmpty>
+              </TableBody>
+            </Table>
+          </TabsContent>
 
-      <div v-else-if="tab === 'requests'" class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>{{ t("common.time") }}</th>
-              <th>{{ t("common.request") }}</th>
-              <th>{{ t("common.model") }}</th>
-              <th>{{ t("common.protocol") }}</th>
-              <th>{{ t("common.status") }}</th>
-              <th>{{ t("account.finish") }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="r in requests" :key="r.id">
-              <td class="nowrap">{{ fmtTime(r.created_at) }}</td>
-              <td class="mono small">{{ r.id.slice(0, 8) }}…</td>
-              <td>{{ r.model }}</td>
-              <td>{{ protocolLabel(r.protocol) }}</td>
-              <td><span :class="statusClass(r.status)">{{ enumLabel("status", r.status) }}</span></td>
-              <td>{{ r.finish_reason || "-" }}</td>
-            </tr>
-            <tr v-if="!requests.length"><td colspan="6" class="empty">{{ t("account.noRequests") }}</td></tr>
-          </tbody>
-        </table>
-      </div>
+          <TabsContent value="requests" class="rounded-lg border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{{ t("common.time") }}</TableHead>
+                  <TableHead>{{ t("common.request") }}</TableHead>
+                  <TableHead>{{ t("common.model") }}</TableHead>
+                  <TableHead>{{ t("common.protocol") }}</TableHead>
+                  <TableHead>{{ t("common.status") }}</TableHead>
+                  <TableHead>{{ t("account.finish") }}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                <TableRow v-for="r in requests" :key="r.id">
+                  <TableCell>{{ fmtTime(r.created_at) }}</TableCell>
+                  <TableCell class="font-mono text-xs">{{ r.id.slice(0, 8) }}…</TableCell>
+                  <TableCell>{{ r.model }}</TableCell>
+                  <TableCell>{{ protocolLabel(r.protocol) }}</TableCell>
+                  <TableCell>
+                    <StatusBadge :status="r.status" :label="enumLabel('status', r.status)" />
+                  </TableCell>
+                  <TableCell>{{ r.finish_reason || "-" }}</TableCell>
+                </TableRow>
+                <TableEmpty v-if="!requests.length" :colspan="6">{{ t("account.noRequests") }}</TableEmpty>
+              </TableBody>
+            </Table>
+          </TabsContent>
 
-      <div v-else class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>{{ t("common.updated") }}</th>
-              <th>{{ t("account.session") }}</th>
-              <th>{{ t("common.protocol") }}</th>
-              <th>{{ t("common.model") }}</th>
-              <th>{{ t("common.title") }}</th>
-              <th>{{ t("common.expires") }}</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="s in sessions" :key="s.id">
-              <td class="nowrap">{{ fmtTime(s.updated_at) }}</td>
-              <td class="mono small">{{ s.id.slice(0, 8) }}…</td>
-              <td>{{ protocolLabel(s.protocol) }}</td>
-              <td>{{ s.model }}</td>
-              <td>{{ s.title || "-" }}</td>
-              <td class="nowrap">{{ fmtTime(s.expires_at) }}</td>
-              <td><button class="btn small danger" @click="deleteSession(s)">{{ t("common.delete") }}</button></td>
-            </tr>
-            <tr v-if="!sessions.length"><td colspan="7" class="empty">{{ t("account.noSessionsStored") }}</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
+          <TabsContent value="sessions" class="rounded-lg border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{{ t("common.updated") }}</TableHead>
+                  <TableHead>{{ t("account.session") }}</TableHead>
+                  <TableHead>{{ t("common.protocol") }}</TableHead>
+                  <TableHead>{{ t("common.model") }}</TableHead>
+                  <TableHead>{{ t("common.title") }}</TableHead>
+                  <TableHead>{{ t("common.expires") }}</TableHead>
+                  <TableHead class="text-right"></TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                <TableRow v-for="s in sessions" :key="s.id">
+                  <TableCell>{{ fmtTime(s.updated_at) }}</TableCell>
+                  <TableCell class="font-mono text-xs">{{ s.id.slice(0, 8) }}…</TableCell>
+                  <TableCell>{{ protocolLabel(s.protocol) }}</TableCell>
+                  <TableCell>{{ s.model }}</TableCell>
+                  <TableCell>{{ s.title || "-" }}</TableCell>
+                  <TableCell>{{ fmtTime(s.expires_at) }}</TableCell>
+                  <TableCell class="text-right">
+                    <Button variant="destructive" size="sm" @click="deleteSession(s)">
+                      {{ t("common.delete") }}
+                    </Button>
+                  </TableCell>
+                </TableRow>
+                <TableEmpty v-if="!sessions.length" :colspan="7">
+                  {{ t("account.noSessionsStored") }}
+                </TableEmpty>
+              </TableBody>
+            </Table>
+          </TabsContent>
+        </Tabs>
+      </CardContent>
+    </Card>
   </div>
-  <div v-else class="empty">{{ t("account.loading") }}</div>
+  <div v-else class="grid gap-4">
+    <span class="sr-only">{{ t("account.loading") }}</span>
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(180px,1fr))] gap-4">
+      <Skeleton v-for="i in 4" :key="i" class="h-24 w-full" />
+    </div>
+    <Skeleton class="h-64 w-full" />
+  </div>
 </template>

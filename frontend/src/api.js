@@ -97,9 +97,11 @@ export function protocolLabel(protocol) {
   }
 }
 
-export function statusClass(status) {
-  if (["active", "succeeded", "completed", "ok"].includes(status)) return "badge good";
-  if (["invited", "pending", "partial"].includes(status)) return "badge warn";
-  if (["failed", "disabled", "revoked", "cancelled", "error"].includes(status)) return "badge bad";
-  return "badge neutral";
+export function statusTone(status) {
+  if (["active", "succeeded", "completed", "ok", "loaded"].includes(status)) return "success";
+  if (["invited", "pending", "partial", "leased", "in_progress"].includes(status)) return "warning";
+  if (["failed", "disabled", "revoked", "cancelled", "error", "invalid", "frozen", "closed"].includes(status)) {
+    return "destructive";
+  }
+  return "neutral";
 }
