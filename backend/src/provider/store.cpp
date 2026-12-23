@@ -268,6 +268,7 @@ std::optional<ProviderTemplate> ProviderStore::getTemplate(const std::string& id
 }
 
 ProviderTemplate ProviderStore::createTemplate(ProviderTemplate t) {
+  if (t.id == "default") t.id = newId();
   validateTemplate(t);
   if (t.id.empty()) t.id = newId();
   t.modelMappingJson = parseJsonOrCheck(t.modelMappingJson, "{}");
@@ -296,6 +297,9 @@ ProviderTemplate ProviderStore::createTemplate(ProviderTemplate t) {
 }
 
 ProviderTemplate ProviderStore::updateTemplate(const std::string& id, ProviderTemplate t) {
+  if (id == "default") {
+    throw ApiError(400, "default_template_immutable", "Default provider template cannot be modified");
+  }
   validateTemplate(t);
   Transaction txn(db_);
   auto existing = getTemplate(id);
@@ -320,6 +324,9 @@ ProviderTemplate ProviderStore::updateTemplate(const std::string& id, ProviderTe
 }
 
 void ProviderStore::deleteTemplate(const std::string& id) {
+  if (id == "default") {
+    throw ApiError(400, "default_template_immutable", "Default provider template cannot be deleted");
+  }
   auto row = db_.queryOne("SELECT COUNT(*) AS c FROM provider_accounts WHERE template_id = ?",
                           {SqlValue::text(id)});
   if (row && rowInt(*row, "c") > 0) {
@@ -354,6 +361,9 @@ std::optional<ProviderAccount> ProviderStore::getAccount(const std::string& id) 
 
 ProviderAccount ProviderStore::createAccount(ProviderAccount a) {
   validateAccount(a);
+  if (a.templateId == "default") {
+    throw ApiError(400, "default_template_reserved", "The default template cannot be assigned to an account");
+  }
   if (!getTemplate(a.templateId)) {
     throw ApiError(404, "template_not_found", "Provider template not found");
   }
@@ -378,6 +388,9 @@ ProviderAccount ProviderStore::updateAccount(const std::string& id, ProviderAcco
   Transaction txn(db_);
   auto existing = getAccount(id);
   if (!existing) throw ApiError(404, "not_found", "Provider account not found");
+  if (a.templateId == "default") {
+    throw ApiError(400, "default_template_reserved", "The default template cannot be assigned to an account");
+  }
   if (!getTemplate(a.templateId)) {
     throw ApiError(404, "template_not_found", "Provider template not found");
   }

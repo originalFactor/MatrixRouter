@@ -50,6 +50,8 @@ class Router {
 
   static Json::Value parseCapabilitiesJson(const std::string& json);
   static CapabilitySet capabilitiesFromJson(const Json::Value& caps);
+  static ProviderTemplate resolveTemplate(const ProviderTemplate& t,
+                                          const ProviderTemplate* defaultTpl);
   static bool templateSupports(const Json::Value& caps, const IRRequest& req,
                                Protocol targetProto, bool wsClient,
                                bool allowWsHttpFallback, std::string* reason = nullptr);

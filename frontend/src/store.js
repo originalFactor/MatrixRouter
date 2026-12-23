@@ -43,6 +43,7 @@ export const NAV_ITEMS = [
   { name: "dashboard", labelKey: "nav.dashboard", icon: "LayoutDashboard", admin: true },
   { name: "users", labelKey: "nav.users", icon: "Users", admin: true },
   { name: "providers", labelKey: "nav.providers", icon: "Server", admin: true },
+  { name: "templates", labelKey: "nav.templates", icon: "Layers", admin: true },
   { name: "routing", labelKey: "nav.routing", icon: "Route", admin: true },
   { name: "pricing", labelKey: "nav.pricing", icon: "Tags", admin: true },
   { name: "requests", labelKey: "nav.requests", icon: "ListChecks", admin: true },

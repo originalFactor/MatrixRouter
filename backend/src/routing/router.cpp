@@ -47,6 +47,46 @@ bool containsString(const std::vector<std::string>& v, const std::string& s) {
 
 Router::Router(SqliteDb& db, const Config& cfg) : db_(db), cfg_(cfg) {}
 
+ProviderTemplate Router::resolveTemplate(const ProviderTemplate& t,
+                                         const ProviderTemplate* defaultTpl) {
+  if (!defaultTpl || t.id == "default") return t;
+  ProviderTemplate r = t;
+  if (r.baseUrl.empty() || r.baseUrl == "http://localhost") r.baseUrl = defaultTpl->baseUrl;
+  if (r.authStyle.empty()) r.authStyle = defaultTpl->authStyle;
+
+  Json::Value mergedCaps(Json::objectValue);
+  if (tryParseJson(defaultTpl->capabilitiesJson, mergedCaps) && !mergedCaps.isObject()) {
+    mergedCaps = Json::Value(Json::objectValue);
+  }
+  Json::Value caps;
+  if (tryParseJson(t.capabilitiesJson, caps) && caps.isObject()) {
+    for (const auto& name : caps.getMemberNames()) mergedCaps[name] = caps[name];
+  }
+  r.capabilitiesJson = dumpJson(mergedCaps);
+
+  Json::Value mergedMapping(Json::objectValue);
+  if (tryParseJson(defaultTpl->modelMappingJson, mergedMapping) && !mergedMapping.isObject()) {
+    mergedMapping = Json::Value(Json::objectValue);
+  }
+  Json::Value mapping;
+  if (tryParseJson(t.modelMappingJson, mapping) && mapping.isObject()) {
+    for (const auto& name : mapping.getMemberNames()) mergedMapping[name] = mapping[name];
+  }
+  r.modelMappingJson = dumpJson(mergedMapping);
+
+  Json::Value mergedHeaders(Json::objectValue);
+  if (tryParseJson(defaultTpl->nonsecretHeadersJson, mergedHeaders) &&
+      !mergedHeaders.isObject()) {
+    mergedHeaders = Json::Value(Json::objectValue);
+  }
+  Json::Value headers;
+  if (tryParseJson(t.nonsecretHeadersJson, headers) && headers.isObject()) {
+    for (const auto& name : headers.getMemberNames()) mergedHeaders[name] = headers[name];
+  }
+  r.nonsecretHeadersJson = dumpJson(mergedHeaders);
+  return r;
+}
+
 Json::Value Router::parseCapabilitiesJson(const std::string& json) {
   Json::Value v;
   if (!tryParseJson(json, v) || !v.isObject()) return Json::Value(Json::objectValue);
@@ -191,6 +231,10 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
   // 2. Load templates and active accounts/keys.
   std::map<std::string, ProviderTemplate> templates;
   for (const auto& t : store.listTemplates()) templates[t.id] = t;
+  const ProviderTemplate* defaultTpl = nullptr;
+  if (auto dit = templates.find("default"); dit != templates.end()) {
+    defaultTpl = &dit->second;
+  }
 
   std::string now = nowIso();
   struct AccountEntry {
@@ -208,7 +252,8 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
     if (containsString(excludedAccounts, account.id)) continue;
     auto tit = templates.find(account.templateId);
     if (tit == templates.end()) continue;
-    const ProviderTemplate& tpl = tit->second;
+    const ProviderTemplate resolved = resolveTemplate(tit->second, defaultTpl);
+    const ProviderTemplate& tpl = resolved;
     Protocol proto;
     if (!tryParseProtocolName(tpl.protocol, proto)) continue;
     if (!allowedProtocols.empty() && !containsString(allowedProtocols, tpl.protocol)) continue;

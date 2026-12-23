@@ -426,15 +426,24 @@ std::string GatewayExecutor::createSessionForUser(const std::string& userId, Pro
 std::vector<std::string> GatewayExecutor::listModels() {
   ProviderStore providers(db_);
   std::vector<std::string> models;
-  for (const auto& t : providers.listTemplates()) {
-    Json::Value caps = Router::parseCapabilitiesJson(t.capabilitiesJson);
+  const auto allTemplates = providers.listTemplates();
+  const ProviderTemplate* defaultTpl = nullptr;
+  for (const auto& t : allTemplates) {
+    if (t.id == "default") {
+      defaultTpl = &t;
+      break;
+    }
+  }
+  for (const auto& raw : allTemplates) {
+    const ProviderTemplate resolved = Router::resolveTemplate(raw, defaultTpl);
+    Json::Value caps = Router::parseCapabilitiesJson(resolved.capabilitiesJson);
     if (caps["models"].isArray()) {
       for (const auto& m : caps["models"]) {
         if (m.isString() && !m.asString().empty()) models.push_back(m.asString());
       }
     }
     Json::Value mapping;
-    if (tryParseJson(t.modelMappingJson, mapping) && mapping.isObject()) {
+    if (tryParseJson(resolved.modelMappingJson, mapping) && mapping.isObject()) {
       for (const auto& name : mapping.getMemberNames()) {
         if (mapping[name].isString() && !mapping[name].asString().empty()) {
           models.push_back(name);

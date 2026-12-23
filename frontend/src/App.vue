@@ -17,6 +17,7 @@ import InviteView from "./views/InviteView.vue";
 import DashboardView from "./views/DashboardView.vue";
 import UsersView from "./views/UsersView.vue";
 import ProvidersView from "./views/ProvidersView.vue";
+import TemplatesView from "./views/TemplatesView.vue";
 import RoutingView from "./views/RoutingView.vue";
 import PricingView from "./views/PricingView.vue";
 import RequestsView from "./views/RequestsView.vue";
@@ -30,6 +31,7 @@ const VIEWS = {
   dashboard: DashboardView,
   users: UsersView,
   providers: ProvidersView,
+  templates: TemplatesView,
   routing: RoutingView,
   pricing: PricingView,
   requests: RequestsView,

@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import {
   LayoutDashboardIcon,
+  LayersIcon,
   ListChecksIcon,
   LogOutIcon,
   MessagesSquareIcon,
@@ -29,6 +30,7 @@ const NAV_ICONS = {
   LayoutDashboard: LayoutDashboardIcon,
   Users: UsersIcon,
   Server: ServerIcon,
+  Layers: LayersIcon,
   Route: RouteIcon,
   Tags: TagsIcon,
   ListChecks: ListChecksIcon,

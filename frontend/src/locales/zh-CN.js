@@ -124,6 +124,7 @@ export default {
   "nav.dashboard": "仪表盘",
   "nav.users": "用户与钱包",
   "nav.providers": "供应商与密钥",
+  "nav.templates": "模板",
   "nav.routing": "路由策略",
   "nav.pricing": "计费定价",
   "nav.requests": "请求记录",
@@ -315,6 +316,8 @@ export default {
 
   // Providers
   "providers.templates": "供应商模板",
+  "providers.defaultTemplate": "默认",
+  "providers.builtin": "内置",
   "providers.templatesSubtitle": "协议、基础 URL、认证方式、能力与模型映射",
   "providers.newTemplate": "新建模板",
   "providers.baseUrl": "基础 URL",

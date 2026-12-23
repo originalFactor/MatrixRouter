@@ -124,6 +124,7 @@ export default {
   "nav.dashboard": "Dashboard",
   "nav.users": "Users & Wallet",
   "nav.providers": "Providers & Keys",
+  "nav.templates": "Templates",
   "nav.routing": "Routing",
   "nav.pricing": "Pricing",
   "nav.requests": "Requests",
@@ -315,6 +316,8 @@ export default {
 
   // Providers
   "providers.templates": "Provider templates",
+  "providers.defaultTemplate": "Default",
+  "providers.builtin": "Built-in",
   "providers.templatesSubtitle": "Protocol, base URL, auth style, capabilities and model mapping",
   "providers.newTemplate": "New template",
   "providers.baseUrl": "Base URL",
