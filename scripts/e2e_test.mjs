@@ -197,7 +197,7 @@ async function setupProvider(base, adminToken, mockBase) {
     stream: true,
     tools: true,
     vision: true,
-    models: ["chat-model", "fail-model"],
+    models: ["chat-model", "slow-chat-model", "fail-model"],
   });
   await adminReq(base, adminToken, "POST", `/admin/api/provider-accounts/${chat.acct.id}/keys`, {
     name: "k1",
@@ -512,6 +512,18 @@ async function main() {
     );
     const sessDetail2 = await adminReq(base, adminToken, "GET", `/admin/api/sessions/${sessionId}`);
     eq(sessDetail2.messages.length, 4, "session has 4 messages after second turn");
+
+    // 3b. Slow upstream stream: frames are 400ms apart (> the 250ms read
+    //     slice), exercising the pending-read continuation path.
+    const slowStream = await apiFetch(base, "/v1/chat/completions", {
+      method: "POST",
+      headers: bobAuth,
+      body: { model: "slow-chat-model", stream: true, messages: [{ role: "user", content: "slow" }] },
+    });
+    eq(slowStream.status, 200, "slow chat stream status");
+    ok(slowStream.text.includes("Hello "), "slow stream first delta");
+    ok(slowStream.text.includes("from mock"), "slow stream second delta");
+    ok(slowStream.text.includes("[DONE]"), "slow stream [DONE]");
 
     // 4. OpenAI Responses same-protocol (non-stream + stream) --------------
     const resp1 = await apiFetch(base, "/v1/responses", {

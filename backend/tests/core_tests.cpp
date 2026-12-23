@@ -5,8 +5,13 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
 
 #include "matrixrouter/accounting/pricing.h"
 #include "matrixrouter/accounting/store.h"
@@ -1158,6 +1163,58 @@ void testPlugins() {
   deniedManager.shutdown();
 }
 
+void testTransportCancelAndTeardown() {
+  // A local listener that accepts a TCP connection and never answers. The
+  // request blocks waiting for response headers; cancel() from another thread
+  // must abort it promptly and the connection must tear down without leaving
+  // handlers behind.
+  boost::asio::io_context serverIoc;
+  boost::asio::ip::tcp::acceptor acceptor(
+      serverIoc, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), 0));
+  const auto port = acceptor.local_endpoint().port();
+  std::atomic<bool> serverStop{false};
+  std::thread serverThread = std::thread([&]() {
+    boost::asio::ip::tcp::socket sock(serverIoc);
+    boost::system::error_code ec;
+    acceptor.accept(sock, ec);
+    while (!serverStop.load() && !ec) {
+      // Hold the connection open; never send a response.
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  });
+
+  TransportOptions opts;
+  opts.connectTimeoutMs = 5000;
+  opts.idleTimeoutMs = 60000;
+  UpstreamConnection conn(opts);
+  UpstreamRequest req;
+  req.url = "http://127.0.0.1:" + std::to_string(port) + "/v1/chat/completions";
+  req.body = "{}";
+  std::string category;
+  std::string message;
+  bool sent = false;
+  int64_t start = nowMs();
+  std::thread canceller([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    conn.cancel();
+  });
+  bool ok = conn.openHttp(req, category, message, sent, 60000,
+                          steadyNowMs() + 60000);
+  canceller.join();
+  serverStop.store(true);
+  serverThread.join();
+  CHECK(!ok);
+  CHECK_EQ(category, std::string("cancelled"));
+  // Must not wait for the 60s idle timeout.
+  CHECK(nowMs() - start < 5000);
+  // Teardown (conn destructor) must also complete promptly.
+  int64_t teardownStart = nowMs();
+  UpstreamConnection* leak = new UpstreamConnection(std::move(opts));
+  leak->cancel();
+  delete leak;
+  CHECK(nowMs() - teardownStart < 2000);
+}
+
 void testReview2Fixes() {
   // 1. Anthropic stream aggregation rebuilds raw blocks: non-streaming
   //    same-protocol output must carry full tool input and thinking signature.
@@ -1363,6 +1420,7 @@ int main() {
     testStoresAndRouter();
     testPlugins();
     testReview2Fixes();
+    testTransportCancelAndTeardown();
   } catch (const std::exception& e) {
     std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
     return 2;

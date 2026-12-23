@@ -228,6 +228,7 @@ struct UpstreamConnection::Impl {
   std::unique_ptr<asio::ssl::stream<beast::tcp_stream>> tlsStream;
   std::unique_ptr<PlainWs> wsPlain;
   std::unique_ptr<TlsWs> wsTls;
+  std::shared_ptr<tcp::resolver> resolver;
   bool tls = false;
   bool wsOpen = false;
   bool wsClosed = false;
@@ -273,6 +274,9 @@ struct UpstreamConnection::Impl {
   }
 
   void cleanup() {
+    // Before destroying any stream/parser/buffer, finish every pending handler
+    // so no composed operation can outlive the objects it references.
+    drainAll();
     wsPlain.reset();
     wsTls.reset();
     if (tlsStream) {
@@ -309,6 +313,42 @@ struct UpstreamConnection::Impl {
     if (tcp) tcp->socket().close(ignored);
     if (wsTls) beast::get_lowest_layer(*wsTls).socket().close(ignored);
     if (wsPlain) beast::get_lowest_layer(*wsPlain).socket().close(ignored);
+    if (resolver) resolver->cancel();
+  }
+
+  // Runs the io_context until no handler remains. Every socket is closed and
+  // the resolver is cancelled first, so each pending handler (including a DNS
+  // lookup) completes with an error and this drain is bounded.
+  void drainAll() {
+    error_code ignored;
+    if (tlsStream) beast::get_lowest_layer(*tlsStream).socket().close(ignored);
+    if (tcp) tcp->socket().close(ignored);
+    if (wsTls) beast::get_lowest_layer(*wsTls).socket().close(ignored);
+    if (wsPlain) beast::get_lowest_layer(*wsPlain).socket().close(ignored);
+    if (resolver) {
+      resolver->cancel();
+      resolver.reset();
+    }
+    // Closing a socket / cancelling a resolver queues its handler as ready, so
+    // poll() completes every pending operation. When poll() finds nothing
+    // ready, give the backend one short wait in case the completion event has
+    // not been delivered yet.
+    for (;;) {
+      ioc.restart();
+      if (ioc.poll() > 0) continue;
+      ioc.restart();
+      if (ioc.run_for(std::chrono::milliseconds(10)) == 0) break;
+    }
+    if (pendingRead) {
+      auto& body = parser.get().body();
+      body.data = nullptr;
+      body.size = 0;
+      pendingRead.reset();
+      bodyDone = true;
+    }
+    pendingWsRead.reset();
+    active.reset();
+    wsClosed = true;
   }
 
   // Waits for an in-flight asynchronous operation until it completes, the
@@ -321,13 +361,13 @@ struct UpstreamConnection::Impl {
     while (!op->done) {
       if (cancelled.load()) {
         abortActive();
-        drain(op);
+        drainAll();
         return kCancelled;
       }
       int64_t remaining = deadline - monotonicMs();
       if (remaining <= 0) {
         abortActive();
-        drain(op);
+        drainAll();
         return kTimedOut;
       }
       int64_t waitMs = std::min<int64_t>(remaining, kIoSlice.count());
@@ -341,15 +381,6 @@ struct UpstreamConnection::Impl {
     return kWaited;
   }
 
-  void drain(const std::shared_ptr<PendingOp>& op) {
-    // Closing the socket completes the pending handler asynchronously; run
-    // the io_context until it fires so `op` is no longer referenced.
-    while (!op->done) {
-      ioc.restart();
-      ioc.run_for(std::chrono::milliseconds(50));
-    }
-  }
-
   bool connect(int timeoutMs, std::string& category, std::string& err) {
     category.clear();
     if (!tlsInitError.empty() && (scheme == "https" || scheme == "wss")) {
@@ -359,16 +390,19 @@ struct UpstreamConnection::Impl {
     }
     int64_t deadline = makeDeadline(timeoutMs, options.connectTimeoutMs);
     error_code ec;
-    auto resolver = std::make_shared<tcp::resolver>(ioc);
+    resolver = std::make_shared<tcp::resolver>(ioc);
     auto results = std::make_shared<tcp::resolver::results_type>();
     auto resolveOp = std::make_shared<PendingOp>();
+    active = resolveOp;
     resolver->async_resolve(host, std::to_string(port),
-                            [results, resolveOp, resolver](error_code e,
-                                                           tcp::resolver::results_type r) {
+                            [results, resolveOp](error_code e,
+                                                 tcp::resolver::results_type r) {
                               *results = std::move(r);
                               resolveOp->finish(e);
                             });
     WaitStatus rst = awaitOp(resolveOp, deadline);
+    active.reset();
+    resolver.reset();
     if (rst != kWaited) {
       category = rst == kCancelled ? "cancelled" : "connect";
       err = rst == kCancelled ? "cancelled" : "DNS resolution timeout";
@@ -526,20 +560,7 @@ struct UpstreamConnection::Impl {
   size_t pendingReadCapacity = 0;
   std::shared_ptr<PendingOp> pendingWsRead;
 
-  void abortPendingWsRead() {
-    if (!pendingWsRead) return;
-    error_code ignored;
-    if (wsTls) beast::get_lowest_layer(*wsTls).socket().close(ignored);
-    if (wsPlain) beast::get_lowest_layer(*wsPlain).socket().close(ignored);
-    auto op = pendingWsRead;
-    while (!op->done) {
-      ioc.restart();
-      ioc.run_for(std::chrono::milliseconds(50));
-    }
-    pendingWsRead.reset();
-    active.reset();
-    wsClosed = true;
-  }
+  void abortPendingWsRead() { drainAll(); }
 
   void startRead(size_t maxBytes) {
     auto& body = parser.get().body();
@@ -615,26 +636,11 @@ struct UpstreamConnection::Impl {
     }
   }
 
-  void abortPendingRead() {
-    if (!pendingRead) return;
-    error_code ignored;
-    if (tlsStream) beast::get_lowest_layer(*tlsStream).socket().close(ignored);
-    if (tcp) tcp->socket().close(ignored);
-    auto op = pendingRead;
-    while (!op->done) {
-      ioc.restart();
-      ioc.run_for(std::chrono::milliseconds(50));
-    }
-    pendingRead.reset();
-    active.reset();
-    auto& body = parser.get().body();
-    body.data = nullptr;
-    body.size = 0;
-    bodyDone = true;
-  }
+  void abortPendingRead() { drainAll(); }
 
   // Waits for a pending read op up to `deadline`. On deadline expiry the op
-  // stays in flight (returns kTimedOut); on cancellation the op is aborted.
+  // stays in flight (returns kTimedOut); on cancellation the op is aborted by
+  // the caller (abortPendingRead/abortPendingWsRead -> drainAll).
   WaitStatus awaitSoft(const std::shared_ptr<PendingOp>& op, int64_t deadline) {
     while (!op->done) {
       if (cancelled.load()) return kCancelled;

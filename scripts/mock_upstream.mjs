@@ -111,6 +111,9 @@ export function createMockUpstream(options = {}) {
       const created = Math.floor(Date.now() / 1000);
       if (body.stream) {
         startSse(res);
+        const delay = model.startsWith("slow-") ? 400 : 0;
+        const wait = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
+        if (delay > 0) await wait(delay);
         sseData(res, {
           id: "chatcmpl-mock",
           object: "chat.completion.chunk",
@@ -118,6 +121,7 @@ export function createMockUpstream(options = {}) {
           model,
           choices: [{ index: 0, delta: { role: "assistant", content: "Hello " }, finish_reason: null }],
         });
+        if (delay > 0) await wait(delay);
         sseData(res, {
           id: "chatcmpl-mock",
           object: "chat.completion.chunk",
@@ -125,6 +129,7 @@ export function createMockUpstream(options = {}) {
           model,
           choices: [{ index: 0, delta: { content: "from mock" }, finish_reason: null }],
         });
+        if (delay > 0) await wait(delay);
         sseData(res, {
           id: "chatcmpl-mock",
           object: "chat.completion.chunk",
