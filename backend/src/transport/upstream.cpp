@@ -10,8 +10,10 @@
 #include <cstring>
 #include <limits>
 #include <functional>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -303,6 +305,24 @@ struct UpstreamConnection::Impl {
 
   std::shared_ptr<PendingOp> active;
 
+  // Every submitted async operation is registered here as a weak reference.
+  // drainAll() waits until each op is completed (done) or destroyed; weak_ptr
+  // avoids touching an op after its last shared_ptr (in the handler) is gone.
+  // Registration happens right after the async_* call on the owning thread,
+  // so no handler can run before registration.
+  std::vector<std::weak_ptr<PendingOp>> inFlight;
+
+  void track(const std::shared_ptr<PendingOp>& op) { inFlight.emplace_back(op); }
+
+  void untrackDone() {
+    inFlight.erase(std::remove_if(inFlight.begin(), inFlight.end(),
+                                  [](const std::weak_ptr<PendingOp>& w) {
+                                    auto p = w.lock();
+                                    return !p || p->done;
+                                  }),
+                   inFlight.end());
+  }
+
   // Cancels the in-flight socket operation (if any) so its handler runs with
   // an error and the heap state is released. Used for every wait that ends
   // before completion (timeout, cancellation, shutdown).
@@ -316,29 +336,25 @@ struct UpstreamConnection::Impl {
     if (resolver) resolver->cancel();
   }
 
-  // Runs the io_context until no handler remains. Every socket is closed and
-  // the resolver is cancelled first, so each pending handler (including a DNS
-  // lookup) completes with an error and this drain is bounded.
+  // Aborts everything and pumps the io_context until every registered pending
+  // operation has completed. The loop exits on op state (all PendingOp::done),
+  // not on a timing heuristic: closing the sockets and cancelling the resolver
+  // makes each handler complete with an error, and run_for wakes up as soon as
+  // its completion is delivered.
   void drainAll() {
     error_code ignored;
     if (tlsStream) beast::get_lowest_layer(*tlsStream).socket().close(ignored);
     if (tcp) tcp->socket().close(ignored);
     if (wsTls) beast::get_lowest_layer(*wsTls).socket().close(ignored);
     if (wsPlain) beast::get_lowest_layer(*wsPlain).socket().close(ignored);
-    if (resolver) {
-      resolver->cancel();
-      resolver.reset();
-    }
-    // Closing a socket / cancelling a resolver queues its handler as ready, so
-    // poll() completes every pending operation. When poll() finds nothing
-    // ready, give the backend one short wait in case the completion event has
-    // not been delivered yet.
-    for (;;) {
+    if (resolver) resolver->cancel();
+    untrackDone();
+    while (!inFlight.empty()) {
       ioc.restart();
-      if (ioc.poll() > 0) continue;
-      ioc.restart();
-      if (ioc.run_for(std::chrono::milliseconds(10)) == 0) break;
+      ioc.run_for(std::chrono::milliseconds(50));
+      untrackDone();
     }
+    resolver.reset();
     if (pendingRead) {
       auto& body = parser.get().body();
       body.data = nullptr;
@@ -400,6 +416,7 @@ struct UpstreamConnection::Impl {
                               *results = std::move(r);
                               resolveOp->finish(e);
                             });
+    track(resolveOp);
     WaitStatus rst = awaitOp(resolveOp, deadline);
     active.reset();
     resolver.reset();
@@ -419,6 +436,7 @@ struct UpstreamConnection::Impl {
     tcp->async_connect(*results, [connectOp](error_code e, const tcp::endpoint&) {
       connectOp->finish(e);
     });
+    track(connectOp);
     WaitStatus st = awaitOp(connectOp, deadline);
     active.reset();
     if (st == kTimedOut) {
@@ -457,6 +475,7 @@ struct UpstreamConnection::Impl {
       tlsStream->async_handshake(asio::ssl::stream_base::client, [hsOp](error_code e) {
         hsOp->finish(e);
       });
+      track(hsOp);
       st = awaitOp(hsOp, tlsDeadline);
       active.reset();
       if (st == kTimedOut) {
@@ -497,6 +516,7 @@ struct UpstreamConnection::Impl {
     } else {
       asio::async_write(*tcp, asio::buffer(*op->buffer), onDone);
     }
+    track(op);
     WaitStatus st = awaitOp(op, deadline);
     active.reset();
     if (st == kTimedOut) {
@@ -530,6 +550,7 @@ struct UpstreamConnection::Impl {
       http::async_read_header(*tcp, buffer, parser,
                               [op](error_code e, std::size_t) { op->finish(e); });
     }
+    track(op);
     WaitStatus st = awaitOp(op, deadline);
     active.reset();
     ec = op->ec;
@@ -578,6 +599,7 @@ struct UpstreamConnection::Impl {
       http::async_read_some(*tcp, buffer, parser,
                             [op](error_code e, std::size_t) { op->finish(e); });
     }
+    track(op);
   }
 
   ReadResult readDecoded(std::string& out, size_t maxBytes, int64_t deadline,
@@ -910,6 +932,7 @@ bool UpstreamConnection::upgradeWebSocket(const UpstreamRequest& req, std::strin
   };
   if (impl_->wsTls) start(*impl_->wsTls);
   else start(*impl_->wsPlain);
+  impl_->track(hsOp);
   WaitStatus st = impl_->awaitOp(hsOp, makeDeadline(hsTimeout, hsTimeout));
   impl_->active.reset();
   if (st == kTimedOut) {
@@ -947,6 +970,7 @@ bool UpstreamConnection::sendWebSocketFrame(const std::string& payload, bool isT
   };
   if (impl_->wsTls) send(*impl_->wsTls);
   else send(*impl_->wsPlain);
+  impl_->track(op);
   WaitStatus st = impl_->awaitOp(op, makeDeadline(timeoutMs, impl_->options.idleTimeoutMs));
   impl_->active.reset();
   if (st == kTimedOut) {
@@ -995,6 +1019,7 @@ ReadResult UpstreamConnection::readWebSocketFrameUntil(std::string& payload, boo
     };
     if (impl_->wsTls) read(*impl_->wsTls);
     else read(*impl_->wsPlain);
+    impl_->track(op);
   }
   auto op = impl_->pendingWsRead;
   WaitStatus st = impl_->awaitSoft(op, deadline);
@@ -1031,6 +1056,7 @@ void UpstreamConnection::sendWebSocketClose() {
   } else {
     impl_->wsPlain->async_close(websocket::close_code::normal, onClose);
   }
+  impl_->track(op);
   impl_->awaitOp(op, monotonicMs() + 50);
   impl_->active.reset();
   error_code ignored;
