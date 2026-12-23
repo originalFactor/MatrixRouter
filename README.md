@@ -64,12 +64,12 @@
 
 ## 关于项目
 
-MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows x64/MSVC，使用 SQLite 持久化），在同一入口提供 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages，并支持 SSE 与 `/v1/ws/*` 下的 WebSocket 变体。
+MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows x64/MSVC，使用 SQLite 持久化），在同一入口提供 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages，支持 SSE，并在 `/v1/responses` 上提供 Responses WebSocket。
 
 主要特性：
 
-- **跨协议转换** — 统一协议模型；对不支持的语义字段显式拒绝，并按能力门控。
-- **流式传输** — SSE 与 WebSocket；有界队列、字节/分块上限以及基于客户端存活的取消机制。
+- **跨协议转换** — 以 Responses item 模型为骨架的统一 IR（定义见 `backend/include/matrixrouter/protocol/ir.h`）；入口支持 Chat Completions（非流式/SSE）、Responses（非流式/SSE/WebSocket）、Anthropic Messages（非流式/SSE），出口支持 Chat（SSE）、Responses（SSE/WebSocket）、Anthropic（SSE）；对不支持的语义字段显式拒绝，并按能力门控。
+- **流式传输** — Chat/Responses/Anthropic SSE 与 Responses WebSocket（`/v1/responses`，多 `stream_id` lane）；网关出口始终以流式调用上游，非流式入口由 IR 事件聚合后一次性序列化；有界队列、字节/分块上限以及基于客户端存活的取消机制。
 - **预付钱包计费** — 整数微单位金额、只追加账本和幂等的终态结算。
 - **持久会话** — 会话轮次与压缩；会话提交在 SQLite SAVEPOINT 中执行，因此不会丢失计费。
 - **供应商密钥池** — AES-256-GCM 加密密钥、健康状态追踪、路由、冷却与提交前重试。
@@ -155,7 +155,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 1. 在 **供应商与密钥** 中配置供应商模板/账号/密钥。
 2. 在 **计费定价** 中添加价格版本，并（可选）在 **路由策略** 中配置路由策略。
 3. 在 **用户与钱包** 中创建用户，接受邀请链接，为钱包充值，并创建网关 API 密钥。
-4. 调用 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 或 WebSocket 端点 `/v1/ws/chat/completions`、`/v1/ws/responses`、`/v1/ws/messages`。
+4. 调用 `/v1/chat/completions`、`/v1/responses`（含 WebSocket Upgrade）、`/v1/messages`。
 
 配置、主密钥轮换、备份/恢复、sidecar 与插件运维见 [`docs/deployment.md`](docs/deployment.md)。
 

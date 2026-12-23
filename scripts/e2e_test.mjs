@@ -205,7 +205,8 @@ async function setupProvider(base, adminToken, mockBase) {
   });
   const resp = await mk("resp", "openai_responses", `${mockBase}/v1`, "bearer", {
     stream: true,
-    tools: false,
+    websocket: true,
+    tools: true,
     vision: false,
     models: ["resp-model"],
   });
@@ -347,6 +348,10 @@ function wsConnect(port, urlPath, headers) {
       };
       feed(head);
       socket.on("data", feed);
+      socket.on("error", () => {
+        closed = true;
+        notify();
+      });
       socket.on("close", () => {
         closed = true;
         notify();
@@ -503,7 +508,7 @@ async function main() {
     eq(upstreamStream.length, 1, "one upstream call for chat stream");
     ok(
       Array.isArray(upstreamStream[0].body.messages) && upstreamStream[0].body.messages.length >= 3,
-      "session history sent upstream on second turn",
+      `session history sent upstream on second turn (${JSON.stringify(upstreamStream[0].body.messages)})`,
     );
     const sessDetail2 = await adminReq(base, adminToken, "GET", `/admin/api/sessions/${sessionId}`);
     eq(sessDetail2.messages.length, 4, "session has 4 messages after second turn");
@@ -589,24 +594,143 @@ async function main() {
     ok(crossStream.text.includes("Hello "), "cross stream text delta");
     console.log("[e2e] protocols and streaming ok");
 
-    // 7. WebSocket chat ----------------------------------------------------
-    const ws = await wsConnect(mainPort, "/v1/ws/chat/completions", bobAuth);
+    // 7. Responses WebSocket (ingress + upstream WS egress) ----------------
+    const oldWs = await apiFetch(base, "/v1/ws/chat/completions");
+    eq(oldWs.status, 404, "legacy /v1/ws/* endpoint removed");
+    const ws = await wsConnect(mainPort, "/v1/responses", bobAuth);
+    const parseFrame = (m) => {
+      try {
+        return JSON.parse(m);
+      } catch {
+        return null;
+      }
+    };
     ws.sendText(
       JSON.stringify({
-        model: "chat-model",
-        messages: [{ role: "user", content: "ws hello" }],
+        type: "response.create",
+        stream_id: "main",
+        model: "resp-model",
+        input: "ws hello",
       }),
     );
-    await ws.waitFor((m) => m.includes("Hello ") || m.includes("from mock"), 8000);
+    const completed1 = await ws.waitFor(
+      (m) => {
+        const j = parseFrame(m);
+        return j && j.type === "response.completed" && j.stream_id === "main";
+      },
+      10000,
+    );
+    const joinedWs = ws.messages.join("\n");
+    ok(joinedWs.includes("response.output_text.delta"), "ws response has text delta event");
+    ok(joinedWs.includes("Hello "), "ws response delta carries first chunk");
+    ok(joinedWs.includes("Hello from responses ws"), "upstream Responses WS egress used");
+    ok(joinedWs.includes('"sequence_number"'), "ws response events carry sequence_number");
+    const firstCompleted = parseFrame(completed1);
+    ok(firstCompleted?.response?.id?.startsWith("resp_"), "ws completed response has gateway id");
+    const upstreamWsReq = mock.state.requests.find((r) => r.websocket && r.path === "/v1/responses");
+    ok(upstreamWsReq, "upstream Responses WebSocket upgrade observed");
+
+    // previous_response_id incremental continuation on the same connection.
+    ws.sendText(
+      JSON.stringify({
+        type: "response.create",
+        stream_id: "main",
+        model: "resp-model",
+        previous_response_id: firstCompleted.response.id,
+        input: [{ type: "function_call_output", call_id: "call_x", output: "ok" }],
+      }),
+    );
     await ws.waitFor(
-      (m) => m.includes("[DONE]") || m.includes('"finish_reason":"stop"') || m.includes("response.completed"),
+      (m) => {
+        const j = parseFrame(m);
+        return (
+          j &&
+          j.type === "response.completed" &&
+          j.stream_id === "main" &&
+          j.response?.id !== firstCompleted.response.id
+        );
+      },
+      10000,
+    );
+
+    // Parallel lanes multiplex on one connection.
+    ws.sendText(
+      JSON.stringify({
+        type: "response.create",
+        stream_id: "lane_a",
+        model: "resp-model",
+        input: "lane a",
+      }),
+    );
+    ws.sendText(
+      JSON.stringify({
+        type: "response.create",
+        stream_id: "lane_b",
+        model: "resp-model",
+        input: "lane b",
+      }),
+    );
+    await waitFor(() => {
+      const hasA = ws.messages.some((m) => {
+        const j = parseFrame(m);
+        return j && j.type === "response.completed" && j.stream_id === "lane_a";
+      });
+      const hasB = ws.messages.some((m) => {
+        const j = parseFrame(m);
+        return j && j.type === "response.completed" && j.stream_id === "lane_b";
+      });
+      return hasA && hasB;
+    }, 10000, 50);
+
+    // Warmup generate:false returns an empty response id usable for chaining.
+    ws.sendText(
+      JSON.stringify({
+        type: "response.create",
+        stream_id: "warm",
+        model: "resp-model",
+        generate: false,
+      }),
+    );
+    const warmDone = await ws.waitFor(
+      (m) => {
+        const j = parseFrame(m);
+        return j && j.type === "response.completed" && j.stream_id === "warm";
+      },
       8000,
     );
-    const wsJoined = ws.messages.join("\n");
-    ok(wsJoined.includes("Hello "), "ws frame contains first delta");
-    ok(wsJoined.includes("from mock"), "ws frame contains second delta");
+    const warmResp = JSON.parse(warmDone);
+    ok(warmResp.response.output.length === 0, "warmup response has empty output");
+    ws.sendText(
+      JSON.stringify({
+        type: "response.create",
+        stream_id: "main",
+        model: "resp-model",
+        previous_response_id: warmResp.response.id,
+        input: "after warmup",
+      }),
+    );
+    await ws.waitFor(
+      (m) => {
+        const j = parseFrame(m);
+        return (
+          j &&
+          j.type === "response.completed" &&
+          j.stream_id === "main" &&
+          j.response?.output_text === "Hello from responses ws"
+        );
+      },
+      10000,
+    );
+
+    // Unsupported WS event yields an error event without closing the socket.
+     ws.sendText(JSON.stringify({ type: "response.steer", stream_id: "lane_a" }));
+    const steerErr = await ws.waitFor((m) => {
+      const j = parseFrame(m);
+      return j && j.type === "error" && j.error?.code === "unsupported_event";
+    }, 8000);
+    ok(steerErr.includes("lane_a"), "unsupported event error carries stream_id");
     ws.close();
-    console.log("[e2e] websocket ok");
+    console.log("[e2e] responses websocket ok");
 
     // 8. Sidecar live integration ------------------------------------------
     await adminReq(base, adminToken, "PATCH", `/admin/api/provider-accounts/${providers.chat.acct.id}`, {

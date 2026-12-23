@@ -45,12 +45,12 @@ class Router {
  public:
   Router(SqliteDb& db, const Config& cfg);
 
-  RouteSelection selectCandidates(const std::string& userId, const NormalizedRequest& req,
+  RouteSelection selectCandidates(const std::string& userId, const IRRequest& req,
                                   bool wsClient);
 
   static Json::Value parseCapabilitiesJson(const std::string& json);
   static CapabilitySet capabilitiesFromJson(const Json::Value& caps);
-  static bool templateSupports(const Json::Value& caps, const NormalizedRequest& req,
+  static bool templateSupports(const Json::Value& caps, const IRRequest& req,
                                Protocol targetProto, bool wsClient,
                                bool allowWsHttpFallback, std::string* reason = nullptr);
 

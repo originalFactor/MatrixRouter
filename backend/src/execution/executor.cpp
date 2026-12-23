@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <sstream>
 
@@ -53,6 +54,7 @@ MergedUsage computeMergedUsage(const Usage& provider, int64_t estPrompt, int64_t
     pu["cache_read_tokens"] = static_cast<Json::Int64>(provider.cacheReadTokens);
     pu["cache_write_tokens"] = static_cast<Json::Int64>(provider.cacheWriteTokens);
     pu["reasoning_tokens"] = static_cast<Json::Int64>(provider.reasoningTokens);
+    if (provider.raw.isObject() && !provider.raw.empty()) pu["raw"] = provider.raw;
     m.providerUsageJson = dumpJson(pu);
   } else {
     m.usageSource = "gateway_estimate";
@@ -75,100 +77,128 @@ MergedUsage computeMergedUsage(const Usage& provider, int64_t estPrompt, int64_t
   return m;
 }
 
-int64_t estimateCompletionTokensFromParts(const std::vector<Part>& parts) {
+int64_t estimateOutputItemsTokens(const std::vector<IRItem>& items) {
   int64_t total = 0;
-  for (const auto& p : parts) {
-    if (p.type == PartType::Text || p.type == PartType::Thinking) {
-      total += estimateTokensForText(p.text);
-    } else if (p.type == PartType::ToolUse) {
-      total += estimateTokensForText(p.toolInputRaw.empty() ? dumpJson(p.toolInput)
-                                                           : p.toolInputRaw) +
-               8;
+  for (const auto& item : items) {
+    switch (item.type) {
+      case IRItemType::Message:
+        for (const auto& p : item.parts) {
+          if (p.type == "text" || p.type == "refusal") {
+            total += estimateTokensForText(p.text);
+          } else if (p.type == "image") {
+            total += 256;
+          } else if (p.type == "audio" || p.type == "file") {
+            total += estimateTokensForText(p.data.empty() ? p.url : p.data);
+          }
+        }
+        break;
+      case IRItemType::Reasoning:
+        total += estimateTokensForText(item.text);
+        for (const auto& s : item.summary) total += estimateTokensForText(s);
+        break;
+      case IRItemType::FunctionCall:
+        total += estimateTokensForText(item.name) + estimateTokensForText(item.arguments) + 8;
+        break;
+      case IRItemType::FunctionCallOutput:
+        total += estimateTokensForText(item.output) + 4;
+        break;
+      default:
+        total += estimateTokensForText(dumpJson(item.raw));
+        break;
     }
   }
   return total;
 }
 
-class ResponseAccumulator {
- public:
-  void onEvent(const StreamEvent& ev) {
-    switch (ev.type) {
-      case EventType::TextDelta:
-        appendPart(PartType::Text, ev.text);
-        break;
-      case EventType::ReasoningDelta:
-        appendPart(PartType::Thinking, ev.text);
-        break;
-      case EventType::ToolCallStart: {
-        Part p;
-        p.type = PartType::ToolUse;
-        p.toolUseId = ev.toolCallId;
-        p.toolName = ev.toolName;
-        p.toolInput = Json::Value(Json::objectValue);
-        parts_.push_back(std::move(p));
-        toolIndexToPart_[ev.toolIndex] = parts_.size() - 1;
-        lastKind_ = PartType::ToolUse;
-        lastTextIndex_ = -1;
-        break;
-      }
-      case EventType::ToolCallDelta: {
-        auto it = toolIndexToPart_.find(ev.toolIndex);
-        if (it == toolIndexToPart_.end()) {
-          Part p;
-          p.type = PartType::ToolUse;
-          p.toolInput = Json::Value(Json::objectValue);
-          parts_.push_back(std::move(p));
-          it = toolIndexToPart_.emplace(ev.toolIndex, parts_.size() - 1).first;
-        }
-        parts_[it->second].toolInputRaw += ev.text;
-        break;
-      }
-      case EventType::Finish: {
-        for (auto& kv : toolIndexToPart_) {
-          Part& p = parts_[kv.second];
-          Json::Value parsed;
-          if (!p.toolInputRaw.empty() && tryParseJson(p.toolInputRaw, parsed) &&
-              parsed.isObject()) {
-            p.toolInput = parsed;
-          }
-        }
-        break;
-      }
-      default:
-        break;
+std::vector<IREvent> irResponseToEvents(const IRResponse& resp) {
+  std::vector<IREvent> events;
+  IREvent start;
+  start.type = IREventType::ResponseStarted;
+  start.responseId = resp.id;
+  start.model = resp.model;
+  start.usage = resp.usage;
+  start.usage.completionTokens = 0;
+  events.push_back(start);
+
+  for (const auto& item : resp.output) {
+    IRItem started = item;
+    std::string itemId = item.id;
+    if (itemId.empty()) {
+      if (item.type == IRItemType::Message) itemId = "msg_" + newId().substr(0, 12);
+      else if (item.type == IRItemType::Reasoning) itemId = "rs_" + newId().substr(0, 12);
+      else if (item.type == IRItemType::FunctionCall) itemId = "fc_" + newId().substr(0, 12);
+      else itemId = "item_" + newId().substr(0, 12);
+      started.id = itemId;
     }
-  }
-
-  Message toMessage() const {
-    Message m;
-    m.role = Role::Assistant;
-    m.parts = parts_;
-    return m;
-  }
-
- private:
-  void appendPart(PartType type, const std::string& text) {
-    if (text.empty()) return;
-    if (lastKind_ == type && lastTextIndex_ >= 0 &&
-        parts_[static_cast<size_t>(lastTextIndex_)].type == type) {
-      parts_[static_cast<size_t>(lastTextIndex_)].text += text;
-      return;
+    if (started.type == IRItemType::Message) started.parts.clear();
+    else if (started.type == IRItemType::Reasoning) {
+      started.text.clear();
+      started.summary.clear();
+    } else if (started.type == IRItemType::FunctionCall) {
+      started.arguments.clear();
     }
-    Part p;
-    p.type = type;
-    p.text = text;
-    parts_.push_back(std::move(p));
-    lastTextIndex_ = static_cast<int>(parts_.size()) - 1;
-    lastKind_ = type;
+
+    IREvent s;
+    s.type = IREventType::ItemStarted;
+    s.itemId = itemId;
+    s.item = started;
+    events.push_back(s);
+
+    if (item.type == IRItemType::Message) {
+      for (const auto& p : item.parts) {
+        if (p.type == "text" || p.type == "refusal") {
+          IREvent d;
+          d.type = IREventType::TextDelta;
+          d.itemId = itemId;
+          d.delta = p.type == "refusal" ? (p.text.empty() ? p.data : p.text) : p.text;
+          events.push_back(std::move(d));
+        }
+      }
+    } else if (item.type == IRItemType::Reasoning) {
+      std::string text = item.text;
+      if (text.empty()) {
+        for (size_t i = 0; i < item.summary.size(); ++i) {
+          if (i) text += "\n";
+          text += item.summary[i];
+        }
+      }
+      if (!text.empty()) {
+        IREvent d;
+        d.type = IREventType::ReasoningDelta;
+        d.itemId = itemId;
+        d.delta = text;
+        events.push_back(std::move(d));
+      }
+    } else if (item.type == IRItemType::FunctionCall) {
+      if (!item.arguments.empty()) {
+        IREvent d;
+        d.type = IREventType::FunctionCallArgsDelta;
+        d.itemId = itemId;
+        d.delta = item.arguments;
+        events.push_back(std::move(d));
+      }
+    }
+
+    IREvent done;
+    done.type = IREventType::ItemCompleted;
+    done.itemId = itemId;
+    done.item = item;
+    if (done.item.id.empty()) done.item.id = itemId;
+    events.push_back(std::move(done));
   }
 
-  std::vector<Part> parts_;
-  std::unordered_map<int, size_t> toolIndexToPart_;
-  int lastTextIndex_ = -1;
-  PartType lastKind_ = PartType::Text;
-};
+  IREvent fin;
+  fin.type = IREventType::ResponseCompleted;
+  fin.responseId = resp.id;
+  fin.model = resp.model;
+  fin.stopReason = resp.finishReason;
+  fin.usage = resp.usage;
+  events.push_back(std::move(fin));
+  return events;
+}
 
-std::string headerValue(const std::map<std::string, std::string>& headers, const std::string& lower) {
+std::string headerValue(const std::map<std::string, std::string>& headers,
+                        const std::string& lower) {
   auto it = headers.find(lower);
   if (it != headers.end()) return it->second;
   for (const auto& kv : headers) {
@@ -225,9 +255,6 @@ std::string buildUpstreamUrl(const Candidate& cand, bool webSocket) {
   if (webSocket) {
     if (startsWith(url, "https://")) url = "wss://" + url.substr(8);
     else if (startsWith(url, "http://")) url = "ws://" + url.substr(7);
-    else if (!startsWith(url, "ws://") && !startsWith(url, "wss://")) {
-      // leave as-is; upgradeWebSocket will reject
-    }
   }
   return url;
 }
@@ -275,11 +302,11 @@ bool httpStatusRetryable(int status) {
          status == 500 || status == 502 || status == 503 || status == 504;
 }
 
-std::string sessionTitle(const NormalizedRequest& req) {
-  for (const auto& m : req.messages) {
-    if (m.role != Role::User) continue;
-    for (const auto& p : m.parts) {
-      if (p.type == PartType::Text && !p.text.empty()) {
+std::string sessionTitle(const IRRequest& req) {
+  for (const auto& item : req.input) {
+    if (item.type != IRItemType::Message || item.role != "user") continue;
+    for (const auto& p : item.parts) {
+      if (p.type == "text" && !p.text.empty()) {
         return utf8Truncate(sanitizeForLog(p.text, 80), 60);
       }
     }
@@ -333,27 +360,6 @@ Json::Value buildBillingMetadata(const std::string& requestId, const std::string
   pc["total_micros"] = static_cast<Json::Int64>(mu.providerCostMicros);
   md["provider_cost"] = pc;
   return md;
-}
-
-std::string deltaTypeName(EventType t) {
-  switch (t) {
-    case EventType::TextDelta:
-      return "text";
-    case EventType::ReasoningDelta:
-      return "reasoning";
-    case EventType::ToolCallStart:
-      return "tool_call_start";
-    case EventType::ToolCallDelta:
-      return "tool_call";
-    case EventType::ToolCallEnd:
-      return "tool_call_end";
-    case EventType::Finish:
-      return "finish";
-    case EventType::Error:
-      return "error";
-    default:
-      return "event";
-  }
 }
 
 } // namespace
@@ -516,6 +522,55 @@ void GatewayExecutor::runRetentionCleanup() {
     db_.execute("DELETE FROM audit_events WHERE created_at < ?",
                 {SqlValue::text(cutoffFor(cfg_.retention.audit_days))});
   }
+  {
+    std::lock_guard<std::mutex> lock(responseStateMutex_);
+    const int64_t cutoff = nowMs() - 24LL * 3600LL * 1000LL;
+    for (auto it = responseStates_.begin(); it != responseStates_.end();) {
+      if (it->second.createdAtMs < cutoff) it = responseStates_.erase(it);
+      else ++it;
+    }
+  }
+}
+
+void GatewayExecutor::dropConnectionResponses(const std::string& connectionId) {
+  if (connectionId.empty()) return;
+  std::lock_guard<std::mutex> lock(responseStateMutex_);
+  for (auto it = responseStates_.begin(); it != responseStates_.end();) {
+    if (!it->second.store && it->second.connectionId == connectionId) {
+      it = responseStates_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+std::optional<GatewayExecutor::StoredResponseState> GatewayExecutor::findStoredResponse(
+    const std::string& id, const std::string& connectionId) {
+  std::lock_guard<std::mutex> lock(responseStateMutex_);
+  auto it = responseStates_.find(id);
+  if (it == responseStates_.end()) return std::nullopt;
+  if (nowMs() - it->second.createdAtMs > 24LL * 3600LL * 1000LL) {
+    responseStates_.erase(it);
+    return std::nullopt;
+  }
+  if (!it->second.store && it->second.connectionId != connectionId) return std::nullopt;
+  return it->second;
+}
+
+void GatewayExecutor::storeResponseState(const std::string& id, StoredResponseState state) {
+  std::lock_guard<std::mutex> lock(responseStateMutex_);
+  if (responseStates_.size() >= 4096) {
+    int64_t oldestMs = std::numeric_limits<int64_t>::max();
+    std::string oldestKey;
+    for (const auto& kv : responseStates_) {
+      if (kv.second.createdAtMs < oldestMs) {
+        oldestMs = kv.second.createdAtMs;
+        oldestKey = kv.first;
+      }
+    }
+    if (!oldestKey.empty()) responseStates_.erase(oldestKey);
+  }
+  responseStates_[id] = std::move(state);
 }
 
 // ============================== execute ==============================
@@ -563,8 +618,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
     return;
   }
 
-  // 2. Parse & validate request against the client protocol.
-  NormalizedRequest nreq;
+  // 2. Parse & validate request against the client protocol into IR.
+  IRRequest nreq;
   try {
     Json::Value body = parseJson(req.body);
     nreq = parseRequest(req.protocol, body);
@@ -575,6 +630,23 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
   } catch (const std::exception& e) {
     sendHttpError(400, "invalid_request", e.what());
     return;
+  }
+
+  // Resolve Responses previous_response_id by expanding stored conversation
+  // items into the IR input. IR itself always carries full context.
+  std::vector<IRItem> conversationInput = nreq.input;
+  if (nreq.previousResponseId) {
+    auto prev = findStoredResponse(*nreq.previousResponseId, req.wsConnectionId);
+    if (!prev) {
+      sendHttpError(400, "previous_response_not_found",
+                    "Previous response not found: " + *nreq.previousResponseId);
+      return;
+    }
+    std::vector<IRItem> combined = prev->items;
+    combined.insert(combined.end(), nreq.input.begin(), nreq.input.end());
+    nreq.input = std::move(combined);
+    conversationInput = nreq.input;
+    nreq.previousResponseId.reset();
   }
 
   // Rate limit.
@@ -619,6 +691,76 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
     baseHeaders["X-MatrixRouter-Session-Id"] = sessionId;
   }
 
+  // Warmup (Responses WebSocket generate=false): no model output, no upstream
+  // call and no charge; only the response id is returned for chaining.
+  if (!nreq.generate) {
+    const bool clientStreaming = nreq.stream || req.wsFrames;
+    IRResponse emptyResp;
+    emptyResp.id = "resp_" + requestId;
+    emptyResp.model = nreq.model;
+    emptyResp.finishReason = "end_turn";
+    emptyResp.status = "completed";
+    if (sessionsEnabled && sessionId.empty()) sessionId = newId();
+    if (sessionsEnabled && !sessionId.empty()) {
+      baseHeaders["X-MatrixRouter-Session-Id"] = sessionId;
+    }
+    {
+      Transaction txn(db_);
+      RequestStore requestStore(db_);
+      RequestRecord rr;
+      rr.id = requestId;
+      rr.userId = auth.userId;
+      rr.credentialId = auth.credentialId;
+      rr.sessionId = sessionId;
+      rr.model = nreq.model;
+      rr.protocol = protoName;
+      rr.status = "succeeded";
+      rr.isStream = clientStreaming;
+      rr.traceId = traceId;
+      rr.priceVersionId = "";
+      rr.createdAt = nowIso();
+      rr.startedAt = rr.createdAt;
+      requestStore.createRequestInTx(rr);
+      txn.commit();
+    }
+    if (req.protocol == Protocol::OpenAIResponses) {
+      StoredResponseState st;
+      st.items = conversationInput;
+      st.store = nreq.store;
+      st.connectionId = req.wsConnectionId;
+      st.createdAtMs = nowMs();
+      storeResponseState(emptyResp.id, std::move(st));
+    }
+    if (nreq.stream || req.wsFrames) {
+      std::shared_ptr<StreamSink> sink;
+      try {
+        sink = startStream(200, baseHeaders);
+      } catch (...) {
+        sink = nullptr;
+      }
+      if (!sink) return;
+      StreamEncoder encoder(req.protocol, nreq.model, requestId, req.wsStreamId,
+                            nreq.streamIncludeUsage);
+      auto evs = irResponseToEvents(emptyResp);
+      for (const auto& ev : evs) {
+        for (const auto& o : encoder.encode(ev)) {
+          const std::string& data = req.wsFrames ? o.wsFrame : o.sse;
+          if (!data.empty() && !sink->push(data)) break;
+        }
+      }
+      sink->finish();
+      return;
+    }
+    Json::Value clientResp = encodeResponse(req.protocol, emptyResp, nreq.model, requestId);
+    HttpResult hr;
+    hr.status = 200;
+    hr.contentType = "application/json";
+    hr.body = dumpJson(clientResp);
+    hr.headers = baseHeaders;
+    finish(std::move(hr));
+    return;
+  }
+
   // 4. Price version bound for the lifetime of this request.
   AccountingStore accounting(db_);
   std::string now = nowIso();
@@ -633,7 +775,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
 
   int64_t promptEst = estimatePromptTokens(nreq) + estimateMessagesTokens(storedHistory);
   int64_t maxOutEst =
-      nreq.maxTokens.value_or(std::max<int64_t>(cfg_.gateway.default_output_tokens, 4096));
+      nreq.maxOutputTokens.value_or(std::max<int64_t>(cfg_.gateway.default_output_tokens, 4096));
   int64_t reserveMicros =
       estimateReserveMicros(price, promptEst, maxOutEst, cfg_.gateway.reserve_floor_micros);
 
@@ -689,7 +831,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
     }
     sendHttpError(e.status, e.code, e.what());
     return;
-  } catch (const std::exception& e) {
+  } catch (const std::exception&) {
     if (slotHeld) {
       releaseSlot(auth.userId);
       slotHeld = false;
@@ -697,6 +839,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
     sendHttpError(500, "internal_error", "Failed to admit request");
     return;
   }
+  (void)admitted;
 
   bool settled = false;
   auto finalize = [&](SettlementInput in, const std::function<void()>& sessionCommit) {
@@ -738,16 +881,35 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
     sendHttpError(clientStatus, code, message, extraHeaders);
   };
 
+  const bool clientStreaming = nreq.stream || req.wsFrames;
+
   // 7. Compaction plan (only committed on terminal success).
+  std::vector<Message> currentMessages = irItemsToMessages(nreq.input);
   CompactionConfig ccfg;
   ccfg.thresholdTokens = cfg_.session.compaction_threshold_tokens;
   ccfg.keepRecentTokens = cfg_.session.keep_recent_tokens;
   ccfg.snippetChars = cfg_.session.summary_snippet_chars;
   CompactionPlan compactionPlan =
-      planCompaction(sessionsEnabled ? storedHistory : std::vector<Message>{}, nreq.messages, ccfg);
-  NormalizedRequest effectiveReq = nreq;
-  effectiveReq.messages = compactionPlan.effectiveHistory.empty() ? nreq.messages
-                                                                  : compactionPlan.effectiveHistory;
+      planCompaction(sessionsEnabled ? storedHistory : std::vector<Message>{}, currentMessages,
+                     ccfg);
+  IRRequest effectiveReq = nreq;
+  if (sessionsEnabled && !storedHistory.empty() && !compactionPlan.effectiveHistory.empty()) {
+    size_t currentCount = currentMessages.size();
+    size_t prefixCount = compactionPlan.effectiveHistory.size() >= currentCount
+                             ? compactionPlan.effectiveHistory.size() - currentCount
+                             : 0;
+    if (prefixCount > 0) {
+      std::vector<Message> prefix(compactionPlan.effectiveHistory.begin(),
+                                  compactionPlan.effectiveHistory.begin() +
+                                      static_cast<std::ptrdiff_t>(prefixCount));
+      auto prefixItems = irItemsFromMessages(prefix);
+      std::vector<IRItem> combined;
+      combined.reserve(prefixItems.size() + effectiveReq.input.size());
+      combined.insert(combined.end(), prefixItems.begin(), prefixItems.end());
+      combined.insert(combined.end(), effectiveReq.input.begin(), effectiveReq.input.end());
+      effectiveReq.input = std::move(combined);
+    }
+  }
 
   try {
     // 8. Plugin on_request hook.
@@ -759,7 +921,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
     pmeta.model = nreq.model;
     pmeta.protocol = protoName;
     pmeta.traceId = traceId;
-    pmeta.stream = nreq.stream || req.wsFrames;
+    pmeta.stream = clientStreaming;
     pmeta.attemptBudget = static_cast<uint32_t>(cfg_.gateway.default_max_attempts);
     {
       Json::Value metaJson(Json::objectValue);
@@ -859,7 +1021,6 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(selected));
 
       const std::string upProto = protocolName(cand.protocol);
-      const bool streaming = nreq.stream || req.wsFrames;
 
       // Decrypt the provider key (never logged).
       std::string secret;
@@ -884,14 +1045,15 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         continue;
       }
 
-      // Build upstream request.
+      // Build upstream request. Egress is always streaming (SSE or Responses WS);
+      // non-streaming clients aggregate IR events and serialize once at the end.
       Json::Value upBody;
       try {
-        upBody = encodeRequest(cand.protocol, effectiveReq, cand.upstreamModel, streaming);
+        upBody = encodeRequest(cand.protocol, effectiveReq, cand.upstreamModel, true);
       } catch (const ApiError& e) {
         failPreCommit(e.status, e.code, e.what(), e.code);
         return;
-      } catch (const std::exception& e) {
+      } catch (const std::exception&) {
         failPreCommit(500, "internal_error", "Failed to encode upstream request",
                       "internal_error");
         return;
@@ -899,14 +1061,14 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
 
       std::map<std::string, std::string> upHeaders;
       upHeaders["Content-Type"] = "application/json";
-      upHeaders["Accept"] = streaming ? "text/event-stream" : "application/json";
+      upHeaders["Accept"] = "text/event-stream";
       if (cand.tpl.authStyle == "x-api-key") {
         upHeaders["x-api-key"] = secret;
       } else {
         upHeaders["Authorization"] = "Bearer " + secret;
       }
       if (cand.protocol == Protocol::AnthropicMessages) {
-        upHeaders["anthropic-version"] = "2023-06-01";
+        upHeaders["anthropic-version"] = "2026-10-21";
       }
       {
         Json::Value hdrs;
@@ -993,236 +1155,10 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         return isoAfterSeconds(std::max(1, cooldownSeconds));
       };
 
-      // ================= NON-STREAMING ATTEMPT =================
-      if (!streaming) {
-        UpstreamRequest ureq;
-        ureq.method = "POST";
-        ureq.url = upstreamUrl;
-        ureq.headers = upHeaders;
-        ureq.body = dumpJson(upBody);
-        std::string ec, em;
-        bool sentBody = false;
-        int64_t remMs = requestDeadlineMs - nowMs();
-        int headTimeout = static_cast<int>(
-            std::min<int64_t>(cfg_.gateway.idle_timeout_ms, std::max<int64_t>(1000, remMs)));
-        bool opened = conn->openHttp(ureq, ec, em, sentBody, headTimeout);
-        if (!opened) {
-          bool cancelledByClient =
-              ec == "cancelled" || (req.clientAlive && !req.clientAlive());
-          bool canRetry = !cancelledByClient && !sentBody &&
-                          (ec == "connect" || ec == "tls" || ec == "network" ||
-                           ec == "timeout") &&
-                          nowMs() < requestDeadlineMs && !remaining.empty() &&
-                          attemptNo < maxAttempts;
-          if (canRetry) {
-            requestStore.finishAttempt(attemptId, "network_error", 0, ec, em, false);
-            previousErrorCategory = ec;
-            continue;
-          }
-          if (cancelledByClient) {
-            requestStore.finishAttempt(attemptId, "cancelled", 0, "cancelled", "client closed",
-                                       false);
-            SettlementInput si;
-            si.requestStatus = "cancelled";
-            si.errorCategory = "cancelled";
-            si.errorMessage = "client disconnected";
-            si.clientStatusCode = 499;
-            si.usageSource = "gateway_estimate";
-            si.gatewayEstimateJson = "{\"prompt_tokens\":0,\"completion_tokens\":0}";
-            si.billingMetadataJson = "{}";
-            si.attemptId = attemptId;
-            si.providerAccountId = cand.account.id;
-            si.providerKeyId = cand.key.id;
-            si.providerTemplateId = cand.tpl.id;
-            finalize(si, nullptr);
-            sendHttpError(499, "client_closed", "Client disconnected");
-            return;
-          }
-          completeFailure(502, ec.empty() ? "network" : ec,
-                          em.empty() ? "Upstream connection failed" : em, "upstream_error");
-          return;
-        }
-
-        int httpStatus = conn->statusCode();
-        if (httpStatus >= 200 && httpStatus < 300) {
-          std::string body;
-          std::string rerr;
-          int64_t remMs2 = requestDeadlineMs - nowMs();
-          int readTimeout = static_cast<int>(std::min<int64_t>(
-              cfg_.gateway.idle_timeout_ms, std::max<int64_t>(1000, remMs2)));
-          ReadResult rr =
-              conn->readAll(body, cfg_.gateway.max_upstream_response_bytes, readTimeout, rerr);
-          if (rr != ReadResult::Eof) {
-            bool cancelledByClient =
-                rr == ReadResult::Cancelled || (req.clientAlive && !req.clientAlive());
-            std::string cat = cancelledByClient ? "cancelled"
-                                                : (rr == ReadResult::Timeout ? "timeout"
-                                                                             : "network");
-            std::string msg = cancelledByClient
-                                  ? "Client disconnected"
-                                  : (rerr.empty() ? "Upstream response read failed" : rerr);
-            requestStore.finishAttempt(attemptId, cancelledByClient ? "cancelled" : "failed", 0,
-                                       cat, msg, false);
-            SettlementInput si;
-            si.requestStatus = cancelledByClient ? "cancelled" : "failed";
-            si.errorCategory = cat;
-            si.errorMessage = sanitizeForLog(msg, 300);
-            si.clientStatusCode = cancelledByClient ? 499 : 502;
-            si.usageSource = "gateway_estimate";
-            si.gatewayEstimateJson = "{\"prompt_tokens\":0,\"completion_tokens\":0}";
-            si.billingMetadataJson = "{}";
-            si.attemptId = attemptId;
-            si.providerAccountId = cand.account.id;
-            si.providerKeyId = cand.key.id;
-            si.providerTemplateId = cand.tpl.id;
-            finalize(si, nullptr);
-            if (cancelledByClient) sendHttpError(499, "client_closed", "Client disconnected");
-            else sendHttpError(502, "upstream_error", msg);
-            return;
-          }
-          Json::Value respJson;
-          if (!tryParseJson(body, respJson) || !respJson.isObject()) {
-            completeFailure(502, "upstream_invalid_response",
-                            "Upstream returned invalid JSON", "upstream_invalid_response");
-            return;
-          }
-          NormalizedResponse nresp;
-          try {
-            nresp = parseResponse(cand.protocol, respJson, cand.upstreamModel);
-          } catch (const ApiError& e) {
-            completeFailure(502, e.code, e.what(), e.code);
-            return;
-          }
-          int64_t estPrompt = estimatePromptTokens(effectiveReq);
-          int64_t estCompletion = estimateCompletionTokensFromParts(nresp.parts);
-          MergedUsage mu = computeMergedUsage(nresp.usage, estPrompt, estCompletion, price);
-          nresp.usage = mu.usage;
-          Json::Value clientResp = encodeResponse(req.protocol, nresp, nreq.model, requestId);
-
-          requestStore.finishAttempt(attemptId, "succeeded", httpStatus, "", "", true);
-          ProviderStore(db_).markKeySuccess(cand.key.id);
-
-          SettlementInput si;
-          si.requestStatus = "succeeded";
-          si.finishReason = nresp.stopReason;
-          si.clientStatusCode = 200;
-          si.committed = true;
-          si.usage.promptTokens = mu.tokens.promptTokens;
-          si.usage.completionTokens = mu.tokens.completionTokens;
-          si.usage.cacheReadTokens = mu.tokens.cacheReadTokens;
-          si.usage.cacheWriteTokens = mu.tokens.cacheWriteTokens;
-          si.usage.reasoningTokens = mu.tokens.reasoningTokens;
-          si.actualMicros = mu.userCostMicros;
-          si.providerCostMicros = mu.providerCostMicros;
-          si.usageSource = mu.usageSource;
-          si.providerUsageJson = mu.providerUsageJson;
-          si.gatewayEstimateJson = mu.gatewayEstimateJson;
-          si.attemptId = attemptId;
-          si.providerAccountId = cand.account.id;
-          si.providerKeyId = cand.key.id;
-          si.providerTemplateId = cand.tpl.id;
-          si.upstreamProtocol = upProto;
-          si.routePolicyId = selection.policy.id;
-          si.billingMetadataJson =
-              dumpJson(buildBillingMetadata(requestId, nreq.model, price, cand.protocol, mu,
-                                            nresp.stopReason));
-          Message assistantMsg;
-          assistantMsg.role = Role::Assistant;
-          assistantMsg.parts = nresp.parts;
-          std::function<void()> sessionCommit;
-          if (sessionsEnabled && !sessionId.empty()) {
-            sessionCommit = [&]() {
-              sessionStore.commitTurnInTx(sessionId, auth.userId, protoName, nreq.model,
-                                          sessionTitle(nreq), compactionPlan, nreq.messages,
-                                          assistantMsg, cfg_.session.ttl_hours);
-            };
-          }
-          finalize(si, sessionCommit);
-          HttpResult hr;
-          hr.status = 200;
-          hr.contentType = "application/json";
-          hr.body = dumpJson(clientResp);
-          hr.headers = baseHeaders;
-          finish(std::move(hr));
-          return;
-        }
-
-        // Non-2xx response.
-        int httpStatusCopy = httpStatus;
-        std::string errBody;
-        std::string rerr;
-        int64_t remMs2 = requestDeadlineMs - nowMs();
-        int errReadTimeout = static_cast<int>(
-            std::min<int64_t>(3000, std::max<int64_t>(500, remMs2)));
-        conn->readAll(errBody, 8192, errReadTimeout, rerr);
-        std::string providerMsg = extractProviderErrorMessage(errBody, secret);
-        if (providerMsg.empty()) {
-          providerMsg = "Upstream provider returned HTTP " + std::to_string(httpStatusCopy);
-        }
-        std::string cat = categoryForHttpStatus(httpStatusCopy);
-        bool retryable = httpStatusRetryable(httpStatusCopy) && !remaining.empty() &&
-                         attemptNo < maxAttempts && nowMs() < requestDeadlineMs;
-        requestStore.finishAttempt(attemptId, "http_error", httpStatusCopy, cat,
-                                   providerMsg, false);
-        bool authFailure = (httpStatusCopy == 401 || httpStatusCopy == 403);
-        if (authFailure || httpStatusCopy == 404 || httpStatusCopy == 408 ||
-            httpStatusCopy == 429 || httpStatusCopy >= 500) {
-          std::string cooldown;
-          if (!authFailure && httpStatusCopy != 404) cooldown = keyCooldown(httpStatusCopy);
-          ProviderStore(db_).markKeyFailure(
-              cand.key.id, cat + " HTTP " + std::to_string(httpStatusCopy), authFailure,
-              cfg_.gateway.key_max_consecutive_failures, cooldown);
-        }
-        if (retryable) {
-          previousErrorCategory = cat;
-          continue;
-        }
-        int clientStatus = 502;
-        std::string code = "upstream_error";
-        std::map<std::string, std::string> extra;
-        if (authFailure) {
-          clientStatus = 502;
-          code = "upstream_auth_error";
-          providerMsg = "Provider authentication failed";
-        } else if (httpStatusCopy == 404) {
-          clientStatus = 404;
-          code = "model_unavailable";
-        } else if (httpStatusCopy == 429) {
-          clientStatus = 429;
-          code = "upstream_rate_limited";
-          extra["Retry-After"] = std::to_string(cfg_.gateway.cooldown_seconds);
-        } else if (httpStatusCopy == 400 || httpStatusCopy == 413 || httpStatusCopy == 422 ||
-                   httpStatusCopy == 409) {
-          clientStatus = 400;
-          code = "upstream_invalid_request";
-        } else if (httpStatusCopy == 408) {
-          clientStatus = 504;
-          code = "upstream_timeout";
-        }
-        SettlementInput si;
-        si.requestStatus = "failed";
-        si.errorCategory = cat;
-        si.errorMessage = sanitizeForLog(providerMsg, 300);
-        si.clientStatusCode = clientStatus;
-        si.committed = false;
-        si.usageSource = "gateway_estimate";
-        si.gatewayEstimateJson = "{\"prompt_tokens\":0,\"completion_tokens\":0}";
-        si.billingMetadataJson = "{}";
-        si.attemptId = attemptId;
-        si.providerAccountId = cand.account.id;
-        si.providerKeyId = cand.key.id;
-        si.providerTemplateId = cand.tpl.id;
-        si.upstreamProtocol = upProto;
-        si.routePolicyId = selection.policy.id;
-        finalize(si, nullptr);
-        sendHttpError(clientStatus, code, providerMsg, extra);
-        return;
-      }
-
-      // ================= STREAMING ATTEMPT =================
+      // ================= UPSTREAM STREAM CONNECT =================
+      const bool wsUpstream = cand.useWebSocket;
       int httpStatus = 0;
-
-      if (cand.useWebSocket) {
+      if (wsUpstream) {
         UpstreamRequest ureq;
         ureq.url = upstreamUrl;
         ureq.headers = upHeaders;
@@ -1266,6 +1202,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         Json::Value frameBody = upBody;
         if (cand.protocol == Protocol::OpenAIResponses) {
           frameBody["type"] = "response.create";
+          frameBody.removeMember("stream");
+          frameBody.removeMember("stream_options");
         } else if (cand.protocol == Protocol::AnthropicMessages) {
           frameBody["type"] = "message.create";
         }
@@ -1274,7 +1212,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         if (!conn->sendWebSocketFrame(dumpJson(frameBody), true,
                                       static_cast<int>(std::max<int64_t>(1000, remMs2)),
                                       sendErr)) {
-          completeFailure(502, "network", sendErr.empty() ? "Failed to send upstream request" : sendErr,
+          completeFailure(502, "network",
+                          sendErr.empty() ? "Failed to send upstream request" : sendErr,
                           "upstream_error");
           return;
         }
@@ -1398,13 +1337,10 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         }
       }
 
-      // ---- Upstream 2xx or WS upgraded: from here on the attempt is committed ----
-      const bool wsUpstream = cand.useWebSocket;
-      std::string ctype = toLower(conn->responseHeader("content-type"));
-      bool isSse = wsUpstream || ctype.find("text/event-stream") != std::string::npos;
-
-      // Some providers ignore stream=true and return a JSON body. Handle that
-      // before committing the client stream.
+      // ---- Upstream 2xx or WS upgraded: from here on this attempt is committed ----
+      const std::string ctype = toLower(conn->responseHeader("content-type"));
+      const bool isSse = wsUpstream || ctype.find("text/event-stream") != std::string::npos;
+      std::optional<IRResponse> fallbackResp;
       if (!wsUpstream && !isSse) {
         std::string body;
         std::string rerr;
@@ -1425,18 +1361,17 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
                           "upstream_invalid_response");
           return;
         }
-        NormalizedResponse nresp;
         try {
-          nresp = parseResponse(cand.protocol, respJson, cand.upstreamModel);
+          fallbackResp = parseResponse(cand.protocol, respJson, cand.upstreamModel);
         } catch (const ApiError& e) {
           completeFailure(502, e.code, e.what(), e.code);
           return;
         }
-        int64_t estPrompt = estimatePromptTokens(effectiveReq);
-        int64_t estCompletion = estimateCompletionTokensFromParts(nresp.parts);
-        MergedUsage mu = computeMergedUsage(nresp.usage, estPrompt, estCompletion, price);
-        nresp.usage = mu.usage;
+      }
 
+      // ---- Client stream start (only for streaming clients) ----
+      std::shared_ptr<StreamSink> sink;
+      if (clientStreaming) {
         std::map<std::string, std::string> streamHeaders = baseHeaders;
         if (!req.wsFrames) {
           streamHeaders["Content-Type"] = "text/event-stream; charset=utf-8";
@@ -1444,15 +1379,17 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           streamHeaders["Connection"] = "keep-alive";
           streamHeaders["X-Accel-Buffering"] = "no";
         }
-        std::shared_ptr<StreamSink> sink;
         try {
           sink = startStream(200, streamHeaders);
         } catch (...) {
           sink = nullptr;
         }
         if (!sink) {
+          conn->cancel();
           requestStore.finishAttempt(attemptId, "cancelled", httpStatus, "cancelled",
                                      "client disconnected before stream start", false);
+          MergedUsage mu =
+              computeMergedUsage(Usage(), estimatePromptTokens(effectiveReq), 0, price);
           SettlementInput si;
           si.requestStatus = "cancelled";
           si.errorCategory = "cancelled";
@@ -1478,175 +1415,18 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           return;
         }
         requestStore.markCommitted(requestId);
-        StreamEncoder encoder(req.protocol, nreq.model, requestId);
-        ResponseAccumulator acc;
-        std::vector<StreamEvent> evs;
-        StreamEvent startEv;
-        startEv.type = EventType::Start;
-        evs.push_back(startEv);
-        int toolIdx = 0;
-        for (const auto& p : nresp.parts) {
-          if (p.type == PartType::Text) {
-            StreamEvent e;
-            e.type = EventType::TextDelta;
-            e.text = p.text;
-            acc.onEvent(e);
-            evs.push_back(e);
-          } else if (p.type == PartType::Thinking) {
-            StreamEvent e;
-            e.type = EventType::ReasoningDelta;
-            e.text = p.text;
-            acc.onEvent(e);
-            evs.push_back(e);
-          } else if (p.type == PartType::ToolUse) {
-            StreamEvent s;
-            s.type = EventType::ToolCallStart;
-            s.toolIndex = toolIdx;
-            s.toolCallId = p.toolUseId;
-            s.toolName = p.toolName;
-            acc.onEvent(s);
-            evs.push_back(s);
-            std::string args = p.toolInputRaw.empty() ? dumpJson(p.toolInput) : p.toolInputRaw;
-            if (!args.empty()) {
-              StreamEvent d;
-              d.type = EventType::ToolCallDelta;
-              d.toolIndex = toolIdx;
-              d.text = args;
-              acc.onEvent(d);
-              evs.push_back(d);
-            }
-            StreamEvent en;
-            en.type = EventType::ToolCallEnd;
-            en.toolIndex = toolIdx;
-            evs.push_back(en);
-            toolIdx++;
-          }
-        }
-        StreamEvent fin;
-        fin.type = EventType::Finish;
-        fin.stopReason = nresp.stopReason;
-        fin.usage = mu.usage;
-        acc.onEvent(fin);
-        evs.push_back(fin);
-        StreamEvent done;
-        done.type = EventType::Done;
-        evs.push_back(done);
-
-        bool clientClosed = false;
-        for (const auto& ev : evs) {
-          auto outs = encoder.encode(ev);
-          for (const auto& o : outs) {
-            const std::string& data = req.wsFrames ? o.wsFrame : o.sse;
-            if (!data.empty() && !sink->push(data)) {
-              clientClosed = true;
-              break;
-            }
-          }
-          if (clientClosed) break;
-        }
-        requestStore.finishAttempt(attemptId, "succeeded", httpStatus, "", "", true);
-        ProviderStore(db_).markKeySuccess(cand.key.id);
-        SettlementInput si;
-        si.requestStatus = clientClosed ? "cancelled" : "succeeded";
-        si.finishReason = nresp.stopReason;
-        si.clientStatusCode = clientClosed ? 499 : 200;
-        si.committed = true;
-        si.usage.promptTokens = mu.tokens.promptTokens;
-        si.usage.completionTokens = mu.tokens.completionTokens;
-        si.usage.cacheReadTokens = mu.tokens.cacheReadTokens;
-        si.usage.cacheWriteTokens = mu.tokens.cacheWriteTokens;
-        si.usage.reasoningTokens = mu.tokens.reasoningTokens;
-        si.actualMicros = mu.userCostMicros;
-        si.providerCostMicros = mu.providerCostMicros;
-        si.usageSource = mu.usageSource;
-        si.providerUsageJson = mu.providerUsageJson;
-        si.gatewayEstimateJson = mu.gatewayEstimateJson;
-        si.attemptId = attemptId;
-        si.providerAccountId = cand.account.id;
-        si.providerKeyId = cand.key.id;
-        si.providerTemplateId = cand.tpl.id;
-        si.upstreamProtocol = upProto;
-        si.routePolicyId = selection.policy.id;
-        si.billingMetadataJson =
-            dumpJson(buildBillingMetadata(requestId, nreq.model, price, cand.protocol, mu,
-                                          nresp.stopReason));
-        if (clientClosed) {
-          si.errorCategory = "cancelled";
-          si.errorMessage = "client disconnected during stream";
-          finalize(si, nullptr);
-          sink->abort();
-          return;
-        }
-        std::function<void()> sessionCommit;
-        if (sessionsEnabled && !sessionId.empty()) {
-          Message assistantMsg = acc.toMessage();
-          sessionCommit = [&]() {
-            sessionStore.commitTurnInTx(sessionId, auth.userId, protoName, nreq.model,
-                                        sessionTitle(nreq), compactionPlan, nreq.messages,
-                                        assistantMsg, cfg_.session.ttl_hours);
-          };
-        }
-        finalize(si, sessionCommit);
-        sink->finish();
-        return;
       }
-
-      // ---- Commit the client stream ----
-      std::map<std::string, std::string> streamHeaders = baseHeaders;
-      if (!req.wsFrames) {
-        streamHeaders["Content-Type"] = "text/event-stream; charset=utf-8";
-        streamHeaders["Cache-Control"] = "no-cache";
-        streamHeaders["Connection"] = "keep-alive";
-        streamHeaders["X-Accel-Buffering"] = "no";
-      }
-      std::shared_ptr<StreamSink> sink;
-      try {
-        sink = startStream(200, streamHeaders);
-      } catch (...) {
-        sink = nullptr;
-      }
-      if (!sink) {
-        conn->cancel();
-        requestStore.finishAttempt(attemptId, "cancelled", httpStatus, "cancelled",
-                                   "client disconnected before stream start", false);
-        // Upstream accepted the request, so settle estimated prompt usage.
-        MergedUsage mu = computeMergedUsage(Usage(), estimatePromptTokens(effectiveReq), 0, price);
-        SettlementInput si;
-        si.requestStatus = "cancelled";
-        si.errorCategory = "cancelled";
-        si.errorMessage = "client disconnected before stream start";
-        si.clientStatusCode = 499;
-        si.usage.promptTokens = mu.tokens.promptTokens;
-        si.usage.completionTokens = mu.tokens.completionTokens;
-        si.usage.cacheReadTokens = mu.tokens.cacheReadTokens;
-        si.usage.cacheWriteTokens = mu.tokens.cacheWriteTokens;
-        si.usage.reasoningTokens = mu.tokens.reasoningTokens;
-        si.actualMicros = mu.userCostMicros;
-        si.providerCostMicros = mu.providerCostMicros;
-        si.usageSource = mu.usageSource;
-        si.providerUsageJson = mu.providerUsageJson;
-        si.gatewayEstimateJson = mu.gatewayEstimateJson;
-        si.attemptId = attemptId;
-        si.providerAccountId = cand.account.id;
-        si.providerKeyId = cand.key.id;
-        si.providerTemplateId = cand.tpl.id;
-        si.upstreamProtocol = upProto;
-        si.routePolicyId = selection.policy.id;
-        finalize(si, nullptr);
-        return;
-      }
-      requestStore.markCommitted(requestId);
 
       int64_t lastDataMs = nowMs();
       StreamDecoder decoder(cand.protocol);
-      StreamEncoder encoder(req.protocol, nreq.model, requestId);
-      ResponseAccumulator acc;
+      StreamEncoder encoder(req.protocol, nreq.model, requestId, req.wsStreamId,
+                            nreq.streamIncludeUsage);
+      IRStreamAccumulator acc;
       uint64_t chunkSeq = 0;
       bool clientClosed = false;
       bool pluginAborted = false;
       bool encoderErrorEmitted = false;
       bool gotFinish = false;
-      bool gotDone = false;
       bool gotError = false;
       bool firstEventSeen = false;
       bool hasMerged = false;
@@ -1660,6 +1440,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       MergedUsage lastMerged;
 
       auto pushOutputs = [&](const std::vector<StreamEncoder::Output>& outs) -> bool {
+        if (!clientStreaming) return true;
         for (const auto& o : outs) {
           const std::string& data = req.wsFrames ? o.wsFrame : o.sse;
           if (data.empty()) continue;
@@ -1668,255 +1449,279 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         return true;
       };
 
+      auto emitEvent = [&](const IREvent& ev) -> bool {
+        if (!clientStreaming) return true;
+        auto outs = encoder.encode(ev);
+        return pushOutputs(outs);
+      };
+
       auto emitErrorFrame = [&](int status, const std::string& message,
                                 const std::string& code) -> bool {
-        if (encoderErrorEmitted) return true;
+        if (!clientStreaming || encoderErrorEmitted) return true;
         encoderErrorEmitted = true;
         auto outs = encoder.encodeError(status, message, code);
         return pushOutputs(outs);
       };
 
-      auto processEvents = [&](std::vector<StreamEvent>& events) {
+      auto processEvents = [&](std::vector<IREvent>& events) {
         for (auto& ev : events) {
           if (clientClosed || pluginAborted || gotError) break;
-          if (ev.type == EventType::Start) {
-            auto outs = encoder.encode(ev);
-            if (!pushOutputs(outs)) {
+          acc.onEvent(ev);
+          if (ev.type == IREventType::ResponseStarted) {
+            if (!emitEvent(ev)) {
               clientClosed = true;
               break;
             }
-          } else if (ev.type == EventType::TextDelta || ev.type == EventType::ReasoningDelta ||
-                     ev.type == EventType::ToolCallDelta) {
-            acc.onEvent(ev);
-            PluginDecision cpd = plugins_.onResponseChunk(
-                pstate, requestId, protoName, deltaTypeName(ev.type), ev.text, ++chunkSeq,
-                static_cast<uint32_t>(attemptNo), false);
-            if (cpd.abort) {
-              pluginAborted = true;
-              pluginErrorCode = cpd.errorCode;
-              pluginErrorMessage = cpd.errorMessage;
-              break;
+          } else if (ev.type == IREventType::TextDelta ||
+                     ev.type == IREventType::ReasoningDelta ||
+                     ev.type == IREventType::FunctionCallArgsDelta) {
+            if (clientStreaming) {
+              PluginDecision cpd = plugins_.onResponseChunk(
+                  pstate, requestId, protoName, irEventDeltaType(ev), ev.delta, ++chunkSeq,
+                  static_cast<uint32_t>(attemptNo), false);
+              if (cpd.abort) {
+                pluginAborted = true;
+                pluginErrorCode = cpd.errorCode;
+                pluginErrorMessage = cpd.errorMessage;
+                break;
+              }
             }
-            auto outs = encoder.encode(ev);
-            if (!pushOutputs(outs)) {
+            if (!emitEvent(ev)) {
               clientClosed = true;
               break;
             }
-          } else if (ev.type == EventType::ToolCallStart || ev.type == EventType::ToolCallEnd) {
-            acc.onEvent(ev);
-            auto outs = encoder.encode(ev);
-            if (!pushOutputs(outs)) {
+          } else if (ev.type == IREventType::ItemStarted ||
+                     ev.type == IREventType::ItemCompleted) {
+            if (!emitEvent(ev)) {
               clientClosed = true;
               break;
             }
-          } else if (ev.type == EventType::Finish) {
+          } else if (ev.type == IREventType::UsageUpdated || ev.type == IREventType::Ping) {
+            if (!emitEvent(ev)) {
+              clientClosed = true;
+              break;
+            }
+          } else if (ev.type == IREventType::ResponseCompleted) {
             gotFinish = true;
             finalStopReason = ev.stopReason;
-            acc.onEvent(ev);
             if (!hasMerged) {
               int64_t estPrompt = estimatePromptTokens(effectiveReq);
-              int64_t estCompletion = estimateTokensForText(decoder.accumulatedText());
+              IRResponse partial = acc.response();
+              int64_t estCompletion = estimateOutputItemsTokens(partial.output);
+              if (estCompletion == 0) estCompletion = estimateTokensForText(decoder.accumulatedText());
               lastMerged = computeMergedUsage(ev.usage, estPrompt, estCompletion, price);
               hasMerged = true;
             }
-            StreamEvent fin = ev;
+            IREvent fin = ev;
             fin.usage = lastMerged.usage;
-            PluginDecision cpd = plugins_.onResponseChunk(
-                pstate, requestId, protoName, "finish", fin.stopReason, ++chunkSeq,
-                static_cast<uint32_t>(attemptNo), true);
-            if (cpd.abort) {
-              pluginAborted = true;
-              pluginErrorCode = cpd.errorCode;
-              pluginErrorMessage = cpd.errorMessage;
-              break;
+            if (clientStreaming) {
+              PluginDecision cpd = plugins_.onResponseChunk(
+                  pstate, requestId, protoName, "finish", fin.stopReason, ++chunkSeq,
+                  static_cast<uint32_t>(attemptNo), true);
+              if (cpd.abort) {
+                pluginAborted = true;
+                pluginErrorCode = cpd.errorCode;
+                pluginErrorMessage = cpd.errorMessage;
+                break;
+              }
             }
-            auto outs = encoder.encode(fin);
-            if (!pushOutputs(outs)) {
+            if (!emitEvent(fin)) {
               clientClosed = true;
               break;
             }
-          } else if (ev.type == EventType::Error) {
+          } else if (ev.type == IREventType::ResponseFailed) {
             gotError = true;
-            finalErrorCode = ev.errorCode.empty() ? ev.errorCategory : ev.errorCode;
-            finalErrorMessage = ev.text;
-            auto outs = encoder.encode(ev);
+            finalErrorCode = ev.error.code.empty() ? ev.error.type : ev.error.code;
+            finalErrorMessage =
+                ev.error.message.empty() ? "Upstream stream error" : ev.error.message;
+            if (!emitEvent(ev)) clientClosed = true;
             encoderErrorEmitted = true;
-            if (!pushOutputs(outs)) clientClosed = true;
             break;
-          } else if (ev.type == EventType::Done) {
-            gotDone = true;
-            auto outs = encoder.encode(ev);
-            if (!pushOutputs(outs)) {
-              clientClosed = true;
-              break;
-            }
           }
         }
       };
 
-      while (true) {
-        if (req.clientAlive && !req.clientAlive()) {
-          clientClosed = true;
-          conn->cancel();
-          break;
-        }
-        if (sink->isClosed()) {
-          clientClosed = true;
-          conn->cancel();
-          break;
-        }
-        if (nowMs() > requestDeadlineMs) {
-          upstreamErrorCode = "timeout";
-          upstreamErrorMessage = "Request deadline exceeded";
-          conn->cancel();
-          break;
-        }
-        if (!firstEventSeen && nowMs() > ttftDeadlineMs) {
-          upstreamErrorCode = "ttft_timeout";
-          upstreamErrorMessage = "Timed out waiting for first upstream event";
-          conn->cancel();
-          break;
-        }
-        if (nowMs() - lastDataMs > cfg_.gateway.idle_timeout_ms) {
-          upstreamErrorCode = "timeout";
-          upstreamErrorMessage = "Upstream stream idle timeout exceeded";
-          conn->cancel();
-          break;
-        }
-        int64_t slice = std::min<int64_t>(
-            {250, std::max<int64_t>(1, requestDeadlineMs - nowMs()),
-             static_cast<int64_t>(cfg_.gateway.idle_timeout_ms)});
-        if (slice < 1) slice = 1;
-        std::vector<StreamEvent> events;
-        ReadResult rr = ReadResult::Timeout;
-        std::string rerr;
-        if (wsUpstream) {
-          std::string frame;
-          bool isText = false;
-          rr = conn->readWebSocketFrame(frame, isText, static_cast<int>(slice), rerr);
-          if (rr == ReadResult::Data) {
-            if (!isText) {
-              upstreamErrorCode = "invalid_upstream_stream";
-              upstreamErrorMessage = "Upstream sent a binary WebSocket frame";
-              conn->cancel();
-              break;
-            }
-            try {
-              events = decoder.feedFrame(frame);
-            } catch (const std::exception& e) {
-              upstreamErrorCode = "invalid_upstream_stream";
-              upstreamErrorMessage = e.what();
-              conn->cancel();
-              break;
-            }
-          }
-        } else {
-          std::string chunk;
-          rr = conn->readBody(chunk, cfg_.gateway.max_upstream_chunk_bytes,
-                              static_cast<int>(slice), rerr);
-          if (rr == ReadResult::Data) {
-            try {
-              events = decoder.feed(chunk.data(), chunk.size());
-            } catch (const std::exception& e) {
-              upstreamErrorCode = "invalid_upstream_stream";
-              upstreamErrorMessage = e.what();
-              conn->cancel();
-              break;
-            }
-          }
-        }
-        if (rr == ReadResult::Data) lastDataMs = nowMs();
-        if (!events.empty()) {
-          firstEventSeen = true;
-          processEvents(events);
-          if (clientClosed || pluginAborted) {
+      if (fallbackResp) {
+        firstEventSeen = true;
+        auto events = irResponseToEvents(*fallbackResp);
+        processEvents(events);
+      } else {
+        while (true) {
+          if (req.clientAlive && !req.clientAlive()) {
+            clientClosed = true;
             conn->cancel();
             break;
           }
-          if (gotError || gotFinish) break;
-        }
-        if (rr == ReadResult::Eof) {
-          auto tail = decoder.finish();
-          if (!tail.empty()) processEvents(tail);
-          break;
-        }
-        if (rr == ReadResult::Timeout || rr == ReadResult::Data) continue;
-        if (rr == ReadResult::Cancelled) {
-          if (sink->isClosed() || conn->cancelled()) {
-            if (sink->isClosed()) clientClosed = true;
+          if (clientStreaming && sink && sink->isClosed()) {
+            clientClosed = true;
+            conn->cancel();
+            break;
+          }
+          if (nowMs() > requestDeadlineMs) {
+            upstreamErrorCode = "timeout";
+            upstreamErrorMessage = "Request deadline exceeded";
+            conn->cancel();
+            break;
+          }
+          if (!firstEventSeen && nowMs() > ttftDeadlineMs) {
+            upstreamErrorCode = "ttft_timeout";
+            upstreamErrorMessage = "Timed out waiting for first upstream event";
+            conn->cancel();
+            break;
+          }
+          if (nowMs() - lastDataMs > cfg_.gateway.idle_timeout_ms) {
+            upstreamErrorCode = "timeout";
+            upstreamErrorMessage = "Upstream stream idle timeout exceeded";
+            conn->cancel();
+            break;
+          }
+          int64_t slice = std::min<int64_t>(
+              {250, std::max<int64_t>(1, requestDeadlineMs - nowMs()),
+               static_cast<int64_t>(cfg_.gateway.idle_timeout_ms)});
+          if (slice < 1) slice = 1;
+          std::vector<IREvent> events;
+          ReadResult rr = ReadResult::Timeout;
+          std::string rerr;
+          if (wsUpstream) {
+            std::string frame;
+            bool isText = false;
+            rr = conn->readWebSocketFrame(frame, isText, static_cast<int>(slice), rerr);
+            if (rr == ReadResult::Data) {
+              if (!isText) {
+                upstreamErrorCode = "invalid_upstream_stream";
+                upstreamErrorMessage = "Upstream sent a binary WebSocket frame";
+                conn->cancel();
+                break;
+              }
+              try {
+                events = decoder.feedFrame(frame);
+              } catch (const std::exception& e) {
+                upstreamErrorCode = "invalid_upstream_stream";
+                upstreamErrorMessage = e.what();
+                conn->cancel();
+                break;
+              }
+            }
+          } else {
+            std::string chunk;
+            rr = conn->readBody(chunk, cfg_.gateway.max_upstream_chunk_bytes,
+                                static_cast<int>(slice), rerr);
+            if (rr == ReadResult::Data) {
+              try {
+                events = decoder.feed(chunk.data(), chunk.size());
+              } catch (const std::exception& e) {
+                upstreamErrorCode = "invalid_upstream_stream";
+                upstreamErrorMessage = e.what();
+                conn->cancel();
+                break;
+              }
+            }
+          }
+          if (rr == ReadResult::Data) lastDataMs = nowMs();
+          if (!events.empty()) {
+            firstEventSeen = true;
+            processEvents(events);
+            if (clientClosed || pluginAborted) {
+              conn->cancel();
+              break;
+            }
+            if (gotError || gotFinish) break;
+          }
+          if (rr == ReadResult::Eof) {
+            auto tail = decoder.finish();
+            if (!tail.empty()) processEvents(tail);
+            break;
+          }
+          if (rr == ReadResult::Timeout || rr == ReadResult::Data) continue;
+          if (rr == ReadResult::Cancelled) {
+            if (clientStreaming && sink->isClosed()) clientClosed = true;
+            else if (sink && sink->isClosed()) clientClosed = true;
             else {
               upstreamErrorCode = "network";
               upstreamErrorMessage = "Upstream request cancelled";
             }
+            break;
           }
-          break;
-        }
-        if (rr == ReadResult::Error) {
-          upstreamErrorCode = "stream_interrupted";
-          upstreamErrorMessage = rerr.empty() ? "Upstream read error" : rerr;
-          break;
+          if (rr == ReadResult::Error) {
+            upstreamErrorCode = "stream_interrupted";
+            upstreamErrorMessage = rerr.empty() ? "Upstream read error" : rerr;
+            break;
+          }
         }
       }
 
       bool success = gotFinish && !gotError && !clientClosed && !pluginAborted &&
                      upstreamErrorMessage.empty();
       if (success) {
+        IRResponse irResp = acc.response();
+        irResp.finishReason = finalStopReason.empty() ? irResp.finishReason : finalStopReason;
         if (!hasMerged) {
           int64_t estPrompt = estimatePromptTokens(effectiveReq);
-          int64_t estCompletion = estimateTokensForText(decoder.accumulatedText());
-          lastMerged = computeMergedUsage(decoder.usage(), estPrompt, estCompletion, price);
+          int64_t estCompletion = estimateOutputItemsTokens(irResp.output);
+          if (estCompletion == 0) estCompletion = estimateTokensForText(decoder.accumulatedText());
+          Usage usage = irResp.usage.hasAnyProviderUsage() ? irResp.usage : decoder.usage();
+          lastMerged = computeMergedUsage(usage, estPrompt, estCompletion, price);
           hasMerged = true;
         }
-        if (!gotDone) {
-          StreamEvent done;
-          done.type = EventType::Done;
-          auto outs = encoder.encode(done);
-          if (!pushOutputs(outs)) {
-            clientClosed = true;
-            success = false;
-          }
-        }
+        irResp.usage = lastMerged.usage;
         if (wsUpstream) conn->sendWebSocketClose();
-        if (success) {
-          requestStore.finishAttempt(attemptId, "succeeded", httpStatus, "", "", true);
-          ProviderStore(db_).markKeySuccess(cand.key.id);
-          SettlementInput si;
-          si.requestStatus = "succeeded";
-          si.finishReason = finalStopReason;
-          si.clientStatusCode = 200;
-          si.committed = true;
-          si.usage.promptTokens = lastMerged.tokens.promptTokens;
-          si.usage.completionTokens = lastMerged.tokens.completionTokens;
-          si.usage.cacheReadTokens = lastMerged.tokens.cacheReadTokens;
-          si.usage.cacheWriteTokens = lastMerged.tokens.cacheWriteTokens;
-          si.usage.reasoningTokens = lastMerged.tokens.reasoningTokens;
-          si.actualMicros = lastMerged.userCostMicros;
-          si.providerCostMicros = lastMerged.providerCostMicros;
-          si.usageSource = lastMerged.usageSource;
-          si.providerUsageJson = lastMerged.providerUsageJson;
-          si.gatewayEstimateJson = lastMerged.gatewayEstimateJson;
-          si.attemptId = attemptId;
-          si.providerAccountId = cand.account.id;
-          si.providerKeyId = cand.key.id;
-          si.providerTemplateId = cand.tpl.id;
-          si.upstreamProtocol = upProto;
-          si.routePolicyId = selection.policy.id;
-          si.billingMetadataJson =
-              dumpJson(buildBillingMetadata(requestId, nreq.model, price, cand.protocol,
-                                            lastMerged, finalStopReason));
-          std::function<void()> sessionCommit;
-          if (sessionsEnabled && !sessionId.empty()) {
-            Message assistantMsg = acc.toMessage();
-            sessionCommit = [&]() {
-              sessionStore.commitTurnInTx(sessionId, auth.userId, protoName, nreq.model,
-                                          sessionTitle(nreq), compactionPlan, nreq.messages,
-                                          assistantMsg, cfg_.session.ttl_hours);
-            };
-          }
-          finalize(si, sessionCommit);
-          sink->finish();
-          return;
+        requestStore.finishAttempt(attemptId, "succeeded", httpStatus, "", "", true);
+        ProviderStore(db_).markKeySuccess(cand.key.id);
+        SettlementInput si;
+        si.requestStatus = "succeeded";
+        si.finishReason = irResp.finishReason;
+        si.clientStatusCode = 200;
+        si.committed = true;
+        si.usage.promptTokens = lastMerged.tokens.promptTokens;
+        si.usage.completionTokens = lastMerged.tokens.completionTokens;
+        si.usage.cacheReadTokens = lastMerged.tokens.cacheReadTokens;
+        si.usage.cacheWriteTokens = lastMerged.tokens.cacheWriteTokens;
+        si.usage.reasoningTokens = lastMerged.tokens.reasoningTokens;
+        si.actualMicros = lastMerged.userCostMicros;
+        si.providerCostMicros = lastMerged.providerCostMicros;
+        si.usageSource = lastMerged.usageSource;
+        si.providerUsageJson = lastMerged.providerUsageJson;
+        si.gatewayEstimateJson = lastMerged.gatewayEstimateJson;
+        si.attemptId = attemptId;
+        si.providerAccountId = cand.account.id;
+        si.providerKeyId = cand.key.id;
+        si.providerTemplateId = cand.tpl.id;
+        si.upstreamProtocol = upProto;
+        si.routePolicyId = selection.policy.id;
+        si.billingMetadataJson =
+            dumpJson(buildBillingMetadata(requestId, nreq.model, price, cand.protocol, lastMerged,
+                                          irResp.finishReason));
+        std::function<void()> sessionCommit;
+        if (sessionsEnabled && !sessionId.empty()) {
+          Message assistantMsg = irResponseToAssistantMessage(irResp);
+          sessionCommit = [&, assistantMsg]() {
+            sessionStore.commitTurnInTx(sessionId, auth.userId, protoName, nreq.model,
+                                        sessionTitle(nreq), compactionPlan, currentMessages,
+                                        assistantMsg, cfg_.session.ttl_hours);
+          };
         }
+        finalize(si, sessionCommit);
+        if (req.protocol == Protocol::OpenAIResponses) {
+          StoredResponseState st;
+          st.items = conversationInput;
+          for (const auto& item : irResp.output) st.items.push_back(item);
+          st.store = nreq.store;
+          st.connectionId = req.wsConnectionId;
+          st.createdAtMs = nowMs();
+          storeResponseState("resp_" + requestId, std::move(st));
+        }
+        if (clientStreaming) {
+          sink->finish();
+        } else {
+          Json::Value clientResp = encodeResponse(req.protocol, irResp, nreq.model, requestId);
+          HttpResult hr;
+          hr.status = 200;
+          hr.contentType = "application/json";
+          hr.body = dumpJson(clientResp);
+          hr.headers = baseHeaders;
+          finish(std::move(hr));
+        }
+        return;
       }
 
       // Non-success after commit: never switch providers; terminate with protocol error.
@@ -1951,8 +1756,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         errorCode = errorCategory;
         clientErrorCode = errorCategory;
       }
-      if (!clientClosed && !encoderErrorEmitted) {
-        int errStatus = (errorCategory == "timeout" || errorCategory == "ttft_timeout") ? 504 : 502;
+      int errStatus = (errorCategory == "timeout" || errorCategory == "ttft_timeout") ? 504 : 502;
+      if (clientStreaming && !clientClosed && !encoderErrorEmitted) {
         if (!emitErrorFrame(errStatus, errorMessage, clientErrorCode)) clientClosed = true;
       }
       MergedUsage mu = computeMergedUsage(decoder.usage(), estimatePromptTokens(effectiveReq),
@@ -1960,18 +1765,17 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       requestStore.finishAttempt(attemptId, clientClosed ? "cancelled" : "committed_error",
                                  httpStatus, errorCategory, errorMessage, true);
       if (!clientClosed && !pluginAborted) {
-        ProviderStore(db_).markKeyFailure(cand.key.id,
-                                          errorCategory + ": " + sanitizeForLog(errorMessage, 200),
-                                          false, cfg_.gateway.key_max_consecutive_failures,
-                                          isoAfterSeconds(cfg_.gateway.cooldown_seconds));
+        ProviderStore(db_).markKeyFailure(
+            cand.key.id, errorCategory + ": " + sanitizeForLog(errorMessage, 200), false,
+            cfg_.gateway.key_max_consecutive_failures, isoAfterSeconds(cfg_.gateway.cooldown_seconds));
       }
       SettlementInput si;
       si.requestStatus = clientClosed ? "cancelled" : requestStatus;
       si.finishReason = finalStopReason;
       si.errorCategory = errorCategory;
       si.errorMessage = sanitizeForLog(errorMessage, 300);
-      si.clientStatusCode = clientClosed ? 499 : 200;
-      si.committed = true;
+      si.clientStatusCode = clientClosed ? 499 : (clientStreaming ? 200 : errStatus);
+      si.committed = clientStreaming;
       si.usage.promptTokens = mu.tokens.promptTokens;
       si.usage.completionTokens = mu.tokens.completionTokens;
       si.usage.cacheReadTokens = mu.tokens.cacheReadTokens;
@@ -1992,8 +1796,13 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           dumpJson(buildBillingMetadata(requestId, nreq.model, price, cand.protocol, mu,
                                         finalStopReason));
       finalize(si, nullptr);
-      if (clientClosed) sink->abort();
-      else sink->finish();
+      if (clientStreaming) {
+        if (clientClosed) sink->abort();
+        else sink->finish();
+      } else {
+        sendHttpError(errStatus, clientErrorCode.empty() ? "upstream_error" : clientErrorCode,
+                      errorMessage);
+      }
       return;
     }
 
@@ -2005,7 +1814,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       failPreCommit(e.status, e.code, e.what(), e.code);
     }
     return;
-  } catch (const std::exception& e) {
+  } catch (const std::exception&) {
     if (!settled) {
       failPreCommit(500, "internal_error", "Internal gateway error", "internal_error");
     }

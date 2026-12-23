@@ -4,60 +4,6 @@
 
 namespace mr {
 
-std::string protocolName(Protocol p) {
-  switch (p) {
-    case Protocol::OpenAIChat:
-      return "openai_chat";
-    case Protocol::OpenAIResponses:
-      return "openai_responses";
-    case Protocol::AnthropicMessages:
-      return "anthropic_messages";
-  }
-  return "openai_chat";
-}
-
-bool tryParseProtocolName(const std::string& s, Protocol& out) {
-  if (s == "openai_chat" || s == "openai-chat" || s == "chat") {
-    out = Protocol::OpenAIChat;
-    return true;
-  }
-  if (s == "openai_responses" || s == "openai-responses" || s == "responses") {
-    out = Protocol::OpenAIResponses;
-    return true;
-  }
-  if (s == "anthropic_messages" || s == "anthropic-messages" || s == "anthropic") {
-    out = Protocol::AnthropicMessages;
-    return true;
-  }
-  return false;
-}
-
-Protocol parseProtocolName(const std::string& s) {
-  Protocol p;
-  if (!tryParseProtocolName(s, p)) {
-    throw ApiError(400, "invalid_protocol", "Unsupported protocol: " + s);
-  }
-  return p;
-}
-
-bool NormalizedRequest::hasToolParts() const {
-  for (const auto& m : messages) {
-    for (const auto& p : m.parts) {
-      if (p.type == PartType::ToolUse || p.type == PartType::ToolResult) return true;
-    }
-  }
-  return false;
-}
-
-bool NormalizedRequest::hasImages() const {
-  for (const auto& m : messages) {
-    for (const auto& p : m.parts) {
-      if (p.type == PartType::Image) return true;
-    }
-  }
-  return false;
-}
-
 Json::Value partToJson(const Part& part) {
   Json::Value v(Json::objectValue);
   switch (part.type) {

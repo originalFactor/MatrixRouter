@@ -2,8 +2,30 @@
 // Local mock provider for MatrixRouter e2e tests and manual development.
 // Supports OpenAI Chat, OpenAI Responses, Anthropic Messages (stream + non-stream),
 // sidecar check-in/balance endpoints, and deterministic failure injection.
+import crypto from "node:crypto";
 import http from "node:http";
 import { pathToFileURL } from "node:url";
+
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function wsTextFrame(text) {
+  const payload = Buffer.from(text, "utf8");
+  let header;
+  if (payload.length < 126) {
+    header = Buffer.from([0x81, payload.length]);
+  } else if (payload.length < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(payload.length), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -236,6 +258,171 @@ export function createMockUpstream(options = {}) {
     }
 
     sendJson(res, 404, { error: { message: `mock upstream: unknown path ${url.pathname}` } });
+  });
+
+  // OpenAI Responses WebSocket upstream -------------------------------------
+  server.on("upgrade", (req, socket) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname !== "/v1/responses") {
+      socket.destroy();
+      return;
+    }
+    state.requests.push({
+      method: "GET",
+      path: url.pathname,
+      headers: req.headers,
+      body: null,
+      websocket: true,
+    });
+    const key = req.headers["sec-websocket-key"] || "";
+    const accept = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+
+    const sendEvent = (obj) => socket.write(wsTextFrame(JSON.stringify(obj)));
+    let buffer = Buffer.alloc(0);
+    let fragment = null;
+
+    const handleText = (text) => {
+      let msg;
+      try {
+        msg = JSON.parse(text);
+      } catch {
+        return;
+      }
+      state.wsMessages = state.wsMessages || [];
+      state.wsMessages.push(msg);
+      if (msg.type !== "response.create") {
+        sendEvent({
+          type: "error",
+          status: 400,
+          error: {
+            type: "invalid_request_error",
+            code: "unsupported_event",
+            message: "Expected response.create",
+          },
+        });
+        return;
+      }
+      const model = typeof msg.model === "string" ? msg.model : "resp-model";
+      const responseObj = {
+        id: "resp_ws_mock",
+        object: "response",
+        status: "completed",
+        model,
+        output: [
+          {
+            type: "message",
+            id: "msg_ws_mock",
+            role: "assistant",
+            status: "completed",
+            content: [{ type: "output_text", text: "Hello from responses ws", annotations: [] }],
+          },
+        ],
+        usage: { input_tokens: 12, output_tokens: 6, total_tokens: 18 },
+      };
+      sendEvent({
+        type: "response.created",
+        sequence_number: 0,
+        response: { id: "resp_ws_mock", object: "response", status: "in_progress", model, output: [] },
+      });
+      sendEvent({
+        type: "response.output_item.added",
+        sequence_number: 1,
+        output_index: 0,
+        item: { type: "message", id: "msg_ws_mock", role: "assistant", status: "in_progress", content: [] },
+      });
+      sendEvent({
+        type: "response.content_part.added",
+        sequence_number: 2,
+        item_id: "msg_ws_mock",
+        output_index: 0,
+        content_index: 0,
+        part: { type: "output_text", text: "", annotations: [] },
+      });
+      sendEvent({
+        type: "response.output_text.delta",
+        sequence_number: 3,
+        item_id: "msg_ws_mock",
+        output_index: 0,
+        content_index: 0,
+        delta: "Hello ",
+      });
+      sendEvent({
+        type: "response.output_text.delta",
+        sequence_number: 4,
+        item_id: "msg_ws_mock",
+        output_index: 0,
+        content_index: 0,
+        delta: "from responses ws",
+      });
+      sendEvent({
+        type: "response.output_item.done",
+        sequence_number: 5,
+        output_index: 0,
+        item: responseObj.output[0],
+      });
+      sendEvent({ type: "response.completed", sequence_number: 6, response: responseObj });
+    };
+
+    const processFrames = () => {
+      while (buffer.length >= 2) {
+        const b0 = buffer[0];
+        const b1 = buffer[1];
+        let len = b1 & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buffer.length < 4) return;
+          len = buffer.readUInt16BE(2);
+          off = 4;
+        } else if (len === 127) {
+          if (buffer.length < 10) return;
+          len = Number(buffer.readBigUInt64BE(2));
+          off = 10;
+        }
+        const masked = (b1 & 0x80) !== 0;
+        let mask = null;
+        if (masked) {
+          if (buffer.length < off + 4) return;
+          mask = buffer.subarray(off, off + 4);
+          off += 4;
+        }
+        if (buffer.length < off + len) return;
+        const payload = Buffer.from(buffer.subarray(off, off + len));
+        if (masked) {
+          for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+        }
+        const opcode = b0 & 0x0f;
+        const fin = (b0 & 0x80) !== 0;
+        buffer = buffer.subarray(off + len);
+        if (opcode === 0x1 || opcode === 0x0) {
+          fragment = fragment ? Buffer.concat([fragment, payload]) : payload;
+          if (fin) {
+            const text = fragment.toString("utf8");
+            fragment = null;
+            handleText(text);
+          }
+        } else if (opcode === 0x8) {
+          try {
+            socket.end(Buffer.from([0x88, 0x00]));
+          } catch {}
+          return;
+        } else if (opcode === 0x9) {
+          socket.write(Buffer.from([0x8a, 0x80, 0, 0, 0, 0]));
+        }
+      }
+    };
+
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      processFrames();
+    });
+    socket.on("error", () => {});
+    processFrames();
   });
 
   return {

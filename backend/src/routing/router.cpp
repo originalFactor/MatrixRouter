@@ -73,7 +73,7 @@ CapabilitySet Router::capabilitiesFromJson(const Json::Value& caps) {
   return c;
 }
 
-bool Router::templateSupports(const Json::Value& capsJson, const NormalizedRequest& req,
+bool Router::templateSupports(const Json::Value& capsJson, const IRRequest& req,
                               Protocol targetProto, bool wsClient, bool allowWsHttpFallback,
                               std::string* reason) {
   CapabilitySet caps = capabilitiesFromJson(capsJson);
@@ -106,14 +106,22 @@ bool Router::templateSupports(const Json::Value& capsJson, const NormalizedReque
     if (reason) *reason = "reasoning not supported";
     return false;
   }
-  if (wsClient && !caps.websocket && !allowWsHttpFallback) {
-    if (reason) *reason = "websocket not supported and HTTP fallback disabled";
-    return false;
+  if (wsClient) {
+    if (targetProto == Protocol::OpenAIResponses) {
+      if (!caps.websocket && !allowWsHttpFallback) {
+        if (reason) *reason = "websocket not supported and HTTP fallback disabled";
+        return false;
+      }
+    } else if (!allowWsHttpFallback) {
+      // Chat Completions and Anthropic egress only support HTTP/SSE.
+      if (reason) *reason = "HTTP/SSE fallback disabled for non-Responses upstream";
+      return false;
+    }
   }
   return true;
 }
 
-RouteSelection Router::selectCandidates(const std::string& userId, const NormalizedRequest& req,
+RouteSelection Router::selectCandidates(const std::string& userId, const IRRequest& req,
                                         bool wsClient) {
   ProviderStore store(db_);
   RouteSelection selection;
@@ -267,7 +275,7 @@ RouteSelection Router::selectCandidates(const std::string& userId, const Normali
       return static_cast<uint64_t>(std::max(1, k.weight));
     });
     Protocol proto = parseProtocolName(entry.tpl.protocol);
-    bool useWs = wsClient && entry.caps.websocket;
+    bool useWs = wsClient && entry.caps.websocket && proto == Protocol::OpenAIResponses;
     for (auto& key : keys) {
       Candidate c;
       c.tpl = entry.tpl;

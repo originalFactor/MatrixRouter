@@ -2,170 +2,58 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 #include "matrixrouter/core/util.h"
+#include "matrixrouter/protocol/protocol.h"
 
 namespace mr {
 namespace {
 
-std::string normalizeChatFinish(const std::string& reason) {
-  if (reason == "stop") return "end_turn";
-  if (reason == "length") return "max_tokens";
-  if (reason == "tool_calls" || reason == "function_call") return "tool_use";
-  if (reason == "content_filter") return "content_filter";
-  return reason.empty() ? "end_turn" : reason;
+std::string generateItemId(const char* prefix) {
+  return std::string(prefix) + newId().substr(0, 12);
 }
 
-std::string chatFinishReason(const std::string& stopReason) {
-  if (stopReason == "end_turn") return "stop";
-  if (stopReason == "max_tokens") return "length";
-  if (stopReason == "tool_use") return "tool_calls";
-  if (stopReason == "stop_sequence") return "stop";
-  if (stopReason == "content_filter") return "content_filter";
-  return "stop";
+void mergeUsageInto(Usage& dst, const Usage& src) {
+  if (src.hasPrompt) {
+    dst.promptTokens = src.promptTokens;
+    dst.hasPrompt = true;
+  }
+  if (src.hasCompletion) {
+    dst.completionTokens = src.completionTokens;
+    dst.hasCompletion = true;
+  }
+  if (src.hasCacheRead) {
+    dst.cacheReadTokens = src.cacheReadTokens;
+    dst.hasCacheRead = true;
+  }
+  if (src.hasCacheWrite) {
+    dst.cacheWriteTokens = src.cacheWriteTokens;
+    dst.hasCacheWrite = true;
+  }
+  if (src.hasReasoning) {
+    dst.reasoningTokens = src.reasoningTokens;
+    dst.hasReasoning = true;
+  }
+  if (src.raw.isObject() && !src.raw.empty()) dst.raw = src.raw;
 }
 
-std::string anthropicStopReason(const std::string& stopReason) {
-  if (stopReason == "end_turn" || stopReason == "max_tokens" || stopReason == "tool_use" ||
-      stopReason == "stop_sequence") {
-    return stopReason;
+std::string joinSummaries(const std::vector<std::string>& summary) {
+  std::string out;
+  for (size_t i = 0; i < summary.size(); ++i) {
+    if (i) out += "\n";
+    out += summary[i];
   }
-  if (stopReason == "content_filter") return "refusal";
-  return "end_turn";
+  return out;
 }
 
-std::string parseAnthropicStop(const std::string& reason) {
-  if (reason == "refusal") return "content_filter";
-  if (reason == "pause_turn") return "end_turn";
-  return reason.empty() ? "end_turn" : reason;
-}
-
-Usage parseChatUsageObj(const Json::Value& us) {
-  Usage u;
-  if (!us.isObject()) return u;
-  if (us["prompt_tokens"].isNumeric() && !us["prompt_tokens"].isBool()) {
-    u.promptTokens = us["prompt_tokens"].asInt64();
-    u.hasPrompt = true;
+IRItem cloneItemForCompleted(const IRItem& src, const std::string& itemId) {
+  IRItem item = src;
+  if (item.id.empty()) item.id = itemId;
+  if (item.type == IRItemType::FunctionCall && item.arguments.empty()) {
+    item.arguments = "{}";
   }
-  if (us["completion_tokens"].isNumeric() && !us["completion_tokens"].isBool()) {
-    u.completionTokens = us["completion_tokens"].asInt64();
-    u.hasCompletion = true;
-  }
-  if (us["prompt_tokens_details"].isObject()) {
-    const auto& d = us["prompt_tokens_details"];
-    if (d["cached_tokens"].isNumeric() && !d["cached_tokens"].isBool()) {
-      u.cacheReadTokens = d["cached_tokens"].asInt64();
-      u.hasCacheRead = true;
-    }
-  }
-  if (us["completion_tokens_details"].isObject()) {
-    const auto& d = us["completion_tokens_details"];
-    if (d["reasoning_tokens"].isNumeric() && !d["reasoning_tokens"].isBool()) {
-      u.reasoningTokens = d["reasoning_tokens"].asInt64();
-      u.hasReasoning = true;
-    }
-  }
-  return u;
-}
-
-Usage parseResponsesUsageObj(const Json::Value& us) {
-  Usage u;
-  if (!us.isObject()) return u;
-  if (us["input_tokens"].isNumeric() && !us["input_tokens"].isBool()) {
-    u.promptTokens = us["input_tokens"].asInt64();
-    u.hasPrompt = true;
-  }
-  if (us["output_tokens"].isNumeric() && !us["output_tokens"].isBool()) {
-    u.completionTokens = us["output_tokens"].asInt64();
-    u.hasCompletion = true;
-  }
-  if (us["input_tokens_details"].isObject()) {
-    const auto& d = us["input_tokens_details"];
-    if (d["cached_tokens"].isNumeric() && !d["cached_tokens"].isBool()) {
-      u.cacheReadTokens = d["cached_tokens"].asInt64();
-      u.hasCacheRead = true;
-    }
-  }
-  if (us["output_tokens_details"].isObject()) {
-    const auto& d = us["output_tokens_details"];
-    if (d["reasoning_tokens"].isNumeric() && !d["reasoning_tokens"].isBool()) {
-      u.reasoningTokens = d["reasoning_tokens"].asInt64();
-      u.hasReasoning = true;
-    }
-  }
-  return u;
-}
-
-Usage parseAnthropicUsageObj(const Json::Value& us) {
-  Usage u;
-  if (!us.isObject()) return u;
-  bool anyInput = false;
-  if (us["input_tokens"].isNumeric() && !us["input_tokens"].isBool()) {
-    u.promptTokens += us["input_tokens"].asInt64();
-    anyInput = true;
-  }
-  if (us["cache_read_input_tokens"].isNumeric() && !us["cache_read_input_tokens"].isBool()) {
-    u.cacheReadTokens = us["cache_read_input_tokens"].asInt64();
-    u.promptTokens += u.cacheReadTokens;
-    u.hasCacheRead = true;
-    anyInput = true;
-  }
-  if (us["cache_creation_input_tokens"].isNumeric() &&
-      !us["cache_creation_input_tokens"].isBool()) {
-    u.cacheWriteTokens = us["cache_creation_input_tokens"].asInt64();
-    u.promptTokens += u.cacheWriteTokens;
-    u.hasCacheWrite = true;
-    anyInput = true;
-  }
-  if (anyInput) u.hasPrompt = true;
-  if (us["output_tokens"].isNumeric() && !us["output_tokens"].isBool()) {
-    u.completionTokens = us["output_tokens"].asInt64();
-    u.hasCompletion = true;
-  }
-  return u;
-}
-
-Json::Value usageToChatJson(const Usage& u) {
-  Json::Value v(Json::objectValue);
-  v["prompt_tokens"] = static_cast<Json::Int64>(u.promptTokens);
-  v["completion_tokens"] = static_cast<Json::Int64>(u.completionTokens);
-  v["total_tokens"] = static_cast<Json::Int64>(u.totalTokens());
-  Json::Value pd(Json::objectValue);
-  pd["cached_tokens"] = static_cast<Json::Int64>(u.cacheReadTokens);
-  v["prompt_tokens_details"] = pd;
-  Json::Value cd(Json::objectValue);
-  cd["reasoning_tokens"] = static_cast<Json::Int64>(u.reasoningTokens);
-  v["completion_tokens_details"] = cd;
-  return v;
-}
-
-Json::Value usageToResponsesJson(const Usage& u) {
-  Json::Value v(Json::objectValue);
-  v["input_tokens"] = static_cast<Json::Int64>(u.promptTokens);
-  v["output_tokens"] = static_cast<Json::Int64>(u.completionTokens);
-  v["total_tokens"] = static_cast<Json::Int64>(u.totalTokens());
-  Json::Value id(Json::objectValue);
-  id["cached_tokens"] = static_cast<Json::Int64>(u.cacheReadTokens);
-  v["input_tokens_details"] = id;
-  Json::Value od(Json::objectValue);
-  od["reasoning_tokens"] = static_cast<Json::Int64>(u.reasoningTokens);
-  v["output_tokens_details"] = od;
-  return v;
-}
-
-Json::Value usageToAnthropicJson(const Usage& u) {
-  Json::Value v(Json::objectValue);
-  int64_t uncached = u.promptTokens - u.cacheReadTokens - u.cacheWriteTokens;
-  if (uncached < 0) uncached = 0;
-  v["input_tokens"] = static_cast<Json::Int64>(uncached);
-  v["output_tokens"] = static_cast<Json::Int64>(u.completionTokens);
-  if (u.cacheReadTokens > 0) {
-    v["cache_read_input_tokens"] = static_cast<Json::Int64>(u.cacheReadTokens);
-  }
-  if (u.cacheWriteTokens > 0) {
-    v["cache_creation_input_tokens"] = static_cast<Json::Int64>(u.cacheWriteTokens);
-  }
-  return v;
+  return item;
 }
 
 } // namespace
@@ -175,167 +63,249 @@ Json::Value usageToAnthropicJson(const Usage& u) {
 StreamDecoder::StreamDecoder(Protocol upstreamProtocol)
     : protocol_(upstreamProtocol), sse_(2 * 1024 * 1024) {}
 
-void StreamDecoder::mergeUsage(const Usage& src) {
-  if (src.hasPrompt) {
-    usage_.promptTokens = src.promptTokens;
-    usage_.hasPrompt = true;
-  }
-  if (src.hasCompletion) {
-    usage_.completionTokens = src.completionTokens;
-    usage_.hasCompletion = true;
-  }
-  if (src.hasCacheRead) {
-    usage_.cacheReadTokens = src.cacheReadTokens;
-    usage_.hasCacheRead = true;
-  }
-  if (src.hasCacheWrite) {
-    usage_.cacheWriteTokens = src.cacheWriteTokens;
-    usage_.hasCacheWrite = true;
-  }
-  if (src.hasReasoning) {
-    usage_.reasoningTokens = src.reasoningTokens;
-    usage_.hasReasoning = true;
-  }
-}
+void StreamDecoder::mergeUsage(const Usage& src) { mergeUsageInto(usage_, src); }
 
-void StreamDecoder::ensureStarted(std::vector<StreamEvent>& out) {
+void StreamDecoder::ensureStarted(std::vector<IREvent>& out) {
   if (startedEmitted_) return;
   startedEmitted_ = true;
-  StreamEvent s;
-  s.type = EventType::Start;
-  s.usage = usage_;
-  out.push_back(s);
+  IREvent ev;
+  ev.type = IREventType::ResponseStarted;
+  ev.responseId = responseId_;
+  ev.model = model_;
+  ev.usage = usage_;
+  out.push_back(std::move(ev));
 }
 
-std::vector<StreamEvent> StreamDecoder::emitError(const std::string& message,
-                                                  const std::string& category,
-                                                  const std::string& code) {
+std::vector<IREvent> StreamDecoder::emitError(const std::string& message, const std::string& code,
+                                              int status) {
   if (failed_) return {};
   failed_ = true;
+  terminated_ = true;
   errorMessage_ = sanitizeForLog(message, 400);
-  errorCategory_ = category;
-  StreamEvent e;
-  e.type = EventType::Error;
-  e.text = errorMessage_;
-  e.errorCategory = category;
-  e.errorCode = code;
-  return {e};
+  errorCode_ = code;
+  IREvent ev;
+  ev.type = IREventType::ResponseFailed;
+  ev.responseId = responseId_;
+  ev.model = model_;
+  ev.error.httpStatus = status;
+  ev.error.type = status >= 500 ? "api_error" : "invalid_request_error";
+  ev.error.code = code;
+  ev.error.message = errorMessage_;
+  ev.error.retryable = status >= 500;
+  return {std::move(ev)};
 }
 
-std::vector<StreamEvent> StreamDecoder::emitFinish() {
-  std::vector<StreamEvent> out;
-  if (finishEmitted_) return out;
+std::vector<IREvent> StreamDecoder::emitFinish() {
+  if (finishEmitted_) return {};
   finishEmitted_ = true;
   terminated_ = true;
-  StreamEvent fin;
-  fin.type = EventType::Finish;
-  fin.usage = usage_;
-  if (protocol_ == Protocol::OpenAIChat) {
-    if (!chatFinishReason_.empty()) {
-      fin.stopReason = normalizeChatFinish(chatFinishReason_);
-    } else {
-      fin.stopReason = chatToolsStarted_.empty() ? "end_turn" : "tool_use";
-    }
-  } else if (protocol_ == Protocol::OpenAIResponses) {
-    if (!stopReason_.empty()) fin.stopReason = stopReason_;
-    else fin.stopReason = nextResponsesTool_ > 0 ? "tool_use" : "end_turn";
-  } else {
-    if (!stopReason_.empty()) fin.stopReason = stopReason_;
-    else fin.stopReason = nextAnthropicTool_ > 0 ? "tool_use" : "end_turn";
-  }
-  if (fin.stopReason == "end_turn") {
-    if (protocol_ == Protocol::OpenAIChat && !chatToolsStarted_.empty()) {
-      fin.stopReason = "tool_use";
-    } else if (protocol_ == Protocol::OpenAIResponses && nextResponsesTool_ > 0) {
-      fin.stopReason = "tool_use";
-    } else if (protocol_ == Protocol::AnthropicMessages && nextAnthropicTool_ > 0) {
-      fin.stopReason = "tool_use";
-    }
-  }
-  out.push_back(fin);
-  StreamEvent done;
-  done.type = EventType::Done;
-  out.push_back(done);
-  return out;
+  if (stopReason_.empty()) stopReason_ = "end_turn";
+  IREvent ev;
+  ev.type = IREventType::ResponseCompleted;
+  ev.responseId = responseId_;
+  ev.model = model_;
+  ev.stopReason = stopReason_;
+  ev.usage = usage_;
+  return {std::move(ev)};
 }
 
-std::vector<StreamEvent> StreamDecoder::processChatJson(const Json::Value& j) {
-  std::vector<StreamEvent> out;
+void StreamDecoder::chatEnsureText(std::vector<IREvent>& out) {
+  if (chatTextOpen_) return;
+  chatTextOpen_ = true;
+  chatText_.clear();
+  chatTextItemId_ = generateItemId("msg_");
+  chatTextOutputIndex_ = nextItemIndex_++;
+  IREvent s;
+  s.type = IREventType::ItemStarted;
+  s.itemId = chatTextItemId_;
+  s.outputIndex = chatTextOutputIndex_;
+  s.item.type = IRItemType::Message;
+  s.item.role = "assistant";
+  s.item.id = chatTextItemId_;
+  s.item.rawProtocol = "openai_chat";
+  out.push_back(std::move(s));
+}
+
+void StreamDecoder::chatCloseText(std::vector<IREvent>& out) {
+  if (!chatTextOpen_) return;
+  chatTextOpen_ = false;
+  IREvent done;
+  done.type = IREventType::ItemCompleted;
+  done.itemId = chatTextItemId_;
+  done.outputIndex = chatTextOutputIndex_;
+  done.item.type = IRItemType::Message;
+  done.item.role = "assistant";
+  done.item.id = chatTextItemId_;
+  if (!chatText_.empty()) {
+    IRPart p;
+    p.type = "text";
+    p.text = chatText_;
+    done.item.parts.push_back(std::move(p));
+  }
+  done.item.rawProtocol = "openai_chat";
+  out.push_back(std::move(done));
+  chatText_.clear();
+}
+
+void StreamDecoder::chatEnsureReasoning(std::vector<IREvent>& out) {
+  if (chatReasoningOpen_) return;
+  chatReasoningOpen_ = true;
+  chatReasoning_.clear();
+  chatReasoningItemId_ = generateItemId("rs_");
+  chatReasoningOutputIndex_ = nextItemIndex_++;
+  IREvent s;
+  s.type = IREventType::ItemStarted;
+  s.itemId = chatReasoningItemId_;
+  s.outputIndex = chatReasoningOutputIndex_;
+  s.item.type = IRItemType::Reasoning;
+  s.item.id = chatReasoningItemId_;
+  s.item.rawProtocol = "openai_chat";
+  out.push_back(std::move(s));
+}
+
+void StreamDecoder::chatCloseReasoning(std::vector<IREvent>& out) {
+  if (!chatReasoningOpen_) return;
+  chatReasoningOpen_ = false;
+  IREvent done;
+  done.type = IREventType::ItemCompleted;
+  done.itemId = chatReasoningItemId_;
+  done.outputIndex = chatReasoningOutputIndex_;
+  done.item.type = IRItemType::Reasoning;
+  done.item.id = chatReasoningItemId_;
+  done.item.text = chatReasoning_;
+  done.item.rawProtocol = "openai_chat";
+  out.push_back(std::move(done));
+  chatReasoning_.clear();
+}
+
+void StreamDecoder::chatCloseTools(std::vector<IREvent>& out) {
+  for (auto& kv : chatTools_) {
+    ChatToolState& st = kv.second;
+    if (!st.started) continue;
+    IREvent done;
+    done.type = IREventType::ItemCompleted;
+    done.itemId = st.itemId;
+    done.outputIndex = st.outputIndex;
+    done.item.type = IRItemType::FunctionCall;
+    done.item.id = st.itemId;
+    done.item.callId = st.callId;
+    done.item.name = st.name;
+    done.item.toolType = "function";
+    done.item.arguments = st.args.empty() ? "{}" : st.args;
+    done.item.rawProtocol = "openai_chat";
+    out.push_back(std::move(done));
+    st.started = false;
+  }
+}
+
+std::vector<IREvent> StreamDecoder::processChatJson(const Json::Value& j) {
+  std::vector<IREvent> out;
   if (j.isMember("error") && !j["error"].isNull()) {
     std::string msg = "Upstream stream error";
-    std::string code;
+    std::string code = "upstream_error";
     if (j["error"].isObject()) {
       if (j["error"]["message"].isString()) msg = j["error"]["message"].asString();
       if (j["error"]["code"].isString()) code = j["error"]["code"].asString();
     } else if (j["error"].isString()) {
       msg = j["error"].asString();
     }
-    terminated_ = true;
-    return emitError(msg, "upstream_error", code);
+    return emitError(msg, code);
   }
-  if (j["usage"].isObject()) mergeUsage(parseChatUsageObj(j["usage"]));
   ensureStarted(out);
+  if (j["usage"].isObject()) {
+    Usage us = parseUsageForProtocol(Protocol::OpenAIChat, j["usage"]);
+    mergeUsage(us);
+    IREvent u;
+    u.type = IREventType::UsageUpdated;
+    u.usage = usage_;
+    out.push_back(std::move(u));
+  }
+
   if (j["choices"].isArray() && !j["choices"].empty()) {
     const auto& choice = j["choices"][0];
     const auto& delta = choice["delta"];
     if (delta.isObject()) {
       if (delta["content"].isString() && !delta["content"].asString().empty()) {
-        StreamEvent e;
-        e.type = EventType::TextDelta;
-        e.text = delta["content"].asString();
-        accumulatedText_ += e.text;
-        out.push_back(e);
+        chatCloseReasoning(out);
+        chatEnsureText(out);
+        const std::string text = delta["content"].asString();
+        chatText_ += text;
+        accumulatedText_ += text;
+        IREvent e;
+        e.type = IREventType::TextDelta;
+        e.itemId = chatTextItemId_;
+        e.outputIndex = chatTextOutputIndex_;
+        e.delta = text;
+        out.push_back(std::move(e));
       }
       std::string reasoning;
       if (delta["reasoning_content"].isString()) reasoning = delta["reasoning_content"].asString();
       else if (delta["reasoning"].isString()) reasoning = delta["reasoning"].asString();
       if (!reasoning.empty()) {
-        StreamEvent e;
-        e.type = EventType::ReasoningDelta;
-        e.text = reasoning;
+        chatCloseText(out);
+        chatEnsureReasoning(out);
+        chatReasoning_ += reasoning;
         accumulatedText_ += reasoning;
-        out.push_back(e);
+        IREvent e;
+        e.type = IREventType::ReasoningDelta;
+        e.itemId = chatReasoningItemId_;
+        e.outputIndex = chatReasoningOutputIndex_;
+        e.delta = reasoning;
+        out.push_back(std::move(e));
       }
       if (delta["tool_calls"].isArray()) {
         for (const auto& tc : delta["tool_calls"]) {
           if (!tc.isObject()) continue;
-          int index = 0;
-          if (tc["index"].isIntegral()) index = tc["index"].asInt();
+          int index = tc["index"].isIntegral() ? tc["index"].asInt() : 0;
           if (index < 0) index = 0;
-          std::string id = tc["id"].isString() ? tc["id"].asString() : "";
+          const std::string id = tc["id"].isString() ? tc["id"].asString() : "";
           std::string name;
           std::string args;
+          std::string toolType = "function";
           if (tc["function"].isObject()) {
             if (tc["function"]["name"].isString()) name = tc["function"]["name"].asString();
             if (tc["function"]["arguments"].isString()) {
               args = tc["function"]["arguments"].asString();
             }
           }
-          if (!chatToolsStarted_.count(index) && (!id.empty() || !name.empty())) {
-            chatToolsStarted_.insert(index);
-            StreamEvent s;
-            s.type = EventType::ToolCallStart;
-            s.toolIndex = index;
-            s.toolCallId = id;
-            s.toolName = name;
-            out.push_back(s);
+          if (tc["custom"].isObject()) {
+            toolType = "custom";
+            if (tc["custom"]["name"].isString()) name = tc["custom"]["name"].asString();
+            if (tc["custom"]["input"].isString()) args = tc["custom"]["input"].asString();
           }
-          if (!args.empty()) {
-            if (!chatToolsStarted_.count(index)) {
-              chatToolsStarted_.insert(index);
-              StreamEvent s;
-              s.type = EventType::ToolCallStart;
-              s.toolIndex = index;
-              s.toolCallId = id;
-              s.toolName = name;
-              out.push_back(s);
-            }
+          ChatToolState& st = chatTools_[index];
+          if (!st.started && (!id.empty() || !name.empty() || !args.empty())) {
+            chatCloseText(out);
+            chatCloseReasoning(out);
+            st.started = true;
+            st.itemId = generateItemId("fc_");
+            st.callId = id.empty() ? st.itemId : id;
+            st.name = name;
+            st.outputIndex = nextItemIndex_++;
+            IREvent s;
+            s.type = IREventType::ItemStarted;
+            s.itemId = st.itemId;
+            s.outputIndex = st.outputIndex;
+            s.item.type = IRItemType::FunctionCall;
+            s.item.id = st.itemId;
+            s.item.callId = st.callId;
+            s.item.name = st.name;
+            s.item.toolType = toolType;
+            s.item.rawProtocol = "openai_chat";
+            out.push_back(std::move(s));
+          } else if (st.started) {
+            if (!id.empty() && st.callId.empty()) st.callId = id;
+            if (!name.empty() && st.name.empty()) st.name = name;
+          }
+          if (!args.empty() && st.started) {
+            st.args += args;
             accumulatedText_ += args;
-            StreamEvent d;
-            d.type = EventType::ToolCallDelta;
-            d.toolIndex = index;
-            d.text = args;
-            out.push_back(d);
+            IREvent d;
+            d.type = IREventType::FunctionCallArgsDelta;
+            d.itemId = st.itemId;
+            d.outputIndex = st.outputIndex;
+            d.delta = args;
+            out.push_back(std::move(d));
           }
         }
       }
@@ -347,286 +317,685 @@ std::vector<StreamEvent> StreamDecoder::processChatJson(const Json::Value& j) {
   return out;
 }
 
-std::vector<StreamEvent> StreamDecoder::processResponsesJson(const std::string& eventName,
-                                                             const Json::Value& j) {
-  std::vector<StreamEvent> out;
+std::string StreamDecoder::responsesEnsureItem(const std::string& requestedId, int outputIndex,
+                                               const Json::Value* rawItem) {
+  std::string itemId = requestedId;
+  IRItem parsed;
+  if (rawItem) {
+    parsed = parseResponsesItemJson(*rawItem);
+    if (itemId.empty()) itemId = parsed.id;
+  }
+  if (itemId.empty() && outputIndex < 0 && !responsesLastItemId_.empty()) {
+    return responsesLastItemId_;
+  }
+  if (itemId.empty()) itemId = generateItemId("item_");
+  responsesLastItemId_ = itemId;
+  auto it = responsesItems_.find(itemId);
+  if (it != responsesItems_.end()) return itemId;
+  // Match an existing entry created by an earlier delta via output_index.
+  if (outputIndex >= 0) {
+    auto oit = responsesByOutputIndex_.find(outputIndex);
+    if (oit != responsesByOutputIndex_.end()) {
+      auto existing = responsesItems_.find(oit->second);
+      if (existing != responsesItems_.end()) {
+        if (existing->second.itemId.empty()) existing->second.itemId = itemId;
+        return existing->second.itemId;
+      }
+    }
+  }
+  ResponsesItemState st;
+  st.itemId = itemId;
+  if (rawItem) {
+    st.item = std::move(parsed);
+    if (st.item.id.empty()) st.item.id = itemId;
+  } else {
+    st.item.id = itemId;
+    st.item.rawProtocol = "openai_responses";
+  }
+  if (outputIndex < 0) outputIndex = nextResponsesOutputIndex_++;
+  else nextResponsesOutputIndex_ = std::max(nextResponsesOutputIndex_, outputIndex + 1);
+  st.outputIndex = outputIndex;
+  responsesByOutputIndex_[outputIndex] = itemId;
+  responsesItems_[itemId] = std::move(st);
+  responsesOrder_.push_back(itemId);
+  return itemId;
+}
+
+void StreamDecoder::responsesCloseAllOpen(std::vector<IREvent>& out,
+                                          const Json::Value* outputArray) {
+  if (outputArray && outputArray->isArray()) {
+    for (const auto& rawItem : *outputArray) {
+      if (!rawItem.isObject()) continue;
+      IRItem parsed = parseResponsesItemJson(rawItem);
+      std::string itemId = parsed.id;
+      int outputIndex = -1;
+      if (itemId.empty() && rawItem.isMember("call_id") && rawItem["call_id"].isString()) {
+        itemId = rawItem["call_id"].asString();
+      }
+      if (itemId.empty()) {
+        // Find first uncompleted item when the provider omitted ids.
+        for (const auto& key : responsesOrder_) {
+          auto it = responsesItems_.find(key);
+          if (it != responsesItems_.end() && !it->second.completed &&
+              it->second.item.type == parsed.type) {
+            itemId = key;
+            break;
+          }
+        }
+      }
+      if (itemId.empty()) itemId = generateItemId("item_");
+      auto it = responsesItems_.find(itemId);
+      if (it == responsesItems_.end()) {
+        // Item only appears in the terminal response object.
+        ResponsesItemState st;
+        st.itemId = itemId;
+        st.item = parsed;
+        if (st.item.id.empty()) st.item.id = itemId;
+        st.outputIndex = nextResponsesOutputIndex_++;
+        st.started = false;
+        st.completed = false;
+        responsesByOutputIndex_[st.outputIndex] = itemId;
+        responsesItems_[itemId] = st;
+        responsesOrder_.push_back(itemId);
+        it = responsesItems_.find(itemId);
+      }
+      ResponsesItemState& st = it->second;
+      if (st.completed) continue;
+      if (!st.started) {
+        st.started = true;
+        IREvent s;
+        s.type = IREventType::ItemStarted;
+        s.itemId = itemId;
+        s.outputIndex = st.outputIndex;
+        s.item = st.item;
+        s.item.raw = Json::Value(Json::objectValue);
+        out.push_back(std::move(s));
+      }
+      st.item = parsed;
+      if (st.item.id.empty()) st.item.id = itemId;
+      if (st.item.type == IRItemType::FunctionCall) sawToolCall_ = true;
+      IREvent done;
+      done.type = IREventType::ItemCompleted;
+      done.itemId = itemId;
+      done.outputIndex = st.outputIndex;
+      done.item = st.item;
+      out.push_back(std::move(done));
+      st.completed = true;
+    }
+  }
+  for (const auto& key : responsesOrder_) {
+    auto it = responsesItems_.find(key);
+    if (it == responsesItems_.end()) continue;
+    ResponsesItemState& st = it->second;
+    if (st.completed) continue;
+    if (st.started) {
+      IREvent done;
+      done.type = IREventType::ItemCompleted;
+      done.itemId = key;
+      done.outputIndex = st.outputIndex;
+      done.item = cloneItemForCompleted(st.item, key);
+      out.push_back(std::move(done));
+    }
+    st.completed = true;
+  }
+}
+
+std::vector<IREvent> StreamDecoder::processResponsesJson(const std::string& eventName,
+                                                         const Json::Value& j) {
+  std::vector<IREvent> out;
   if (eventName == "response.created" || eventName == "response.in_progress") {
     if (j["response"].isObject()) {
       const auto& r = j["response"];
       if (r["id"].isString()) responseId_ = r["id"].asString();
       if (r["model"].isString()) model_ = r["model"].asString();
-      if (r["usage"].isObject()) mergeUsage(parseResponsesUsageObj(r["usage"]));
+      if (r["usage"].isObject()) mergeUsage(parseUsageForProtocol(Protocol::OpenAIResponses, r["usage"]));
     }
     ensureStarted(out);
     return out;
   }
-  ensureStarted(out);
-
-  if (eventName == "response.output_text.delta" || eventName == "response.refusal.delta") {
-    std::string delta = j["delta"].isString() ? j["delta"].asString() : "";
-    if (!delta.empty()) {
-      StreamEvent e;
-      e.type = EventType::TextDelta;
-      e.text = delta;
-      accumulatedText_ += delta;
-      out.push_back(e);
-    }
-  } else if (eventName == "response.reasoning_summary_text.delta" ||
-             eventName == "response.reasoning_text.delta") {
-    std::string delta = j["delta"].isString() ? j["delta"].asString() : "";
-    if (!delta.empty()) {
-      StreamEvent e;
-      e.type = EventType::ReasoningDelta;
-      e.text = delta;
-      accumulatedText_ += delta;
-      out.push_back(e);
-    }
-  } else if (eventName == "response.output_item.added") {
-    const auto& item = j["item"];
-    if (item.isObject() && item["type"].isString() &&
-        item["type"].asString() == "function_call") {
-      int toolIdx = nextResponsesTool_++;
-      std::string itemId = item["id"].isString() ? item["id"].asString() : "";
-      std::string callId =
-          item["call_id"].isString() ? item["call_id"].asString() : itemId;
-      std::string name = item["name"].isString() ? item["name"].asString() : "";
-      if (!itemId.empty()) responsesToolByItem_[itemId] = toolIdx;
-      if (!callId.empty()) responsesToolByItem_[callId] = toolIdx;
-      int outputIndex = j["output_index"].isIntegral() ? j["output_index"].asInt() : toolIdx;
-      responsesToolByOutputIndex_[outputIndex] = toolIdx;
-      StreamEvent s;
-      s.type = EventType::ToolCallStart;
-      s.toolIndex = toolIdx;
-      s.toolCallId = callId;
-      s.toolName = name;
-      out.push_back(s);
-    }
-  } else if (eventName == "response.function_call_arguments.delta") {
-    int toolIdx = -1;
-    if (j["item_id"].isString()) {
-      auto it = responsesToolByItem_.find(j["item_id"].asString());
-      if (it != responsesToolByItem_.end()) toolIdx = it->second;
-    }
-    if (toolIdx < 0 && j["output_index"].isIntegral()) {
-      auto it = responsesToolByOutputIndex_.find(j["output_index"].asInt());
-      if (it != responsesToolByOutputIndex_.end()) toolIdx = it->second;
-    }
-    if (toolIdx < 0) {
-      toolIdx = nextResponsesTool_++;
-      if (j["item_id"].isString() && !j["item_id"].asString().empty()) {
-        responsesToolByItem_[j["item_id"].asString()] = toolIdx;
-      }
-      if (j["output_index"].isIntegral()) {
-        responsesToolByOutputIndex_[j["output_index"].asInt()] = toolIdx;
-      }
-      StreamEvent s;
-      s.type = EventType::ToolCallStart;
-      s.toolIndex = toolIdx;
-      out.push_back(s);
-    }
-    std::string delta = j["delta"].isString() ? j["delta"].asString() : "";
-    if (!delta.empty()) {
-      responsesToolArgsSeen_.insert(toolIdx);
-      accumulatedText_ += delta;
-      StreamEvent d;
-      d.type = EventType::ToolCallDelta;
-      d.toolIndex = toolIdx;
-      d.text = delta;
-      out.push_back(d);
-    }
-  } else if (eventName == "response.output_item.done") {
-    const auto& item = j["item"];
-    if (item.isObject() && item["type"].isString() &&
-        item["type"].asString() == "function_call") {
-      int toolIdx = -1;
-      std::string itemId = item["id"].isString() ? item["id"].asString() : "";
-      std::string callId = item["call_id"].isString() ? item["call_id"].asString() : itemId;
-      auto it = responsesToolByItem_.find(itemId);
-      if (it == responsesToolByItem_.end()) it = responsesToolByItem_.find(callId);
-      if (it != responsesToolByItem_.end()) {
-        toolIdx = it->second;
-      } else {
-        toolIdx = nextResponsesTool_++;
-        if (!itemId.empty()) responsesToolByItem_[itemId] = toolIdx;
-        if (!callId.empty()) responsesToolByItem_[callId] = toolIdx;
-        StreamEvent s;
-        s.type = EventType::ToolCallStart;
-        s.toolIndex = toolIdx;
-        s.toolCallId = callId;
-        s.toolName = item["name"].isString() ? item["name"].asString() : "";
-        out.push_back(s);
-      }
-      if (!responsesToolArgsSeen_.count(toolIdx) && item["arguments"].isString() &&
-          !item["arguments"].asString().empty()) {
-        std::string args = item["arguments"].asString();
-        responsesToolArgsSeen_.insert(toolIdx);
-        accumulatedText_ += args;
-        StreamEvent d;
-        d.type = EventType::ToolCallDelta;
-        d.toolIndex = toolIdx;
-        d.text = args;
-        out.push_back(d);
-      }
-      StreamEvent end;
-      end.type = EventType::ToolCallEnd;
-      end.toolIndex = toolIdx;
-      out.push_back(end);
-    }
-  } else if (eventName == "response.completed" || eventName == "response.incomplete") {
-    if (j["response"].isObject()) {
-      const auto& r = j["response"];
-      if (r["id"].isString()) responseId_ = r["id"].asString();
-      if (r["model"].isString()) model_ = r["model"].asString();
-      if (r["usage"].isObject()) mergeUsage(parseResponsesUsageObj(r["usage"]));
-      if (r["incomplete_details"].isObject() &&
-          r["incomplete_details"]["reason"].isString()) {
-        std::string reason = r["incomplete_details"]["reason"].asString();
-        if (reason == "max_output_tokens") stopReason_ = "max_tokens";
-        else if (reason == "content_filter") stopReason_ = "content_filter";
-      }
-    }
-    auto fin = emitFinish();
-    out.insert(out.end(), fin.begin(), fin.end());
-  } else if (eventName == "response.failed" || eventName == "error") {
-    std::string msg = "Upstream stream error";
-    std::string code;
+  if (eventName == "response.failed" || eventName == "error") {
     const Json::Value* err = nullptr;
     if (j["response"].isObject() && j["response"]["error"].isObject()) {
       err = &j["response"]["error"];
     } else if (j["error"].isObject()) {
       err = &j["error"];
     }
+    std::string msg = "Upstream stream error";
+    std::string code = "upstream_error";
+    std::string type = "api_error";
+    std::string param;
     if (err) {
       if ((*err)["message"].isString()) msg = (*err)["message"].asString();
       if ((*err)["code"].isString()) code = (*err)["code"].asString();
+      if ((*err)["type"].isString()) type = (*err)["type"].asString();
+      if ((*err)["param"].isString()) param = (*err)["param"].asString();
     } else if (j["message"].isString()) {
       msg = j["message"].asString();
       if (j["code"].isString()) code = j["code"].asString();
     }
+    int status = j["status"].isIntegral() ? j["status"].asInt() : 502;
+    ensureStarted(out);
+    failed_ = true;
     terminated_ = true;
-    auto e = emitError(msg, "upstream_error", code);
-    out.insert(out.end(), e.begin(), e.end());
+    errorMessage_ = sanitizeForLog(msg, 400);
+    errorCode_ = code;
+    IREvent ev;
+    ev.type = IREventType::ResponseFailed;
+    ev.responseId = responseId_;
+    ev.model = model_;
+    ev.error.httpStatus = status;
+    ev.error.type = type;
+    ev.error.code = code;
+    ev.error.message = errorMessage_;
+    if (!param.empty()) ev.error.param = param;
+    ev.error.raw = j;
+    out.push_back(std::move(ev));
+    return out;
   }
-  // Other events (content_part.added, .done, etc.) are ignored.
+  ensureStarted(out);
+
+  if (eventName == "response.output_item.added") {
+    if (!j["item"].isObject()) return out;
+    int outputIndex = j["output_index"].isIntegral() ? j["output_index"].asInt() : -1;
+    IRItem parsed = parseResponsesItemJson(j["item"]);
+    std::string itemId = parsed.id;
+    if (itemId.empty() && j["item"].isMember("call_id") && j["item"]["call_id"].isString()) {
+      itemId = j["item"]["call_id"].asString();
+    }
+    itemId = responsesEnsureItem(itemId, outputIndex, &j["item"]);
+    ResponsesItemState& st = responsesItems_[itemId];
+    if (parsed.type == IRItemType::FunctionCall) sawToolCall_ = true;
+    if (!st.started) {
+      st.started = true;
+      IREvent s;
+      s.type = IREventType::ItemStarted;
+      s.itemId = itemId;
+      s.outputIndex = st.outputIndex;
+      s.item = parsed;
+      if (s.item.id.empty()) s.item.id = itemId;
+      out.push_back(std::move(s));
+    }
+  } else if (eventName == "response.output_text.delta" || eventName == "response.refusal.delta") {
+    std::string itemId = j["item_id"].isString() ? j["item_id"].asString() : std::string();
+    int outputIndex = j["output_index"].isIntegral() ? j["output_index"].asInt() : -1;
+    itemId = responsesEnsureItem(itemId, outputIndex, nullptr);
+    ResponsesItemState& st = responsesItems_[itemId];
+    if (!st.started) {
+      st.started = true;
+      st.item.type = IRItemType::Message;
+      st.item.role = "assistant";
+      st.item.id = itemId;
+      st.item.rawProtocol = "openai_responses";
+      IREvent s;
+      s.type = IREventType::ItemStarted;
+      s.itemId = itemId;
+      s.outputIndex = st.outputIndex;
+      s.item = st.item;
+      out.push_back(std::move(s));
+    }
+    std::string delta = j["delta"].isString() ? j["delta"].asString() : "";
+    if (!delta.empty()) {
+      const bool refusal = eventName == "response.refusal.delta";
+      if (!refusal) {
+        if (st.item.parts.empty() || st.item.parts.back().type != "text") {
+          IRPart p;
+          p.type = "text";
+          st.item.parts.push_back(std::move(p));
+        }
+        st.item.parts.back().text += delta;
+      } else {
+        if (st.item.parts.empty() || st.item.parts.back().type != "refusal") {
+          IRPart p;
+          p.type = "refusal";
+          st.item.parts.push_back(std::move(p));
+        }
+        st.item.parts.back().text += delta;
+      }
+      accumulatedText_ += delta;
+      IREvent e;
+      e.type = IREventType::TextDelta;
+      e.itemId = itemId;
+      e.outputIndex = st.outputIndex;
+      e.delta = delta;
+      out.push_back(std::move(e));
+    }
+  } else if (eventName == "response.reasoning_summary_text.delta" ||
+             eventName == "response.reasoning_text.delta") {
+    std::string itemId = j["item_id"].isString() ? j["item_id"].asString() : std::string();
+    int outputIndex = j["output_index"].isIntegral() ? j["output_index"].asInt() : -1;
+    itemId = responsesEnsureItem(itemId, outputIndex, nullptr);
+    ResponsesItemState& st = responsesItems_[itemId];
+    if (!st.started) {
+      st.started = true;
+      st.item.type = IRItemType::Reasoning;
+      st.item.id = itemId;
+      st.item.rawProtocol = "openai_responses";
+      IREvent s;
+      s.type = IREventType::ItemStarted;
+      s.itemId = itemId;
+      s.outputIndex = st.outputIndex;
+      s.item = st.item;
+      out.push_back(std::move(s));
+    }
+    std::string delta = j["delta"].isString() ? j["delta"].asString() : "";
+    if (!delta.empty()) {
+      st.item.text += delta;
+      accumulatedText_ += delta;
+      IREvent e;
+      e.type = IREventType::ReasoningDelta;
+      e.itemId = itemId;
+      e.outputIndex = st.outputIndex;
+      e.delta = delta;
+      out.push_back(std::move(e));
+    }
+  } else if (eventName == "response.function_call_arguments.delta" ||
+             eventName == "response.custom_tool_call_input.delta") {
+    std::string itemId = j["item_id"].isString() ? j["item_id"].asString() : std::string();
+    int outputIndex = j["output_index"].isIntegral() ? j["output_index"].asInt() : -1;
+    itemId = responsesEnsureItem(itemId, outputIndex, nullptr);
+    ResponsesItemState& st = responsesItems_[itemId];
+    if (!st.started) {
+      st.started = true;
+      st.item.type = IRItemType::FunctionCall;
+      st.item.toolType =
+          eventName == "response.custom_tool_call_input.delta" ? "custom" : "function";
+      st.item.id = itemId;
+      st.item.callId = j["call_id"].isString() ? j["call_id"].asString() : itemId;
+      st.item.name = j["name"].isString() ? j["name"].asString() : std::string();
+      st.item.rawProtocol = "openai_responses";
+      sawToolCall_ = true;
+      IREvent s;
+      s.type = IREventType::ItemStarted;
+      s.itemId = itemId;
+      s.outputIndex = st.outputIndex;
+      s.item = st.item;
+      out.push_back(std::move(s));
+    }
+    std::string delta;
+    if (j["delta"].isString()) delta = j["delta"].asString();
+    else if (j["input"].isString()) delta = j["input"].asString();
+    if (!delta.empty()) {
+      st.item.arguments += delta;
+      accumulatedText_ += delta;
+      IREvent e;
+      e.type = IREventType::FunctionCallArgsDelta;
+      e.itemId = itemId;
+      e.outputIndex = st.outputIndex;
+      e.delta = delta;
+      out.push_back(std::move(e));
+    }
+  } else if (eventName == "response.output_item.done") {
+    if (!j["item"].isObject()) return out;
+    int outputIndex = j["output_index"].isIntegral() ? j["output_index"].asInt() : -1;
+    IRItem parsed = parseResponsesItemJson(j["item"]);
+    std::string itemId = parsed.id;
+    if (itemId.empty() && j["item"].isMember("call_id") && j["item"]["call_id"].isString()) {
+      itemId = j["item"]["call_id"].asString();
+    }
+    itemId = responsesEnsureItem(itemId, outputIndex, &j["item"]);
+    ResponsesItemState& st = responsesItems_[itemId];
+    if (!st.started) {
+      st.started = true;
+      IREvent s;
+      s.type = IREventType::ItemStarted;
+      s.itemId = itemId;
+      s.outputIndex = st.outputIndex;
+      s.item = parsed;
+      if (s.item.id.empty()) s.item.id = itemId;
+      out.push_back(std::move(s));
+    }
+    if (parsed.type == IRItemType::FunctionCall) sawToolCall_ = true;
+    st.item = parsed;
+    if (st.item.id.empty()) st.item.id = itemId;
+    if (!st.completed) {
+      IREvent done;
+      done.type = IREventType::ItemCompleted;
+      done.itemId = itemId;
+      done.outputIndex = st.outputIndex;
+      done.item = st.item;
+      out.push_back(std::move(done));
+      st.completed = true;
+    }
+  } else if (eventName == "response.completed" || eventName == "response.incomplete") {
+    if (j["response"].isObject()) {
+      const auto& r = j["response"];
+      if (r["id"].isString()) responseId_ = r["id"].asString();
+      if (r["model"].isString()) model_ = r["model"].asString();
+      if (r["usage"].isObject()) {
+        mergeUsage(parseUsageForProtocol(Protocol::OpenAIResponses, r["usage"]));
+      }
+      if (r["incomplete_details"].isObject() && r["incomplete_details"]["reason"].isString()) {
+        const std::string reason = r["incomplete_details"]["reason"].asString();
+        if (reason == "max_output_tokens") stopReason_ = "max_tokens";
+        else if (reason == "content_filter") stopReason_ = "content_filter";
+        else if (reason == "steered") stopReason_ = "end_turn";
+        else stopReason_ = "max_tokens";
+      }
+      if (eventName == "response.incomplete") {
+        const Json::Value* outArr = r["output"].isArray() ? &r["output"] : nullptr;
+        responsesCloseAllOpen(out, outArr);
+      } else {
+        const Json::Value* outArr = r["output"].isArray() ? &r["output"] : nullptr;
+        // Only close if items were not emitted via output_item.done; closing
+        // all uncompleted items keeps the IR nesting invariant intact.
+        bool anyOpen = false;
+        for (const auto& key : responsesOrder_) {
+          auto it = responsesItems_.find(key);
+          if (it != responsesItems_.end() && !it->second.completed) {
+            anyOpen = true;
+            break;
+          }
+        }
+        if (anyOpen) responsesCloseAllOpen(out, outArr);
+      }
+    }
+    IREvent u;
+    u.type = IREventType::UsageUpdated;
+    u.usage = usage_;
+    out.push_back(std::move(u));
+    if (stopReason_.empty() || stopReason_ == "end_turn") {
+      if (sawToolCall_) stopReason_ = "tool_use";
+      else if (stopReason_.empty()) stopReason_ = "end_turn";
+    }
+    auto fin = emitFinish();
+    out.insert(out.end(), fin.begin(), fin.end());
+  }
   return out;
 }
 
-std::vector<StreamEvent> StreamDecoder::processAnthropicJson(const std::string& eventName,
-                                                              const Json::Value& j) {
-  std::vector<StreamEvent> out;
+void StreamDecoder::anthropicCloseBlock(int index, std::vector<IREvent>& out) {
+  auto it = anthropicBlocks_.find(index);
+  if (it == anthropicBlocks_.end()) return;
+  AnthropicBlockState& st = it->second;
+  if (!st.started) {
+    st.started = true;
+    IREvent s;
+    s.type = IREventType::ItemStarted;
+    s.itemId = st.itemId;
+    s.outputIndex = st.outputIndex;
+    s.item = st.item;
+    out.push_back(std::move(s));
+  }
+  if (!st.completed) {
+    IRItem item = st.item;
+    if (item.id.empty()) item.id = st.itemId;
+    if (item.type == IRItemType::FunctionCall && item.arguments.empty()) item.arguments = "{}";
+    if (item.type == IRItemType::Reasoning && item.text.empty() && item.summary.empty() &&
+        item.signature.empty() && item.redactedData.empty()) {
+      // keep empty thinking block signature if present in raw
+    }
+    IREvent done;
+    done.type = IREventType::ItemCompleted;
+    done.itemId = st.itemId;
+    done.outputIndex = st.outputIndex;
+    done.item = item;
+    out.push_back(std::move(done));
+    st.completed = true;
+  }
+  anthropicBlocks_.erase(it);
+}
+
+void StreamDecoder::anthropicCloseAll(std::vector<IREvent>& out) {
+  std::vector<int> indices;
+  for (const auto& kv : anthropicBlocks_) indices.push_back(kv.first);
+  for (int idx : indices) anthropicCloseBlock(idx, out);
+}
+
+std::vector<IREvent> StreamDecoder::processAnthropicJson(const std::string& eventName,
+                                                         const Json::Value& j) {
+  std::vector<IREvent> out;
   if (eventName == "message_start") {
     if (j["message"].isObject()) {
       const auto& m = j["message"];
       if (m["id"].isString()) responseId_ = m["id"].asString();
       if (m["model"].isString()) model_ = m["model"].asString();
-      if (m["usage"].isObject()) mergeUsage(parseAnthropicUsageObj(m["usage"]));
+      if (m["usage"].isObject()) {
+        mergeUsage(parseUsageForProtocol(Protocol::AnthropicMessages, m["usage"]));
+      }
     }
     ensureStarted(out);
     return out;
   }
+  if (eventName == "error") {
+    std::string msg = "Upstream stream error";
+    std::string type = "api_error";
+    std::string code = "upstream_error";
+    if (j["error"].isObject()) {
+      if (j["error"]["message"].isString()) msg = j["error"]["message"].asString();
+      if (j["error"]["type"].isString()) {
+        type = j["error"]["type"].asString();
+        code = type;
+      }
+    }
+    ensureStarted(out);
+    failed_ = true;
+    terminated_ = true;
+    errorMessage_ = sanitizeForLog(msg, 400);
+    errorCode_ = code;
+    IREvent ev;
+    ev.type = IREventType::ResponseFailed;
+    ev.responseId = responseId_;
+    ev.model = model_;
+    ev.error.httpStatus = 502;
+    ev.error.type = type;
+    ev.error.code = code;
+    ev.error.message = errorMessage_;
+    ev.error.raw = j;
+    out.push_back(std::move(ev));
+    return out;
+  }
+  if (eventName == "ping") {
+    IREvent ping;
+    ping.type = IREventType::Ping;
+    out.push_back(std::move(ping));
+    return out;
+  }
   ensureStarted(out);
+
   if (eventName == "content_block_start") {
     int idx = j["index"].isIntegral() ? j["index"].asInt() : 0;
     const auto& cb = j["content_block"];
-    if (cb.isObject() && cb["type"].isString() && cb["type"].asString() == "tool_use") {
-      int toolIdx = nextAnthropicTool_++;
-      anthropicToolByBlock_[idx] = toolIdx;
-      StreamEvent s;
-      s.type = EventType::ToolCallStart;
-      s.toolIndex = toolIdx;
-      s.toolCallId = cb["id"].isString() ? cb["id"].asString() : "";
-      s.toolName = cb["name"].isString() ? cb["name"].asString() : "";
-      out.push_back(s);
+    AnthropicBlockState st;
+    st.itemId = generateItemId("item_");
+    st.item.raw = cb;
+    st.item.rawProtocol = "anthropic_messages";
+    if (cb.isObject() && cb["type"].isString()) {
+      const std::string type = cb["type"].asString();
+      st.kind = type;
+      if (type == "text") {
+        st.itemId = generateItemId("msg_");
+        st.item.type = IRItemType::Message;
+        st.item.role = "assistant";
+        st.item.id = st.itemId;
+        IRPart p;
+        p.type = "text";
+        p.text = cb["text"].isString() ? cb["text"].asString() : "";
+        st.item.parts.push_back(std::move(p));
+        if (!p.text.empty()) accumulatedText_ += p.text;
+      } else if (type == "thinking") {
+        st.itemId = generateItemId("rs_");
+        st.item.type = IRItemType::Reasoning;
+        st.item.id = st.itemId;
+        st.item.text = cb["thinking"].isString() ? cb["thinking"].asString() : "";
+        st.item.signature = cb["signature"].isString() ? cb["signature"].asString() : "";
+      } else if (type == "redacted_thinking") {
+        st.itemId = generateItemId("rs_");
+        st.item.type = IRItemType::Reasoning;
+        st.item.id = st.itemId;
+        st.item.redactedData = cb["data"].isString() ? cb["data"].asString() : "";
+      } else if (type == "tool_use") {
+        st.itemId = generateItemId("fc_");
+        st.item.type = IRItemType::FunctionCall;
+        st.item.id = st.itemId;
+        st.item.toolType = "function";
+        st.item.callId = cb["id"].isString() ? cb["id"].asString() : st.itemId;
+        st.item.name = cb["name"].isString() ? cb["name"].asString() : "";
+        st.item.arguments.clear();
+        sawToolCall_ = true;
+      } else if (type == "server_tool_use") {
+        st.itemId = generateItemId("fc_");
+        st.item.type = IRItemType::BuiltinToolCall;
+        st.item.id = cb["id"].isString() ? cb["id"].asString() : st.itemId;
+        st.item.callId = st.item.id;
+        st.item.name = cb["name"].isString() ? cb["name"].asString() : "";
+        st.item.toolType = st.item.name;
+        st.item.arguments = cb["input"].isObject() ? dumpJson(cb["input"]) : "{}";
+        sawToolCall_ = true;
+      } else if (type.find("_tool_result") != std::string::npos ||
+                 type == "mcp_tool_result" || type == "compaction") {
+        st.itemId = generateItemId("item_");
+        st.item.type = IRItemType::BuiltinToolOutput;
+        st.item.toolType = type;
+        st.item.callId = cb["tool_use_id"].isString() ? cb["tool_use_id"].asString() : "";
+      } else {
+        st.itemId = generateItemId("fc_");
+        st.item.type = IRItemType::BuiltinToolCall;
+        st.item.toolType = type;
+        st.item.id = cb["id"].isString() ? cb["id"].asString() : st.itemId;
+        st.item.callId = st.item.id;
+        st.item.name = cb["name"].isString() ? cb["name"].asString() : type;
+      }
+    } else {
+      st.kind = "unknown";
+      st.itemId = generateItemId("item_");
+      st.item.type = IRItemType::Unknown;
+    }
+    st.outputIndex = nextAnthropicOutputIndex_++;
+    st.started = false;
+    st.completed = false;
+    anthropicBlocks_[idx] = std::move(st);
+    // Emit ItemStarted immediately for blocks that receive deltas.
+    {
+      AnthropicBlockState& active = anthropicBlocks_[idx];
+      active.started = true;
+      IREvent s;
+      s.type = IREventType::ItemStarted;
+      s.itemId = active.itemId;
+      s.outputIndex = active.outputIndex;
+      s.item = active.item;
+      out.push_back(std::move(s));
     }
   } else if (eventName == "content_block_delta") {
     int idx = j["index"].isIntegral() ? j["index"].asInt() : 0;
+    auto it = anthropicBlocks_.find(idx);
+    if (it == anthropicBlocks_.end()) {
+      AnthropicBlockState st;
+      st.itemId = generateItemId("msg_");
+      st.kind = "text";
+      st.item.type = IRItemType::Message;
+      st.item.role = "assistant";
+      st.item.id = st.itemId;
+      IRPart p;
+      p.type = "text";
+      st.item.parts.push_back(std::move(p));
+      st.outputIndex = nextAnthropicOutputIndex_++;
+      st.started = true;
+      anthropicBlocks_[idx] = std::move(st);
+      IREvent s;
+      s.type = IREventType::ItemStarted;
+      s.itemId = anthropicBlocks_[idx].itemId;
+      s.outputIndex = anthropicBlocks_[idx].outputIndex;
+      s.item = anthropicBlocks_[idx].item;
+      out.push_back(std::move(s));
+      it = anthropicBlocks_.find(idx);
+    }
+    AnthropicBlockState& st = it->second;
     const auto& d = j["delta"];
     if (d.isObject() && d["type"].isString()) {
-      std::string dt = d["type"].asString();
+      const std::string dt = d["type"].asString();
       if (dt == "text_delta" && d["text"].isString()) {
-        std::string text = d["text"].asString();
+        const std::string text = d["text"].asString();
         if (!text.empty()) {
-          StreamEvent e;
-          e.type = EventType::TextDelta;
-          e.text = text;
+          if (st.item.parts.empty()) {
+            IRPart p;
+            p.type = "text";
+            st.item.parts.push_back(std::move(p));
+          }
+          st.item.parts.back().text += text;
           accumulatedText_ += text;
-          out.push_back(e);
+          IREvent e;
+          e.type = IREventType::TextDelta;
+          e.itemId = st.itemId;
+          e.outputIndex = st.outputIndex;
+          e.delta = text;
+          out.push_back(std::move(e));
         }
       } else if (dt == "thinking_delta" && d["thinking"].isString()) {
-        std::string text = d["thinking"].asString();
+        const std::string text = d["thinking"].asString();
         if (!text.empty()) {
-          StreamEvent e;
-          e.type = EventType::ReasoningDelta;
-          e.text = text;
+          st.item.text += text;
           accumulatedText_ += text;
-          out.push_back(e);
+          IREvent e;
+          e.type = IREventType::ReasoningDelta;
+          e.itemId = st.itemId;
+          e.outputIndex = st.outputIndex;
+          e.delta = text;
+          out.push_back(std::move(e));
         }
+      } else if (dt == "signature_delta" && d["signature"].isString()) {
+        st.item.signature += d["signature"].asString();
       } else if (dt == "input_json_delta" && d["partial_json"].isString()) {
-        int toolIdx = -1;
-        auto it = anthropicToolByBlock_.find(idx);
-        if (it != anthropicToolByBlock_.end()) {
-          toolIdx = it->second;
-        } else {
-          toolIdx = nextAnthropicTool_++;
-          anthropicToolByBlock_[idx] = toolIdx;
-          StreamEvent s;
-          s.type = EventType::ToolCallStart;
-          s.toolIndex = toolIdx;
-          out.push_back(s);
-        }
-        std::string partial = d["partial_json"].asString();
+        const std::string partial = d["partial_json"].asString();
         if (!partial.empty()) {
-          anthropicToolArgsSeen_.insert(toolIdx);
+          st.item.arguments += partial;
           accumulatedText_ += partial;
-          StreamEvent e;
-          e.type = EventType::ToolCallDelta;
-          e.toolIndex = toolIdx;
-          e.text = partial;
-          out.push_back(e);
+          IREvent e;
+          e.type = IREventType::FunctionCallArgsDelta;
+          e.itemId = st.itemId;
+          e.outputIndex = st.outputIndex;
+          e.delta = partial;
+          out.push_back(std::move(e));
         }
       }
     }
   } else if (eventName == "content_block_stop") {
     int idx = j["index"].isIntegral() ? j["index"].asInt() : 0;
-    auto it = anthropicToolByBlock_.find(idx);
-    if (it != anthropicToolByBlock_.end()) {
-      StreamEvent e;
-      e.type = EventType::ToolCallEnd;
-      e.toolIndex = it->second;
-      out.push_back(e);
-    }
+    anthropicCloseBlock(idx, out);
   } else if (eventName == "message_delta") {
     if (j["delta"].isObject() && j["delta"]["stop_reason"].isString()) {
-      stopReason_ = parseAnthropicStop(j["delta"]["stop_reason"].asString());
+      stopReason_ = finishReasonFromAnthropic(j["delta"]["stop_reason"].asString());
     }
-    if (j["usage"].isObject()) mergeUsage(parseAnthropicUsageObj(j["usage"]));
+    if (j["usage"].isObject()) {
+      Usage us = parseUsageForProtocol(Protocol::AnthropicMessages, j["usage"]);
+      if (!us.hasPrompt) us.promptTokens = 0;
+      mergeUsage(us);
+      IREvent u;
+      u.type = IREventType::UsageUpdated;
+      u.usage = usage_;
+      out.push_back(std::move(u));
+    }
   } else if (eventName == "message_stop") {
+    anthropicCloseAll(out);
+    if (stopReason_.empty() || stopReason_ == "end_turn") {
+      if (sawToolCall_) stopReason_ = "tool_use";
+      else if (stopReason_.empty()) stopReason_ = "end_turn";
+    }
     auto fin = emitFinish();
     out.insert(out.end(), fin.begin(), fin.end());
-  } else if (eventName == "error") {
-    std::string msg = "Upstream stream error";
-    std::string code;
-    if (j["error"].isObject()) {
-      if (j["error"]["message"].isString()) msg = j["error"]["message"].asString();
-      if (j["error"]["type"].isString()) code = j["error"]["type"].asString();
-    }
-    terminated_ = true;
-    auto e = emitError(msg, "upstream_error", code);
-    out.insert(out.end(), e.begin(), e.end());
-  } else if (eventName == "ping") {
-    // ignore
   }
   return out;
 }
 
-std::vector<StreamEvent> StreamDecoder::processEvent(const SseEvent& ev) {
-  std::vector<StreamEvent> out;
+std::vector<IREvent> StreamDecoder::processEvent(const SseEvent& ev) {
+  std::vector<IREvent> out;
   if (failed_ || finishEmitted_) return out;
   if (protocol_ == Protocol::OpenAIChat) {
     std::string data = trim(ev.data);
     if (data.empty()) return out;
     if (data == "[DONE]") {
       sawDone_ = true;
+      chatCloseText(out);
+      chatCloseReasoning(out);
+      chatCloseTools(out);
+      if (!chatFinishReason_.empty()) stopReason_ = finishReasonFromChat(chatFinishReason_);
+      if (stopReason_.empty() || stopReason_ == "end_turn") {
+        if (!chatTools_.empty()) stopReason_ = "tool_use";
+        else if (stopReason_.empty()) stopReason_ = "end_turn";
+      }
+      IREvent u;
+      u.type = IREventType::UsageUpdated;
+      u.usage = usage_;
+      out.push_back(std::move(u));
       auto fin = emitFinish();
       out.insert(out.end(), fin.begin(), fin.end());
       return out;
@@ -647,8 +1016,8 @@ std::vector<StreamEvent> StreamDecoder::processEvent(const SseEvent& ev) {
   return processAnthropicJson(name, j);
 }
 
-std::vector<StreamEvent> StreamDecoder::feed(const char* data, size_t len) {
-  std::vector<StreamEvent> out;
+std::vector<IREvent> StreamDecoder::feed(const char* data, size_t len) {
+  std::vector<IREvent> out;
   if (failed_ || finishEmitted_) return out;
   std::vector<SseEvent> events;
   try {
@@ -658,12 +1027,13 @@ std::vector<StreamEvent> StreamDecoder::feed(const char* data, size_t len) {
   }
   for (const auto& ev : events) {
     auto sub = processEvent(ev);
-    out.insert(out.end(), sub.begin(), sub.end());
+    out.insert(out.end(), std::make_move_iterator(sub.begin()),
+               std::make_move_iterator(sub.end()));
   }
   return out;
 }
 
-std::vector<StreamEvent> StreamDecoder::feedFrame(const std::string& frame) {
+std::vector<IREvent> StreamDecoder::feedFrame(const std::string& frame) {
   if (failed_ || finishEmitted_) return {};
   std::string trimmed = trim(frame);
   if (trimmed == "[DONE]") {
@@ -682,8 +1052,8 @@ std::vector<StreamEvent> StreamDecoder::feedFrame(const std::string& frame) {
   return processEvent(ev);
 }
 
-std::vector<StreamEvent> StreamDecoder::finish() {
-  std::vector<StreamEvent> out;
+std::vector<IREvent> StreamDecoder::finish() {
+  std::vector<IREvent> out;
   if (failed_ || finishEmitted_) return out;
   std::vector<SseEvent> events;
   try {
@@ -712,14 +1082,23 @@ std::vector<StreamEvent> StreamDecoder::finish() {
 
 // ============================== StreamEncoder ==============================
 
-StreamEncoder::StreamEncoder(Protocol clientProtocol, std::string model, std::string responseId)
-    : protocol_(clientProtocol), model_(std::move(model)), responseId_(std::move(responseId)) {}
+StreamEncoder::StreamEncoder(Protocol clientProtocol, std::string model, std::string responseId,
+                             std::string streamId, bool includeUsage)
+    : protocol_(clientProtocol),
+      model_(std::move(model)),
+      responseId_(std::move(responseId)),
+      streamId_(std::move(streamId)),
+      includeUsage_(includeUsage) {}
 
 StreamEncoder::Output StreamEncoder::make(const std::string& eventName,
                                           const Json::Value& payload) const {
   std::string data = dumpJson(payload);
   Output o;
-  o.sse = eventName.empty() ? encodeSseData(data) : encodeSse(eventName, data);
+  if (protocol_ == Protocol::OpenAIChat) {
+    o.sse = encodeSseData(data);
+  } else {
+    o.sse = encodeSse(eventName, data);
+  }
   o.wsFrame = data;
   return o;
 }
@@ -731,36 +1110,42 @@ StreamEncoder::Output StreamEncoder::makeData(const std::string& data) const {
   return o;
 }
 
-std::vector<StreamEncoder::Output> StreamEncoder::encode(const StreamEvent& ev) {
-  std::vector<Output> out;
-  if (!started_ && ev.type != EventType::Start && ev.type != EventType::Done &&
-      ev.type != EventType::Error) {
-    StreamEvent start;
-    start.type = EventType::Start;
-    auto pre = encode(start);
-    out.insert(out.end(), pre.begin(), pre.end());
-  }
-  switch (protocol_) {
-    case Protocol::OpenAIChat: {
-      auto sub = encodeChat(ev);
-      out.insert(out.end(), sub.begin(), sub.end());
-      return out;
-    }
-    case Protocol::OpenAIResponses: {
-      auto sub = encodeResponses(ev);
-      out.insert(out.end(), sub.begin(), sub.end());
-      return out;
-    }
-    case Protocol::AnthropicMessages: {
-      auto sub = encodeAnthropic(ev);
-      out.insert(out.end(), sub.begin(), sub.end());
-      return out;
-    }
-  }
-  return out;
+Json::Value StreamEncoder::responsesEvent(const std::string& type, Json::Value payload) {
+  payload["type"] = type;
+  payload["sequence_number"] = static_cast<Json::Int64>(nextSequence_++);
+  if (!streamId_.empty()) payload["stream_id"] = streamId_;
+  return payload;
 }
 
-std::vector<StreamEncoder::Output> StreamEncoder::encodeChat(const StreamEvent& ev) {
+Json::Value StreamEncoder::responsesInProgressObject() const {
+  Json::Value r(Json::objectValue);
+  r["id"] = "resp_" + responseId_;
+  r["object"] = "response";
+  r["created_at"] = static_cast<Json::Int64>(nowMs() / 1000);
+  r["status"] = "in_progress";
+  r["error"] = Json::Value(Json::nullValue);
+  r["incomplete_details"] = Json::Value(Json::nullValue);
+  r["model"] = model_;
+  r["output"] = Json::Value(Json::arrayValue);
+  r["usage"] = Json::Value(Json::nullValue);
+  return r;
+}
+
+std::vector<StreamEncoder::Output> StreamEncoder::encode(const IREvent& ev) {
+  switch (protocol_) {
+    case Protocol::OpenAIChat:
+      return encodeChat(ev);
+    case Protocol::OpenAIResponses:
+      return encodeResponses(ev);
+    case Protocol::AnthropicMessages:
+      return encodeAnthropic(ev);
+  }
+  return {};
+}
+
+// ---------- Chat SSE ----------
+
+std::vector<StreamEncoder::Output> StreamEncoder::encodeChat(const IREvent& ev) {
   std::vector<Output> out;
   auto base = [&]() {
     Json::Value j(Json::objectValue);
@@ -770,480 +1155,544 @@ std::vector<StreamEncoder::Output> StreamEncoder::encodeChat(const StreamEvent& 
     j["model"] = model_;
     return j;
   };
+  auto chunk = [&](Json::Value delta, const Json::Value& finishReason) {
+    Json::Value j = base();
+    Json::Value choices(Json::arrayValue);
+    Json::Value c(Json::objectValue);
+    c["index"] = 0;
+    c["delta"] = std::move(delta);
+    c["finish_reason"] = finishReason;
+    choices.append(c);
+    j["choices"] = choices;
+    out.push_back(make("", j));
+  };
+  if (ev.type != IREventType::ResponseStarted && !started_) {
+    IREvent st;
+    st.type = IREventType::ResponseStarted;
+    auto pre = encodeChat(st);
+    out.insert(out.end(), pre.begin(), pre.end());
+  }
   switch (ev.type) {
-    case EventType::Start: {
+    case IREventType::ResponseStarted: {
       if (started_) return out;
       started_ = true;
-      Json::Value j = base();
-      Json::Value choices(Json::arrayValue);
-      Json::Value c(Json::objectValue);
-      c["index"] = 0;
-      Json::Value d(Json::objectValue);
-      d["role"] = "assistant";
-      c["delta"] = d;
-      c["finish_reason"] = Json::Value(Json::nullValue);
-      choices.append(c);
-      j["choices"] = choices;
-      out.push_back(make("", j));
+      Json::Value delta(Json::objectValue);
+      delta["role"] = "assistant";
+      chunk(delta, Json::Value(Json::nullValue));
       return out;
     }
-    case EventType::TextDelta: {
-      Json::Value j = base();
-      Json::Value choices(Json::arrayValue);
-      Json::Value c(Json::objectValue);
-      c["index"] = 0;
-      Json::Value d(Json::objectValue);
-      d["content"] = ev.text;
-      c["delta"] = d;
-      c["finish_reason"] = Json::Value(Json::nullValue);
-      choices.append(c);
-      j["choices"] = choices;
-      out.push_back(make("", j));
+    case IREventType::TextDelta: {
+      Json::Value delta(Json::objectValue);
+      delta["content"] = ev.delta;
+      chunk(delta, Json::Value(Json::nullValue));
       return out;
     }
-    case EventType::ReasoningDelta: {
-      Json::Value j = base();
-      Json::Value choices(Json::arrayValue);
-      Json::Value c(Json::objectValue);
-      c["index"] = 0;
-      Json::Value d(Json::objectValue);
-      d["reasoning_content"] = ev.text;
-      c["delta"] = d;
-      c["finish_reason"] = Json::Value(Json::nullValue);
-      choices.append(c);
-      j["choices"] = choices;
-      out.push_back(make("", j));
+    case IREventType::ReasoningDelta: {
+      Json::Value delta(Json::objectValue);
+      delta["reasoning_content"] = ev.delta;
+      chunk(delta, Json::Value(Json::nullValue));
       return out;
     }
-    case EventType::ToolCallStart: {
-      std::string id = ev.toolCallId;
-      if (id.empty()) {
-        auto it = chatToolIds_.find(ev.toolIndex);
-        if (it == chatToolIds_.end()) {
-          id = "call_" + newId().substr(0, 20);
-          chatToolIds_[ev.toolIndex] = id;
-        } else {
-          id = it->second;
-        }
-      } else {
-        chatToolIds_[ev.toolIndex] = id;
-      }
-      Json::Value j = base();
-      Json::Value choices(Json::arrayValue);
-      Json::Value c(Json::objectValue);
-      c["index"] = 0;
-      Json::Value d(Json::objectValue);
+    case IREventType::ItemStarted: {
+      if (ev.item.type != IRItemType::FunctionCall) return out;
+      std::string itemId = ev.itemId.empty() ? ev.item.id : ev.itemId;
+      if (itemId.empty()) itemId = generateItemId("fc_");
+      ChatToolState& st = chatTools_[itemId];
+      if (st.started) return out;
+      st.started = true;
+      st.toolIndex = nextChatToolIndex_++;
+      st.id = ev.item.callId.empty() ? (ev.item.id.empty() ? "call_" + newId().substr(0, 20)
+                                                           : ev.item.id)
+                                     : ev.item.callId;
+      st.name = ev.item.name;
+      sawToolCall_ = true;
+      Json::Value delta(Json::objectValue);
       Json::Value tcs(Json::arrayValue);
       Json::Value tc(Json::objectValue);
-      tc["index"] = ev.toolIndex;
-      tc["id"] = id;
-      tc["type"] = "function";
+      tc["index"] = st.toolIndex;
+      tc["id"] = st.id;
+      tc["type"] = ev.item.toolType == "custom" ? "custom" : "function";
       Json::Value fn(Json::objectValue);
-      fn["name"] = ev.toolName;
+      fn["name"] = st.name;
       fn["arguments"] = "";
       tc["function"] = fn;
       tcs.append(tc);
-      d["tool_calls"] = tcs;
-      c["delta"] = d;
-      c["finish_reason"] = Json::Value(Json::nullValue);
-      choices.append(c);
-      j["choices"] = choices;
-      out.push_back(make("", j));
+      delta["tool_calls"] = tcs;
+      chunk(delta, Json::Value(Json::nullValue));
       return out;
     }
-    case EventType::ToolCallDelta: {
-      Json::Value j = base();
-      Json::Value choices(Json::arrayValue);
-      Json::Value c(Json::objectValue);
-      c["index"] = 0;
-      Json::Value d(Json::objectValue);
+    case IREventType::FunctionCallArgsDelta: {
+      std::string itemId = ev.itemId;
+      if (itemId.empty()) {
+        itemId = "fc_" + std::to_string(ev.outputIndex);
+      }
+      ChatToolState& st = chatTools_[itemId];
+      if (!st.started) {
+        st.started = true;
+        st.toolIndex = nextChatToolIndex_++;
+        st.id = "call_" + newId().substr(0, 20);
+        st.name = "";
+        sawToolCall_ = true;
+        Json::Value delta(Json::objectValue);
+        Json::Value tcs(Json::arrayValue);
+        Json::Value tc(Json::objectValue);
+        tc["index"] = st.toolIndex;
+        tc["id"] = st.id;
+        tc["type"] = "function";
+        Json::Value fn(Json::objectValue);
+        fn["name"] = st.name;
+        fn["arguments"] = "";
+        tc["function"] = fn;
+        tcs.append(tc);
+        delta["tool_calls"] = tcs;
+        chunk(delta, Json::Value(Json::nullValue));
+      }
+      Json::Value delta(Json::objectValue);
       Json::Value tcs(Json::arrayValue);
       Json::Value tc(Json::objectValue);
-      tc["index"] = ev.toolIndex;
+      tc["index"] = st.toolIndex;
       Json::Value fn(Json::objectValue);
-      fn["arguments"] = ev.text;
+      fn["arguments"] = ev.delta;
       tc["function"] = fn;
       tcs.append(tc);
-      d["tool_calls"] = tcs;
-      c["delta"] = d;
-      c["finish_reason"] = Json::Value(Json::nullValue);
-      choices.append(c);
-      j["choices"] = choices;
-      out.push_back(make("", j));
+      delta["tool_calls"] = tcs;
+      chunk(delta, Json::Value(Json::nullValue));
       return out;
     }
-    case EventType::ToolCallEnd:
+    case IREventType::ItemCompleted:
+    case IREventType::UsageUpdated:
+    case IREventType::Ping:
       return out;
-    case EventType::Finish: {
-      Json::Value j1 = base();
-      Json::Value choices(Json::arrayValue);
-      Json::Value c(Json::objectValue);
-      c["index"] = 0;
-      c["delta"] = Json::Value(Json::objectValue);
-      c["finish_reason"] = chatFinishReason(ev.stopReason);
-      choices.append(c);
-      j1["choices"] = choices;
-      out.push_back(make("", j1));
-      Json::Value j2 = base();
-      j2["choices"] = Json::Value(Json::arrayValue);
-      j2["usage"] = usageToChatJson(ev.usage);
-      out.push_back(make("", j2));
+    case IREventType::ResponseCompleted: {
+      if (finished_) return out;
       finished_ = true;
-      return out;
-    }
-    case EventType::Done: {
+      bool hasTools = sawToolCall_ || ev.stopReason == "tool_use";
+      chunk(Json::Value(Json::objectValue), finishReasonToChat(ev.stopReason, hasTools));
+      if (includeUsage_) {
+        Json::Value j = base();
+        j["choices"] = Json::Value(Json::arrayValue);
+        j["usage"] = usageForProtocol(Protocol::OpenAIChat, ev.usage);
+        out.push_back(make("", j));
+      }
       if (!doneSent_) {
         doneSent_ = true;
         out.push_back(makeData("[DONE]"));
       }
       return out;
     }
-    case EventType::Error: {
+    case IREventType::ResponseFailed: {
       Json::Value root(Json::objectValue);
       Json::Value err(Json::objectValue);
-      err["message"] = ev.text;
-      err["type"] = "api_error";
-      err["param"] = Json::Value(Json::nullValue);
-      err["code"] = ev.errorCode.empty() ? "upstream_error" : ev.errorCode;
+      err["message"] = ev.error.message;
+      err["type"] = ev.error.type.empty()
+                        ? (ev.error.httpStatus >= 500 ? "server_error" : "invalid_request_error")
+                        : ev.error.type;
+      err["param"] = ev.error.param ? Json::Value(*ev.error.param) : Json::Value(Json::nullValue);
+      err["code"] = ev.error.code.empty() ? "upstream_error" : ev.error.code;
       root["error"] = err;
       out.push_back(make("", root));
       if (!doneSent_) {
         doneSent_ = true;
         out.push_back(makeData("[DONE]"));
       }
+      finished_ = true;
       return out;
     }
   }
   return out;
 }
 
-std::vector<StreamEncoder::Output> StreamEncoder::encodeResponses(const StreamEvent& ev) {
+// ---------- Responses SSE / WebSocket ----------
+
+Json::Value StreamEncoder::responsesStreamItemJson(const IRItem& item, bool done,
+                                                    bool& include) const {
+  include = true;
+  if (item.rawProtocol == "openai_responses" && item.raw.isObject() &&
+      item.raw["type"].isString()) {
+    return item.raw;
+  }
+  if (done) {
+    return encodeIRItemForResponses(item, include);
+  }
+  Json::Value out(Json::objectValue);
+  std::string id = item.id;
+  if (item.type == IRItemType::Message) {
+    if (id.empty()) id = generateItemId("msg_");
+    out["type"] = "message";
+    out["id"] = id;
+    out["status"] = "in_progress";
+    out["role"] = "assistant";
+    out["content"] = Json::Value(Json::arrayValue);
+    return out;
+  }
+  if (item.type == IRItemType::Reasoning) {
+    if (id.empty()) id = generateItemId("rs_");
+    out["type"] = "reasoning";
+    out["id"] = id;
+    out["summary"] = Json::Value(Json::arrayValue);
+    return out;
+  }
+  if (item.type == IRItemType::FunctionCall) {
+    if (id.empty()) id = generateItemId("fc_");
+    if (item.toolType == "custom") {
+      out["type"] = "custom_tool_call";
+      out["id"] = id;
+      out["call_id"] = item.callId.empty() ? id : item.callId;
+      out["name"] = item.name;
+      out["input"] = "";
+      out["status"] = "in_progress";
+    } else {
+      out["type"] = "function_call";
+      out["id"] = id;
+      out["call_id"] = item.callId.empty() ? id : item.callId;
+      out["name"] = item.name;
+      out["arguments"] = "";
+      out["status"] = "in_progress";
+    }
+    return out;
+  }
+  if (item.raw.isObject() && !item.raw.empty()) return item.raw;
+  include = false;
+  return out;
+}
+
+void StreamEncoder::encodeResponsesItemStarted(const ResponsesItemState& st,
+                                               std::vector<Output>& out) {
+  bool include = false;
+  Json::Value itemJson = responsesStreamItemJson(st.item, false, include);
+  if (!include) return;
+  Json::Value added = responsesEvent("response.output_item.added", Json::objectValue);
+  added["output_index"] = st.outputIndex;
+  added["item"] = itemJson;
+  out.push_back(make("response.output_item.added", added));
+  if (st.item.type == IRItemType::Message) {
+    Json::Value part(Json::objectValue);
+    part["type"] = "output_text";
+    part["text"] = "";
+    part["annotations"] = Json::Value(Json::arrayValue);
+    Json::Value cp = responsesEvent("response.content_part.added", Json::objectValue);
+    cp["item_id"] = st.itemId;
+    cp["output_index"] = st.outputIndex;
+    cp["content_index"] = 0;
+    cp["part"] = part;
+    out.push_back(make("response.content_part.added", cp));
+  } else if (st.item.type == IRItemType::Reasoning) {
+    Json::Value part(Json::objectValue);
+    part["type"] = "summary_text";
+    part["text"] = "";
+    Json::Value spa = responsesEvent("response.reasoning_summary_part.added", Json::objectValue);
+    spa["item_id"] = st.itemId;
+    spa["output_index"] = st.outputIndex;
+    spa["summary_index"] = 0;
+    spa["part"] = part;
+    out.push_back(make("response.reasoning_summary_part.added", spa));
+  }
+}
+
+void StreamEncoder::encodeResponsesItemDone(ResponsesItemState& st, std::vector<Output>& out) {
+  IRItem item = st.item;
+  if (item.id.empty()) item.id = st.itemId;
+  if (item.type == IRItemType::Message && item.parts.empty() && !st.text.empty()) {
+    IRPart p;
+    p.type = "text";
+    p.text = st.text;
+    item.parts.push_back(std::move(p));
+  }
+  if (item.type == IRItemType::Message) {
+    int contentIndex = 0;
+    for (const auto& part : item.parts) {
+      if (part.type == "text") {
+        Json::Value done = responsesEvent("response.output_text.done", Json::objectValue);
+        done["item_id"] = st.itemId;
+        done["output_index"] = st.outputIndex;
+        done["content_index"] = contentIndex;
+        done["text"] = part.text;
+        done["logprobs"] = Json::Value(Json::arrayValue);
+        out.push_back(make("response.output_text.done", done));
+        Json::Value pj(Json::objectValue);
+        pj["type"] = "output_text";
+        pj["text"] = part.text;
+        pj["annotations"] = Json::Value(Json::arrayValue);
+        Json::Value cpd = responsesEvent("response.content_part.done", Json::objectValue);
+        cpd["item_id"] = st.itemId;
+        cpd["output_index"] = st.outputIndex;
+        cpd["content_index"] = contentIndex;
+        cpd["part"] = pj;
+        out.push_back(make("response.content_part.done", cpd));
+        contentIndex++;
+      } else if (part.type == "refusal") {
+        Json::Value done = responsesEvent("response.refusal.done", Json::objectValue);
+        done["item_id"] = st.itemId;
+        done["output_index"] = st.outputIndex;
+        done["content_index"] = contentIndex;
+        done["refusal"] = part.text;
+        out.push_back(make("response.refusal.done", done));
+        contentIndex++;
+      }
+    }
+  } else if (item.type == IRItemType::Reasoning) {
+    std::string text = item.text;
+    if (text.empty()) text = joinSummaries(item.summary);
+    if (text.empty()) text = st.reasoningText;
+    Json::Value done = responsesEvent("response.reasoning_summary_text.done", Json::objectValue);
+    done["item_id"] = st.itemId;
+    done["output_index"] = st.outputIndex;
+    done["summary_index"] = 0;
+    done["text"] = text;
+    out.push_back(make("response.reasoning_summary_text.done", done));
+    Json::Value part(Json::objectValue);
+    part["type"] = "summary_text";
+    part["text"] = text;
+    Json::Value pd = responsesEvent("response.reasoning_summary_part.done", Json::objectValue);
+    pd["item_id"] = st.itemId;
+    pd["output_index"] = st.outputIndex;
+    pd["summary_index"] = 0;
+    pd["part"] = part;
+    out.push_back(make("response.reasoning_summary_part.done", pd));
+  } else if (item.type == IRItemType::FunctionCall) {
+    const bool custom = item.toolType == "custom";
+    Json::Value done = responsesEvent(
+        custom ? "response.custom_tool_call_input.done"
+               : "response.function_call_arguments.done",
+        Json::objectValue);
+    done["item_id"] = st.itemId;
+    done["output_index"] = st.outputIndex;
+    if (custom) done["input"] = item.arguments;
+    else done["arguments"] = item.arguments;
+    out.push_back(make(custom ? "response.custom_tool_call_input.done"
+                             : "response.function_call_arguments.done",
+                       done));
+  }
+  bool include = false;
+  Json::Value itemJson = responsesStreamItemJson(item, true, include);
+  if (include) {
+    Json::Value oid = responsesEvent("response.output_item.done", Json::objectValue);
+    oid["output_index"] = st.outputIndex;
+    oid["item"] = itemJson;
+    out.push_back(make("response.output_item.done", oid));
+  }
+}
+
+std::vector<StreamEncoder::Output> StreamEncoder::encodeResponses(const IREvent& ev) {
   std::vector<Output> out;
-  auto evt = [&](const std::string& type, Json::Value payload) {
-    payload["type"] = type;
-    out.push_back(make(type, payload));
+  if (ev.type != IREventType::ResponseStarted && !started_) {
+    IREvent st;
+    st.type = IREventType::ResponseStarted;
+    auto pre = encodeResponses(st);
+    out.insert(out.end(), pre.begin(), pre.end());
+  }
+  auto ensureState = [&](const std::string& requestedId, const IRItem& source, int outputIndex,
+                         std::string& outId) -> ResponsesItemState& {
+    std::string itemId = requestedId;
+    if (itemId.empty()) itemId = source.id;
+    if (itemId.empty()) {
+      if (source.type == IRItemType::Message) itemId = generateItemId("msg_");
+      else if (source.type == IRItemType::Reasoning) itemId = generateItemId("rs_");
+      else if (source.type == IRItemType::FunctionCall) itemId = generateItemId("fc_");
+      else itemId = generateItemId("item_");
+    }
+    outId = itemId;
+    auto it = responsesItems_.find(itemId);
+    if (it != responsesItems_.end()) return it->second;
+    ResponsesItemState st;
+    st.itemId = itemId;
+    st.item = source;
+    if (st.item.id.empty()) st.item.id = itemId;
+    if (outputIndex >= 0) {
+      st.outputIndex = outputIndex;
+      nextResponsesOutputIndex_ = std::max(nextResponsesOutputIndex_, outputIndex + 1);
+    } else {
+      st.outputIndex = nextResponsesOutputIndex_++;
+    }
+    responsesItems_[itemId] = st;
+    responsesOrder_.push_back(itemId);
+    return responsesItems_[itemId];
   };
+
   switch (ev.type) {
-    case EventType::Start: {
+    case IREventType::ResponseStarted: {
       if (started_) return out;
       started_ = true;
-      responseCreatedEmitted_ = true;
-      Json::Value response(Json::objectValue);
-      response["id"] = "resp_" + responseId_;
-      response["object"] = "response";
-      response["created_at"] = static_cast<Json::Int64>(nowMs() / 1000);
-      response["status"] = "in_progress";
-      response["model"] = model_;
-      response["output"] = Json::Value(Json::arrayValue);
-      response["usage"] = Json::Value(Json::nullValue);
-      Json::Value p1(Json::objectValue);
-      p1["response"] = response;
-      evt("response.created", p1);
-      Json::Value p2(Json::objectValue);
-      p2["response"] = response;
-      evt("response.in_progress", p2);
+      Json::Value resp = responsesInProgressObject();
+      Json::Value p1 = responsesEvent("response.created", Json::objectValue);
+      p1["response"] = resp;
+      out.push_back(make("response.created", p1));
+      Json::Value p2 = responsesEvent("response.in_progress", Json::objectValue);
+      p2["response"] = resp;
+      out.push_back(make("response.in_progress", p2));
       return out;
     }
-    case EventType::TextDelta: {
-      if (openTextItem_ < 0) {
-        OutputItem item;
-        item.outputIndex = nextOutputIndex_++;
-        item.kind = 0;
-        item.itemId = "msg_" + newId();
-        item.text = ev.text;
-        outputItems_.push_back(item);
-        openTextItem_ = static_cast<int>(outputItems_.size()) - 1;
-        openReasoningItem_ = -1;
-        Json::Value added(Json::objectValue);
-        added["output_index"] = item.outputIndex;
-        Json::Value obj(Json::objectValue);
-        obj["type"] = "message";
-        obj["id"] = item.itemId;
-        obj["status"] = "in_progress";
-        obj["role"] = "assistant";
-        obj["content"] = Json::Value(Json::arrayValue);
-        added["item"] = obj;
-        evt("response.output_item.added", added);
-        Json::Value part(Json::objectValue);
-        part["type"] = "output_text";
-        part["text"] = "";
-        part["annotations"] = Json::Value(Json::arrayValue);
-        Json::Value cp(Json::objectValue);
-        cp["item_id"] = item.itemId;
-        cp["output_index"] = item.outputIndex;
-        cp["content_index"] = 0;
-        cp["part"] = part;
-        evt("response.content_part.added", cp);
-      } else {
-        outputItems_[static_cast<size_t>(openTextItem_)].text += ev.text;
-      }
-      const auto& item = outputItems_[static_cast<size_t>(openTextItem_)];
-      Json::Value delta(Json::objectValue);
-      delta["item_id"] = item.itemId;
-      delta["output_index"] = item.outputIndex;
-      delta["content_index"] = 0;
-      delta["delta"] = ev.text;
-      delta["logprobs"] = Json::Value(Json::arrayValue);
-      evt("response.output_text.delta", delta);
+    case IREventType::ItemStarted: {
+      std::string itemId;
+      ResponsesItemState& st = ensureState(ev.itemId, ev.item, ev.outputIndex, itemId);
+      if (st.added) return out;
+      st.added = true;
+      st.started = true;
+      if (ev.outputIndex >= 0) st.outputIndex = ev.outputIndex;
+      if (st.item.type == IRItemType::FunctionCall) sawToolCall_ = true;
+      encodeResponsesItemStarted(st, out);
       return out;
     }
-    case EventType::ReasoningDelta: {
-      if (openReasoningItem_ < 0) {
-        openTextItem_ = -1;
-        OutputItem item;
-        item.outputIndex = nextOutputIndex_++;
-        item.kind = 1;
-        item.itemId = "rs_" + newId();
-        item.text = ev.text;
-        outputItems_.push_back(item);
-        openReasoningItem_ = static_cast<int>(outputItems_.size()) - 1;
-        Json::Value added(Json::objectValue);
-        added["output_index"] = item.outputIndex;
-        Json::Value obj(Json::objectValue);
-        obj["type"] = "reasoning";
-        obj["id"] = item.itemId;
-        obj["summary"] = Json::Value(Json::arrayValue);
-        added["item"] = obj;
-        evt("response.output_item.added", added);
-        Json::Value part(Json::objectValue);
-        part["type"] = "summary_text";
-        part["text"] = "";
-        Json::Value spa(Json::objectValue);
-        spa["item_id"] = item.itemId;
-        spa["output_index"] = item.outputIndex;
-        spa["summary_index"] = 0;
-        spa["part"] = part;
-        evt("response.reasoning_summary_part.added", spa);
-      } else {
-        outputItems_[static_cast<size_t>(openReasoningItem_)].text += ev.text;
-      }
-      const auto& item = outputItems_[static_cast<size_t>(openReasoningItem_)];
-      Json::Value delta(Json::objectValue);
-      delta["item_id"] = item.itemId;
-      delta["output_index"] = item.outputIndex;
-      delta["summary_index"] = 0;
-      delta["delta"] = ev.text;
-      evt("response.reasoning_summary_text.delta", delta);
-      return out;
-    }
-    case EventType::ToolCallStart: {
-      openTextItem_ = -1;
-      openReasoningItem_ = -1;
-      ToolState& st = tools_[ev.toolIndex];
+    case IREventType::TextDelta: {
+      std::string itemId;
+      IRItem seed;
+      seed.type = IRItemType::Message;
+      seed.role = "assistant";
+      seed.rawProtocol = "openai_responses";
+      ResponsesItemState& st = ensureState(ev.itemId, seed, -1, itemId);
       if (!st.added) {
-        st.itemId = "fc_" + newId();
-        st.callId = ev.toolCallId.empty() ? ("call_" + newId().substr(0, 20)) : ev.toolCallId;
-        st.name = ev.toolName;
-        st.outputIndex = nextOutputIndex_++;
         st.added = true;
-        OutputItem item;
-        item.outputIndex = st.outputIndex;
-        item.kind = 2;
-        item.itemId = st.itemId;
-        item.toolIndex = ev.toolIndex;
-        outputItems_.push_back(item);
-        Json::Value added(Json::objectValue);
-        added["output_index"] = st.outputIndex;
-        Json::Value obj(Json::objectValue);
-        obj["type"] = "function_call";
-        obj["id"] = st.itemId;
-        obj["call_id"] = st.callId;
-        obj["name"] = st.name;
-        obj["arguments"] = "";
-        obj["status"] = "in_progress";
-        added["item"] = obj;
-        evt("response.output_item.added", added);
+        st.started = true;
+        encodeResponsesItemStarted(st, out);
       }
-      return out;
-    }
-    case EventType::ToolCallDelta: {
-      ToolState& st = tools_[ev.toolIndex];
-      if (!st.added) {
-        openTextItem_ = -1;
-        openReasoningItem_ = -1;
-        st.itemId = "fc_" + newId();
-        st.callId = "call_" + newId().substr(0, 20);
-        st.outputIndex = nextOutputIndex_++;
-        st.added = true;
-        OutputItem item;
-        item.outputIndex = st.outputIndex;
-        item.kind = 2;
-        item.itemId = st.itemId;
-        item.toolIndex = ev.toolIndex;
-        outputItems_.push_back(item);
-        Json::Value added(Json::objectValue);
-        added["output_index"] = st.outputIndex;
-        Json::Value obj(Json::objectValue);
-        obj["type"] = "function_call";
-        obj["id"] = st.itemId;
-        obj["call_id"] = st.callId;
-        obj["name"] = st.name;
-        obj["arguments"] = "";
-        obj["status"] = "in_progress";
-        added["item"] = obj;
-        evt("response.output_item.added", added);
+      st.text += ev.delta;
+      if (st.item.parts.empty() || st.item.parts.back().type != "text") {
+        IRPart p;
+        p.type = "text";
+        st.item.parts.push_back(std::move(p));
       }
-      st.args += ev.text;
-      Json::Value delta(Json::objectValue);
-      delta["item_id"] = st.itemId;
+      st.item.parts.back().text += ev.delta;
+      Json::Value delta = responsesEvent("response.output_text.delta", Json::objectValue);
+      delta["item_id"] = itemId;
       delta["output_index"] = st.outputIndex;
-      delta["delta"] = ev.text;
-      evt("response.function_call_arguments.delta", delta);
+      delta["content_index"] = 0;
+      delta["delta"] = ev.delta;
+      delta["logprobs"] = Json::Value(Json::arrayValue);
+      out.push_back(make("response.output_text.delta", delta));
       return out;
     }
-    case EventType::ToolCallEnd:
+    case IREventType::ReasoningDelta: {
+      std::string itemId;
+      IRItem seed;
+      seed.type = IRItemType::Reasoning;
+      seed.rawProtocol = "openai_responses";
+      ResponsesItemState& st = ensureState(ev.itemId, seed, -1, itemId);
+      if (!st.added) {
+        st.added = true;
+        st.started = true;
+        encodeResponsesItemStarted(st, out);
+      }
+      st.reasoningText += ev.delta;
+      st.item.text += ev.delta;
+      Json::Value delta = responsesEvent("response.reasoning_summary_text.delta", Json::objectValue);
+      delta["item_id"] = itemId;
+      delta["output_index"] = st.outputIndex;
+      delta["summary_index"] = 0;
+      delta["delta"] = ev.delta;
+      out.push_back(make("response.reasoning_summary_text.delta", delta));
       return out;
-    case EventType::Finish: {
-      if (finished_) return out;
+    }
+    case IREventType::FunctionCallArgsDelta: {
+      std::string itemId;
+      IRItem seed;
+      seed.type = IRItemType::FunctionCall;
+      seed.toolType = "function";
+      seed.rawProtocol = "openai_responses";
+      ResponsesItemState& st = ensureState(ev.itemId, seed, -1, itemId);
+      if (!st.added) {
+        st.added = true;
+        st.started = true;
+        sawToolCall_ = true;
+        encodeResponsesItemStarted(st, out);
+      }
+      st.arguments += ev.delta;
+      st.item.arguments += ev.delta;
+      const bool custom = st.item.toolType == "custom";
+      Json::Value delta = responsesEvent(
+          custom ? "response.custom_tool_call_input.delta"
+                 : "response.function_call_arguments.delta",
+          Json::objectValue);
+      delta["item_id"] = itemId;
+      delta["output_index"] = st.outputIndex;
+      delta["delta"] = ev.delta;
+      out.push_back(make(custom ? "response.custom_tool_call_input.delta"
+                                : "response.function_call_arguments.delta",
+                         delta));
+      return out;
+    }
+    case IREventType::ItemCompleted: {
+      std::string itemId;
+      ResponsesItemState& st = ensureState(ev.itemId, ev.item, ev.outputIndex, itemId);
+      if (ev.outputIndex >= 0) st.outputIndex = ev.outputIndex;
+      if (!st.added) {
+        st.added = true;
+        st.started = true;
+        if (ev.item.type == IRItemType::FunctionCall) sawToolCall_ = true;
+        encodeResponsesItemStarted(st, out);
+      }
+      st.item = ev.item;
+      if (st.item.id.empty()) st.item.id = itemId;
+      if (st.item.type == IRItemType::FunctionCall) sawToolCall_ = true;
+      if (!st.done) {
+        encodeResponsesItemDone(st, out);
+        st.done = true;
+      }
+      return out;
+    }
+    case IREventType::UsageUpdated:
+      return out;
+    case IREventType::Ping:
+      return out;
+    case IREventType::ResponseCompleted: {
+      for (const auto& key : responsesOrder_) {
+        auto it = responsesItems_.find(key);
+        if (it == responsesItems_.end()) continue;
+        ResponsesItemState& st = it->second;
+        if (st.done) continue;
+        if (!st.added) {
+          st.added = true;
+          st.started = true;
+          encodeResponsesItemStarted(st, out);
+        }
+        encodeResponsesItemDone(st, out);
+        st.done = true;
+      }
+      IRResponse resp;
+      resp.id = "resp_" + responseId_;
+      resp.model = model_;
+      resp.finishReason = ev.stopReason;
+      resp.usage = ev.usage;
+      for (const auto& key : responsesOrder_) {
+        auto it = responsesItems_.find(key);
+        if (it != responsesItems_.end()) resp.output.push_back(it->second.item);
+      }
+      Json::Value responseJson = encodeResponse(Protocol::OpenAIResponses, resp, model_, responseId_);
+      bool incomplete = false;
+      std::string status = finishReasonToResponsesStatus(ev.stopReason, incomplete);
+      std::string eventName = incomplete ? "response.incomplete" : "response.completed";
+      Json::Value payload = responsesEvent(eventName, Json::objectValue);
+      payload["response"] = responseJson;
+      out.push_back(make(eventName, payload));
       finished_ = true;
-      for (const auto& item : outputItems_) {
-        if (item.kind == 0) {
-          Json::Value done(Json::objectValue);
-          done["item_id"] = item.itemId;
-          done["output_index"] = item.outputIndex;
-          done["content_index"] = 0;
-          done["text"] = item.text;
-          done["logprobs"] = Json::Value(Json::arrayValue);
-          evt("response.output_text.done", done);
-          Json::Value part(Json::objectValue);
-          part["type"] = "output_text";
-          part["text"] = item.text;
-          part["annotations"] = Json::Value(Json::arrayValue);
-          Json::Value cpd(Json::objectValue);
-          cpd["item_id"] = item.itemId;
-          cpd["output_index"] = item.outputIndex;
-          cpd["content_index"] = 0;
-          cpd["part"] = part;
-          evt("response.content_part.done", cpd);
-          Json::Value oid(Json::objectValue);
-          oid["output_index"] = item.outputIndex;
-          Json::Value obj(Json::objectValue);
-          obj["type"] = "message";
-          obj["id"] = item.itemId;
-          obj["status"] = "completed";
-          obj["role"] = "assistant";
-          Json::Value content(Json::arrayValue);
-          Json::Value c(Json::objectValue);
-          c["type"] = "output_text";
-          c["text"] = item.text;
-          c["annotations"] = Json::Value(Json::arrayValue);
-          content.append(c);
-          obj["content"] = content;
-          oid["item"] = obj;
-          evt("response.output_item.done", oid);
-        } else if (item.kind == 1) {
-          Json::Value done(Json::objectValue);
-          done["item_id"] = item.itemId;
-          done["output_index"] = item.outputIndex;
-          done["summary_index"] = 0;
-          done["text"] = item.text;
-          evt("response.reasoning_summary_text.done", done);
-          Json::Value oid(Json::objectValue);
-          oid["output_index"] = item.outputIndex;
-          Json::Value obj(Json::objectValue);
-          obj["type"] = "reasoning";
-          obj["id"] = item.itemId;
-          Json::Value summary(Json::arrayValue);
-          Json::Value s(Json::objectValue);
-          s["type"] = "summary_text";
-          s["text"] = item.text;
-          summary.append(s);
-          obj["summary"] = summary;
-          oid["item"] = obj;
-          evt("response.output_item.done", oid);
-        } else if (item.kind == 2) {
-          auto it = tools_.find(item.toolIndex);
-          if (it == tools_.end()) continue;
-          const ToolState& st = it->second;
-          Json::Value argDone(Json::objectValue);
-          argDone["item_id"] = st.itemId;
-          argDone["output_index"] = st.outputIndex;
-          argDone["arguments"] = st.args;
-          evt("response.function_call_arguments.done", argDone);
-          Json::Value oid(Json::objectValue);
-          oid["output_index"] = st.outputIndex;
-          Json::Value obj(Json::objectValue);
-          obj["type"] = "function_call";
-          obj["id"] = st.itemId;
-          obj["call_id"] = st.callId;
-          obj["name"] = st.name;
-          obj["arguments"] = st.args;
-          obj["status"] = "completed";
-          oid["item"] = obj;
-          evt("response.output_item.done", oid);
-        }
-      }
-      // Final response object.
-      bool incomplete = ev.stopReason == "max_tokens" || ev.stopReason == "content_filter";
-      Json::Value response(Json::objectValue);
-      response["id"] = "resp_" + responseId_;
-      response["object"] = "response";
-      response["created_at"] = static_cast<Json::Int64>(nowMs() / 1000);
-      response["status"] = incomplete ? "incomplete" : "completed";
-      if (incomplete) {
-        Json::Value det(Json::objectValue);
-        det["reason"] = ev.stopReason == "max_tokens" ? "max_output_tokens" : "content_filter";
-        response["incomplete_details"] = det;
-      } else {
-        response["incomplete_details"] = Json::Value(Json::nullValue);
-      }
-      response["model"] = model_;
-      Json::Value output(Json::arrayValue);
-      for (const auto& item : outputItems_) {
-        if (item.kind == 0) {
-          Json::Value obj(Json::objectValue);
-          obj["type"] = "message";
-          obj["id"] = item.itemId;
-          obj["status"] = "completed";
-          obj["role"] = "assistant";
-          Json::Value content(Json::arrayValue);
-          Json::Value c(Json::objectValue);
-          c["type"] = "output_text";
-          c["text"] = item.text;
-          c["annotations"] = Json::Value(Json::arrayValue);
-          content.append(c);
-          obj["content"] = content;
-          output.append(obj);
-        } else if (item.kind == 1) {
-          Json::Value obj(Json::objectValue);
-          obj["type"] = "reasoning";
-          obj["id"] = item.itemId;
-          Json::Value summary(Json::arrayValue);
-          Json::Value s(Json::objectValue);
-          s["type"] = "summary_text";
-          s["text"] = item.text;
-          summary.append(s);
-          obj["summary"] = summary;
-          output.append(obj);
-        } else if (item.kind == 2) {
-          auto it = tools_.find(item.toolIndex);
-          if (it == tools_.end()) continue;
-          const ToolState& st = it->second;
-          Json::Value obj(Json::objectValue);
-          obj["type"] = "function_call";
-          obj["id"] = st.itemId;
-          obj["call_id"] = st.callId;
-          obj["name"] = st.name;
-          obj["arguments"] = st.args;
-          obj["status"] = "completed";
-          output.append(obj);
-        }
-      }
-      response["output"] = output;
-      response["usage"] = usageToResponsesJson(ev.usage);
-      Json::Value payload(Json::objectValue);
-      payload["response"] = response;
-      evt(incomplete ? "response.incomplete" : "response.completed", payload);
       return out;
     }
-    case EventType::Done:
-      return out;
-    case EventType::Error: {
-      Json::Value payload(Json::objectValue);
-      payload["code"] = ev.errorCode.empty() ? "upstream_error" : ev.errorCode;
-      payload["message"] = ev.text;
-      payload["param"] = Json::Value(Json::nullValue);
-      evt("error", payload);
+    case IREventType::ResponseFailed: {
+      Json::Value err(Json::objectValue);
+      err["type"] = ev.error.type.empty()
+                        ? (ev.error.httpStatus >= 500 ? "server_error" : "invalid_request_error")
+                        : ev.error.type;
+      err["code"] = ev.error.code;
+      err["message"] = ev.error.message;
+      err["param"] = ev.error.param ? Json::Value(*ev.error.param) : Json::Value(Json::nullValue);
+      Json::Value payload = responsesEvent("error", Json::objectValue);
+      payload.removeMember("stream_id");
+      payload["status"] = ev.error.httpStatus;
+      payload["error"] = err;
+      out.push_back(make("error", payload));
+      IRResponse resp;
+      resp.id = "resp_" + responseId_;
+      resp.model = model_;
+      resp.status = "failed";
+      resp.error = err;
+      resp.usage = ev.usage;
+      for (const auto& key : responsesOrder_) {
+        auto it = responsesItems_.find(key);
+        if (it != responsesItems_.end()) resp.output.push_back(it->second.item);
+      }
+      Json::Value responseJson = encodeResponse(Protocol::OpenAIResponses, resp, model_, responseId_);
+      Json::Value failed = responsesEvent("response.failed", Json::objectValue);
+      failed["response"] = responseJson;
+      out.push_back(make("response.failed", failed));
       finished_ = true;
       return out;
     }
@@ -1251,22 +1700,30 @@ std::vector<StreamEncoder::Output> StreamEncoder::encodeResponses(const StreamEv
   return out;
 }
 
-std::vector<StreamEncoder::Output> StreamEncoder::encodeAnthropic(const StreamEvent& ev) {
+// ---------- Anthropic SSE ----------
+
+std::vector<StreamEncoder::Output> StreamEncoder::encodeAnthropic(const IREvent& ev) {
   std::vector<Output> out;
   auto evt = [&](const std::string& type, Json::Value payload) {
     payload["type"] = type;
     out.push_back(make(type, payload));
   };
-  auto closeBlock = [&](int index) {
-    if (index < 0) return;
-    if (!openBlocks_.count(index)) return;
-    openBlocks_.erase(index);
+  auto startBlock = [&](AnthropicItemState& st, Json::Value block) {
+    st.blockIndex = nextBlockIndex_++;
+    st.blockOpen = true;
     Json::Value p(Json::objectValue);
-    p["index"] = index;
-    evt("content_block_stop", p);
+    p["index"] = st.blockIndex;
+    p["content_block"] = std::move(block);
+    evt("content_block_start", p);
   };
+  if (ev.type != IREventType::ResponseStarted && !started_) {
+    IREvent st;
+    st.type = IREventType::ResponseStarted;
+    auto pre = encodeAnthropic(st);
+    out.insert(out.end(), pre.begin(), pre.end());
+  }
   switch (ev.type) {
-    case EventType::Start: {
+    case IREventType::ResponseStarted: {
       if (started_) return out;
       started_ = true;
       Json::Value message(Json::objectValue);
@@ -1277,156 +1734,273 @@ std::vector<StreamEncoder::Output> StreamEncoder::encodeAnthropic(const StreamEv
       message["content"] = Json::Value(Json::arrayValue);
       message["stop_reason"] = Json::Value(Json::nullValue);
       message["stop_sequence"] = Json::Value(Json::nullValue);
-      Json::Value usage(Json::objectValue);
-      int64_t inputTokens = 0;
-      if (ev.usage.hasPrompt) {
-        inputTokens = ev.usage.promptTokens - ev.usage.cacheReadTokens - ev.usage.cacheWriteTokens;
-        if (inputTokens < 0) inputTokens = 0;
-      }
-      usage["input_tokens"] = static_cast<Json::Int64>(inputTokens);
-      usage["output_tokens"] = 0;
-      if (ev.usage.cacheReadTokens > 0) {
-        usage["cache_read_input_tokens"] = static_cast<Json::Int64>(ev.usage.cacheReadTokens);
-      }
-      if (ev.usage.cacheWriteTokens > 0) {
-        usage["cache_creation_input_tokens"] =
-            static_cast<Json::Int64>(ev.usage.cacheWriteTokens);
-      }
+      Json::Value usage = usageForProtocol(Protocol::AnthropicMessages, ev.usage);
+      usage["output_tokens"] = static_cast<Json::Int64>(ev.usage.completionTokens);
       message["usage"] = usage;
       Json::Value p(Json::objectValue);
       p["message"] = message;
       evt("message_start", p);
       return out;
     }
-    case EventType::TextDelta: {
-      if (thinkingBlockIndex_ >= 0) {
-        closeBlock(thinkingBlockIndex_);
-        thinkingBlockIndex_ = -1;
+    case IREventType::ItemStarted: {
+      std::string itemId = ev.itemId.empty() ? ev.item.id : ev.itemId;
+      if (itemId.empty()) itemId = generateItemId("item_");
+      AnthropicItemState& st = anthropicItems_[itemId];
+      if (ev.item.type == IRItemType::FunctionCall) {
+        sawToolCall_ = true;
+        if (st.blockIndex < 0) {
+          Json::Value block(Json::objectValue);
+          block["type"] = "tool_use";
+          block["id"] = ev.item.callId.empty() ? (ev.item.id.empty() ? itemId : ev.item.id)
+                                               : ev.item.callId;
+          block["name"] = ev.item.name;
+          block["input"] = Json::Value(Json::objectValue);
+          startBlock(st, block);
+          st.kind = "tool_use";
+        }
+      } else if (ev.item.type == IRItemType::Reasoning && !ev.item.redactedData.empty()) {
+        Json::Value block(Json::objectValue);
+        block["type"] = "redacted_thinking";
+        block["data"] = ev.item.redactedData;
+        startBlock(st, block);
+        st.kind = "redacted_thinking";
+      } else if (ev.item.type == IRItemType::BuiltinToolCall ||
+                 ev.item.type == IRItemType::BuiltinToolOutput ||
+                 ev.item.type == IRItemType::Unknown) {
+        if (ev.item.rawProtocol == "anthropic_messages" && ev.item.raw.isObject() &&
+            ev.item.raw["type"].isString()) {
+          startBlock(st, ev.item.raw);
+          st.kind = "builtin";
+        }
+      } else if (ev.item.type == IRItemType::Message) {
+        st.kind = "text";
+      } else if (ev.item.type == IRItemType::Reasoning) {
+        st.kind = "thinking";
       }
-      if (textBlockIndex_ < 0) {
-        textBlockIndex_ = nextBlockIndex_++;
-        openBlocks_.insert(textBlockIndex_);
-        Json::Value cb(Json::objectValue);
-        cb["type"] = "text";
-        cb["text"] = "";
-        Json::Value p(Json::objectValue);
-        p["index"] = textBlockIndex_;
-        p["content_block"] = cb;
-        evt("content_block_start", p);
+      return out;
+    }
+    case IREventType::TextDelta: {
+      std::string itemId = ev.itemId;
+      if (itemId.empty()) itemId = "msg_" + std::to_string(ev.outputIndex);
+      AnthropicItemState& st = anthropicItems_[itemId];
+      if (st.blockIndex < 0) {
+        Json::Value block(Json::objectValue);
+        block["type"] = "text";
+        block["text"] = "";
+        startBlock(st, block);
+        st.kind = "text";
       }
+      st.text += ev.delta;
       Json::Value d(Json::objectValue);
       d["type"] = "text_delta";
-      d["text"] = ev.text;
+      d["text"] = ev.delta;
       Json::Value p(Json::objectValue);
-      p["index"] = textBlockIndex_;
+      p["index"] = st.blockIndex;
       p["delta"] = d;
       evt("content_block_delta", p);
       return out;
     }
-    case EventType::ReasoningDelta: {
-      if (textBlockIndex_ >= 0) {
-        closeBlock(textBlockIndex_);
-        textBlockIndex_ = -1;
+    case IREventType::ReasoningDelta: {
+      std::string itemId = ev.itemId;
+      if (itemId.empty()) itemId = "rs_" + std::to_string(ev.outputIndex);
+      AnthropicItemState& st = anthropicItems_[itemId];
+      if (st.blockIndex < 0) {
+        Json::Value block(Json::objectValue);
+        block["type"] = "thinking";
+        block["thinking"] = "";
+        block["signature"] = "";
+        startBlock(st, block);
+        st.kind = "thinking";
       }
-      if (thinkingBlockIndex_ < 0) {
-        thinkingBlockIndex_ = nextBlockIndex_++;
-        openBlocks_.insert(thinkingBlockIndex_);
-        Json::Value cb(Json::objectValue);
-        cb["type"] = "thinking";
-        cb["thinking"] = "";
-        Json::Value p(Json::objectValue);
-        p["index"] = thinkingBlockIndex_;
-        p["content_block"] = cb;
-        evt("content_block_start", p);
-      }
+      st.text += ev.delta;
       Json::Value d(Json::objectValue);
       d["type"] = "thinking_delta";
-      d["thinking"] = ev.text;
+      d["thinking"] = ev.delta;
       Json::Value p(Json::objectValue);
-      p["index"] = thinkingBlockIndex_;
+      p["index"] = st.blockIndex;
       p["delta"] = d;
       evt("content_block_delta", p);
       return out;
     }
-    case EventType::ToolCallStart: {
-      if (textBlockIndex_ >= 0) {
-        closeBlock(textBlockIndex_);
-        textBlockIndex_ = -1;
+    case IREventType::FunctionCallArgsDelta: {
+      std::string itemId = ev.itemId;
+      if (itemId.empty()) itemId = "fc_" + std::to_string(ev.outputIndex);
+      AnthropicItemState& st = anthropicItems_[itemId];
+      if (st.blockIndex < 0) {
+        Json::Value block(Json::objectValue);
+        block["type"] = "tool_use";
+        block["id"] = itemId;
+        block["name"] = "";
+        block["input"] = Json::Value(Json::objectValue);
+        startBlock(st, block);
+        st.kind = "tool_use";
+        sawToolCall_ = true;
       }
-      if (thinkingBlockIndex_ >= 0) {
-        closeBlock(thinkingBlockIndex_);
-        thinkingBlockIndex_ = -1;
-      }
-      auto it = toolBlockIndex_.find(ev.toolIndex);
-      if (it != toolBlockIndex_.end()) return out;
-      int idx = nextBlockIndex_++;
-      toolBlockIndex_[ev.toolIndex] = idx;
-      openBlocks_.insert(idx);
-      Json::Value cb(Json::objectValue);
-      cb["type"] = "tool_use";
-      cb["id"] = ev.toolCallId.empty() ? ("toolu_" + newId().substr(0, 20)) : ev.toolCallId;
-      cb["name"] = ev.toolName;
-      cb["input"] = Json::Value(Json::objectValue);
-      Json::Value p(Json::objectValue);
-      p["index"] = idx;
-      p["content_block"] = cb;
-      evt("content_block_start", p);
-      return out;
-    }
-    case EventType::ToolCallDelta: {
-      auto it = toolBlockIndex_.find(ev.toolIndex);
-      if (it == toolBlockIndex_.end()) {
-        StreamEvent start;
-        start.type = EventType::ToolCallStart;
-        start.toolIndex = ev.toolIndex;
-        auto pre = encodeAnthropic(start);
-        out.insert(out.end(), pre.begin(), pre.end());
-        it = toolBlockIndex_.find(ev.toolIndex);
-      }
+      st.arguments += ev.delta;
       Json::Value d(Json::objectValue);
       d["type"] = "input_json_delta";
-      d["partial_json"] = ev.text;
+      d["partial_json"] = ev.delta;
       Json::Value p(Json::objectValue);
-      p["index"] = it->second;
+      p["index"] = st.blockIndex;
       p["delta"] = d;
       evt("content_block_delta", p);
       return out;
     }
-    case EventType::ToolCallEnd: {
-      auto it = toolBlockIndex_.find(ev.toolIndex);
-      if (it != toolBlockIndex_.end()) {
-        closeBlock(it->second);
-        toolBlockIndex_.erase(it);
+    case IREventType::ItemCompleted: {
+      std::string itemId = ev.itemId.empty() ? ev.item.id : ev.itemId;
+      if (itemId.empty()) itemId = generateItemId("item_");
+      AnthropicItemState& st = anthropicItems_[itemId];
+      const IRItem& item = ev.item;
+      if (item.type == IRItemType::Message) {
+        std::string text = st.text;
+        if (!st.blockOpen && item.parts.size() == 1 && item.parts[0].type == "text") {
+          text = item.parts[0].text;
+        }
+        if (st.blockIndex < 0 && !text.empty()) {
+          Json::Value block(Json::objectValue);
+          block["type"] = "text";
+          block["text"] = "";
+          startBlock(st, block);
+          st.kind = "text";
+          Json::Value d(Json::objectValue);
+          d["type"] = "text_delta";
+          d["text"] = text;
+          Json::Value p(Json::objectValue);
+          p["index"] = st.blockIndex;
+          p["delta"] = d;
+          evt("content_block_delta", p);
+        }
+        if (st.blockOpen) {
+          Json::Value p(Json::objectValue);
+          p["index"] = st.blockIndex;
+          evt("content_block_stop", p);
+          st.blockOpen = false;
+        }
+      } else if (item.type == IRItemType::Reasoning) {
+        if (st.blockIndex < 0) {
+          std::string text = item.text;
+          if (text.empty()) text = joinSummaries(item.summary);
+          if (!item.redactedData.empty()) {
+            Json::Value block(Json::objectValue);
+            block["type"] = "redacted_thinking";
+            block["data"] = item.redactedData;
+            startBlock(st, block);
+            st.kind = "redacted_thinking";
+          } else if (!text.empty() || !item.signature.empty()) {
+            Json::Value block(Json::objectValue);
+            block["type"] = "thinking";
+            block["thinking"] = "";
+            block["signature"] = "";
+            startBlock(st, block);
+            st.kind = "thinking";
+            if (!text.empty()) {
+              Json::Value d(Json::objectValue);
+              d["type"] = "thinking_delta";
+              d["thinking"] = text;
+              Json::Value p(Json::objectValue);
+              p["index"] = st.blockIndex;
+              p["delta"] = d;
+              evt("content_block_delta", p);
+            }
+          }
+        }
+        if (st.blockOpen) {
+          if (!item.signature.empty()) {
+            Json::Value d(Json::objectValue);
+            d["type"] = "signature_delta";
+            d["signature"] = item.signature;
+            Json::Value p(Json::objectValue);
+            p["index"] = st.blockIndex;
+            p["delta"] = d;
+            evt("content_block_delta", p);
+          }
+          Json::Value p(Json::objectValue);
+          p["index"] = st.blockIndex;
+          evt("content_block_stop", p);
+          st.blockOpen = false;
+        }
+      } else if (item.type == IRItemType::FunctionCall) {
+        sawToolCall_ = true;
+        if (st.blockIndex < 0) {
+          Json::Value block(Json::objectValue);
+          block["type"] = "tool_use";
+          block["id"] = item.callId.empty() ? (item.id.empty() ? itemId : item.id) : item.callId;
+          block["name"] = item.name;
+          block["input"] = Json::Value(Json::objectValue);
+          startBlock(st, block);
+          st.kind = "tool_use";
+        }
+        if (!st.blockOpen) {
+          // cannot happen, defensive
+        } else if (st.arguments.empty() && !item.arguments.empty()) {
+          Json::Value d(Json::objectValue);
+          d["type"] = "input_json_delta";
+          d["partial_json"] = item.arguments;
+          Json::Value p(Json::objectValue);
+          p["index"] = st.blockIndex;
+          p["delta"] = d;
+          evt("content_block_delta", p);
+        }
+        if (st.blockOpen) {
+          Json::Value p(Json::objectValue);
+          p["index"] = st.blockIndex;
+          evt("content_block_stop", p);
+          st.blockOpen = false;
+        }
+      } else {
+        if (!st.blockOpen && item.rawProtocol == "anthropic_messages" && item.raw.isObject() &&
+            item.raw["type"].isString()) {
+          startBlock(st, item.raw);
+          st.kind = "builtin";
+        }
+        if (st.blockOpen) {
+          Json::Value p(Json::objectValue);
+          p["index"] = st.blockIndex;
+          evt("content_block_stop", p);
+          st.blockOpen = false;
+        }
       }
       return out;
     }
-    case EventType::Finish: {
-      if (finished_) return out;
-      finished_ = true;
-      for (auto idx : openBlocks_) {
-        Json::Value p(Json::objectValue);
-        p["index"] = idx;
-        evt("content_block_stop", p);
+    case IREventType::UsageUpdated:
+      return out;
+    case IREventType::Ping: {
+      evt("ping", Json::objectValue);
+      return out;
+    }
+    case IREventType::ResponseCompleted: {
+      for (auto& kv : anthropicItems_) {
+        AnthropicItemState& st = kv.second;
+        if (st.blockOpen) {
+          Json::Value p(Json::objectValue);
+          p["index"] = st.blockIndex;
+          evt("content_block_stop", p);
+          st.blockOpen = false;
+        }
       }
-      openBlocks_.clear();
       Json::Value delta(Json::objectValue);
-      delta["stop_reason"] = anthropicStopReason(ev.stopReason);
+      bool hasTools = sawToolCall_ || ev.stopReason == "tool_use";
+      delta["stop_reason"] = finishReasonToAnthropic(ev.stopReason, hasTools);
       delta["stop_sequence"] = Json::Value(Json::nullValue);
-      Json::Value usage = usageToAnthropicJson(ev.usage);
       Json::Value p(Json::objectValue);
       p["delta"] = delta;
-      p["usage"] = usage;
+      p["usage"] = usageForProtocol(Protocol::AnthropicMessages, ev.usage);
       evt("message_delta", p);
-      Json::Value stop(Json::objectValue);
-      evt("message_stop", stop);
+      evt("message_stop", Json::objectValue);
+      finished_ = true;
       return out;
     }
-    case EventType::Done:
-      return out;
-    case EventType::Error: {
+    case IREventType::ResponseFailed: {
       Json::Value err(Json::objectValue);
-      err["type"] = "api_error";
-      err["message"] = ev.text;
+      std::string type = ev.error.type;
+      if (type.empty()) {
+        if (ev.error.httpStatus == 529 || ev.error.httpStatus == 503) type = "overloaded_error";
+        else if (ev.error.httpStatus == 429) type = "rate_limit_error";
+        else if (ev.error.httpStatus >= 500) type = "api_error";
+        else type = "invalid_request_error";
+      }
+      err["type"] = type;
+      err["message"] = ev.error.message;
       Json::Value p(Json::objectValue);
       p["error"] = err;
       evt("error", p);
@@ -1445,7 +2019,7 @@ std::vector<StreamEncoder::Output> StreamEncoder::encodeError(int status,
     Json::Value root(Json::objectValue);
     Json::Value err(Json::objectValue);
     err["message"] = message;
-    err["type"] = status >= 500 ? "api_error" : "invalid_request_error";
+    err["type"] = status >= 500 ? "server_error" : "invalid_request_error";
     err["param"] = Json::Value(Json::nullValue);
     err["code"] = code;
     root["error"] = err;
@@ -1457,11 +2031,10 @@ std::vector<StreamEncoder::Output> StreamEncoder::encodeError(int status,
     return out;
   }
   if (protocol_ == Protocol::OpenAIResponses) {
-    Json::Value payload(Json::objectValue);
-    payload["type"] = "error";
-    payload["code"] = code;
-    payload["message"] = message;
-    payload["param"] = Json::Value(Json::nullValue);
+    Json::Value payload = responsesWsErrorEvent(status, code, message, streamId_);
+    if (started_) {
+      payload["sequence_number"] = static_cast<Json::Int64>(nextSequence_++);
+    }
     out.push_back(make("error", payload));
     finished_ = true;
     return out;
@@ -1475,6 +2048,25 @@ std::vector<StreamEncoder::Output> StreamEncoder::encodeError(int status,
   out.push_back(make("error", payload));
   finished_ = true;
   return out;
+}
+
+Json::Value responsesWsErrorEvent(int status, const std::string& code, const std::string& message,
+                                  const std::string& streamId, const std::string& param) {
+  Json::Value payload(Json::objectValue);
+  payload["type"] = "error";
+  payload["status"] = status;
+  if (!streamId.empty()) payload["stream_id"] = streamId;
+  Json::Value err(Json::objectValue);
+  err["type"] = status >= 500 ? "server_error"
+                              : (status == 401
+                                     ? "authentication_error"
+                                     : (status == 429 ? "rate_limit_error"
+                                                      : "invalid_request_error"));
+  err["code"] = code.empty() ? Json::Value(Json::nullValue) : Json::Value(code);
+  err["message"] = message;
+  err["param"] = param.empty() ? Json::Value(Json::nullValue) : Json::Value(param);
+  payload["error"] = err;
+  return payload;
 }
 
 } // namespace mr

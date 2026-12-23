@@ -26,6 +26,9 @@ struct GatewayRequest {
   std::string body;
   std::map<std::string, std::string> headers; // lower-case keys
   bool wsFrames = false;
+  // Responses WebSocket lane metadata.
+  std::string wsStreamId;
+  std::string wsConnectionId;
   std::string clientIp;
   // Set for WebSocket turns after the upgrade handshake authenticated the key.
   std::string authUserId;
@@ -78,7 +81,20 @@ class GatewayExecutor {
   // Session expiry cleanup + configured usage/billing/audit retention.
   void runRetentionCleanup();
 
+  // Drops response state entries scoped to a closed Responses WebSocket
+  // connection (store=false cache lifetime).
+  void dropConnectionResponses(const std::string& connectionId);
+
  private:
+  struct StoredResponseState {
+    std::vector<IRItem> items; // full conversation context (input + output)
+    bool store = true;
+    std::string connectionId;
+    int64_t createdAtMs = 0;
+  };
+  std::optional<StoredResponseState> findStoredResponse(const std::string& id,
+                                                        const std::string& connectionId);
+  void storeResponseState(const std::string& id, StoredResponseState state);
   bool acquireSlot(const std::string& userId, int maxConcurrent);
   void releaseSlot(const std::string& userId);
   bool checkRateLimit(const std::string& userId, int limitPerMinute);
@@ -100,6 +116,9 @@ class GatewayExecutor {
   std::mutex activeMutex_;
   std::map<std::string, std::shared_ptr<UpstreamConnection>> activeConnections_;
   std::atomic<bool> shuttingDown_{false};
+
+  std::mutex responseStateMutex_;
+  std::map<std::string, StoredResponseState> responseStates_;
 };
 
 } // namespace mr

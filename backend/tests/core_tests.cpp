@@ -297,8 +297,7 @@ void testSseAndStreams() {
           "\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,"
           "\"completion_tokens\":5,\"total_tokens\":15}}\n\n";
   body += "data: [DONE]\n\n";
-  std::vector<StreamEvent> chatEvents;
-  // Feed in two halves to exercise buffering.
+  std::vector<IREvent> chatEvents;
   auto ev1 = chatDec.feed(body.data(), body.size() / 2);
   auto ev2 = chatDec.feed(body.data() + body.size() / 2, body.size() - body.size() / 2);
   chatEvents.insert(chatEvents.end(), ev1.begin(), ev1.end());
@@ -308,69 +307,188 @@ void testSseAndStreams() {
   std::string text;
   bool sawFinish = false;
   for (const auto& ev : chatEvents) {
-    if (ev.type == EventType::TextDelta) text += ev.text;
-    if (ev.type == EventType::Finish) sawFinish = true;
+    if (ev.type == IREventType::TextDelta) text += ev.delta;
+    if (ev.type == IREventType::ResponseCompleted) sawFinish = true;
   }
   CHECK_EQ(text, std::string("Hello"));
   CHECK(sawFinish);
   CHECK(chatDec.terminated());
   CHECK_EQ(chatDec.usage().promptTokens, static_cast<int64_t>(10));
   CHECK_EQ(chatDec.usage().completionTokens, static_cast<int64_t>(5));
+  CHECK_EQ(chatDec.accumulatedText(), std::string("Hello"));
+  IRStreamAccumulator chatAcc;
+  for (const auto& ev : chatEvents) chatAcc.onEvent(ev);
+  Message chatAssistant = irResponseToAssistantMessage(chatAcc.response());
+  CHECK_EQ(chatAssistant.parts.size(), static_cast<size_t>(1));
+  if (!chatAssistant.parts.empty()) {
+    CHECK_EQ(chatAssistant.parts[0].text, std::string("Hello"));
+  }
 
-  // Anthropic stream decoder.
+  // Anthropic stream decoder: thinking signature + tool_use input_json_delta.
   StreamDecoder anthDec(Protocol::AnthropicMessages);
   std::string anthBody;
   anthBody += "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\","
               "\"model\":\"claude-x\",\"usage\":{\"input_tokens\":8,\"output_tokens\":0}}}\n\n";
   anthBody += "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,"
-              "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+              "\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n";
   anthBody += "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,"
-              "\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n";
+              "\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"think\"}}\n\n";
+  anthBody += "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,"
+              "\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-1\"}}\n\n";
   anthBody += "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+  anthBody += "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,"
+              "\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup\","
+              "\"input\":{}}}\n\n";
+  anthBody += "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,"
+              "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":1}\"}}\n\n";
+  anthBody += "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n";
   anthBody += "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{"
-              "\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n";
+              "\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":4}}\n\n";
   anthBody += "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
   auto aevs = anthDec.feed(anthBody.data(), anthBody.size());
-  std::string anthText;
-  for (const auto& ev : aevs) {
-    if (ev.type == EventType::TextDelta) anthText += ev.text;
-  }
-  CHECK_EQ(anthText, std::string("Hi"));
+  IRStreamAccumulator anthAcc;
+  for (const auto& ev : aevs) anthAcc.onEvent(ev);
   CHECK(anthDec.terminated());
   CHECK_EQ(anthDec.usage().promptTokens, static_cast<int64_t>(8));
   CHECK_EQ(anthDec.usage().completionTokens, static_cast<int64_t>(4));
+  CHECK_EQ(anthDec.stopReason(), std::string("tool_use"));
+  IRResponse anthResp = anthAcc.response();
+  CHECK_EQ(anthResp.output.size(), static_cast<size_t>(2));
+  if (anthResp.output.size() == 2) {
+    CHECK(anthResp.output[0].type == IRItemType::Reasoning);
+    CHECK_EQ(anthResp.output[0].text, std::string("think"));
+    CHECK_EQ(anthResp.output[0].signature, std::string("sig-1"));
+    CHECK(anthResp.output[1].type == IRItemType::FunctionCall);
+    CHECK_EQ(anthResp.output[1].name, std::string("lookup"));
+    CHECK_EQ(anthResp.output[1].arguments, std::string("{\"q\":1}"));
+  }
+
+  // Responses stream decoder over SSE and WebSocket frames.
+  StreamDecoder respDec(Protocol::OpenAIResponses);
+  std::string respBody;
+  respBody += "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{"
+              "\"id\":\"resp_1\",\"model\":\"resp-model\",\"output\":[]}}\n\n";
+  respBody += "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\","
+              "\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\","
+              "\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n";
+  respBody += "event: response.function_call_arguments.delta\ndata: {"
+              "\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\","
+              "\"output_index\":0,\"delta\":\"{\\\"q\\\":\"}\n\n";
+  respBody += "event: response.function_call_arguments.delta\ndata: {"
+              "\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\","
+              "\"output_index\":0,\"delta\":\"1}\"}\n\n";
+  respBody += "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{"
+              "\"id\":\"resp_1\",\"status\":\"completed\",\"model\":\"resp-model\",\"output\":[{"
+              "\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\","
+              "\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}],"
+              "\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n";
+  auto revs = respDec.feed(respBody.data(), respBody.size());
+  IRStreamAccumulator respAcc;
+  for (const auto& ev : revs) respAcc.onEvent(ev);
+  CHECK(respDec.terminated());
+  CHECK_EQ(respDec.stopReason(), std::string("tool_use"));
+  IRResponse respIr = respAcc.response();
+  CHECK_EQ(respIr.output.size(), static_cast<size_t>(1));
+  if (!respIr.output.empty()) {
+    CHECK(respIr.output[0].type == IRItemType::FunctionCall);
+    CHECK_EQ(respIr.output[0].arguments, std::string("{\"q\":1}"));
+  }
+
+  // Responses WebSocket frame decoding.
+  StreamDecoder wsDec(Protocol::OpenAIResponses);
+  auto f1 = wsDec.feedFrame("{\"type\":\"response.created\",\"response\":{\"id\":\"resp_w\","
+                            "\"model\":\"m\",\"output\":[]}}");
+  auto f2 = wsDec.feedFrame("{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_w\","
+                            "\"output_index\":0,\"delta\":\"ws\"}");
+  auto f3 = wsDec.feedFrame("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w\","
+                            "\"status\":\"completed\",\"model\":\"m\",\"output\":[{\"type\":"
+                            "\"message\",\"id\":\"msg_w\",\"role\":\"assistant\",\"content\":["
+                            "{\"type\":\"output_text\",\"text\":\"ws\"}]}],\"usage\":{"
+                            "\"input_tokens\":1,\"output_tokens\":1}}}");
+  CHECK(f1.size() >= 1 && f2.size() >= 1 && f3.size() >= 1);
+  CHECK(wsDec.terminated());
+  CHECK_EQ(wsDec.accumulatedText(), std::string("ws"));
 
   // Stream encoders for each client protocol.
-  auto encodeAll = [](Protocol proto) {
-    StreamEncoder enc(proto, "client-model", "resp-1");
+  auto encodeAll = [](Protocol proto, const std::string& streamId, bool includeUsage) {
+    StreamEncoder enc(proto, "client-model", "resp-1", streamId, includeUsage);
     std::string all;
-    StreamEvent start;
-    start.type = EventType::Start;
-    for (auto& o : enc.encode(start)) all += o.sse + o.wsFrame;
-    StreamEvent delta;
-    delta.type = EventType::TextDelta;
-    delta.text = "hello-stream";
-    for (auto& o : enc.encode(delta)) all += o.sse + o.wsFrame;
-    StreamEvent finish;
-    finish.type = EventType::Finish;
-    finish.stopReason = "stop";
+    IREvent start;
+    start.type = IREventType::ResponseStarted;
+    IREvent itemStart;
+    itemStart.type = IREventType::ItemStarted;
+    itemStart.itemId = "msg_1";
+    itemStart.item.type = IRItemType::Message;
+    itemStart.item.role = "assistant";
+    itemStart.item.id = "msg_1";
+    IREvent delta;
+    delta.type = IREventType::TextDelta;
+    delta.itemId = "msg_1";
+    delta.delta = "hello-stream";
+    IREvent itemDone;
+    itemDone.type = IREventType::ItemCompleted;
+    itemDone.itemId = "msg_1";
+    itemDone.item.type = IRItemType::Message;
+    itemDone.item.role = "assistant";
+    itemDone.item.id = "msg_1";
+    IRPart part;
+    part.type = "text";
+    part.text = "hello-stream";
+    itemDone.item.parts.push_back(part);
+    IREvent finish;
+    finish.type = IREventType::ResponseCompleted;
+    finish.stopReason = "end_turn";
     finish.usage.promptTokens = 2;
     finish.usage.completionTokens = 3;
-    for (auto& o : enc.encode(finish)) all += o.sse + o.wsFrame;
-    StreamEvent done;
-    done.type = EventType::Done;
-    for (auto& o : enc.encode(done)) all += o.sse + o.wsFrame;
+    finish.usage.hasPrompt = true;
+    finish.usage.hasCompletion = true;
+    for (const auto& ev : {start, itemStart, delta, itemDone, finish}) {
+      for (auto& o : enc.encode(ev)) all += o.sse + o.wsFrame;
+    }
     return all;
   };
-  std::string chatOut = encodeAll(Protocol::OpenAIChat);
+  std::string chatOut = encodeAll(Protocol::OpenAIChat, "", true);
   CHECK(chatOut.find("hello-stream") != std::string::npos);
   CHECK(chatOut.find("[DONE]") != std::string::npos);
-  std::string respOut = encodeAll(Protocol::OpenAIResponses);
+  CHECK(chatOut.find("prompt_tokens") != std::string::npos);
+  std::string respOut = encodeAll(Protocol::OpenAIResponses, "lane-1", false);
   CHECK(respOut.find("response.output_text.delta") != std::string::npos);
   CHECK(respOut.find("response.completed") != std::string::npos);
-  std::string anthOut = encodeAll(Protocol::AnthropicMessages);
+  CHECK(respOut.find("\"sequence_number\"") != std::string::npos);
+  CHECK(respOut.find("\"stream_id\":\"lane-1\"") != std::string::npos);
+  std::string anthOut = encodeAll(Protocol::AnthropicMessages, "", false);
   CHECK(anthOut.find("content_block_delta") != std::string::npos);
   CHECK(anthOut.find("message_stop") != std::string::npos);
+
+  // Tool call streaming encoded to Responses events.
+  StreamEncoder toolEnc(Protocol::OpenAIResponses, "m", "resp-2");
+  std::string toolOut;
+  IREvent ts;
+  ts.type = IREventType::ItemStarted;
+  ts.itemId = "fc_1";
+  ts.outputIndex = 0;
+  ts.item.type = IRItemType::FunctionCall;
+  ts.item.id = "fc_1";
+  ts.item.callId = "call_1";
+  ts.item.name = "lookup";
+  ts.item.toolType = "function";
+  IREvent td;
+  td.type = IREventType::FunctionCallArgsDelta;
+  td.itemId = "fc_1";
+  td.outputIndex = 0;
+  td.delta = "{\"q\":1}";
+  IREvent tdone;
+  tdone.type = IREventType::ItemCompleted;
+  tdone.itemId = "fc_1";
+  tdone.outputIndex = 0;
+  tdone.item = ts.item;
+  tdone.item.arguments = "{\"q\":1}";
+  for (const auto& ev : {ts, td, tdone}) {
+    for (auto& o : toolEnc.encode(ev)) toolOut += o.sse;
+  }
+  CHECK(toolOut.find("response.output_item.added") != std::string::npos);
+  CHECK(toolOut.find("response.function_call_arguments.delta") != std::string::npos);
+  CHECK(toolOut.find("response.function_call_arguments.done") != std::string::npos);
 }
 
 void testProtocolConversions() {
@@ -384,15 +502,17 @@ void testProtocolConversions() {
     "temperature":0.5,
     "stream":true
   })");
-  NormalizedRequest chatReq = parseRequest(Protocol::OpenAIChat, chatBody);
+  IRRequest chatReq = parseRequest(Protocol::OpenAIChat, chatBody);
   CHECK_EQ(chatReq.model, std::string("chat-model"));
-  CHECK_EQ(chatReq.system, std::string("be brief"));
-  CHECK_EQ(chatReq.messages.size(), static_cast<size_t>(1));
-  CHECK(chatReq.messages[0].parts.size() == 1 &&
-        chatReq.messages[0].parts[0].text == "hello");
-  CHECK(chatReq.maxTokens.has_value() && *chatReq.maxTokens == 32);
+  CHECK_EQ(chatReq.instructions, std::string("be brief"));
+  CHECK_EQ(chatReq.input.size(), static_cast<size_t>(1));
+  CHECK(!chatReq.input.empty() && chatReq.input[0].type == IRItemType::Message);
+  CHECK(!chatReq.input.empty() && chatReq.input[0].parts.size() == 1 &&
+        chatReq.input[0].parts[0].text == "hello");
+  CHECK(chatReq.maxOutputTokens.has_value() && *chatReq.maxOutputTokens == 32);
   CHECK(chatReq.stream);
-  CHECK(chatReq.temperature.has_value() && std::fabs(*chatReq.temperature - 0.5) < 1e-9);
+  CHECK(chatReq.sampling.temperature.has_value() &&
+        std::fabs(*chatReq.sampling.temperature - 0.5) < 1e-9);
 
   // Semantic validation: n>1 must be rejected explicitly.
   Json::Value badN = parseJson(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"n":2})");
@@ -405,10 +525,10 @@ void testProtocolConversions() {
     "system":"sys prompt",
     "messages":[{"role":"user","content":"hi"}]
   })");
-  NormalizedRequest anthReq = parseRequest(Protocol::AnthropicMessages, anthBody);
-  CHECK_EQ(anthReq.system, std::string("sys prompt"));
-  CHECK_EQ(anthReq.messages.size(), static_cast<size_t>(1));
-  Json::Value upChat = encodeRequest(Protocol::OpenAIChat, anthReq, "upstream-chat", false);
+  IRRequest anthReq = parseRequest(Protocol::AnthropicMessages, anthBody);
+  CHECK_EQ(anthReq.instructions, std::string("sys prompt"));
+  CHECK_EQ(anthReq.input.size(), static_cast<size_t>(1));
+  Json::Value upChat = encodeRequest(Protocol::OpenAIChat, anthReq, "upstream-chat", true);
   CHECK_EQ(jsonString(upChat, "model"), std::string("upstream-chat"));
   CHECK(upChat["messages"].isArray());
   bool sawSystem = false, sawUser = false;
@@ -418,7 +538,18 @@ void testProtocolConversions() {
     if (role == "user") sawUser = true;
   }
   CHECK(sawSystem && sawUser);
-  CHECK_EQ(jsonInt64(upChat, "max_tokens", 0), static_cast<int64_t>(64));
+  CHECK_EQ(jsonInt64(upChat, "max_completion_tokens", 0), static_cast<int64_t>(64));
+  CHECK(upChat["stream"].asBool());
+
+  // Chat request -> Anthropic upstream: temperature stripped, max_tokens defaulted.
+  Json::Value chatNoMax = parseJson(
+      R"({"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.7,"top_p":0.9})");
+  IRRequest chatNoMaxReq = parseRequest(Protocol::OpenAIChat, chatNoMax);
+  Json::Value upAnth = encodeRequest(Protocol::AnthropicMessages, chatNoMaxReq, "claude-x", true);
+  CHECK_EQ(jsonInt64(upAnth, "max_tokens", 0), static_cast<int64_t>(4096));
+  CHECK(!upAnth.isMember("temperature"));
+  CHECK(!upAnth.isMember("top_p"));
+  CHECK_EQ(jsonString(upAnth, "system"), std::string(""));
 
   // Chat tool call response encoded for Anthropic clients.
   Json::Value chatRespBody = parseJson(R"({
@@ -430,12 +561,13 @@ void testProtocolConversions() {
     }}],
     "usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}
   })");
-  NormalizedResponse chatResp = parseResponse(Protocol::OpenAIChat, chatRespBody, "chat-model");
-  CHECK_EQ(chatResp.parts.size(), static_cast<size_t>(1));
-  CHECK(chatResp.parts[0].type == PartType::ToolUse);
-  CHECK_EQ(chatResp.parts[0].toolName, std::string("lookup"));
+  IRResponse chatResp = parseResponse(Protocol::OpenAIChat, chatRespBody, "chat-model");
+  CHECK_EQ(chatResp.output.size(), static_cast<size_t>(1));
+  CHECK(!chatResp.output.empty() && chatResp.output[0].type == IRItemType::FunctionCall);
+  CHECK(!chatResp.output.empty() && chatResp.output[0].name == "lookup");
   CHECK_EQ(chatResp.usage.promptTokens, static_cast<int64_t>(4));
-  Json::Value anthOut = encodeResponse(Protocol::AnthropicMessages, chatResp, "claude-model", "resp-1");
+  Json::Value anthOut =
+      encodeResponse(Protocol::AnthropicMessages, chatResp, "claude-model", "resp-1");
   CHECK_EQ(jsonString(anthOut, "role"), std::string("assistant"));
   bool sawToolUse = false;
   for (const auto& block : anthOut["content"]) {
@@ -454,22 +586,98 @@ void testProtocolConversions() {
       "content":[{"type":"output_text","text":"Hello responses","annotations":[]}]}],
     "usage":{"input_tokens":12,"output_tokens":6,"total_tokens":18}
   })");
-  NormalizedResponse respNorm = parseResponse(Protocol::OpenAIResponses, responsesBody, "resp-model");
-  CHECK_EQ(respNorm.parts.size(), static_cast<size_t>(1));
-  CHECK_EQ(respNorm.parts[0].text, std::string("Hello responses"));
-  CHECK_EQ(respNorm.usage.promptTokens, static_cast<int64_t>(12));
-  CHECK_EQ(respNorm.usage.completionTokens, static_cast<int64_t>(6));
-  Json::Value chatOut = encodeResponse(Protocol::OpenAIChat, respNorm, "client-model", "resp_1");
+  IRResponse respIr = parseResponse(Protocol::OpenAIResponses, responsesBody, "resp-model");
+  CHECK_EQ(respIr.output.size(), static_cast<size_t>(1));
+  CHECK(!respIr.output.empty() && respIr.output[0].parts.size() == 1 &&
+        respIr.output[0].parts[0].text == "Hello responses");
+  CHECK_EQ(respIr.usage.promptTokens, static_cast<int64_t>(12));
+  CHECK_EQ(respIr.usage.completionTokens, static_cast<int64_t>(6));
+  Json::Value chatOut = encodeResponse(Protocol::OpenAIChat, respIr, "client-model", "resp_1");
   CHECK_EQ(jsonString(chatOut["choices"][0]["message"], "content"),
            std::string("Hello responses"));
 
+  // Anthropic tool_result blocks <-> Chat role=tool messages and merging.
+  Json::Value anthTools = parseJson(R"({
+    "model":"claude-model","max_tokens":64,
+    "messages":[
+      {"role":"user","content":"go"},
+      {"role":"assistant","content":[
+        {"type":"tool_use","id":"t1","name":"a","input":{}},
+        {"type":"tool_use","id":"t2","name":"b","input":{}}
+      ]},
+      {"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"t1","content":"r1"},
+        {"type":"tool_result","tool_use_id":"t2","content":"r2","is_error":true}
+      ]}
+    ],
+    "thinking":{"type":"enabled","budget_tokens":4096}
+  })");
+  IRRequest anthToolsReq = parseRequest(Protocol::AnthropicMessages, anthTools);
+  Json::Value chatUp = encodeRequest(Protocol::OpenAIChat, anthToolsReq, "m", true);
+  int toolRoleCount = 0;
+  for (const auto& m : chatUp["messages"]) {
+    if (jsonString(m, "role") == "tool") toolRoleCount++;
+  }
+  CHECK_EQ(toolRoleCount, 2);
+  CHECK(chatUp.isMember("reasoning_effort"));
+  // Chat -> Anthropic merges consecutive tool messages into one user message.
+  Json::Value chatTools = parseJson(R"({
+    "model":"m",
+    "messages":[
+      {"role":"user","content":"go"},
+      {"role":"assistant","content":null,"tool_calls":[
+        {"id":"t1","type":"function","function":{"name":"a","arguments":"{}"}},
+        {"id":"t2","type":"function","function":{"name":"b","arguments":"{}"}}
+      ]},
+      {"role":"tool","tool_call_id":"t1","content":"r1"},
+      {"role":"tool","tool_call_id":"t2","content":"r2"}
+    ],
+    "reasoning_effort":"high"
+  })");
+  IRRequest chatToolsReq = parseRequest(Protocol::OpenAIChat, chatTools);
+  Json::Value anthUp = encodeRequest(Protocol::AnthropicMessages, chatToolsReq, "m", true);
+  CHECK_EQ(anthUp["messages"].size(), static_cast<unsigned>(3));
+  if (anthUp["messages"].size() == 3) {
+    const auto& last = anthUp["messages"][2];
+    CHECK_EQ(jsonString(last, "role"), std::string("user"));
+    CHECK_EQ(last["content"].size(), static_cast<unsigned>(2));
+    CHECK_EQ(jsonString(last["content"][0], "type"), std::string("tool_result"));
+  }
+  CHECK(anthUp.isMember("thinking"));
+  CHECK_EQ(jsonInt64(anthUp["thinking"], "budget_tokens", 0), static_cast<int64_t>(8192));
+  CHECK(anthUp["output_config"].isObject());
+  CHECK_EQ(jsonString(anthUp["output_config"], "effort"), std::string("high"));
+
+  // Anthropic response thinking signature preserved on same-protocol round trip.
+  Json::Value anthRespBody = parseJson(R"({
+    "id":"msg_1","type":"message","role":"assistant","model":"claude","content":[
+      {"type":"thinking","thinking":"plan","signature":"sig"},
+      {"type":"text","text":"answer"},
+      {"type":"tool_use","id":"t1","name":"lookup","input":{"q":1}}
+    ],
+    "stop_reason":"tool_use",
+    "usage":{"input_tokens":3,"cache_read_input_tokens":2,"output_tokens":4}
+  })");
+  IRResponse anthResp = parseResponse(Protocol::AnthropicMessages, anthRespBody, "claude");
+  CHECK_EQ(anthResp.usage.promptTokens, static_cast<int64_t>(5));
+  CHECK_EQ(anthResp.output.size(), static_cast<size_t>(3));
+  Json::Value anthRound = encodeResponse(Protocol::AnthropicMessages, anthResp, "claude", "r1");
+  CHECK_EQ(anthRound["content"].size(), static_cast<unsigned>(3));
+  if (anthRound["content"].size() >= 1) {
+    CHECK_EQ(jsonString(anthRound["content"][0], "type"), std::string("thinking"));
+    CHECK_EQ(jsonString(anthRound["content"][0], "signature"), std::string("sig"));
+  }
+
   // Capability/protocol compatibility rules.
-  NormalizedRequest toolReq;
-  ToolDef tool;
+  IRRequest toolReq;
+  IRTool tool;
+  tool.kind = IRToolKind::Function;
   tool.name = "lookup";
   tool.parameters = parseJson(R"({"type":"object"})");
   toolReq.tools.push_back(tool);
-  toolReq.responseFormat = "json_object";
+  IRResponseFormat rf;
+  rf.type = "json_object";
+  toolReq.responseFormat = rf;
   CapabilityRequirements reqs = capabilityRequirements(toolReq);
   CHECK(reqs.tools);
   CHECK(reqs.jsonMode);
@@ -478,8 +686,13 @@ void testProtocolConversions() {
   CapabilityRequirements reasoning;
   reasoning.clientProtocol = Protocol::OpenAIChat;
   reasoning.reasoning = true;
-  CHECK(!protocolSupportsRequirements(Protocol::AnthropicMessages, reasoning));
+  CHECK(protocolSupportsRequirements(Protocol::AnthropicMessages, reasoning));
   CHECK(protocolSupportsRequirements(Protocol::OpenAIChat, reasoning));
+  CapabilityRequirements builtin;
+  builtin.clientProtocol = Protocol::OpenAIResponses;
+  builtin.builtinTools = true;
+  CHECK(!protocolSupportsRequirements(Protocol::OpenAIChat, builtin));
+  CHECK(protocolSupportsRequirements(Protocol::OpenAIResponses, builtin));
 
   Json::Value mapping = parseJson(R"({"alias":"upstream-model"})");
   CHECK_EQ(mapModelForTemplate(mapping, "alias"), std::string("upstream-model"));
@@ -563,15 +776,16 @@ void testStoresAndRouter() {
   // Router candidate selection.
   Config cfg;
   Router router(f.db, cfg);
-  NormalizedRequest req;
+  IRRequest req;
   req.model = "m1";
-  Message msg;
-  msg.role = Role::User;
-  Part part;
-  part.type = PartType::Text;
+  IRItem msg;
+  msg.type = IRItemType::Message;
+  msg.role = "user";
+  IRPart part;
+  part.type = "text";
   part.text = "hello";
   msg.parts.push_back(part);
-  req.messages.push_back(msg);
+  req.input.push_back(msg);
   req.stream = true;
 
   RouteSelection sel = router.selectCandidates(alice.id, req, false);
@@ -585,7 +799,7 @@ void testStoresAndRouter() {
     CHECK_EQ(sel.candidates[0].key.id, key.id);
   }
 
-  NormalizedRequest aliasReq = req;
+  IRRequest aliasReq = req;
   aliasReq.model = "alias";
   RouteSelection aliasSel = router.selectCandidates(alice.id, aliasReq, false);
   CHECK_EQ(aliasSel.candidates.size(), static_cast<size_t>(1));
@@ -593,11 +807,11 @@ void testStoresAndRouter() {
     CHECK_EQ(aliasSel.candidates[0].upstreamModel, std::string("m1"));
   }
 
-  NormalizedRequest visionReq = req;
-  Part image;
-  image.type = PartType::Image;
-  image.imageUrl = "https://example.com/x.png";
-  visionReq.messages[0].parts.push_back(image);
+  IRRequest visionReq = req;
+  IRPart image;
+  image.type = "image";
+  image.url = "https://example.com/x.png";
+  visionReq.input[0].parts.push_back(image);
   RouteSelection visionSel = router.selectCandidates(alice.id, visionReq, false);
   CHECK(visionSel.candidates.empty()); // template lacks vision capability
 

@@ -62,12 +62,12 @@
 <!-- ABOUT THE PROJECT -->
 ## About The Project
 
-MatrixRouter is a single-node, single-instance AI API gateway (Windows x64/MSVC first, SQLite persistence) that exposes OpenAI Chat Completions, OpenAI Responses and Anthropic Messages on one ingress, plus SSE and WebSocket variants under `/v1/ws/*`.
+MatrixRouter is a single-node, single-instance AI API gateway (Windows x64/MSVC first, SQLite persistence) that exposes OpenAI Chat Completions, OpenAI Responses and Anthropic Messages on one ingress, with SSE and Responses WebSocket on `/v1/responses`.
 
 Features:
 
-- **Cross-protocol conversion** — normalized protocol model with explicit rejection of unsupported semantic fields, capability-gated.
-- **Streaming** — SSE and WebSocket with bounded queues, byte/chunk caps and client-liveness cancellation.
+- **Cross-protocol conversion** — unified IR built on the Responses item model (`backend/include/matrixrouter/protocol/ir.h`); ingress supports Chat Completions (non-stream/SSE), Responses (non-stream/SSE/WebSocket) and Anthropic Messages (non-stream/SSE); egress supports Chat (SSE), Responses (SSE/WebSocket) and Anthropic (SSE); explicit rejection of unsupported semantic fields, capability-gated.
+- **Streaming** — Chat/Responses/Anthropic SSE plus Responses WebSocket (`/v1/responses`, multiplexed via `stream_id` lanes); egress always streams from upstream and non-streaming ingress aggregates IR events; bounded queues, byte/chunk caps and client-liveness cancellation.
 - **Prepaid wallet accounting** — integer micro-unit money, append-only ledger and idempotent terminal settlement.
 - **Persistent sessions** — session turns with compaction; session commit runs in a SQLite savepoint so it cannot lose billing.
 - **Provider key pool** — AES-256-GCM encrypted keys, health tracking, routing, cooldowns and pre-commit retries.
@@ -141,7 +141,7 @@ Open `http://127.0.0.1:8080/admin/` and sign in as `admin`.
 1. Configure a provider template/account/key in **Providers & Keys**.
 2. Add a price version in **Pricing** and (optionally) a routing policy in **Routing**.
 3. Create a user in **Users & Wallet**, accept the invite link, top up the wallet, and create a gateway API key.
-4. Call `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or the WebSocket endpoints `/v1/ws/chat/completions`, `/v1/ws/responses`, `/v1/ws/messages`.
+4. Call `/v1/chat/completions`, `/v1/responses` (including WebSocket Upgrade) or `/v1/messages`.
 
 See [`docs/deployment.md`](docs/deployment.md) for configuration, master key rotation, backup/restore, sidecar and plugin operations.
 

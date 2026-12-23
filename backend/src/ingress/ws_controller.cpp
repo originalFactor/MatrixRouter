@@ -1,10 +1,13 @@
+#include <algorithm>
 #include <atomic>
-#include <cstdio>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <vector>
 
 #include <drogon/WebSocketConnection.h>
 #include <drogon/WebSocketController.h>
@@ -23,23 +26,39 @@
 namespace mr {
 namespace {
 
+constexpr size_t kMaxWsInFlight = 16;
+constexpr size_t kMaxWsNamedLanes = 32;
+constexpr int kMaxWsLifetimeSeconds = 60 * 60;
+
 struct WsConnState;
 class WsFrameSink;
 
+struct PendingRequest {
+  std::string body;
+  std::string streamId;
+  std::shared_ptr<std::atomic<bool>> cancelFlag;
+};
+
+struct LaneState {
+  bool busy = false;
+  std::deque<PendingRequest> queue;
+  std::shared_ptr<WsFrameSink> activeSink;
+  std::shared_ptr<std::atomic<bool>> activeCancel;
+};
+
 struct WsConnState {
-  Protocol protocol = Protocol::OpenAIChat;
+  std::string connectionId;
   bool authenticated = false;
   std::string userId;
   std::string credentialId;
-  std::string sessionId;
   std::map<std::string, std::string> upgradeHeaders;
   std::atomic<bool> closed{false};
   trantor::EventLoop* loop = nullptr;
 
   std::mutex mutex;
-  bool active = false;
-  std::shared_ptr<std::atomic<bool>> cancelFlag;
-  std::shared_ptr<WsFrameSink> activeSink;
+  size_t activeCount = 0;
+  std::set<std::string> namedLanes;
+  std::map<std::string, LaneState> lanes;
 };
 
 class WsFrameSink : public StreamSink, public std::enable_shared_from_this<WsFrameSink> {
@@ -106,21 +125,19 @@ class WsFrameSink : public StreamSink, public std::enable_shared_from_this<WsFra
     }
     std::string frame;
     int sent = 0;
-    while (sent < 8 && queue_->pop(frame)) {
+    while (sent < 16 && queue_->pop(frame)) {
       conn_->send(frame, drogon::WebSocketMessageType::Text);
       sent++;
     }
-    if (!queue_->pop(frame)) {
-      // nothing more to inspect unless finished/aborted
-      if (queue_->consumerClosed() || queue_->aborted() || queue_->finished()) {
-        closeNow();
-        return;
-      }
-    } else {
-      // push the popped frame back is not supported; send it now.
-      conn_->send(frame, drogon::WebSocketMessageType::Text);
+    if (queue_->consumerClosed() || queue_->aborted()) {
+      closeNow();
+      return;
     }
-    if (sent > 0 || queue_->queuedChunks() > 0) scheduleDelayed();
+    if (queue_->finished() && queue_->queuedChunks() == 0) {
+      closeNow();
+      return;
+    }
+    if (sent > 0 || queue_->finished()) scheduleDelayed();
   }
 
   void closeNow() {
@@ -141,161 +158,97 @@ class WsFrameSink : public StreamSink, public std::enable_shared_from_this<WsFra
   bool closed_ = false;
 };
 
-void sendWsError(const drogon::WebSocketConnectionPtr& ws, Protocol protocol, int status,
-                 const std::string& message, const std::string& code) {
-  if (!ws) return;
-  StreamEncoder encoder(protocol, "unknown", newId());
-  auto outs = encoder.encodeError(status, message, code);
-  if (!outs.empty() && !outs[0].wsFrame.empty()) {
-    ws->send(outs[0].wsFrame, drogon::WebSocketMessageType::Text);
-  }
+void sendWsError(const drogon::WebSocketConnectionPtr& ws, int status, const std::string& code,
+                 const std::string& message, const std::string& streamId = std::string(),
+                 const std::string& param = std::string()) {
+  if (!ws || !ws->connected()) return;
+  Json::Value ev = responsesWsErrorEvent(status, code, message, streamId, param);
+  ws->send(dumpJson(ev), drogon::WebSocketMessageType::Text);
 }
 
-void wsHandleNewConnection(Protocol protocol, const drogon::HttpRequestPtr& req,
-                         const drogon::WebSocketConnectionPtr& ws) {
+void scheduleNext(const std::shared_ptr<WsConnState>& ctx,
+                  const drogon::WebSocketConnectionPtr& ws);
+
+struct SubmitJob {
+  std::string body;
+  std::string streamId;
+  std::shared_ptr<std::atomic<bool>> cancelFlag;
+};
+
+void submitJob(const std::shared_ptr<WsConnState>& ctx, const drogon::WebSocketConnectionPtr& ws,
+               SubmitJob job) {
   AppState& state = appState();
-  auto ctx = std::make_shared<WsConnState>();
-  ctx->protocol = protocol;
-  ctx->upgradeHeaders = lowerHeaders(req);
-  if (auto c = req->getConnectionPtr().lock()) {
-    ctx->loop = c->getLoop();
-  }
-  if (!ctx->loop) ctx->loop = drogon::app().getLoop();
-
-  AuthResult auth = state.executor->authenticateHeaders(ctx->upgradeHeaders);
-  if (!auth.ok) {
-    ctx->authenticated = false;
-    ws->setContext(ctx);
-    sendWsError(ws, protocol, auth.status, auth.message, auth.code);
-    ws->shutdown(drogon::CloseCode::kViolation, "authentication failed");
-    logWarn("websocket connection rejected: " + auth.code);
-    return;
-  }
-  ctx->authenticated = true;
-  ctx->userId = auth.userId;
-  ctx->credentialId = auth.credentialId;
-  if (state.cfg.session.enabled) {
-    ctx->sessionId = state.executor->createSessionForUser(auth.userId, protocol);
-  }
-  ws->setContext(ctx);
-  logInfo("websocket connected protocol=" + protocolName(protocol) + " user=" + auth.userId);
-}
-
-void wsHandleMessage(Protocol protocol, const drogon::WebSocketConnectionPtr& ws,
-                   std::string&& message, const drogon::WebSocketMessageType& type) {
-  AppState& state = appState();
-  auto ctx = ws->getContext<WsConnState>();
-  if (!ctx) return;
-  if (!ctx->authenticated) {
-    sendWsError(ws, protocol, 401, "Unauthenticated", "invalid_api_key");
-    return;
-  }
-  if (type != drogon::WebSocketMessageType::Text) {
-    sendWsError(ws, protocol, 400, "Only text JSON frames are supported", "invalid_frame");
-    return;
-  }
-  Json::Value frame;
-  if (!tryParseJson(message, frame) || !frame.isObject()) {
-    sendWsError(ws, protocol, 400, "Frame is not a valid JSON object", "invalid_json");
-    return;
-  }
-  std::string frameType = frame["type"].isString() ? frame["type"].asString() : "";
-
-  // Cancellation frames.
-  if (frameType == "cancel" || frameType == "response.cancel" || frameType == "message.cancel") {
-    std::lock_guard<std::mutex> lock(ctx->mutex);
-    if (ctx->cancelFlag) ctx->cancelFlag->store(true);
-    if (ctx->activeSink) ctx->activeSink->abort();
-    return;
-  }
-
-  // Extract the protocol request payload.
-  Json::Value requestBody = frame;
-  if (protocol == Protocol::OpenAIResponses) {
-    if (frameType != "response.create") {
-      sendWsError(ws, protocol, 400, "Expected a response.create frame", "unsupported_event");
-      return;
+  auto completed = std::make_shared<std::atomic<bool>>(false);
+  auto complete = [ctx, ws, streamId = job.streamId, completed]() {
+    if (completed->exchange(true)) return;
+    {
+      std::lock_guard<std::mutex> lock(ctx->mutex);
+      auto it = ctx->lanes.find(streamId);
+      if (it != ctx->lanes.end()) {
+        it->second.busy = false;
+        it->second.activeSink.reset();
+        it->second.activeCancel.reset();
+      }
+      if (ctx->activeCount > 0) ctx->activeCount--;
     }
-    requestBody.removeMember("type");
-  } else if (protocol == Protocol::AnthropicMessages) {
-    if (frameType == "message.create") {
-      requestBody.removeMember("type");
-    } else if (!frameType.empty()) {
-      sendWsError(ws, protocol, 400, "Expected a message.create frame", "unsupported_event");
-      return;
-    }
-  }
-
-  std::shared_ptr<std::atomic<bool>> cancelFlag = std::make_shared<std::atomic<bool>>(false);
-  {
-    std::lock_guard<std::mutex> lock(ctx->mutex);
-    if (ctx->active) {
-      sendWsError(ws, protocol, 429, "A request is already in progress on this connection",
-                  "request_in_progress");
-      return;
-    }
-    ctx->active = true;
-    ctx->cancelFlag = cancelFlag;
-  }
-
-  GatewayRequest greq;
-  greq.protocol = protocol;
-  greq.body = dumpJson(requestBody);
-  greq.headers = ctx->upgradeHeaders;
-  if (!ctx->sessionId.empty()) {
-    greq.headers["x-matrixrouter-session-id"] = ctx->sessionId;
-  }
-  greq.wsFrames = true;
-  greq.authUserId = ctx->userId;
-  greq.authCredentialId = ctx->credentialId;
-  greq.clientAlive = [ctx, cancelFlag]() {
-    return !ctx->closed.load() && !cancelFlag->load();
+    scheduleNext(ctx, ws);
   };
 
-  auto clearActive = [ctx]() {
-    std::lock_guard<std::mutex> lock(ctx->mutex);
-    ctx->active = false;
-    ctx->activeSink.reset();
-    ctx->cancelFlag.reset();
+  GatewayRequest greq;
+  greq.protocol = Protocol::OpenAIResponses;
+  greq.body = std::move(job.body);
+  greq.headers = ctx->upgradeHeaders;
+  greq.wsFrames = true;
+  greq.wsStreamId = job.streamId;
+  greq.wsConnectionId = ctx->connectionId;
+  greq.authUserId = ctx->userId;
+  greq.authCredentialId = ctx->credentialId;
+  auto cancelFlag = job.cancelFlag;
+  greq.clientAlive = [ctx, cancelFlag, ws]() {
+    return !ctx->closed.load() && !cancelFlag->load() && ws && ws->connected();
   };
 
   const size_t maxBuffer = state.cfg.gateway.max_buffer_bytes;
   const size_t maxChunks =
       static_cast<size_t>(std::max(1, state.cfg.gateway.max_sse_queue_chunks));
-
-  StartStreamFn startStream = [ctx, ws, maxBuffer, maxChunks, clearActive](
+  const std::string streamId = greq.wsStreamId;
+  StartStreamFn startStream = [ctx, ws, maxBuffer, maxChunks, streamId, complete](
                                   int, const std::map<std::string, std::string>&)
       -> std::shared_ptr<StreamSink> {
     auto queue = std::make_shared<BoundedStreamQueue>(maxBuffer, maxChunks);
-    queue->setLivenessCheck([ctx, ws]() {
-      return !ctx->closed.load() && ws && ws->connected();
-    });
-    auto sink = std::make_shared<WsFrameSink>(queue, ws, ctx->loop, clearActive);
+    queue->setLivenessCheck([ctx, ws]() { return !ctx->closed.load() && ws && ws->connected(); });
+    auto sink = std::make_shared<WsFrameSink>(queue, ws, ctx->loop, complete);
     {
       std::lock_guard<std::mutex> lock(ctx->mutex);
-      ctx->activeSink = sink;
+      auto it = ctx->lanes.find(streamId);
+      if (it != ctx->lanes.end()) it->second.activeSink = sink;
     }
     sink->start();
     return queue;
   };
 
-  FinishHttpFn finish = [ctx, ws, protocol, clearActive](HttpResult&& result) {
-    // Pre-commit error: send a protocol-appropriate error frame.
+  FinishHttpFn finish = [ctx, ws, streamId, complete](HttpResult&& result) {
     std::string msg = "Request failed";
     std::string code = "request_failed";
+    std::string param;
     Json::Value parsed;
     if (tryParseJson(result.body, parsed) && parsed.isObject()) {
       if (parsed["error"].isObject()) {
-        if (parsed["error"]["message"].isString()) msg = parsed["error"]["message"].asString();
-        if (parsed["error"]["code"].isString()) code = parsed["error"]["code"].asString();
-        else if (parsed["error"]["type"].isString()) code = parsed["error"]["type"].asString();
+        const auto& err = parsed["error"];
+        if (err["message"].isString()) msg = err["message"].asString();
+        if (err["code"].isString()) code = err["code"].asString();
+        else if (err["type"].isString()) code = err["type"].asString();
+        if (err["param"].isString()) param = err["param"].asString();
       } else if (parsed["message"].isString()) {
         msg = parsed["message"].asString();
         if (parsed["code"].isString()) code = parsed["code"].asString();
       }
     }
-    sendWsError(ws, protocol, result.status, msg, code);
-    clearActive();
+    if (param.empty() && code == "previous_response_not_found") {
+      param = "previous_response_id";
+    }
+    sendWsError(ws, result.status, code, msg, streamId, param);
+    complete();
   };
 
   AppState* st = &state;
@@ -304,72 +257,219 @@ void wsHandleMessage(Protocol protocol, const drogon::WebSocketConnectionPtr& ws
         st->executor->execute(greq, startStream, finish);
       });
   if (!submitted) {
-    sendWsError(ws, protocol, 503, "Gateway is shutting down", "shutting_down");
-    clearActive();
+    sendWsError(ws, 503, "shutting_down", "Gateway is shutting down", streamId);
+    complete();
   }
+}
+
+void scheduleNext(const std::shared_ptr<WsConnState>& ctx,
+                  const drogon::WebSocketConnectionPtr& ws) {
+  std::vector<SubmitJob> jobs;
+  {
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->closed.load()) return;
+    while (ctx->activeCount < kMaxWsInFlight) {
+      bool found = false;
+      for (auto& kv : ctx->lanes) {
+        LaneState& lane = kv.second;
+        if (!lane.busy && !lane.queue.empty()) {
+          PendingRequest req = std::move(lane.queue.front());
+          lane.queue.pop_front();
+          lane.busy = true;
+          ctx->activeCount++;
+          lane.activeCancel = req.cancelFlag;
+          SubmitJob job;
+          job.body = std::move(req.body);
+          job.streamId = kv.first;
+          job.cancelFlag = lane.activeCancel;
+          jobs.push_back(std::move(job));
+          found = true;
+          break;
+        }
+      }
+      if (!found) break;
+    }
+  }
+  for (auto& job : jobs) submitJob(ctx, ws, std::move(job));
+}
+
+bool validStreamId(const std::string& id) {
+  if (id.empty() || id.size() > 256) return false;
+  for (unsigned char c : id) {
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+          c == '_' || c == '-' || c == '.')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void wsHandleNewConnection(const drogon::HttpRequestPtr& req,
+                           const drogon::WebSocketConnectionPtr& ws) {
+  AppState& state = appState();
+  auto ctx = std::make_shared<WsConnState>();
+  ctx->connectionId = newId();
+  ctx->upgradeHeaders = lowerHeaders(req);
+  if (auto c = req->getConnectionPtr().lock()) ctx->loop = c->getLoop();
+  if (!ctx->loop) ctx->loop = drogon::app().getLoop();
+
+  AuthResult auth = state.executor->authenticateHeaders(ctx->upgradeHeaders);
+  if (!auth.ok) {
+    ctx->authenticated = false;
+    ws->setContext(ctx);
+    sendWsError(ws, auth.status, auth.code, auth.message);
+    ws->shutdown(drogon::CloseCode::kViolation, "authentication failed");
+    logWarn("websocket connection rejected: " + auth.code);
+    return;
+  }
+  ctx->authenticated = true;
+  ctx->userId = auth.userId;
+  ctx->credentialId = auth.credentialId;
+  ws->setContext(ctx);
+  logInfo("responses websocket connected user=" + auth.userId);
+
+  std::weak_ptr<WsConnState> weak = ctx;
+  if (ctx->loop) {
+    ctx->loop->runAfter(static_cast<double>(kMaxWsLifetimeSeconds), [weak, ws]() {
+      auto alive = weak.lock();
+      if (!alive || alive->closed.load()) return;
+      if (ws && ws->connected()) {
+        sendWsError(ws, 400, "websocket_connection_limit_reached",
+                    "WebSocket connection lifetime limit reached");
+        alive->closed.store(true);
+        ws->shutdown(drogon::CloseCode::kNormalClosure, "connection limit reached");
+      }
+    });
+  }
+}
+
+void wsHandleMessage(const drogon::WebSocketConnectionPtr& ws, std::string&& message,
+                     const drogon::WebSocketMessageType& type) {
+  auto ctx = ws->getContext<WsConnState>();
+  if (!ctx) return;
+  if (!ctx->authenticated) {
+    sendWsError(ws, 401, "invalid_api_key", "Unauthenticated");
+    return;
+  }
+  if (type != drogon::WebSocketMessageType::Text) {
+    sendWsError(ws, 400, "invalid_frame", "Only text JSON frames are supported");
+    return;
+  }
+  Json::Value frame;
+  if (!tryParseJson(message, frame) || !frame.isObject()) {
+    sendWsError(ws, 400, "invalid_json", "Frame is not a valid JSON object");
+    return;
+  }
+  const std::string frameType = frame["type"].isString() ? frame["type"].asString() : "";
+  if (frameType != "response.create") {
+    if (frameType == "response.cancel") {
+      std::string streamId = frame["stream_id"].isString() ? frame["stream_id"].asString() : "";
+      if (!streamId.empty() && !validStreamId(streamId)) {
+        sendWsError(ws, 400, "invalid_stream_id", "Invalid stream_id", "", "stream_id");
+        return;
+      }
+      std::shared_ptr<WsFrameSink> sink;
+      std::shared_ptr<std::atomic<bool>> cancelFlag;
+      {
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        auto it = ctx->lanes.find(streamId);
+        if (it != ctx->lanes.end() && it->second.busy) {
+          cancelFlag = it->second.activeCancel;
+          sink = it->second.activeSink;
+        }
+      }
+      if (cancelFlag) cancelFlag->store(true);
+      if (sink) sink->abort();
+      return;
+    }
+    std::string streamId;
+    if (frame["stream_id"].isString()) streamId = frame["stream_id"].asString();
+    sendWsError(ws, 400, "unsupported_event",
+                "Unsupported WebSocket event type: " +
+                    (frameType.empty() ? std::string("<missing>") : frameType),
+                validStreamId(streamId) ? streamId : std::string());
+    return;
+  }
+
+  std::string streamId;
+  if (frame.isMember("stream_id") && !frame["stream_id"].isNull()) {
+    if (!frame["stream_id"].isString()) {
+      sendWsError(ws, 400, "invalid_stream_id", "stream_id must be a string", "", "stream_id");
+      return;
+    }
+    streamId = frame["stream_id"].asString();
+    if (!validStreamId(streamId)) {
+      sendWsError(ws, 400, "invalid_stream_id", "Invalid stream_id", "", "stream_id");
+      return;
+    }
+  }
+
+  Json::Value requestBody = frame;
+  requestBody.removeMember("type");
+  requestBody.removeMember("stream_id");
+  // stream is implicit over WebSocket; ignore/remove if a client sent it.
+  requestBody.removeMember("stream");
+  requestBody.removeMember("stream_options");
+
+  std::shared_ptr<std::atomic<bool>> cancelFlag = std::make_shared<std::atomic<bool>>(false);
+  {
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->closed.load()) return;
+    if (!streamId.empty() && ctx->namedLanes.find(streamId) == ctx->namedLanes.end()) {
+      if (ctx->namedLanes.size() >= kMaxWsNamedLanes) {
+        sendWsError(ws, 400, "websocket_stream_limit_reached",
+                    "Too many named stream_id lanes on this connection", streamId, "stream_id");
+        return;
+      }
+      ctx->namedLanes.insert(streamId);
+    }
+    PendingRequest pending;
+    pending.body = dumpJson(requestBody);
+    pending.streamId = streamId;
+    pending.cancelFlag = std::move(cancelFlag);
+    ctx->lanes[streamId].queue.push_back(std::move(pending));
+  }
+  scheduleNext(ctx, ws);
 }
 
 void wsHandleClosed(const drogon::WebSocketConnectionPtr& ws) {
   auto ctx = ws->getContext<WsConnState>();
   if (!ctx) return;
   ctx->closed.store(true);
-  std::lock_guard<std::mutex> lock(ctx->mutex);
-  if (ctx->cancelFlag) ctx->cancelFlag->store(true);
-  if (ctx->activeSink) ctx->activeSink->abort();
-  ctx->active = false;
+  std::vector<std::shared_ptr<WsFrameSink>> sinks;
+  {
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    for (auto& kv : ctx->lanes) {
+      LaneState& lane = kv.second;
+      if (lane.activeCancel) lane.activeCancel->store(true);
+      if (lane.activeSink) sinks.push_back(lane.activeSink);
+      lane.queue.clear();
+    }
+  }
+  for (auto& sink : sinks) sink->abort();
+  try {
+    if (!ctx->connectionId.empty() && appState().executor) {
+      appState().executor->dropConnectionResponses(ctx->connectionId);
+    }
+  } catch (...) {
+  }
 }
-
-class ChatWsController : public drogon::WebSocketController<ChatWsController> {
- public:
-  void handleNewConnection(const drogon::HttpRequestPtr& req,
-                           const drogon::WebSocketConnectionPtr& ws) override {
-    wsHandleNewConnection(Protocol::OpenAIChat, req, ws);
-  }
-  void handleNewMessage(const drogon::WebSocketConnectionPtr& ws, std::string&& message,
-                        const drogon::WebSocketMessageType& type) override {
-    wsHandleMessage(Protocol::OpenAIChat, ws, std::move(message), type);
-  }
-  void handleConnectionClosed(const drogon::WebSocketConnectionPtr& ws) override {
-    wsHandleClosed(ws);
-  }
-  WS_PATH_LIST_BEGIN
-  WS_PATH_ADD("/v1/ws/chat/completions", drogon::Get);
-  WS_PATH_LIST_END
-};
 
 class ResponsesWsController : public drogon::WebSocketController<ResponsesWsController> {
  public:
   void handleNewConnection(const drogon::HttpRequestPtr& req,
                            const drogon::WebSocketConnectionPtr& ws) override {
-    wsHandleNewConnection(Protocol::OpenAIResponses, req, ws);
+    wsHandleNewConnection(req, ws);
   }
   void handleNewMessage(const drogon::WebSocketConnectionPtr& ws, std::string&& message,
                         const drogon::WebSocketMessageType& type) override {
-    wsHandleMessage(Protocol::OpenAIResponses, ws, std::move(message), type);
+    wsHandleMessage(ws, std::move(message), type);
   }
   void handleConnectionClosed(const drogon::WebSocketConnectionPtr& ws) override {
     wsHandleClosed(ws);
   }
   WS_PATH_LIST_BEGIN
-  WS_PATH_ADD("/v1/ws/responses", drogon::Get);
-  WS_PATH_LIST_END
-};
-
-class AnthropicWsController : public drogon::WebSocketController<AnthropicWsController> {
- public:
-  void handleNewConnection(const drogon::HttpRequestPtr& req,
-                           const drogon::WebSocketConnectionPtr& ws) override {
-    wsHandleNewConnection(Protocol::AnthropicMessages, req, ws);
-  }
-  void handleNewMessage(const drogon::WebSocketConnectionPtr& ws, std::string&& message,
-                        const drogon::WebSocketMessageType& type) override {
-    wsHandleMessage(Protocol::AnthropicMessages, ws, std::move(message), type);
-  }
-  void handleConnectionClosed(const drogon::WebSocketConnectionPtr& ws) override {
-    wsHandleClosed(ws);
-  }
-  WS_PATH_LIST_BEGIN
-  WS_PATH_ADD("/v1/ws/messages", drogon::Get);
+  WS_PATH_ADD("/v1/responses", drogon::Get);
   WS_PATH_LIST_END
 };
 
