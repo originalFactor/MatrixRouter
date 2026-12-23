@@ -312,7 +312,14 @@ struct UpstreamConnection::Impl {
   // so no handler can run before registration.
   std::vector<std::weak_ptr<PendingOp>> inFlight;
 
-  void track(const std::shared_ptr<PendingOp>& op) { inFlight.emplace_back(op); }
+  void track(const std::shared_ptr<PendingOp>& op) {
+    // Keep the vector bounded on long streams: every completed op stays a
+    // dead weak_ptr entry until the next drain, so sweep occasionally (only
+    // when the vector has grown well past the number of concurrently live
+    // ops, which is at most 1).
+    if (inFlight.size() >= 64) untrackDone();
+    inFlight.emplace_back(op);
+  }
 
   void untrackDone() {
     inFlight.erase(std::remove_if(inFlight.begin(), inFlight.end(),
