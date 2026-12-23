@@ -511,7 +511,8 @@ struct NativeExtensionProvider : public ExtensionProvider {
 // ---------------------------------------------------------------------------
 // ExtensionProvider: QuickJS adapter
 // ---------------------------------------------------------------------------
-struct JsExtensionProvider : public ExtensionProvider {
+struct JsExtensionProvider : public ExtensionProvider,
+                             public std::enable_shared_from_this<JsExtensionProvider> {
   PluginPackage pkg;
   std::unique_ptr<PluginJsRuntime> js;
   std::unique_ptr<PluginJsWorker> worker;
@@ -643,6 +644,7 @@ struct JsExtensionProvider : public ExtensionProvider {
 
   bool hasHook(ExtensionPhase phase) const override {
     if (!js || !loaded.load()) return false;
+    if (!capabilityAllowsPhase(descInfo.granted, phase)) return false;
     return js->hasHook(phase);
   }
 
@@ -1019,6 +1021,15 @@ void JsExtensionProvider::noteFailure(const std::string& code, const std::string
                       code + ": " + msg);
 }
 
+// Result box shared between the caller and the worker job: the job writes
+// under the mutex and the caller reads after run(); even if the caller timed
+// out, the job holds the box by shared_ptr and never touches a freed frame.
+template <typename T>
+struct ValueBox {
+  std::mutex mtx;
+  T value;
+};
+
 ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, ExtensionCall& call) {
   ExtensionInvokeResult out;
   if (!js || !loaded.load() || stopping.load()) return out;
@@ -1027,6 +1038,10 @@ ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, Extensio
     out.failed = true;
     out.failureCode = "plugin_circuit_open";
     out.failureMessage = "plugin circuit breaker is open";
+    return out;
+  }
+  if (!capabilityAllowsPhase(descInfo.granted, phase)) {
+    out.hookFound = false;
     return out;
   }
   if (!js->hasHook(phase)) {
@@ -1091,10 +1106,25 @@ ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, Extensio
   if (call.logMessage) hostCtx.logMessage = *call.logMessage;
   hostCtx.logLevel = call.logLevel;
 
-  ExtensionInvokeResult result;
+  auto resultBox = std::make_shared<ValueBox<ExtensionInvokeResult>>();
+  auto self = shared_from_this();
+  PluginRequestState* reqState = call.state;
+  PluginRequestMeta meta = call.meta;
+  int timeoutMs = services ? services->jsTimeoutMs : 500;
   bool ran = worker->run(
-      [&]() { result = js->invokePhase(phase, payload, hostCtx, call.state, &call.meta); },
-      services->jsTimeoutMs);
+      [self, phase, payload, hostCtx, reqState, meta, resultBox]() {
+        if (!self->js) return;
+        ExtensionInvokeResult r =
+            self->js->invokePhase(phase, payload, hostCtx, reqState, &meta);
+        std::lock_guard<std::mutex> lock(resultBox->mtx);
+        resultBox->value = std::move(r);
+      },
+      timeoutMs);
+  ExtensionInvokeResult result;
+  {
+    std::lock_guard<std::mutex> lock(resultBox->mtx);
+    result = resultBox->value;
+  }
   if (!ran) {
     out.failed = true;
     out.failureCode = "plugin_timeout";
@@ -1149,7 +1179,7 @@ struct PluginManager::Impl {
   std::string databasePath;
   mutable std::shared_mutex mutex;
   std::vector<std::unique_ptr<NativeExtensionProvider>> nativeProviders;
-  std::vector<std::unique_ptr<JsExtensionProvider>> jsProviders;
+  std::vector<std::shared_ptr<JsExtensionProvider>> jsProviders;
   std::vector<ExtensionProvider*> ordered; // sorted view
   std::atomic<bool> stopping{false};
   std::unique_ptr<PluginKvStore> kvStore;
@@ -1537,7 +1567,7 @@ struct PluginManager::Impl {
     return provider;
   }
 
-  std::unique_ptr<JsExtensionProvider> loadQuickJs(const PluginsConfig::Entry& entry,
+  std::shared_ptr<JsExtensionProvider> loadQuickJs(const PluginsConfig::Entry& entry,
                                                    const std::string& configId,
                                                    const std::string& path, int jsPluginCount) {
     if (jsPluginCount >= cfg.plugins.max_quickjs_plugins) {
@@ -1578,7 +1608,7 @@ struct PluginManager::Impl {
       }
     }
 
-    auto provider = std::make_unique<JsExtensionProvider>(pkg);
+    auto provider = std::make_shared<JsExtensionProvider>(pkg);
     provider->errorBudget = cfg.plugins.error_budget;
     provider->errorWindowSeconds = cfg.plugins.error_budget_window_seconds;
     provider->breakerSeconds = cfg.plugins.circuit_breaker_seconds;
@@ -1596,8 +1626,33 @@ struct PluginManager::Impl {
     svc.granted = grantedSet;
     svc.config = effective;
     svc.configSchema = pkg.configSchema;
-    svc.netAllowlist = pkg.netAllowlist;
-    svc.allowPrivate = pkg.allowPrivate || entry.allow_private;
+    // Network policy comes from the administrator's allowlist entry, never
+    // from the package manifest. The manifest list can only narrow it.
+    {
+      Json::Value adminList(Json::arrayValue);
+      for (const auto& h : entry.net_allowlist) adminList.append(h);
+      if (!pkg.netAllowlist.isArray() || pkg.netAllowlist.empty()) {
+        svc.netAllowlist = adminList;
+      } else {
+        Json::Value narrowed(Json::arrayValue);
+        for (const auto& a : adminList) {
+          if (!a.isString()) continue;
+          std::string as = toLower(a.asString());
+          bool keep = false;
+          for (const auto& m : pkg.netAllowlist) {
+            if (!m.isString()) continue;
+            std::string ms = toLower(m.asString());
+            if (ms == "*" || as == ms || endsWith(as, "." + ms) || endsWith(as, ms)) {
+              keep = true;
+              break;
+            }
+          }
+          if (keep) narrowed.append(a.asString());
+        }
+        svc.netAllowlist = narrowed;
+      }
+      svc.allowPrivate = entry.allow_private;
+    }
     svc.failPolicy = entry.fail_policy.empty()
                          ? (pkg.failPolicy.empty() ? cfg.plugins.observation_fail_policy
                                                    : pkg.failPolicy)
@@ -1610,6 +1665,8 @@ struct PluginManager::Impl {
     svc.jsTimeoutMs = cfg.plugins.js_timeout_ms;
     svc.loadTimeoutMs = std::max(5000, cfg.plugins.js_timeout_ms * 10);
     svc.defaultFetchTimeoutMs = cfg.plugins.js_fetch_timeout_ms;
+    svc.routeRateLimitPerMinute = cfg.plugins.route_rate_limit_per_minute;
+    svc.routeMaxBodyBytes = cfg.plugins.route_max_body_bytes;
     svc.log = [pluginId = pkg.id, l = log](int level, const std::string& msg) {
       if (l) l("plugin[" + pluginId + "] js: " + msg);
     };
@@ -1620,12 +1677,19 @@ struct PluginManager::Impl {
     svc.secrets = secretStore.get();
 
     provider->worker->start(pkg.id);
-    auto* provPtr = provider.get();
-    svc.fetchHttp = [provPtr](const std::string& method, const std::string& url,
-                              const std::map<std::string, std::string>& headers,
-                              const std::string& body, int timeoutMs,
-                              std::shared_ptr<JsFetchHandle> handle) {
-      provPtr->enqueueFetch(method, url, headers, body, timeoutMs, std::move(handle));
+    std::weak_ptr<JsExtensionProvider> provWeak = provider;
+    svc.fetchHttp = [provWeak](const std::string& method, const std::string& url,
+                               const std::map<std::string, std::string>& headers,
+                               const std::string& body, int timeoutMs,
+                               std::shared_ptr<JsFetchHandle> handle) {
+      auto prov = provWeak.lock();
+      if (!prov) {
+        Json::Value err(Json::objectValue);
+        err["error"] = "plugin unloading";
+        handle->resume(err);
+        return;
+      }
+      prov->enqueueFetch(method, url, headers, body, timeoutMs, std::move(handle));
     };
     svc.hostCall = [](int magic, const Json::Value& args) -> Json::Value {
       (void)magic;
@@ -1638,13 +1702,37 @@ struct PluginManager::Impl {
     provider->js =
         std::make_unique<PluginJsRuntime>(*provider->services, pkg);
     provider->startFetchThread();
-    provider->js->setWorkerWakeup([provPtr]() { provPtr->notifyTimer(); });
+    provider->js->setWorkerWakeup([provWeak]() {
+      // Resume completed fetches on the plugin's own worker thread (JS is only
+      // ever executed there). Never blocks the caller.
+      if (auto prov = provWeak.lock()) {
+        prov->worker->post([prov]() {
+          if (prov->js) prov->js->pumpPendingResumes();
+        });
+      }
+    });
 
-    std::string loadErrCode, loadErrMsg;
-    bool ok = false;
+    struct LoadBox {
+      bool ok = false;
+      std::string code;
+      std::string msg;
+    };
+    auto loadBox = std::make_shared<ValueBox<LoadBox>>();
     provider->worker->run(
-        [&]() { ok = provider->js->load(loadErrCode, loadErrMsg); },
+        [provider, loadBox]() {
+          LoadBox lb;
+          if (provider->js) lb.ok = provider->js->load(lb.code, lb.msg);
+          std::lock_guard<std::mutex> lock(loadBox->mtx);
+          loadBox->value = std::move(lb);
+        },
         cfg.plugins.js_timeout_ms * 20);
+    LoadBox loadResult;
+    {
+      std::lock_guard<std::mutex> lock(loadBox->mtx);
+      loadResult = loadBox->value;
+    }
+    bool ok = loadResult.ok;
+    std::string loadErrCode = loadResult.code, loadErrMsg = loadResult.msg;
     if (!ok) {
       std::string msg = loadErrMsg.empty() ? "quickjs load failed" : loadErrMsg;
       recordFailure(pkg.id, path, pkg.sha256, msg, "plugin_load_failed", "quickjs");
@@ -1652,6 +1740,26 @@ struct PluginManager::Impl {
       return nullptr;
     }
     provider->lifecycle = provider->js->lifecycleJson();
+    // A manifest-declared frontend is honored when the module did not call
+    // registerFrontend() itself (manifest-only frontends).
+    if (pkg.frontend.isObject() && !pkg.frontend.empty() &&
+        (!provider->lifecycle.isMember("frontends") ||
+         !provider->lifecycle["frontends"].isArray() ||
+         provider->lifecycle["frontends"].empty())) {
+      if (grantedSet.frontendAssets) {
+        Json::Value fe = pkg.frontend;
+        if (!fe.isMember("assetsDir") || !fe["assetsDir"].isString()) {
+          fe["assetsDir"] = "web";
+        }
+        if (!fe.isMember("navLabel") || !fe["navLabel"].isString()) {
+          fe["navLabel"] = pkg.name.empty() ? pkg.id : pkg.name;
+        }
+        if (!fe.isMember("navKey") || !fe["navKey"].isString()) fe["navKey"] = pkg.id;
+        Json::Value arr(Json::arrayValue);
+        arr.append(fe);
+        provider->lifecycle["frontends"] = arr;
+      }
+    }
     provider->loaded.store(true);
     std::string ns = "p-" + pkg.id;
     if (startsWith(entry.id, "ns:") && entry.id.size() > 3) ns = entry.id.substr(3);
@@ -2143,64 +2251,91 @@ Json::Value PluginManager::listPluginsJson() const {
 
 bool PluginManager::reloadPlugin(const std::string& pluginId, std::string& errorMessage) {
   errorMessage.clear();
-  std::unique_lock<std::shared_mutex> lock(impl_->mutex);
-  for (auto it = impl_->jsProviders.begin(); it != impl_->jsProviders.end(); ++it) {
-    if ((*it)->descriptor().id != pluginId) continue;
-    const PluginsConfig::Entry* entry = nullptr;
+  // Find the existing provider and config entry without holding the manager
+  // lock during load: loadQuickJs() and registerLifecycle() take the same
+  // non-recursive shared_mutex, so holding it here would self-deadlock.
+  const PluginsConfig::Entry* entry = nullptr;
+  {
+    std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+    bool isJs = false;
+    for (const auto& p : impl_->jsProviders) {
+      if (p->descInfo.id == pluginId) {
+        isJs = true;
+        break;
+      }
+    }
+    if (!isJs) {
+      for (const auto& p : impl_->nativeProviders) {
+        if (p->descInfo.id == pluginId) {
+          errorMessage = "native plugins cannot be hot reloaded (decision #11)";
+          return false;
+        }
+      }
+      errorMessage = "plugin not found";
+      return false;
+    }
     for (const auto& e : impl_->cfg.plugins.entries) {
-      std::error_code ec;
-      std::string path = e.path;
-      std::string lower = toLower(path);
-      bool isQuick = std::filesystem::is_directory(path, ec) || endsWith(lower, ".zip") ||
-                     endsWith(lower, ".js") || endsWith(lower, ".mjs") || e.kind == "quickjs";
-      if (e.kind == "native") isQuick = false;
-      if (!isQuick) continue;
-      // Match by config path package id: the id in entry is the allow id.
-      std::string allowId = e.id.empty() ? path : e.id;
+      std::string allowId = e.id.empty() ? e.path : e.id;
       if (allowId == pluginId) {
         entry = &e;
         break;
       }
-      PluginPackage probe;
-      std::string code, msg;
-      if (loadPluginPackage(e.path, probe, code, msg) && probe.id == pluginId) {
-        entry = &e;
-        break;
+    }
+    if (!entry) {
+      for (const auto& e : impl_->cfg.plugins.entries) {
+        PluginPackage probe;
+        std::string code, msg;
+        if (loadPluginPackage(e.path, probe, code, msg) && probe.id == pluginId) {
+          entry = &e;
+          break;
+        }
       }
     }
     if (!entry) {
       errorMessage = "plugin is not configured in plugins.allow";
       return false;
     }
-    // Build the new provider before swapping so failure keeps the old one.
-    int jsCount = static_cast<int>(impl_->jsProviders.size());
-    std::unique_ptr<JsExtensionProvider> replacement =
-        impl_->loadQuickJs(*entry, entry->id.empty() ? entry->path : entry->id, entry->path,
-                           jsCount);
-    if (!replacement) {
-      errorMessage = "reload failed; previous instance kept";
-      return false;
+  }
+  PluginsConfig::Entry entryCopy = *entry;
+  // Count JS providers including the one being replaced (reload keeps the
+  // same slot, so a plugin at the limit can still be reloaded).
+  int jsCount = 0;
+  {
+    std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+    jsCount = static_cast<int>(impl_->jsProviders.size()) - 1;
+  }
+  std::shared_ptr<JsExtensionProvider> replacement =
+      impl_->loadQuickJs(entryCopy, entryCopy.id.empty() ? entryCopy.path : entryCopy.id,
+                         entryCopy.path, jsCount);
+  if (!replacement) {
+    errorMessage = "reload failed; previous instance kept";
+    return false;
+  }
+  std::shared_ptr<JsExtensionProvider> old;
+  std::string regError;
+  {
+    std::unique_lock<std::shared_mutex> lock(impl_->mutex);
+    for (auto it = impl_->jsProviders.begin(); it != impl_->jsProviders.end(); ++it) {
+      if ((*it)->descInfo.id != pluginId) continue;
+      // Replace lifecycle registration in-place: remove old then register new.
+      impl_->unregisterLifecycle(pluginId);
+      if (!impl_->registerLifecycle(pluginId, "p-" + pluginId, replacement->lifecycle,
+                                    regError)) {
+        lock.unlock();
+        replacement->shutdown();
+        errorMessage = regError;
+        return false;
+      }
+      impl_->lifecycleByPlugin[pluginId]["path"] = entryCopy.path;
+      old = *it;
+      *it = std::move(replacement);
+      impl_->rebuildOrdered();
+      break;
     }
-    std::string regError;
-    if (!impl_->registerLifecycle(pluginId, "p-" + pluginId, replacement->lifecycle, regError)) {
-      replacement->shutdown();
-      errorMessage = regError;
-      return false;
-    }
-    (*it)->shutdown();
-    *it = std::move(replacement);
-    impl_->rebuildOrdered();
     impl_->auditPlugin("plugin_reloaded", pluginId, "{}");
-    return true;
   }
-  for (auto& p : impl_->nativeProviders) {
-    if (p->descInfo.id == pluginId) {
-      errorMessage = "native plugins cannot be hot reloaded (decision #11)";
-      return false;
-    }
-  }
-  errorMessage = "plugin not found";
-  return false;
+  if (old) old->shutdown();
+  return true;
 }
 
 bool PluginManager::unloadPlugin(const std::string& pluginId, std::string& errorMessage) {
@@ -2266,7 +2401,7 @@ bool PluginManager::updatePluginConfig(const std::string& pluginId, const Json::
     }
     impl_->configStore->set(pluginId, dumpJson(config));
     // Apply to the live runtime via worker.
-    auto* prov = p.get();
+    std::shared_ptr<JsExtensionProvider> prov = p;
     prov->worker->run([prov, config]() {
       if (prov->services) prov->services->config = config;
       if (prov->js) prov->js->updateConfig(config);
@@ -2295,17 +2430,18 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
   result.handled = true;
   const PluginRouteInfo& info = it->second;
   auto handlerIt = impl_->routesWithHandler.find(key);
-  auto provIt = [&]() -> JsExtensionProvider* {
-    for (auto* p : impl_->ordered) {
-      if (p->descriptor().id == info.pluginId) return dynamic_cast<JsExtensionProvider*>(p);
+  std::shared_ptr<JsExtensionProvider> prov;
+  for (auto& p : impl_->jsProviders) {
+    if (p->descInfo.id == info.pluginId) {
+      prov = p;
+      break;
     }
-    return nullptr;
-  }();
-  if (!provIt) {
+  }
+  if (!prov) {
     result.handled = false;
     return result;
   }
-  if (impl_->stopping.load() || provIt->stopping.load()) {
+  if (impl_->stopping.load() || prov->stopping.load()) {
     result.status = 503;
     result.body = dumpJson(Json::Value(Json::objectValue));
     result.errorCode = "plugin_unloading";
@@ -2320,7 +2456,12 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
   reqArg["path"] = request.path;
   reqArg["query"] = request.query;
   Json::Value hdrs(Json::objectValue);
-  for (const auto& kv : request.headers) hdrs[kv.first] = kv.second;
+  for (const auto& kv : request.headers) {
+    std::string ln = toLower(kv.first);
+    // Never hand credential-bearing headers to the plugin handler.
+    if (ln == "authorization" || ln == "cookie" || ln == "proxy-authorization") continue;
+    hdrs[kv.first] = kv.second;
+  }
   reqArg["headers"] = hdrs;
   reqArg["body"] = request.body;
   if (request.authenticated) {
@@ -2330,12 +2471,32 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
     uj["role"] = request.role;
     reqArg["user"] = uj;
   }
-  Json::Value out;
-  std::string errCode, errMsg;
-  bool ok = false;
-  bool ran = provIt->worker->run(
-      [&]() { ok = provIt->js->invokeRoute(handlerIndex, reqArg, out, errCode, errMsg); },
-      info.rateLimitPerMinute > 0 ? impl_->cfg.plugins.js_timeout_ms : 500);
+  struct RouteBox {
+    bool ok = false;
+    Json::Value out;
+    std::string errCode;
+    std::string errMsg;
+  };
+  auto box = std::make_shared<ValueBox<RouteBox>>();
+  int routeTimeout = impl_->cfg.plugins.js_timeout_ms;
+  bool ran = prov->worker->run(
+      [prov, handlerIndex, reqArg, box]() {
+        if (!prov->js) return;
+        RouteBox rb;
+        rb.ok = prov->js->invokeRoute(handlerIndex, reqArg, rb.out, rb.errCode, rb.errMsg);
+        std::lock_guard<std::mutex> lock(box->mtx);
+        box->value = std::move(rb);
+      },
+      routeTimeout);
+  RouteBox routeResult;
+  {
+    std::lock_guard<std::mutex> lock(box->mtx);
+    routeResult = box->value;
+  }
+  bool ok = routeResult.ok;
+  const Json::Value& out = routeResult.out;
+  const std::string& errCode = routeResult.errCode;
+  const std::string& errMsg = routeResult.errMsg;
   if (!ran || !ok) {
     result.status = 500;
     result.errorCode = errCode.empty() ? "plugin_timeout" : errCode;
@@ -2354,11 +2515,34 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
       result.contentType = out["contentType"].asString();
     if (out.isMember("headers") && out["headers"].isObject()) {
       for (const auto& name : out["headers"].getMemberNames()) {
-        result.headers[name] = out["headers"][name].isString()
-                                   ? out["headers"][name].asString()
-                                   : dumpJson(out["headers"][name]);
+        std::string ln = toLower(name);
+        // Only ordinary response headers may be set by a plugin: no
+        // content-length/transfer-encoding/cookie/security headers.
+        if (name.empty() || name.size() > 128 || ln == "content-length" ||
+            ln == "transfer-encoding" || ln == "set-cookie" || ln == "connection" ||
+            ln == "content-security-policy" || ln == "x-frame-options") {
+          continue;
+        }
+        std::string value = out["headers"][name].isString()
+                                ? out["headers"][name].asString()
+                                : dumpJson(out["headers"][name]);
+        if (value.find('\r') != std::string::npos || value.find('\n') != std::string::npos) {
+          continue;
+        }
+        result.headers[name] = value;
       }
     }
+  }
+  if (result.status < 100 || result.status > 599) {
+    result.status = 500;
+    result.errorCode = "plugin_invalid_status";
+    result.errorMessage = "plugin route returned an invalid status";
+    result.body = dumpJson(Json::Value(Json::objectValue));
+    return result;
+  }
+  if (result.contentType.find('\r') != std::string::npos ||
+      result.contentType.find('\n') != std::string::npos) {
+    result.contentType = "application/json";
   }
   if (result.body.size() > impl_->cfg.plugins.route_max_response_bytes) {
     result.status = 413;
@@ -2394,25 +2578,35 @@ bool PluginManager::readFrontendAsset(const std::string& pluginId, const std::st
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
   for (auto& p : impl_->jsProviders) {
     if (p->descInfo.id != pluginId) continue;
+    if (!p->descInfo.granted.frontendAssets) return false;
+    if (!p->lifecycle.isMember("frontends") || !p->lifecycle["frontends"].isArray() ||
+        p->lifecycle["frontends"].empty()) {
+      return false;
+    }
+    std::string assetsDir = "web";
+    if (p->lifecycle["frontends"][0].isMember("assetsDir") &&
+        p->lifecycle["frontends"][0]["assetsDir"].isString()) {
+      assetsDir = p->lifecycle["frontends"][0]["assetsDir"].asString();
+    }
+    while (!assetsDir.empty() && assetsDir.back() == '/') assetsDir.pop_back();
+    if (assetsDir.empty() || assetsDir.find("..") != std::string::npos) return false;
     std::string rel = assetPath;
     if (startsWith(rel, "/")) rel = rel.substr(1);
     if (rel.empty()) rel = "index.html";
-    if (rel.find("..") != std::string::npos) return false;
-    std::string assetsDir = "web";
-    if (p->lifecycle.isMember("frontends") && p->lifecycle["frontends"].isArray() &&
-        p->lifecycle["frontends"].size() > 0 && p->lifecycle["frontends"][0].isMember("assetsDir")) {
-      assetsDir = p->lifecycle["frontends"][0]["assetsDir"].asString();
+    // Only files inside the declared assetsDir are servable: package code and
+    // manifest must never be exposed (no root fallback, no traversal).
+    if (rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos) return false;
+    if (rel.find('/') != std::string::npos && !startsWith(rel, assetsDir + "/")) {
+      rel = assetsDir + "/" + rel;
     }
-    std::string candidate = rel;
+    std::string candidate = assetsDir + "/" + (startsWith(rel, assetsDir + "/")
+                                                   ? rel.substr(assetsDir.size() + 1)
+                                                   : rel);
     auto it = p->pkg.files.find(candidate);
-    if (it == p->pkg.files.end()) {
-      candidate = assetsDir + "/" + rel;
-      it = p->pkg.files.find(candidate);
-    }
     if (it == p->pkg.files.end()) return false;
     content = it->second;
     contentType = contentTypeFromPath(candidate);
-    isEntry = (rel == "index.html");
+    isEntry = (candidate == assetsDir + "/index.html");
     return true;
   }
   return false;
@@ -2447,13 +2641,33 @@ bool PluginManager::invokeProviderDefFn(const std::string& pluginId, int defInde
   for (auto& p : impl_->jsProviders) {
     if (p->descInfo.id != pluginId) continue;
     int timeout = impl_->cfg.plugins.js_timeout_ms * 10;
-    bool ok = false;
-    bool ran = p->worker->run(
-        [&]() {
-          ok = p->js->invokeProviderDef(defIndex, member, args, out, errorCode, errorMessage,
-                                        timeout);
+    struct DefBox {
+      bool ok = false;
+      Json::Value out;
+      std::string errorCode;
+      std::string errorMessage;
+    };
+    auto box = std::make_shared<ValueBox<DefBox>>();
+    std::shared_ptr<JsExtensionProvider> prov = p;
+    bool ran = prov->worker->run(
+        [prov, defIndex, member, args, box, timeout]() {
+          if (!prov->js) return;
+          DefBox db;
+          db.ok = prov->js->invokeProviderDef(defIndex, member, args, db.out, db.errorCode,
+                                              db.errorMessage, timeout);
+          std::lock_guard<std::mutex> lock(box->mtx);
+          box->value = std::move(db);
         },
         timeout);
+    DefBox defResult;
+    {
+      std::lock_guard<std::mutex> lock(box->mtx);
+      defResult = box->value;
+    }
+    out = defResult.out;
+    bool ok = defResult.ok;
+    errorCode = defResult.errorCode;
+    errorMessage = defResult.errorMessage;
     if (!ran) {
       errorCode = "plugin_timeout";
       errorMessage = "plugin provider hook exceeded worker timeout";
@@ -2469,10 +2683,10 @@ bool PluginManager::invokeProviderDefFn(const std::string& pluginId, int defInde
 PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   PluginTaskOutcome outcome;
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
-  JsExtensionProvider* prov = nullptr;
+  std::shared_ptr<JsExtensionProvider> prov;
   for (auto& p : impl_->jsProviders) {
     if (p->descInfo.id == ctx.pluginId) {
-      prov = p.get();
+      prov = p;
       break;
     }
   }
@@ -2480,7 +2694,7 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
     // Fall back to any plugin that exports onPluginTask.
     for (auto& p : impl_->jsProviders) {
       if (p->loaded.load() && p->js && p->js->hasExport("onPluginTask")) {
-        prov = p.get();
+        prov = p;
         break;
       }
     }
@@ -2504,36 +2718,62 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   // The provider API key is exposed to the plugin only as an opaque secret
   // reference; fetch() resolves it into the outbound header without the
   // plaintext ever entering a JS variable.
-  if (!ctx.providerKey.empty()) {
-    Json::Value ref(Json::objectValue);
-    ref["name"] = "__task_auth_value";
-    ref["__mr_secret_ref"] = true;
-    arg["auth_value"] = ref;
-  }
-  Json::Value out;
-  std::string errCode, errMsg;
-  bool ok = false;
+  // The provider key is exposed only as an opaque token issued by the runtime;
+  // JS cannot forge a reference to it or to any other secret.
+  std::string taskSecretToken;
   int timeoutMs = impl_->cfg.plugins.js_timeout_ms * 20;
+  std::string authValue;
+  if (!ctx.providerKey.empty()) {
+    authValue = (ctx.authStyle == "x-api-key") ? ctx.providerKey
+                                                : ("Bearer " + ctx.providerKey);
+  }
+  struct TaskBox {
+    bool ok = false;
+    Json::Value out;
+    std::string errCode;
+    std::string errMsg;
+  };
+  auto box = std::make_shared<ValueBox<TaskBox>>();
+  std::string taskType = ctx.taskType;
+  Json::Value taskArg = arg;
   bool ran = prov->worker->run(
-      [&]() {
-        std::string authValue;
-        if (!ctx.providerKey.empty()) {
-          authValue = (ctx.authStyle == "x-api-key") ? ctx.providerKey
-                                                      : ("Bearer " + ctx.providerKey);
+      [prov, authValue, taskArg, taskType, timeoutMs, box]() {
+        Json::Value arg = taskArg;
+        if (!prov->js) return;
+        TaskBox tb;
+        std::string token;
+        if (!authValue.empty()) {
+          token = prov->js->setTaskSecretValue(authValue);
+          if (!token.empty() && arg.isObject()) {
+            Json::Value ref(Json::objectValue);
+            ref["__mr_secret_token"] = token;
+            arg["auth_value"] = ref;
+          }
         }
-        prov->js->setTaskSecretValue(authValue);
         if (prov->js->hasExport("onPluginTask")) {
-          ok = prov->js->callExport("onPluginTask", {arg}, out, errCode, errMsg, timeoutMs);
-        } else if (prov->js->hasExport("checkin") || prov->js->hasExport("balance")) {
-          ok = prov->js->callExport(ctx.taskType, {arg, prov->lifecycleJson()}, out, errCode,
-                                    errMsg, timeoutMs);
+          tb.ok = prov->js->callExport("onPluginTask", {arg}, tb.out, tb.errCode, tb.errMsg,
+                                       timeoutMs);
+        } else if (prov->js->hasExport(taskType)) {
+          tb.ok = prov->js->callExport(taskType, {arg, prov->lifecycleJson()}, tb.out, tb.errCode,
+                                       tb.errMsg, timeoutMs);
         } else {
-          errCode = "plugin_task_unavailable";
-          errMsg = "plugin does not export onPluginTask or checkin/balance";
+          tb.errCode = "plugin_task_unavailable";
+          tb.errMsg = "plugin does not export onPluginTask or checkin/balance";
         }
-        prov->js->setTaskSecretValue("");
+        prov->js->clearSecretTokens();
+        std::lock_guard<std::mutex> lock(box->mtx);
+        box->value = std::move(tb);
       },
       timeoutMs + 1000);
+  TaskBox taskResult;
+  {
+    std::lock_guard<std::mutex> lock(box->mtx);
+    taskResult = box->value;
+  }
+  bool ok = taskResult.ok;
+  Json::Value out = taskResult.out;
+  std::string errCode = taskResult.errCode;
+  std::string errMsg = taskResult.errMsg;
   if (!ran) {
     outcome.error = "plugin_timeout";
     outcome.retryable = true;
@@ -2581,14 +2821,37 @@ void PluginManager::runDueTimers() {
   int64_t now = monotonicMs();
   for (auto& p : impl_->jsProviders) {
     if (!p->loaded.load() || !p->js) continue;
+    std::shared_ptr<JsExtensionProvider> prov = p;
+    auto dueBox =
+        std::make_shared<ValueBox<std::vector<PluginJsRuntime::DueTimer>>>();
+    prov->worker->run([prov, now, dueBox]() {
+      if (!prov->js) return;
+      auto timers = prov->js->takeDueTimers(now);
+      std::lock_guard<std::mutex> lock(dueBox->mtx);
+      dueBox->value = std::move(timers);
+    }, 50);
     std::vector<PluginJsRuntime::DueTimer> due;
-    p->worker->run([&]() { due = p->js->takeDueTimers(now); }, 50);
+    {
+      std::lock_guard<std::mutex> lock(dueBox->mtx);
+      due = dueBox->value;
+    }
+    int timerTimeout = impl_->cfg.plugins.js_timeout_ms + 500;
     for (const auto& t : due) {
+      auto errBox = std::make_shared<ValueBox<std::string>>();
+      prov->worker->run([prov, t, errBox]() {
+        if (!prov->js) return;
+        std::string err;
+        prov->js->invokeTimer(t.id, err);
+        std::lock_guard<std::mutex> lock(errBox->mtx);
+        errBox->value = err;
+      }, timerTimeout);
       std::string err;
-      p->worker->run(
-          [&]() { p->js->invokeTimer(t.id, err); }, impl_->cfg.plugins.js_timeout_ms + 500);
+      {
+        std::lock_guard<std::mutex> lock(errBox->mtx);
+        err = errBox->value;
+      }
       if (err == "timer_overlap" && impl_->log) {
-        impl_->log("plugin timer_overlap skipped: plugin=" + p->descInfo.id);
+        impl_->log("plugin timer_overlap skipped: plugin=" + prov->descInfo.id);
       }
     }
   }

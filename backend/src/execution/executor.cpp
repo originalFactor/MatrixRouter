@@ -240,6 +240,13 @@ bool isValidHeaderField(const std::string& s, bool name) {
   return true;
 }
 
+bool isCredentialHeader(const std::string& name) {
+  std::string ln = toLower(name);
+  return ln == "authorization" || ln == "x-api-key" || ln == "api-key" ||
+         ln == "proxy-authorization" || ln == "cookie" || ln == "set-cookie" ||
+         ln == "x-goog-api-key" || ln == "x-auth-token" || ln == "x-access-token";
+}
+
 bool isAllowedHeaderModification(const std::string& lname) {
   return !(lname == "authorization" || lname == "x-api-key" || lname == "host" ||
            lname == "content-length" || lname == "connection" ||
@@ -1334,8 +1341,13 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         Json::Value payload(Json::objectValue);
         payload["method"] = upstreamMethod;
         payload["url"] = upstreamUrl;
+        // Redact credential-bearing headers before handing the payload to
+        // plugins: authorization / api keys must never enter JS or a plugin.
         Json::Value hdrJson(Json::objectValue);
-        for (const auto& kv : upHeaders) hdrJson[kv.first] = kv.second;
+        for (const auto& kv : upHeaders) {
+          if (isCredentialHeader(kv.first)) continue;
+          hdrJson[kv.first] = kv.second;
+        }
         payload["headers"] = hdrJson;
         payload["body"] = dumpJson(upBody);
         PluginDecision upDecision = plugins_.invokePhase(
@@ -1380,16 +1392,25 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         if (upDecision.upstreamPatch) {
           const UpstreamPatch& up = *upDecision.upstreamPatch;
           if (up.endpoint && !up.endpoint->empty()) {
-            std::string es, eh, ep, ee;
-            int eport = 0;
-            if (parseHttpUrl(*up.endpoint, es, eh, eport, ep, ee)) {
-              upstreamUrl = *up.endpoint;
+            // Plugin endpoint patches are restricted to the selected
+            // provider's origin (scheme+host+port): a plugin cannot redirect
+            // the authenticated request to another host.
+            std::string os, oh, op, oe, es, eh, ep, ee;
+            int oport = 0, eport = 0;
+            if (parseHttpUrl(upstreamUrl, os, oh, oport, op, oe) &&
+                parseHttpUrl(*up.endpoint, es, eh, eport, ep, ee)) {
+              std::string hostA = toLower(oh), hostB = toLower(eh);
+              if (hostA == hostB && os == es && oport == eport) {
+                upstreamUrl = *up.endpoint;
+              }
             }
           }
           if (up.method && !up.method->empty()) {
             std::string m = *up.method;
             for (char& c : m) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-            upstreamMethod = m;
+            if (m == "GET" || m == "POST" || m == "PUT" || m == "PATCH" || m == "DELETE") {
+              upstreamMethod = m;
+            }
           }
           if (up.body) {
             upstreamBodyOverride = *up.body;

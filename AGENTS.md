@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-MatrixRouter is a single-node, multi-protocol AI API gateway. It exposes OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`)—plus SSE and WebSocket variants under `/v1/ws/*`—with cross-protocol conversion, prepaid wallet accounting, persistent session compaction, encrypted provider-key pools, routing/cooldown/retry, a Node check-in/balance sidecar, native C ABI v1 plugins, and an embedded Vue 3 admin console at `/admin/`.
+MatrixRouter is a single-node, multi-protocol AI API gateway. It exposes OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`)—plus SSE and WebSocket variants under `/v1/ws/*`—with cross-protocol conversion, prepaid wallet accounting, persistent session compaction, encrypted provider-key pools, routing/cooldown/retry, native C ABI v1 plugins plus embedded QuickJS (quickjs-ng) plugins with per-plugin worker threads, and an embedded Vue 3 admin console at `/admin/`.
 
 - First-release scope is single-instance, single-node, with SQLite.
 - Native plugins run in-process; capability flags are not a security sandbox, and there is no hot unload.
@@ -13,13 +13,13 @@ MatrixRouter is a single-node, multi-protocol AI API gateway. It exposes OpenAI 
 
 **Core modules**
 
-- **Entry/bootstrap** — `backend/src/main.cpp`, `backend/src/app/app_state.{h,cpp}`: config, DB/migrations, master key, stores, admin bootstrap, plugin loading, worker pool, executor, route registration, periodic cleanup/sidecar timers, shutdown.
-- **Ingress/control** — `backend/src/ingress/{gateway_routes,ws_controller,http_helpers}.cpp`, `backend/src/control/{admin_routes,internal_routes,static_routes}.cpp`: HTTP/WS gateway endpoints, admin JSON API, embedded SPA serving, loopback sidecar IPC.
+- **Entry/bootstrap** — `backend/src/main.cpp`, `backend/src/app/app_state.{h,cpp}`: config, DB/migrations, master key, stores, admin bootstrap, plugin loading, worker pool, executor, route registration, periodic cleanup + plugin task scheduler/timer threads, shutdown.
+- **Ingress/control** — `backend/src/ingress/{gateway_routes,ws_controller,http_helpers,plugin_routes}.cpp`, `backend/src/control/{admin_routes,static_routes}.cpp`: HTTP/WS gateway endpoints, admin JSON API, plugin routes/frontend assets, embedded SPA serving.
 - **Execution** — `backend/src/execution/executor.cpp`, `pool.cpp`, `stream_sink.cpp`, `store.cpp`: blocking request state machine on `WorkerPool`, admission/concurrency limits, retries, streaming, terminal settlement.
 - **Protocol/routing/transport** — `backend/src/protocol/*`, `backend/src/routing/router.cpp`, `backend/src/transport/upstream.cpp`: normalized protocol model, cross-protocol encode/decode, candidate selection/cooldowns, custom blocking HTTP/TLS/WS client.
-- **Persistence/domain** — `backend/src/{accounting,persistence,session,provider,identity,audit,sidecar}/`: SQLite stores, immutable ledger, pricing in micros, sessions/compaction, provider key health, audit, sidecar task queues.
+- **Persistence/domain** — `backend/src/{accounting,persistence,session,provider,identity,audit,plugins}/`: SQLite stores, immutable ledger, pricing in micros, sessions/compaction, provider key health, audit, plugin KV/tasks/secrets/config.
 - **Plugins** — `backend/src/plugins/manager.cpp`, `plugin-sdk/include/mr/gw_plugin.h`: pure C ABI v1, allowlist/SHA-256/capability checks, synchronous hooks.
-- **Clients** — `frontend/src/` (Vue admin SPA) and `sidecar/src/` (dependency-free Node worker), both calling gateway HTTP APIs.
+- **Clients** — `frontend/src/` (Vue admin SPA) calling gateway HTTP APIs; plugin frontends are iframe pages served from plugin packages.
 
 **Data flow**
 
@@ -28,7 +28,7 @@ MatrixRouter is a single-node, multi-protocol AI API gateway. It exposes OpenAI 
 3. The attempt loop invokes plugin `onRequest`/`onUpstreamSelect`, calls `Router::selectCandidates`, decrypts the selected provider key, encodes the upstream request, and uses `UpstreamConnection`. Non-streaming responses are parsed and re-encoded; streaming responses are decoded into `StreamEvent`s and re-encoded through a `BoundedStreamQueue` to the client SSE/WS sink.
 4. Retries happen only before commit (connect/TLS/network/timeout without body sent, or configured retryable HTTP statuses). Never switch providers after an upstream 2xx or WebSocket upgrade.
 5. Terminal `finalize` calls idempotent `AccountingStore::settle`, releasing the reservation and writing charge/usage/billing records; session turn commit runs in a SQLite SAVEPOINT so session failure cannot lose billing.
-6. Admin handlers authenticate an admin session cookie/Bearer token, mutate stores, and write audit/config records. The sidecar scheduler enqueues tasks; the Node sidecar polls `/internal/sidecar/*` (loopback + token), claims leases, executes check-in/balance requests, and posts idempotent results.
+6. Admin handlers authenticate an admin session cookie/Bearer token, mutate stores, and write audit/config records. A background thread runs the plugin task scheduler, which executes `onPluginTask` on each QuickJS plugin's worker thread and writes results back to provider accounts; plugins call `fetch` through the host transport under the admin allowlist.
 7. Startup order in `main.cpp`: load config → open SQLite + apply migrations → load master key → construct stores → bootstrap first admin → load plugins → start worker pool/executor → recover pending reservations → register routes → run Drogon loops/timers.
 
 **Key invariants**
@@ -41,10 +41,9 @@ MatrixRouter is a single-node, multi-protocol AI API gateway. It exposes OpenAI 
 
 ## Key Directories
 
-- `backend/src/` plus `backend/include/matrixrouter/<domain>/` — C++20 implementation and public headers grouped by domain (`core`, `execution`, `protocol`, `routing`, `transport`, `accounting`, `persistence`, `session`, `provider`, `identity`, `audit`, `sidecar`, `plugins`). Private headers live under `backend/src/{app,ingress,control}/`.
+- `backend/src/` plus `backend/include/matrixrouter/<domain>/` — C++20 implementation and public headers grouped by domain (`core`, `execution`, `protocol`, `routing`, `transport`, `accounting`, `persistence`, `session`, `provider`, `identity`, `audit`, `plugins`). Private headers live under `backend/src/{app,ingress,control}/`.
 - `backend/tests/` — single backend test source, `core_tests.cpp`.
 - `frontend/src/` — Vue 3 SFC/views/components, `store.js`, `api.js`; `frontend/dist` is generated Vite output consumed by CMake.
-- `sidecar/src/`, `sidecar/test/` — dependency-free Node ESM worker and its `node:test` suite.
 - `plugin-sdk/` — `include/mr/gw_plugin.h` (C ABI v1), C/C++ examples, and compile-only `tests/abi_header_test.c`.
 - `migrations/` — embedded SQLite migrations named `NNNN_name.sql` (currently `0001_init.sql`). Add new numbered files rather than editing applied migrations; rebuild/reconfigure to embed.
 - `manage.ps1` — unified project manager (`setup`, `build`, `publish`, `dev`, `help`).
@@ -63,11 +62,9 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 | Build and run | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 dev` | Builds frontend/backend and starts the gateway; accepts `-Config`, `-AdminPassword`, `-SkipFrontend`. |
 | Frontend dev server | `cd frontend; npm run dev` | Vite at `127.0.0.1:5173`; proxies `/admin/api`, `/v1`, `/internal` to `127.0.0.1:8080`. |
 | Run gateway | `.\build\matrixrouter.exe --config config.example.json` | First set `$env:MATRIXROUTER_ADMIN_PASSWORD = "<strong-password>"` (placeholder password; env name configured by `admin.bootstrap_password_env` in `config.example.json`). Also accepts `--config=<path>`, positional path, or `MR_CONFIG`; no config file is loaded implicitly. Admin UI: `http://127.0.0.1:8080/admin/`. |
-| Run sidecar | `cd sidecar; node src/index.mjs` | Requires `MATRIXROUTER_SIDECAR_TOKEN`; set `MR_GATEWAY_URL` if gateway is not `http://127.0.0.1:8080`. Use `--once` or `MR_SIDECAR_ONCE=1` for one cycle. |
 | Backend tests | `ctest --test-dir build --output-on-failure` | Runs CTest target `backend_core` (`build/backend_tests.exe`). |
-| Sidecar tests | `cd sidecar; node --test test/` | Same as `npm test`; Node built-in test runner, no install needed. |
 | E2E tests | `node scripts\e2e_test.mjs` | Requires built `build/matrixrouter.exe` and example plugin DLLs; writes artifacts under `build/e2e/`. |
-| Full release gate | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish [-Version 0.1.0] [-SkipTests]` | Builds frontend/backend, runs CTest + sidecar + e2e unless skipped, stages and zips `dist/matrixrouter-<Version>-win-x64`. |
+| Full release gate | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish [-Version 0.1.0] [-SkipTests]` | Builds frontend/backend, runs CTest + e2e unless skipped, stages and zips `dist/matrixrouter-<Version>-win-x64`. |
 | Lint/format/typecheck | None configured | No ESLint/Prettier/tsconfig/clang-format/coverage/CI scripts exist. Compiler warnings (`/W3` on MSVC, `-Wall -Wextra` non-MSVC) and `npm run build` are the only static gates. |
 
 ## Code Conventions & Common Patterns
@@ -89,10 +86,12 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 - Shared state is module-level `reactive(...)` in `frontend/src/store.js`. All HTTP calls go through `api()` in `frontend/src/api.js` (same-origin credentials, JSON, throws `ApiError`). Views keep local refs and clean up intervals/timers in `onUnmounted`.
 - Vite `base` is `/admin/`, output is `frontend/dist`, target is `es2020`; there is no `VITE_*`/env usage.
 
-**Sidecar**
+**QuickJS plugins**
 
-- Node ≥ 20 ESM `.mjs`, built-ins only, zero npm dependencies. `Sidecar` class encapsulates polling, task execution, bounded pending-result queue, and idempotency state; state file writes are atomic (temp file + rename).
-- Distinguish fatal `SidecarError`s from retryable failures; enforce major-version compatibility with gateway heartbeat; exit cleanly on SIGINT/SIGTERM.
+- `backend/src/plugins/quickjs/runtime.{h,cpp}`: one `JSRuntime`/`JSContext` + one `PluginJsWorker` thread per plugin; host provides the single `"matrixrouter"` native module (`fetch/kv/requestKv/log/metric/config/secret/timer/ctx/host/registerRoute/registerFrontend/defineProvider`). No `std`/`os` modules.
+- Packaging: directory or `.zip` with `manifest.json` (`id,name,version,entry,type:"quickjs",capabilities,config_schema,fail_policy,priority,frontend`). Validate package digest (length-prefixed canonical sha256), zip entry limits/CRC, path safety, capability grant subset, config schema.
+- Capabilities are checked at load AND per phase (`capabilityAllowsPhase`): a hook can only run when its phase capability is granted. Outbound fetch uses the admin allowlist entry (manifest list can only narrow); private IPs need admin `allow_private`. Secrets/task keys are opaque host-issued tokens resolved only inside `fetch`.
+- JS never runs on caller threads: worker jobs capture `shared_ptr` state + value args, results flow through mutex-protected boxes, and timed-out jobs are cancelled and skipped.
 
 **Change checklists**
 
@@ -107,9 +106,9 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 - **Entry/bootstrap:** `backend/src/main.cpp`; `backend/src/app/{app_state.h,app_state.cpp,log.h,log.cpp}`; `backend/src/persistence/{db.cpp,migrations.cpp}`; `migrations/0001_init.sql`.
 - **Gateway core:** `backend/src/execution/executor.cpp` (high-risk state machine); `backend/src/execution/{pool,stream_sink,store}.cpp`; `backend/src/ingress/{gateway_routes,ws_controller,http_helpers}.cpp`; `backend/src/control/{admin_routes,internal_routes,static_routes}.cpp`.
 - **Contracts/domain:** `backend/include/matrixrouter/protocol/normalized.h`; `backend/src/protocol/{protocol,normalized,stream,sse}.cpp`; `backend/src/routing/router.cpp`; `backend/src/transport/upstream.cpp`; `backend/src/accounting/{store,pricing}.cpp`; `backend/src/provider/store.cpp`; `backend/src/session/{store,compaction}.cpp`; `backend/src/plugins/manager.cpp`; `plugin-sdk/include/mr/gw_plugin.h`.
-- **Client entry points:** `frontend/src/{main.js,App.vue,store.js,api.js}` and `frontend/src/views/*.vue`; `sidecar/src/{index.mjs,sidecar.mjs}`.
-- **Build/tooling:** `manage.ps1`, `CMakeLists.txt`, `vcpkg.json`, `frontend/package.json`, `frontend/vite.config.js`, `sidecar/package.json`, `scripts/{gen_frontend.py,gen_migrations.py,e2e_test.mjs,mock_upstream.mjs}`.
-- **Tests:** `backend/tests/core_tests.cpp`, `plugin-sdk/tests/abi_header_test.c`, `sidecar/test/sidecar.test.mjs`.
+- **Client entry points:** `frontend/src/{main.js,App.vue,store.js,api.js}` and `frontend/src/views/*.vue`; plugin frontend examples under `plugins/examples/*/web/`.
+- **Build/tooling:** `manage.ps1`, `CMakeLists.txt`, `vcpkg.json`, `frontend/package.json`, `frontend/vite.config.js`, `scripts/{gen_frontend.py,gen_migrations.py,e2e_test.mjs,mock_upstream.mjs}`.
+- **Tests:** `backend/tests/core_tests.cpp`, `plugin-sdk/tests/abi_header_test.c`, `scripts/e2e_test.mjs`.
 - **Docs/contracts:** `README.md`, `README-en.md`, `docs/{decisions,protocol-matrix,state-machine,transport,deployment}.md`, `docs/spec.md`, `docs/plan.md`; spec/plan are planning context.
 - **Never edit generated outputs:** `build/generated/frontend_embedded.cpp`, `build/generated/migrations_embedded.cpp`, `frontend/dist/**`, `build/`, `dist/`.
 - **Known doc drift:** prefer code/manifests when docs conflict. There is no `matrixrouter rekey` CLI (only `--help`/`--config`); `log_level` accepts only `debug|info|warn|error`; `docs/performance.md` references an absent `scripts/bench/`; README's fixed backend check count can lag the test binary.
@@ -118,12 +117,12 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 
 - **Backend runtime/toolchain:** C++20, CMake ≥ 3.21, MSVC Build Tools x64 + Ninja; Drogon, OpenSSL, JsonCpp, SQLite. vcpkg manifest mode is used (`vcpkg.json`, pinned baseline); `vcpkg.json` directly lists `drogon`, `openssl`, `sqlite3` (JsonCpp is resolved transitively via Drogon). Python 3 is required at CMake configure time.
 - **Frontend runtime:** Node.js ≥ 20/npm with Vue 3 and Vite 6; `frontend/package-lock.json` is authoritative (`npm ci`). Plain JS, no TypeScript config.
-- **Sidecar/e2e runtime:** Node.js ≥ 20, ESM, built-in modules only; no npm install is required for the sidecar.
+- **E2E runtime:** Node.js ≥ 20 (built-in modules only).
 - **Package managers:** vcpkg for C++ dependencies; npm for frontend only. There is no root `package.json`, workspace tooling, Bun, Docker, Makefile, justfile, Taskfile, or CI configuration.
 - **Code generation/build coupling:** CMake configure runs `scripts/gen_frontend.py` to embed `frontend/dist` and `scripts/gen_migrations.py` to embed `migrations/*.sql`. Missing `frontend/dist` still configures but embeds zero assets, leaving the admin UI unavailable. Re-run the build (`manage.ps1 build`) after frontend or migration changes.
 - **Source discovery:** `backend/src/**/*.cpp` (except `main.cpp`) is globbed at CMake configure time. New backend `.cpp` files are picked up on reconfigure; new test `.cpp` files are not globbed and must be added explicitly to `backend_tests` in `CMakeLists.txt`.
-- **Defaults:** gateway listens on `127.0.0.1:8080`, database is `data/matrixrouter.db`, master key file is `data/master.key`, and sidecar is disabled by default. First admin is bootstrapped only when no users exist and `MATRIXROUTER_ADMIN_PASSWORD` (or configured `admin.bootstrap_password_env`) is set.
-- **Sidecar configuration:** `MATRIXROUTER_SIDECAR_TOKEN` required (`MR_SIDECAR_TOKEN` fallback), `MR_GATEWAY_URL` default `http://127.0.0.1:8080`, `MR_SIDECAR_STATE` default `data/sidecar-state.json`; `--once`/`MR_SIDECAR_ONCE=1` executes a single cycle.
+- **Defaults:** gateway listens on `127.0.0.1:8080`, database is `data/matrixrouter.db`, master key file is `data/master.key`, and plugins are disabled by default. First admin is bootstrapped only when no users exist and `MATRIXROUTER_ADMIN_PASSWORD` (or configured `admin.bootstrap_password_env`) is set.
+- **Plugin configuration:** `plugins.enabled` (default false), `plugins.js_timeout_ms`, `plugins.js_memory_mb`, `plugins.max_quickjs_plugins`, `plugins.route_*`, `plugins.circuit_breaker_seconds`; `plugins.allow[]` entries carry `id, path, sha256?, granted_capabilities, config, net_allowlist, allow_private, fail_policy, priority`. quickjs-ng is fetched by CMake (or a local `third_party/quickjs-ng`).
 - **Quality tooling:** no lint, format, typecheck, coverage, pre-commit, or CI setup exists. Treat compiler warnings and package builds as the available static checks.
 
 ## Testing & QA
@@ -131,15 +130,13 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 **Frameworks and running tests**
 
 - **Backend:** `ctest --test-dir build --output-on-failure` runs one CTest test, `backend_core`, backed by `backend/tests/core_tests.cpp`. Tests use hand-rolled `CHECK`, `CHECK_EQ`, and `CHECK_API_ERROR` macros, migrated in-memory SQLite via `Fixture`, and real compiled example plugins passed through `MR_PLUGIN_C_PATH`/`MR_PLUGIN_CPP_PATH`. Add `testXxx()` functions in the anonymous namespace and register them manually in `main()`. `abi_header_test` is a compile-only object target built by CMake, not a CTest test.
-- **Sidecar:** `cd sidecar; node --test test/` (or `npm test`) uses Node's built-in `node:test`/`node:assert/strict`, real ephemeral HTTP fake gateway/provider servers, and temp state files cleaned up via `t.after`. Tests import production `Sidecar`/helpers directly.
-- **E2E:** `node scripts\e2e_test.mjs` requires a built `build/matrixrouter.exe` and the Windows example plugin DLLs (`gw_example_c.dll`, `gw_example_cpp.dll`). It starts the mock provider in-process, spawns gateway process(es) and sidecar `--once`, and runs all phases sequentially. Artifacts/logs/DBs are written to `build/e2e/`; assertions pin concrete billing micros, token totals, session counts, retry, and plugin behavior—update them alongside intentional behavior changes.
+- **E2E:** `node scripts\e2e_test.mjs` requires a built `build/matrixrouter.exe` and the Windows example plugin DLLs (`gw_example_c.dll`, `gw_example_cpp.dll`). It starts the mock provider in-process, spawns gateway process(es), and runs all phases sequentially (including QuickJS plugin/custom-provider checks). Artifacts/logs/DBs are written to `build/e2e/`; assertions pin concrete billing micros, token totals, session counts, retry, and plugin behavior—update them alongside intentional behavior changes.
 - **Frontend:** no unit/component/e2e test framework or test scripts. `npm run build` (Vite build) is the only automated check; use `npm run dev` against a running gateway for manual QA.
-- **All-in-one gate:** `powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish` builds, runs CTest + sidecar tests + e2e (unless `-SkipTests`), then stages/zips the release.
+- **All-in-one gate:** `powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish` builds, runs CTest + e2e (unless `-SkipTests`), then stages/zips the release.
 
 **Coverage and expectations**
 
 - No coverage flags, reporting, thresholds, CI, or pre-commit hooks are configured. There is no backend test filter/watch mode and no per-function selection; e2e always runs the full script.
-- For backend changes: rebuild, run `ctest --test-dir build --output-on-failure`, and run `node scripts\e2e_test.mjs` for ingress, streaming, accounting, session, sidecar, or plugin behavior.
-- For sidecar changes: run `cd sidecar; node --test test/`; run e2e when changing the gateway/sidecar contract.
+- For backend changes: rebuild, run `ctest --test-dir build --output-on-failure`, and run `node scripts\e2e_test.mjs` for ingress, streaming, accounting, session, or plugin behavior.
 - For frontend changes: run `powershell -ExecutionPolicy Bypass -File .\manage.ps1 build` to rebuild and embed the frontend, then verify the admin UI/API against a running gateway.
 - When changing edge-case behavior, add deterministic assertions to the relevant existing suite; keep tests isolated and cleanup-safe (temp files/dirs and ephemeral servers). Performance targets in `docs/performance.md` are not runnable because `scripts/bench/` is absent.

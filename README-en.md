@@ -126,7 +126,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 
 ### Prebuilt Release
 
-Extract the zip, set `MATRIXROUTER_ADMIN_PASSWORD` (and optional `MATRIXROUTER_SIDECAR_TOKEN`), then run:
+Extract the zip, set `MATRIXROUTER_ADMIN_PASSWORD`, then run:
 
 ```powershell
 .\matrixrouter.exe --config config.example.json

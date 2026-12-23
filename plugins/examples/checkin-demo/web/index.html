@@ -14,11 +14,6 @@
   <h1>签到示例插件</h1>
   <p>最近一次签到结果：</p>
   <pre id="out">loading…</pre>
-  <script>
-    fetch('/p-checkin-demo/api/last-checkin', { credentials: 'same-origin' })
-      .then((r) => r.json())
-      .then((j) => { document.getElementById('out').textContent = JSON.stringify(j, null, 2); })
-      .catch((e) => { document.getElementById('out').textContent = 'error: ' + e; });
-  </script>
+  <script src="app.js"></script>
 </body>
 </html>

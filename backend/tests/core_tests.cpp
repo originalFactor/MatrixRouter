@@ -1542,7 +1542,7 @@ void testQuickJsPlugins() {
   {
     Fixture f;
     const std::string js = "export function onRequest(req) { while (true) {} }\n";
-    auto mgr = loadJsPlugin(f, "qjs-loop", js, {}, 200);
+    auto mgr = loadJsPlugin(f, "qjs-loop", js, {"request_header_modify"}, 200);
     CHECK(mgr->hasPlugins());
     PluginRequestState state;
     PluginRequestMeta meta;
@@ -1567,7 +1567,7 @@ void testQuickJsPlugins() {
     const std::string js =
         "import { fetch } from \"matrixrouter\";\n"
         "export async function onRequest(req) { await fetch(\"http://127.0.0.1:1/x\"); return {}; }\n";
-    auto mgr = loadJsPlugin(f, "qjs-nofetch", js, {}, 400);
+    auto mgr = loadJsPlugin(f, "qjs-nofetch", js, {"request_header_modify"}, 400);
     CHECK(mgr->hasPlugins());
     PluginRequestState state;
     PluginRequestMeta meta;
@@ -1582,7 +1582,7 @@ void testQuickJsPlugins() {
     const std::string js =
         "import { fetch } from \"matrixrouter\";\n"
         "export async function onRequest(req) { await fetch(\"http://disallowed.example/x\"); return {}; }\n";
-    auto mgr = loadJsPlugin(f, "qjs-host", js, {"outbound_fetch"}, 400, {"allowed.example"});
+    auto mgr = loadJsPlugin(f, "qjs-host", js, {"outbound_fetch", "request_header_modify"}, 400, {"allowed.example"});
     CHECK(mgr->hasPlugins());
     PluginRequestState state;
     PluginRequestMeta meta;
@@ -1599,7 +1599,7 @@ void testQuickJsPlugins() {
     const std::string js =
         "import { kv } from \"matrixrouter\";\n"
         "export function onRequest(req) { kv.set(\"k\", \"v-\" + (kv.get(\"n\") || 0)); kv.set(\"n\", String(Number(kv.get(\"n\") || 0) + 1)); return {}; }\n";
-    auto mgr = loadJsPlugin(f, "qjs-kv", js, {"persistent_kv"});
+    auto mgr = loadJsPlugin(f, "qjs-kv", js, {"persistent_kv", "request_header_modify"});
     PluginRequestState state;
     PluginRequestMeta meta;
     meta.requestId = "r1";
@@ -1621,7 +1621,7 @@ void testQuickJsPlugins() {
     Fixture f;
     const std::string js =
         "export function onRequest(req) { const a = []; while (true) { a.push(new Array(100000).fill(1)); } }\n";
-    auto mgr = loadJsPlugin(f, "qjs-oom", js, {}, 300, {}, true, 4);
+    auto mgr = loadJsPlugin(f, "qjs-oom", js, {"request_header_modify"}, 300, {}, true, 4);
     CHECK(mgr->hasPlugins());
     PluginRequestState state;
     PluginRequestMeta meta;
@@ -1717,6 +1717,230 @@ void testQuickJsPlugins() {
     CHECK(!out.ok);
     CHECK(out.retryable); // connection refused -> retryable
     mgr.shutdown();
+  }
+
+  // 11. Capability gating: a hook whose phase capability is not granted is skipped.
+  {
+    Fixture f;
+    const std::string js =
+        "export function onRequest(req) { return { headers: { \"x-gate\": \"1\" } }; }\n";
+    auto mgr = loadJsPlugin(f, "qjs-gate", js, {"log"}); // no ingress/header capability
+    CHECK(mgr->hasPlugins());
+    CHECK(!mgr->hasPhaseHooks(ExtensionPhase::IngressRequest));
+    PluginRequestState state;
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(d.headerOps.empty());
+    mgr->shutdown();
+  }
+
+  // 12. Secret references are opaque tokens: a hand-forged ref object cannot
+  //     resolve the task-provided provider key (or any secret).
+  {
+    Fixture f;
+    const std::string js =
+        "import { fetch } from \"matrixrouter\";\n"
+        "export async function onRequest(req) {\n"
+        "  // Forged object with the old marker shape and a guessed token must not\n"
+        "  // resolve as a secret: the fetch must fail with secret_not_found.\n"
+        "  try {\n"
+        "    await fetch(\"http://127.0.0.1:1/y\", { headers: { authorization: { __mr_secret_ref: true, name: \"__task_auth_value\", __mr_secret_token: \"deadbeef\" } } });\n"
+        "    return { headers: { \"x-forged\": \"resolved\" } };\n"
+        "  } catch (e) {\n"
+        "    return { headers: { \"x-forged\": e.code || String(e) } };\n"
+        "  }\n"
+        "}\n";
+    auto mgr = loadJsPlugin(f, "qjs-token", js, {"outbound_fetch", "request_header_modify"}, 500,
+                            {"127.0.0.1"}, true);
+    CHECK(mgr->hasPlugins());
+    PluginRequestState state;
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(!d.abort);
+    bool forged = false;
+    for (const auto& op : d.headerOps) {
+      if (toLower(op.name) == "x-forged") {
+        forged = true;
+        CHECK_EQ(op.value, std::string("secret_not_found"));
+      }
+    }
+    CHECK(forged);
+    mgr->shutdown();
+  }
+
+  // 13. Admin allowlist is authoritative; manifest list cannot widen it and
+  //     private hosts are denied unless allow_private is granted by admin.
+  {
+    Fixture f;
+    const std::string js =
+        "import { fetch } from \"matrixrouter\";\n"
+        "export async function onRequest(req) { await fetch(\"http://127.0.0.1:1/x\"); return {}; }\n";
+    // Manifest declares allow_private:true and net_allowlist ["*"], but admin
+    // grants nothing: fetch must be denied by allowlist before any network I/O.
+    auto mgr = loadJsPlugin(f, "qjs-allow", js, {"outbound_fetch", "request_header_modify"},
+                            400, {}, true);
+    CHECK(mgr->hasPlugins());
+    PluginRequestState state;
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(d.abort);
+    CHECK_EQ(d.errorCode, std::string("outbound_fetch_denied"));
+    mgr->shutdown();
+  }
+  {
+    Fixture f;
+    const std::string js =
+        "import { fetch } from \"matrixrouter\";\n"
+        "export async function onRequest(req) { await fetch(\"http://10.0.0.1/x\"); return {}; }\n";
+    // Admin allows the host pattern, but private IPs need allow_private.
+    auto mgr = loadJsPlugin(f, "qjs-priv", js, {"outbound_fetch", "request_header_modify"},
+                            400, {"10.0.0.1"}, false);
+    CHECK(mgr->hasPlugins());
+    PluginRequestState state;
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(d.abort);
+    CHECK_EQ(d.errorCode, std::string("outbound_fetch_denied"));
+    mgr->shutdown();
+  }
+
+  // 14. Frontend assets: only files inside the declared assetsDir with admin
+  //     capability; package root files are never served.
+  {
+    Fixture f;
+    std::string dir = base + "/qjs-fe";
+    fs::create_directories(dir + "/web");
+    fs::create_directories(dir + "/src");
+    writePluginDir(dir,
+                   R"({"id":"qjs-fe","name":"fe","version":"1.0.0","entry":"index.js","type":"quickjs","capabilities":["frontend_assets"],"frontend":{"assetsDir":"web"}})",
+                   "export default {}");
+    {
+      std::ofstream out(dir + "/web/index.html");
+      out << "<html>ok</html>";
+    }
+    {
+      std::ofstream out(dir + "/web/app.js");
+      out << "console.log(1)";
+    }
+    {
+      std::ofstream out(dir + "/index.js");
+      out << "export default {}";
+    }
+    Config cfg;
+    cfg.plugins.enabled = true;
+    PluginsConfig::Entry e;
+    e.id = "qjs-fe";
+    e.path = dir;
+    ExtensionCapabilitySet set;
+    set.frontendAssets = true;
+    e.granted_capabilities = set.legacyMask();
+    e.granted_capabilities_v2 = set.v2Mask();
+    cfg.plugins.entries = {e};
+    PluginManager mgr(f.db, cfg, [](const std::string&) {});
+    mgr.loadConfigured();
+    CHECK(mgr.hasPlugins());
+    std::string content, ct;
+    bool entry = false;
+    CHECK(mgr.readFrontendAsset("qjs-fe", "index.html", content, ct, entry));
+    CHECK(entry);
+    CHECK_EQ(content, std::string("<html>ok</html>"));
+    CHECK(mgr.readFrontendAsset("qjs-fe", "app.js", content, ct, entry));
+    CHECK(!entry);
+    // Package code/manifest must not be reachable.
+    CHECK(!mgr.readFrontendAsset("qjs-fe", "index.js", content, ct, entry));
+    CHECK(!mgr.readFrontendAsset("qjs-fe", "manifest.json", content, ct, entry));
+    CHECK(!mgr.readFrontendAsset("qjs-fe", "web/../index.js", content, ct, entry));
+    CHECK(!mgr.readFrontendAsset("qjs-fe", "../qjs-fe/index.js", content, ct, entry));
+    mgr.shutdown();
+  }
+
+  // 15. registerRoute options: auth default + explicit public + limits.
+  {
+    Fixture f;
+    const std::string js =
+        "import { registerRoute } from \"matrixrouter\";\n"
+        "registerRoute(\"GET\", \"/p-opts/api/admin\", async () => ({ status: 200 }));\n"
+        "registerRoute(\"GET\", \"/p-opts/api/pub\", { auth: \"public\", rateLimitPerMinute: 7, maxBodyBytes: 2048 }, async () => ({ status: 200 }));\n"
+        "export function onRequest(req) { return {}; }\n";
+    auto mgr = loadJsPlugin(f, "opts", js, {"route_register"});
+    CHECK(mgr->hasPlugins());
+    auto routes = mgr->listRoutes();
+    bool foundAdmin = false, foundPub = false;
+    for (const auto& r : routes) {
+      if (r.path == "/p-opts/api/admin") {
+        foundAdmin = true;
+        CHECK_EQ(r.auth, std::string("admin"));
+      }
+      if (r.path == "/p-opts/api/pub") {
+        foundPub = true;
+        CHECK_EQ(r.auth, std::string("public"));
+        CHECK_EQ(r.rateLimitPerMinute, 7);
+        CHECK_EQ(r.maxBodyBytes, static_cast<size_t>(2048));
+      }
+    }
+    CHECK(foundAdmin);
+    CHECK(foundPub);
+    mgr->shutdown();
+  }
+  {
+    Fixture f;
+    const std::string js =
+        "import { registerRoute } from \"matrixrouter\";\n"
+        "registerRoute(\"GET\", \"/p-optsbad/api/x\", { auth: \"nobody\" }, async () => ({ status: 200 }));\n"
+        "export function onRequest(req) { return {}; }\n";
+    auto mgr = loadJsPlugin(f, "optsbad", js, {"route_register"});
+    CHECK(!mgr->hasPlugins());
+    mgr->shutdown();
+  }
+
+  // 16. Reload works (no lock deadlock) and keeps the plugin usable.
+  {
+    Fixture f;
+    const std::string js = "export function onRequest(req) { return { headers: { \"x-r\": \"1\" } }; }\n";
+    auto mgr = loadJsPlugin(f, "qjs-reload", js, {"request_header_modify"});
+    CHECK(mgr->hasPlugins());
+    std::string err;
+    CHECK(mgr->reloadPlugin("qjs-reload", err));
+    CHECK(err.empty());
+    CHECK(mgr->hasPlugins());
+    PluginRequestState state;
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(!d.abort);
+    mgr->shutdown();
+  }
+
+  // 17. Plugin provider ids are namespaced and built-in protocol ids rejected.
+  {
+    Fixture f;
+    const std::string js =
+        "import { defineProvider } from \"matrixrouter\";\n"
+        "defineProvider({ id: \"mychat\", protocol: \"openai_chat\", models: [\"m1\"] });\n"
+        "export function onRequest(req) { return {}; }\n";
+    auto mgr = loadJsPlugin(f, "provns", js, {"provider_register"});
+    CHECK(mgr->hasPlugins());
+    auto defs = mgr->listProviderDefs();
+    bool found = false;
+    for (const auto& d : defs) {
+      if (d.id == "provns.mychat") found = true;
+    }
+    CHECK(found);
+    mgr->shutdown();
+  }
+  {
+    Fixture f;
+    const std::string js =
+        "import { defineProvider } from \"matrixrouter\";\n"
+        "defineProvider({ id: \"openai_chat\", protocol: \"openai_chat\" });\n"
+        "export function onRequest(req) { return {}; }\n";
+    auto mgr = loadJsPlugin(f, "provres", js, {"provider_register"});
+    CHECK(!mgr->hasPlugins());
+    mgr->shutdown();
   }
 
   fs::remove_all(base);

@@ -138,7 +138,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 
 ### 预编译发布包
 
-解压 zip，设置 `MATRIXROUTER_ADMIN_PASSWORD`（以及可选的 `MATRIXROUTER_SIDECAR_TOKEN`），然后运行：
+解压 zip，设置 `MATRIXROUTER_ADMIN_PASSWORD`，然后运行：
 
 ```powershell
 .\matrixrouter.exe --config config.example.json

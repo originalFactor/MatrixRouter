@@ -18,7 +18,7 @@ const nav = computed(() =>
     <iframe
       :src="entry"
       :title="nav?.navLabel || pluginId"
-      sandbox="allow-scripts allow-forms allow-same-origin"
+      sandbox="allow-scripts allow-forms"
       class="h-[75vh] w-full rounded-lg border bg-background"
     ></iframe>
   </div>

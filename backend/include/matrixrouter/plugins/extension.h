@@ -105,6 +105,10 @@ enum class ExtensionPhase {
 
 const char* extensionPhaseName(ExtensionPhase phase);
 bool isPolicyPhase(ExtensionPhase phase);
+// Whether the granted capability set permits the plugin to receive/act in this
+// phase. A plugin that exports a hook but was not granted the phase's
+// capability is skipped entirely (no payload, no decision).
+bool capabilityAllowsPhase(const ExtensionCapabilitySet& caps, ExtensionPhase phase);
 
 struct ExtensionDescriptor {
   std::string id;

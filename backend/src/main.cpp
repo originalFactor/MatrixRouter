@@ -187,23 +187,36 @@ int main(int argc, char** argv) {
               std::to_string(appState().cfg.port) + " (admin UI at /admin/)");
     });
 
-    // Plugin task scheduler (replaces the removed sidecar scheduler).
-    drogonApp.getLoop()->runEvery(5.0, []() {
-      try {
-        runPluginTaskScheduler(appState());
-      } catch (const std::exception& e) {
-        logWarn(std::string("plugin task scheduler error: ") + e.what());
+    // Plugin task scheduler and timer sweep run on dedicated background
+    // threads: they execute QuickJS on the plugin worker and may block for the
+    // JS timeout, so they must never run on the Drogon IO event loop.
+    std::thread pluginSchedulerThread([&appStatePtr = appState()]() {
+      while (!appStatePtr.shuttingDown.load()) {
+        try {
+          runPluginTaskScheduler(appState());
+        } catch (const std::exception& e) {
+          logWarn(std::string("plugin task scheduler error: ") + e.what());
+        }
+        for (int i = 0; i < 50 && !appStatePtr.shuttingDown.load(); ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
       }
     });
-    // Plugin timer polling (JS setTimeout/setInterval/cron callbacks).
-    drogonApp.getLoop()->runEvery(
-        static_cast<double>(std::max(50, cfg.plugins.timer_poll_ms)) / 1000.0, []() {
-          try {
-            if (appState().plugins) appState().plugins->runDueTimers();
-          } catch (const std::exception& e) {
-            logWarn(std::string("plugin timer error: ") + e.what());
-          }
-        });
+    int timerPollMs = std::max(50, cfg.plugins.timer_poll_ms);
+    std::thread pluginTimerThread([&appStatePtr = appState(), timerPollMs]() {
+      while (!appStatePtr.shuttingDown.load()) {
+        try {
+          if (appStatePtr.plugins) appStatePtr.plugins->runDueTimers();
+        } catch (const std::exception& e) {
+          logWarn(std::string("plugin timer error: ") + e.what());
+        }
+        for (int slept = 0; slept < timerPollMs && !appStatePtr.shuttingDown.load();
+             slept += 25) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+      }
+    });
+    // Periodic maintenance (cheap; stays on the IO loop).
     drogonApp.getLoop()->runEvery(
         static_cast<double>(std::max(10, cfg.session.cleanup_interval_seconds)), []() {
           try {
@@ -218,6 +231,8 @@ int main(int argc, char** argv) {
 
     AppState& st2 = appState();
     st2.shuttingDown.store(true);
+    if (pluginSchedulerThread.joinable()) pluginSchedulerThread.join();
+    if (pluginTimerThread.joinable()) pluginTimerThread.join();
     st2.executor->cancelAll();
     if (st2.pool) st2.pool->shutdown();
     if (st2.plugins) st2.plugins->shutdown();

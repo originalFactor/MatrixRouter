@@ -84,6 +84,22 @@ uint32_t rd32(const std::string& d, size_t off) {
          (static_cast<uint32_t>(static_cast<unsigned char>(d[off + 3])) << 24);
 }
 
+uint32_t crc32Of(const std::string& data) {
+  static uint32_t table[256];
+  static bool initialized = false;
+  if (!initialized) {
+    for (uint32_t i = 0; i < 256; ++i) {
+      uint32_t c = i;
+      for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+      table[i] = c;
+    }
+    initialized = true;
+  }
+  uint32_t crc = 0xFFFFFFFFu;
+  for (unsigned char b : data) crc = table[(crc ^ b) & 0xFFu] ^ (crc >> 8);
+  return crc ^ 0xFFFFFFFFu;
+}
+
 bool inflateRawLZ(const std::string& input, size_t expectedOut, std::string& output,
                   std::string& err);
 
@@ -268,10 +284,30 @@ bool loadPluginPackage(const std::string& path, PluginPackage& out, std::string&
       errorCode = "invalid_package";
       return false;
     }
+    const size_t kMaxZipEntries = 4096;
+    const size_t kMaxZipTotalBytes = 64u * 1024u * 1024u;
+    size_t zipTotalBytes = 0;
+    std::set<std::string> seenNames;
+    if (entries.size() > kMaxZipEntries) {
+      errorCode = "invalid_package";
+      errorMessage = "plugin archive contains too many entries";
+      return false;
+    }
     for (const auto& e : entries) {
       if (!isSafeRelativePath(e.name)) {
         errorCode = "invalid_package";
         errorMessage = "plugin archive contains an unsafe path";
+        return false;
+      }
+      if (!seenNames.insert(e.name).second) {
+        errorCode = "invalid_package";
+        errorMessage = "plugin archive contains duplicate entry: " + e.name;
+        return false;
+      }
+      if (zipTotalBytes + e.uncompSize > kMaxZipTotalBytes ||
+          zipTotalBytes + e.uncompSize < zipTotalBytes) {
+        errorCode = "invalid_package";
+        errorMessage = "plugin archive expands beyond the size limit";
         return false;
       }
       std::string content;
@@ -279,6 +315,17 @@ bool loadPluginPackage(const std::string& path, PluginPackage& out, std::string&
         errorCode = "invalid_package";
         return false;
       }
+      if (content.size() != e.uncompSize) {
+        errorCode = "invalid_package";
+        errorMessage = "plugin archive entry size mismatch: " + e.name;
+        return false;
+      }
+      if (crc32Of(content) != e.crc32) {
+        errorCode = "invalid_package";
+        errorMessage = "plugin archive entry CRC mismatch: " + e.name;
+        return false;
+      }
+      zipTotalBytes += content.size();
       if (e.name == "manifest.json") {
         manifestRaw = std::move(content);
       } else {
@@ -436,17 +483,23 @@ bool loadPluginPackage(const std::string& path, PluginPackage& out, std::string&
 }
 
 std::string computePackageDigest(const PluginPackage& pkg) {
+  // Length-prefixed canonical encoding: (name, content-hash) pairs cannot be
+  // shifted across boundaries to produce the same digest for different trees.
   std::string acc;
-  acc += "manifest:";
-  acc += dumpJson(pkg.manifest);
-  acc += "\n";
-  for (const auto& name : pkg.fileList) {
+  auto appendField = [&](const std::string& field) {
+    acc += std::to_string(field.size());
+    acc += ":";
+    acc += field;
+    acc += ";";
+  };
+  appendField(dumpJson(pkg.manifest));
+  std::vector<std::string> names(pkg.fileList.begin(), pkg.fileList.end());
+  std::sort(names.begin(), names.end());
+  for (const auto& name : names) {
     auto it = pkg.files.find(name);
     if (it == pkg.files.end()) continue;
-    acc += name;
-    acc += ":";
-    acc += sha256Hex(it->second);
-    acc += "\n";
+    appendField(name);
+    appendField(sha256Hex(it->second));
   }
   return sha256Hex(acc);
 }

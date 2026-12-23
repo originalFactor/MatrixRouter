@@ -46,6 +46,8 @@ struct QuickJsHostServices {
   int jsTimeoutMs = 500;
   int loadTimeoutMs = 5000;
   int defaultFetchTimeoutMs = 10000;
+  int routeRateLimitPerMinute = 60;
+  size_t routeMaxBodyBytes = 1024 * 1024;
 
   std::function<void(int level, const std::string& msg)> log;
   PluginKvStore* kv = nullptr;
@@ -97,9 +99,13 @@ class PluginJsRuntime {
   // plugin tasks and route handlers).
   void setTaskContext(const Json::Value& ctxJson);
   void resetTaskContext();
-  // Registers the one-shot secret used by the current task's auth reference
-  // (resolved only inside fetch); cleared after the task.
-  void setTaskSecretValue(const std::string& value);
+  // Registers a one-shot secret for the current task and returns an opaque
+  // token to pass as the task's auth_value reference. The plaintext is only
+  // resolvable by fetch() for this plugin; the token is random and bound to
+  // this runtime, so JS cannot forge a reference to other/other-task secrets.
+  std::string setTaskSecretValue(const std::string& value);
+  // Drops all secret tokens (end of task / unload).
+  void clearSecretTokens();
   // Replaces the plugin config seen by config().
   void updateConfig(const Json::Value& config);
 
@@ -130,6 +136,9 @@ class PluginJsRuntime {
 
   Json::Value lifecycleJson() const;
   void setWorkerWakeup(std::function<void()> wakeup);
+  // Worker-thread entry point: resolves completed fetches and drains pending
+  // jobs outside of a blocking call (fire-and-forget continuations).
+  void pumpPendingResumes();
   void shutdown();
 
   uint64_t calls() const { return calls_; }
@@ -173,7 +182,7 @@ class PluginJsWorker {
 
  private:
   struct Impl;
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 } // namespace mr

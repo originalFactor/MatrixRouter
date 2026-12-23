@@ -13,10 +13,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <map>
+#include <shared_mutex>
+#include <set>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <array>
+#include <cctype>
+#include <ctime>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -280,8 +286,128 @@ struct JsTimerState {
   bool oneShot = false;
   bool cancelled = false;
   bool running = false;
+  std::string cronExpr; // 5-field cron for cron() timers
   JSValue callback = JS_UNDEFINED;
 };
+
+// ---- 5-field cron (min hour dom month dow), UTC -------------------------
+struct CronSpec {
+  std::array<bool, 60> mins{};
+  std::array<bool, 24> hours{};
+  std::array<bool, 32> dom{};
+  std::array<bool, 13> month{};
+  std::array<bool, 7> dow{};
+  bool domRestricted = false;
+  bool dowRestricted = false;
+};
+
+bool parseCronField(const std::string& field, int lo, int hi, std::vector<int>& out) {
+  if (field.empty()) return false;
+  for (const auto& part : [&]() {
+         std::vector<std::string> v;
+         size_t pos = 0;
+         while (pos <= field.size()) {
+           size_t comma = field.find(',', pos);
+           if (comma == std::string::npos) comma = field.size();
+           v.push_back(field.substr(pos, comma - pos));
+           pos = comma + 1;
+         }
+         return v;
+       }()) {
+    int step = 1;
+    std::string base = part;
+    size_t slash = part.find('/');
+    if (slash != std::string::npos) {
+      base = part.substr(0, slash);
+      std::string stepStr = part.substr(slash + 1);
+      if (stepStr.empty()) return false;
+      for (char c : stepStr)
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+      step = std::atoi(stepStr.c_str());
+      if (step <= 0) return false;
+    }
+    int a = lo, b = hi;
+    if (base != "*") {
+      size_t dash = base.find('-');
+      try {
+        if (dash == std::string::npos) {
+          a = b = std::stoi(base);
+        } else {
+          a = std::stoi(base.substr(0, dash));
+          b = std::stoi(base.substr(dash + 1));
+        }
+      } catch (...) {
+        return false;
+      }
+    }
+    if (a < lo || b > hi || a > b) return false;
+    for (int v = a; v <= b; v += step) out.push_back(v);
+  }
+  return !out.empty();
+}
+
+bool parseCron(const std::string& expr, CronSpec& spec) {
+  std::vector<std::string> fields;
+  size_t pos = 0;
+  while (pos < expr.size()) {
+    while (pos < expr.size() && std::isspace(static_cast<unsigned char>(expr[pos]))) ++pos;
+    if (pos >= expr.size()) break;
+    size_t end = pos;
+    while (end < expr.size() && !std::isspace(static_cast<unsigned char>(expr[end]))) ++end;
+    fields.push_back(expr.substr(pos, end - pos));
+    pos = end;
+  }
+  if (fields.size() != 5) return false;
+  std::vector<int> vals;
+  if (!parseCronField(fields[0], 0, 59, vals)) return false;
+  for (int v : vals) spec.mins[v] = true;
+  vals.clear();
+  if (!parseCronField(fields[1], 0, 23, vals)) return false;
+  for (int v : vals) spec.hours[v] = true;
+  vals.clear();
+  spec.domRestricted = fields[2] != "*";
+  if (!parseCronField(fields[2], 1, 31, vals)) return false;
+  for (int v : vals) spec.dom[v] = true;
+  vals.clear();
+  if (!parseCronField(fields[3], 1, 12, vals)) return false;
+  for (int v : vals) spec.month[v] = true;
+  vals.clear();
+  spec.dowRestricted = fields[4] != "*";
+  if (!parseCronField(fields[4], 0, 6, vals)) return false;
+  for (int v : vals) spec.dow[v] = true;
+  return true;
+}
+
+// Next matching UTC minute strictly after `nowMs` (epoch ms).
+int64_t nextCronMs(const CronSpec& spec, int64_t nowMs) {
+  // Convert to UTC tm via time_t.
+  int64_t minute = nowMs / 60000;
+  // Start from the next minute boundary (cron fires at minute start).
+  minute = (nowMs % 60000 == 0) ? minute + 1 : minute + 1;
+  for (int64_t iter = 0; iter < 366LL * 24 * 60; ++iter, ++minute) {
+    std::time_t secs = static_cast<std::time_t>(minute * 60);
+    std::tm tmv{};
+#ifdef _WIN32
+    gmtime_s(&tmv, &secs);
+#else
+    gmtime_r(&secs, &tmv);
+#endif
+    int mo = tmv.tm_mon + 1;
+    if (!spec.month[mo]) continue;
+    if (!spec.hours[tmv.tm_hour]) continue;
+    if (!spec.mins[tmv.tm_min]) continue;
+    bool domOk = spec.dom[tmv.tm_mday];
+    bool dowOk = spec.dow[tmv.tm_wday];
+    bool dayMatch;
+    if (spec.domRestricted && spec.dowRestricted) dayMatch = domOk || dowOk;
+    else if (spec.domRestricted) dayMatch = domOk;
+    else if (spec.dowRestricted) dayMatch = dowOk;
+    else dayMatch = true;
+    if (!dayMatch) continue;
+    return minute * 60000;
+  }
+  return 0;
+}
 
 struct JsFetchState : public JsFetchHandle {
   uint64_t id = 0;
@@ -304,6 +430,11 @@ struct PluginJsRuntime::Impl {
   JSValue moduleNs = JS_UNDEFINED;
   bool loaded = false;
   bool shuttingDown = false;
+  // Thread-safe snapshots taken on the worker after load(): caller threads
+  // never touch JSContext to discover hooks or exports.
+  mutable std::shared_mutex hookMutex;
+  std::set<int> hookPhases;
+  std::set<std::string> exportNames;
   std::atomic<bool> timedOut{false};
   std::atomic<int64_t> deadlineMs{0};
   bool loading = false;
@@ -322,7 +453,11 @@ struct PluginJsRuntime::Impl {
   bool hasActiveState = false;
   Json::Value explicitCtxHost; // explicit ctx snapshot provided by the caller
   bool hasExplicitHost = false;
-  std::string taskSecretValue; // one-shot plaintext for secret refs during a task
+  // Opaque secret tokens: random token -> plaintext. JS only ever sees the
+  // token; issuance happens in C++ (secret() and task setup), so a forged JS
+  // object cannot resolve.
+  std::map<std::string, std::string> secretTokens;
+  std::string randomToken();
   std::atomic<bool> wakeupPending{false};
   std::mutex resumeMutex;
   std::vector<std::pair<std::shared_ptr<JsFetchState>, Json::Value>> pendingResumes;
@@ -397,6 +532,25 @@ void endDeadline(PluginJsRuntime::Impl* impl, int64_t prev) {
   impl->timedOut.store(false);
 }
 
+bool isPrivateHostLiteral(const std::string& host) {
+  std::string h = toLower(host);
+  if (h == "localhost" || endsWith(h, ".localhost")) return true;
+  // IPv4 literals: 10/8, 127/8, 0/8, 169.254/16, 172.16/12, 192.168/16, 100.64/10.
+  int a = -1, b = -1;
+  if (std::sscanf(h.c_str(), "%d.%d", &a, &b) == 2) {
+    if (a == 10 || a == 127 || a == 0) return true;
+    if (a == 169 && b == 254) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    if (a == 192 && b == 168) return true;
+    if (a == 100 && b >= 64 && b <= 127) return true;
+  }
+  if (h == "::1" || h == "[::1]" || startsWith(h, "fe80:") || startsWith(h, "fc") ||
+      startsWith(h, "fd")) {
+    if (h.find(':') != std::string::npos) return true;
+  }
+  return false;
+}
+
 bool hostAllowed(const std::string& host, const Json::Value& allowlist) {
   std::string h = toLower(host);
   if (!allowlist.isArray() || allowlist.empty()) return false;
@@ -468,9 +622,18 @@ JSValue jsSecretFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     return throwCodedError(ctx, "capability_denied", "capability 'secrets' not granted");
   }
   std::string name = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
+  bool found = false;
+  std::string plain;
+  if (impl->services.secrets) {
+    impl->services.secrets->resolve(impl->services.pluginId, name, plain, found);
+  }
+  if (!found) {
+    return throwCodedError(ctx, "secret_not_found", "secret not found: " + name);
+  }
+  std::string token = impl->randomToken();
+  impl->secretTokens[token] = plain;
   JSValue ref = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, ref, "name", JS_NewString(ctx, name.c_str()));
-  JS_SetPropertyStr(ctx, ref, "__mr_secret_ref", JS_NewBool(ctx, true));
+  JS_SetPropertyStr(ctx, ref, "__mr_secret_token", JS_NewString(ctx, token.c_str()));
   return ref;
 }
 
@@ -478,28 +641,21 @@ JSValue jsSecretFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 // when copying header values for fetch).
 bool resolveSecretRef(JSContext* ctx, PluginJsRuntime::Impl* impl, JSValueConst val,
                       std::string& out, std::string& errCode, std::string& errMsg) {
-  JSValue marker = JS_GetPropertyStr(ctx, val, "__mr_secret_ref");
-  bool isRef = jsBool(ctx, marker);
-  JS_FreeValue(ctx, marker);
-  if (!isRef) return false;
-  JSValue nameV = JS_GetPropertyStr(ctx, val, "name");
-  std::string secretName = jsToStd(ctx, nameV);
-  JS_FreeValue(ctx, nameV);
-  bool found = false;
-  std::string plain;
-  if (secretName == "__task_auth_value" && !impl->taskSecretValue.empty()) {
-    out = impl->taskSecretValue;
-    return true;
+  if (!JS_IsObject(val) || JS_IsNull(val)) return false;
+  JSValue tv = JS_GetPropertyStr(ctx, val, "__mr_secret_token");
+  if (JS_IsUndefined(tv)) {
+    JS_FreeValue(ctx, tv);
+    return false;
   }
-  if (impl->services.secrets) {
-    impl->services.secrets->resolve(impl->services.pluginId, secretName, plain, found);
-  }
-  if (!found) {
+  std::string token = jsToStd(ctx, tv);
+  JS_FreeValue(ctx, tv);
+  auto it = impl->secretTokens.find(token);
+  if (it == impl->secretTokens.end()) {
     errCode = "secret_not_found";
-    errMsg = "secret reference not resolved: " + secretName;
+    errMsg = "secret reference not resolved";
     return true;
   }
-  out = plain;
+  out = it->second;
   return true;
 }
 
@@ -529,8 +685,10 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
       if (JS_GetOwnPropertyNames(ctx, &tab, &len, hv, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) ==
           0) {
         for (uint32_t i = 0; i < len && i < 64; ++i) {
-          const char* key = JS_AtomToCString(ctx, tab[i].atom);
-          if (!key) continue;
+          const char* keyCStr = JS_AtomToCString(ctx, tab[i].atom);
+          if (!keyCStr) continue;
+          std::string key(keyCStr);
+          JS_FreeCString(ctx, keyCStr);
           JSValue val = JS_GetProperty(ctx, hv, tab[i].atom);
           std::string value;
           std::string errCode, errMsg;
@@ -542,14 +700,12 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
           }
           if (wasRef && errCode == "secret_not_found") {
             JS_FreeValue(ctx, val);
-            JS_FreeCString(ctx, key);
             JS_FreePropertyEnum(ctx, tab, len);
             JS_FreeValue(ctx, hv);
             return throwCodedError(ctx, errCode, errMsg);
           }
           if (!wasRef) value = jsToStd(ctx, val);
           JS_FreeValue(ctx, val);
-          JS_FreeCString(ctx, key);
           headers[key] = value;
         }
         JS_FreePropertyEnum(ctx, tab, len);
@@ -589,6 +745,10 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     return throwCodedError(ctx, "outbound_fetch_denied",
                            "host is not in the plugin net_allowlist: " + host);
   }
+  if (!impl->services.allowPrivate && isPrivateHostLiteral(host)) {
+    return throwCodedError(ctx, "outbound_fetch_denied",
+                           "private/loopback host denied (allow_private not granted): " + host);
+  }
   for (const auto& h : headers) {
     if (!isValidHeaderField(h.first, h.second)) {
       return throwCodedError(ctx, "invalid_argument", "invalid outbound header");
@@ -614,7 +774,18 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     if (!ownerImpl) return;
     ownerImpl->enqueueResume(fs, result);
   };
-  impl->services.fetchHttp(method, url, headers, body, std::max(100, timeoutMs),
+  // Clamp the fetch timeout to the active call deadline (hook phases have
+  // js_timeout_ms; awaiting fetch inside a hook cannot outlive the hook) and to
+  // a hard ceiling so a fire-and-forget fetch cannot occupy the fetch thread
+  // indefinitely.
+  int64_t d = impl->deadlineMs.load();
+  if (d > 0) {
+    int64_t remaining = d - monotonicMs();
+    if (remaining > 0) timeoutMs = static_cast<int>(std::min<int64_t>(timeoutMs, remaining));
+  }
+  if (timeoutMs <= 0) timeoutMs = 100;
+  timeoutMs = std::min(timeoutMs, 120000);
+  impl->services.fetchHttp(method, url, headers, body, timeoutMs,
                            std::static_pointer_cast<JsFetchHandle>(fs));
   return promise;
 }
@@ -752,19 +923,23 @@ JSValue jsCronFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     return throwCodedError(ctx, "invalid_argument", "cron(expr, callback) requires a callback");
   }
   std::string expr = jsToStd(ctx, argv[0]);
-  int intervalMs = 60 * 1000;
-  if (startsWith(expr, "*/")) {
-    int n = std::atoi(expr.c_str() + 2);
-    if (n < 1) n = 1;
-    intervalMs = n * 60 * 1000;
-  } else if (!expr.empty()) {
-    int n = std::atoi(expr.c_str());
-    if (n > 0) intervalMs = n * 60 * 1000;
+  CronSpec spec;
+  if (!parseCron(expr, spec)) {
+    return throwCodedError(ctx, "invalid_argument", "cron(expr, cb): expected 5 cron fields");
   }
+  int64_t wallNow = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+  int64_t nextWall = nextCronMs(spec, wallNow);
+  if (nextWall <= 0) {
+    return throwCodedError(ctx, "invalid_argument", "cron(expr, cb): no upcoming match");
+  }
+  int64_t delayMs = std::max<int64_t>(1, nextWall - wallNow);
   auto t = std::make_unique<JsTimerState>();
   t->id = impl->nextTimerId++;
-  t->dueMs = monotonicMs() + intervalMs;
-  t->intervalMs = intervalMs;
+  t->dueMs = monotonicMs() + delayMs;
+  t->intervalMs = static_cast<int>(delayMs);
+  t->cronExpr = expr;
   t->callback = JS_DupValue(ctx, argv[1]);
   uint64_t id = t->id;
   impl->timers.push_back(std::move(t));
@@ -781,9 +956,12 @@ JSValue jsRegisterRouteFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
   if (!impl->services.granted.routeRegister) {
     return throwCodedError(ctx, "capability_denied", "capability 'route_register' not granted");
   }
-  if (argc < 3 || !JS_IsFunction(ctx, argv[2])) {
+  // registerRoute(method, path, handler) or
+  // registerRoute(method, path, {auth, rateLimitPerMinute, maxBodyBytes}, handler)
+  int handlerIndex = argc >= 4 ? 3 : 2;
+  if (argc < handlerIndex + 1 || !JS_IsFunction(ctx, argv[handlerIndex])) {
     return throwCodedError(ctx, "invalid_argument",
-                           "registerRoute(method, path, handler) requires a handler");
+                           "registerRoute(method, path, [options,] handler) requires a handler");
   }
   std::string method = toUpperLocal(jsToStd(ctx, argv[0]));
   std::string path = jsToStd(ctx, argv[1]);
@@ -791,12 +969,35 @@ JSValue jsRegisterRouteFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
       method != "PATCH") {
     return throwCodedError(ctx, "invalid_argument", "unsupported HTTP method");
   }
+  std::string auth = "admin";
+  int rateLimitPerMinute = impl->services.routeRateLimitPerMinute;
+  size_t maxBodyBytes = impl->services.routeMaxBodyBytes;
+  if (argc >= 4 && JS_IsObject(argv[2]) && !JS_IsNull(argv[2])) {
+    JSValue av = JS_GetPropertyStr(ctx, argv[2], "auth");
+    if (!JS_IsUndefined(av)) auth = jsToStd(ctx, av);
+    JS_FreeValue(ctx, av);
+    JSValue rv = JS_GetPropertyStr(ctx, argv[2], "rateLimitPerMinute");
+    if (JS_IsNumber(rv)) rateLimitPerMinute = static_cast<int>(jsInt(ctx, rv, rateLimitPerMinute));
+    JS_FreeValue(ctx, rv);
+    JSValue bv = JS_GetPropertyStr(ctx, argv[2], "maxBodyBytes");
+    if (JS_IsNumber(bv)) {
+      int64_t v = static_cast<int64_t>(jsInt(ctx, bv, static_cast<int>(maxBodyBytes)));
+      if (v > 0 && v <= 16 * 1024 * 1024) maxBodyBytes = static_cast<size_t>(v);
+    }
+    JS_FreeValue(ctx, bv);
+  }
+  if (auth != "admin" && auth != "user" && auth != "public") {
+    return throwCodedError(ctx, "invalid_argument", "route auth must be admin|user|public");
+  }
   if (!impl->routeHandlers) impl->routeHandlers = std::make_unique<std::vector<JSValue>>();
-  impl->routeHandlers->push_back(JS_DupValue(ctx, argv[2]));
+  impl->routeHandlers->push_back(JS_DupValue(ctx, argv[handlerIndex]));
   Json::Value entry(Json::objectValue);
   entry["method"] = method;
   entry["path"] = path;
   entry["handler_index"] = static_cast<int>(impl->routeHandlers->size() - 1);
+  entry["auth"] = auth;
+  entry["rateLimitPerMinute"] = rateLimitPerMinute;
+  entry["maxBodyBytes"] = static_cast<Json::UInt64>(maxBodyBytes);
   if (!impl->lifecycle["routes"].isArray())
     impl->lifecycle["routes"] = Json::Value(Json::arrayValue);
   impl->lifecycle["routes"].append(entry);
@@ -843,6 +1044,24 @@ JSValue jsDefineProviderFn(JSContext* ctx, JSValueConst, int argc, JSValueConst*
   copyString("displayName");
   copyString("protocol");
   copyString("endpointTemplate");
+  {
+    std::string defId = def.isMember("id") ? def["id"].asString() : std::string();
+    if (defId.empty()) {
+      return throwCodedError(ctx, "invalid_argument", "defineProvider requires a non-empty id");
+    }
+    // Reserved/built-in protocol ids cannot be claimed by a plugin, and the
+    // id is namespaced under the plugin id to prevent cross-plugin hijack.
+    std::string lowerId = defId;
+    for (char& c : lowerId) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lowerId == "openai_chat" || lowerId == "openai_responses" ||
+        lowerId == "anthropic_messages") {
+      return throwCodedError(ctx, "reserved_protocol",
+                             "provider id '" + defId + "' is reserved for a built-in protocol");
+    }
+    const std::string prefix = impl->services.pluginId + ".";
+    if (!startsWith(defId, prefix)) defId = prefix + defId;
+    def["id"] = defId;
+  }
   JSValue custom = JS_GetPropertyStr(ctx, argv[0], "customProtocol");
   if (JS_IsBool(custom)) def["customProtocol"] = jsBool(ctx, custom);
   JS_FreeValue(ctx, custom);
@@ -886,7 +1105,22 @@ JSValue jsReqKvSet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   if (key.empty() || key.size() > 128 || value.size() > 64 * 1024) {
     return throwCodedError(ctx, "invalid_argument", "requestKv key/value too large");
   }
-  impl->activeState->kv[impl->services.pluginId][key] = value;
+  auto& map = impl->activeState->kv[impl->services.pluginId];
+  constexpr size_t kMaxEntries = 256;
+  constexpr size_t kMaxTotalBytes = 256 * 1024;
+  size_t total = 0;
+  for (const auto& kvp : map) {
+    if (kvp.first == key) continue;
+    total += kvp.first.size() + kvp.second.size();
+  }
+  total += key.size() + value.size();
+  if (map.size() >= kMaxEntries && map.find(key) == map.end()) {
+    return throwCodedError(ctx, "quota_exceeded", "requestKv entry limit reached");
+  }
+  if (total > kMaxTotalBytes) {
+    return throwCodedError(ctx, "quota_exceeded", "requestKv size limit reached");
+  }
+  map[key] = value;
   return JS_UNDEFINED;
 }
 
@@ -1364,6 +1598,15 @@ void PluginJsRuntime::setWorkerWakeup(std::function<void()> wakeup) {
   if (impl_) impl_->wakeup = std::move(wakeup);
 }
 
+void PluginJsRuntime::pumpPendingResumes() {
+  if (!impl_ || !impl_->ctx || !impl_->loaded || impl_->shuttingDown) return;
+  if (!pumpResumes(impl_.get())) return;
+  for (int i = 0; i < 10000; ++i) {
+    JSContext* pctx = nullptr;
+    if (JS_ExecutePendingJob(impl_->rt, &pctx) <= 0) break;
+  }
+}
+
 void PluginJsRuntime::shutdown() {
   if (!impl_ || impl_->shuttingDown) return;
   impl_->shuttingDown = true;
@@ -1410,6 +1653,8 @@ void PluginJsRuntime::shutdown() {
   }
   impl_->loaded = false;
 }
+
+static void snapshotExports(PluginJsRuntime::Impl* impl);
 
 bool PluginJsRuntime::load(std::string& errorCode, std::string& errorMessage) {
   errorCode.clear();
@@ -1459,14 +1704,42 @@ bool PluginJsRuntime::load(std::string& errorCode, std::string& errorMessage) {
     endDeadline(impl_.get(), prev);
     return false;
   }
-  JS_FreeValue(ctx, evalResult);
+  // JS_EvalFunction on a module may return a promise (quickjs-ng): a rejected
+  // module evaluation must fail the load, not be silently dropped.
+  bool evalIsPromise = JS_IsPromise(evalResult);
+  if (!evalIsPromise) {
+    JS_FreeValue(ctx, evalResult);
+  }
   bool jobsOk = drainJobs(impl_.get());
   if (!jobsOk || impl_->timedOut.load()) {
+    if (evalIsPromise) JS_FreeValue(ctx, evalResult);
     impl_->loading = false;
     endDeadline(impl_.get(), prev);
     errorCode = "plugin_timeout";
     errorMessage = "plugin entry timed out during load";
     return false;
+  }
+  if (evalIsPromise) {
+    JSPromiseStateEnum st = JS_PromiseState(ctx, evalResult);
+    if (st == JS_PROMISE_REJECTED) {
+      JSValue exc = JS_PromiseResult(ctx, evalResult);
+      errorMessage = errorToString(ctx, exc);
+      JS_FreeValue(ctx, exc);
+      JS_FreeValue(ctx, evalResult);
+      impl_->loading = false;
+      endDeadline(impl_.get(), prev);
+      errorCode = "load_failed";
+      return false;
+    }
+    if (st == JS_PROMISE_PENDING) {
+      JS_FreeValue(ctx, evalResult);
+      impl_->loading = false;
+      endDeadline(impl_.get(), prev);
+      errorCode = "load_failed";
+      errorMessage = "plugin entry has an unsettled top-level promise during load";
+      return false;
+    }
+    JS_FreeValue(ctx, evalResult);
   }
   JSValue ns = JS_GetModuleNamespace(ctx, impl_->entryModule);
   if (JS_IsException(ns)) {
@@ -1481,33 +1754,88 @@ bool PluginJsRuntime::load(std::string& errorCode, std::string& errorMessage) {
   impl_->moduleNs = ns;
   impl_->loading = false;
   impl_->loaded = true;
+  snapshotExports(impl_.get());
   endDeadline(impl_.get(), prev);
   return true;
 }
 
 bool PluginJsRuntime::hasHook(ExtensionPhase phase) const {
-  if (!impl_ || !impl_->ctx || JS_IsUndefined(impl_->moduleNs)) return false;
-  JSValue fn = findPhaseFunction(impl_->ctx, impl_.get(), phaseNames(phase));
-  bool ok = !JS_IsUndefined(fn) && !JS_IsException(fn) && JS_IsFunction(impl_->ctx, fn);
-  JS_FreeValue(impl_->ctx, fn);
-  return ok;
+  if (!impl_) return false;
+  std::shared_lock<std::shared_mutex> lock(impl_->hookMutex);
+  return impl_->hookPhases.count(static_cast<int>(phase)) > 0;
 }
 
 bool PluginJsRuntime::hasExport(const std::string& name) const {
-  if (!impl_ || !impl_->ctx || JS_IsUndefined(impl_->moduleNs)) return false;
-  JSContext* ctx = impl_->ctx;
-  JSValue fn = JS_GetPropertyStr(ctx, impl_->moduleNs, name.c_str());
-  bool ok = !JS_IsException(fn) && JS_IsFunction(ctx, fn);
-  JS_FreeValue(ctx, fn);
-  if (ok) return true;
-  JSValue def = JS_GetPropertyStr(ctx, impl_->moduleNs, "default");
-  if (!JS_IsException(def) && JS_IsObject(def)) {
-    JSValue m = JS_GetPropertyStr(ctx, def, name.c_str());
-    ok = !JS_IsException(m) && JS_IsFunction(ctx, m);
-    JS_FreeValue(ctx, m);
+  if (!impl_) return false;
+  std::shared_lock<std::shared_mutex> lock(impl_->hookMutex);
+  return impl_->exportNames.count(name) > 0;
+}
+
+// Scans the module namespace on the worker thread after load() and snapshots
+// which phase hooks / named exports exist. Caller threads then consult the
+// snapshot instead of touching JSContext.
+static void snapshotExports(PluginJsRuntime::Impl* impl) {
+  JSContext* ctx = impl->ctx;
+  if (!ctx || JS_IsUndefined(impl->moduleNs)) return;
+  std::set<int> phases;
+  for (int i = 0; i <= static_cast<int>(ExtensionPhase::Log); ++i) {
+    ExtensionPhase phase = static_cast<ExtensionPhase>(i);
+    JSValue fn = findPhaseFunction(ctx, impl, phaseNames(phase));
+    if (!JS_IsUndefined(fn) && !JS_IsException(fn) && JS_IsFunction(ctx, fn)) phases.insert(i);
+    JS_FreeValue(ctx, fn);
   }
-  JS_FreeValue(ctx, def);
-  return ok;
+  std::set<std::string> names;
+  JSPropertyEnum* tab = nullptr;
+  uint32_t len = 0;
+  if (JS_GetOwnPropertyNames(ctx, &tab, &len, impl->moduleNs,
+                             JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+    for (uint32_t i = 0; i < len; ++i) {
+      const char* key = JS_AtomToCString(ctx, tab[i].atom);
+      if (!key) continue;
+      std::string name(key);
+      JS_FreeCString(ctx, key);
+      JSValue v = JS_GetProperty(ctx, impl->moduleNs, tab[i].atom);
+      bool isFn = !JS_IsException(v) && JS_IsFunction(ctx, v);
+      JS_FreeValue(ctx, v);
+      if (!isFn) continue;
+      names.insert(name);
+      // Expose default-object members as "<group>.<member>" (middleware/hooks).
+      if (name == "default") {
+        JSValue def = JS_GetProperty(ctx, impl->moduleNs, tab[i].atom);
+        if (!JS_IsException(def) && JS_IsObject(def)) {
+          for (const char* group : {"middleware", "hooks"}) {
+            JSValue grp = JS_GetPropertyStr(ctx, def, group);
+            if (!JS_IsException(grp) && JS_IsObject(grp)) {
+              JSPropertyEnum* gtab = nullptr;
+              uint32_t glen = 0;
+              if (JS_GetOwnPropertyNames(ctx, &gtab, &glen, grp,
+                                         JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+                for (uint32_t g = 0; g < glen; ++g) {
+                  const char* gk = JS_AtomToCString(ctx, gtab[g].atom);
+                  if (!gk) continue;
+                  std::string member(gk);
+                  JS_FreeCString(ctx, gk);
+                  JSValue mv = JS_GetProperty(ctx, grp, gtab[g].atom);
+                  bool ok = !JS_IsException(mv) && JS_IsFunction(ctx, mv);
+                  JS_FreeValue(ctx, mv);
+                  if (ok) names.insert(std::string(group) + "." + member);
+                }
+                JS_FreePropertyEnum(ctx, gtab, glen);
+              }
+            }
+            JS_FreeValue(ctx, grp);
+          }
+        }
+        JS_FreeValue(ctx, def);
+      }
+    }
+    JS_FreePropertyEnum(ctx, tab, len);
+  }
+  {
+    std::unique_lock<std::shared_mutex> lock(impl->hookMutex);
+    impl->hookPhases = std::move(phases);
+    impl->exportNames = std::move(names);
+  }
 }
 
 ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
@@ -1734,9 +2062,19 @@ void PluginJsRuntime::updateConfig(const Json::Value& config) {
   impl_->services.config = config;
 }
 
-void PluginJsRuntime::setTaskSecretValue(const std::string& value) {
+std::string PluginJsRuntime::Impl::randomToken() { return randomHex(16); }
+
+std::string PluginJsRuntime::setTaskSecretValue(const std::string& value) {
+  if (!impl_) return std::string();
+  if (value.empty()) return std::string();
+  std::string token = impl_->randomToken();
+  impl_->secretTokens[token] = value;
+  return token;
+}
+
+void PluginJsRuntime::clearSecretTokens() {
   if (!impl_) return;
-  impl_->taskSecretValue = value;
+  impl_->secretTokens.clear();
 }
 
 bool PluginJsRuntime::invokeRoute(int handlerIndex, const Json::Value& requestArg,
@@ -1847,6 +2185,17 @@ bool PluginJsRuntime::invokeTimer(uint64_t timerId, std::string& errorMessage) {
   if (target->oneShot || target->cancelled) {
     JS_FreeValue(ctx, target->callback);
     target->callback = JS_UNDEFINED;
+  } else if (!target->cronExpr.empty()) {
+    CronSpec spec;
+    if (parseCron(target->cronExpr, spec)) {
+      int64_t wallNow = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+      int64_t nextWall = nextCronMs(spec, wallNow);
+      target->dueMs = monotonicMs() + std::max<int64_t>(1, nextWall - wallNow);
+    } else {
+      target->dueMs = monotonicMs() + std::max(1, target->intervalMs);
+    }
   } else {
     target->dueMs = monotonicMs() + std::max(1, target->intervalMs);
   }
@@ -1884,97 +2233,133 @@ Json::Value PluginJsRuntime::lifecycleJson() const { return impl_->lifecycle; }
 // ---------------------------------------------------------------------------
 // PluginJsWorker
 // ---------------------------------------------------------------------------
-struct PluginJsWorker::Impl {
+struct PluginJsWorker::Impl : std::enable_shared_from_this<PluginJsWorker::Impl> {
+  struct Job {
+    std::function<void()> fn;
+    std::shared_ptr<std::atomic<bool>> done;
+    std::shared_ptr<std::atomic<bool>> cancelled;
+    bool detached = false;
+  };
   std::thread thread;
   std::mutex mutex;
   std::condition_variable cv;
-  std::deque<std::function<void()>> queue;
+  std::deque<Job> queue;
+  static constexpr size_t kMaxQueue = 256;
   bool stop = false;
   bool started = false;
   std::thread::id threadId{};
   std::atomic<bool> busy{false};
   std::atomic<bool> timedOut{false};
+  std::mutex threadIdMutex;
 };
 
-PluginJsWorker::PluginJsWorker() : impl_(std::make_unique<Impl>()) {}
+PluginJsWorker::PluginJsWorker() : impl_(std::make_shared<Impl>()) {}
 PluginJsWorker::~PluginJsWorker() { stop(); }
 
 void PluginJsWorker::start(const std::string& pluginId) {
   (void)pluginId;
   if (impl_->started) return;
   impl_->started = true;
-  impl_->thread = std::thread([this]() {
-    impl_->threadId = std::this_thread::get_id();
+  // The thread owns a reference to the shared Impl (not `this`), so a worker
+  // object going away cannot leave the thread touching freed memory.
+  auto shared = impl_->weak_from_this().lock();
+  if (!shared) return;
+  impl_->thread = std::thread([shared]() {
+    {
+      std::lock_guard<std::mutex> lock(shared->threadIdMutex);
+      shared->threadId = std::this_thread::get_id();
+    }
     for (;;) {
-      std::function<void()> fn;
+      Impl::Job job;
       {
-        std::unique_lock<std::mutex> lock(impl_->mutex);
-        impl_->cv.wait(lock, [this]() { return impl_->stop || !impl_->queue.empty(); });
-        if (impl_->stop && impl_->queue.empty()) break;
-        fn = std::move(impl_->queue.front());
-        impl_->queue.pop_front();
+        std::unique_lock<std::mutex> lock(shared->mutex);
+        shared->cv.wait(lock, [&shared]() { return shared->stop || !shared->queue.empty(); });
+        if (shared->queue.empty()) {
+          if (shared->stop) break;
+          continue;
+        }
+        job = std::move(shared->queue.front());
+        shared->queue.pop_front();
       }
-      impl_->busy.store(true);
-      if (fn) fn();
-      impl_->busy.store(false);
+      if (job.cancelled && job.cancelled->load()) {
+        if (job.done) job.done->store(true);
+        continue;
+      }
+      shared->busy.store(true);
+      if (job.fn) job.fn();
+      shared->busy.store(false);
+      if (job.done) job.done->store(true);
+    }
+    // Nothing queued runs after stop; jobs were marked cancelled/dropped.
+    std::deque<Impl::Job> dropped;
+    {
+      std::lock_guard<std::mutex> lock(shared->mutex);
+      dropped.swap(shared->queue);
     }
   });
 }
 
 void PluginJsWorker::stop() {
-  if (!impl_->started) return;
+  auto shared = impl_;
+  if (!shared || !shared->started) return;
   {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->stop = true;
+    std::lock_guard<std::mutex> lock(shared->mutex);
+    shared->stop = true;
+    for (auto& job : shared->queue) {
+      if (job.cancelled) job.cancelled->store(true);
+      if (job.done) job.done->store(true);
+    }
+    shared->queue.clear();
   }
-  impl_->cv.notify_all();
-  if (impl_->thread.joinable()) impl_->thread.join();
-  impl_->started = false;
+  shared->cv.notify_all();
+  if (shared->thread.joinable()) shared->thread.join();
+  shared->started = false;
 }
 
 bool PluginJsWorker::run(const std::function<void()>& fn, int timeoutMs) {
-  if (!impl_->started || std::this_thread::get_id() == impl_->threadId) {
+  auto shared = impl_;
+  bool sameThread = false;
+  {
+    std::lock_guard<std::mutex> lock(shared->threadIdMutex);
+    sameThread = std::this_thread::get_id() == shared->threadId;
+  }
+  if (!shared->started || sameThread) {
     fn();
     return true;
   }
   auto done = std::make_shared<std::atomic<bool>>(false);
-  auto err = std::make_shared<int>(0);
+  auto cancelled = std::make_shared<std::atomic<bool>>(false);
   {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->queue.emplace_back([fn, done]() {
-      try {
-        fn();
-      } catch (...) {
-      }
-      done->store(true);
-    });
+    std::lock_guard<std::mutex> lock(shared->mutex);
+    if (shared->stop || shared->queue.size() >= Impl::kMaxQueue) return false;
+    shared->queue.push_back(Impl::Job{fn, done, cancelled, false});
   }
-  impl_->cv.notify_one();
-  int64_t deadline = timeoutMs > 0 ? monotonicMs() + timeoutMs : 0;
-  // Wait for completion. The JS itself has its own interrupt deadline
-  // (js_timeout_ms); the outer timeout is a liveness backstop so we allow a
-  // small grace period beyond the JS timeout before giving up.
-  int64_t waitUntil = deadline > 0 ? deadline + 500 : 0;
+  shared->cv.notify_one();
+  int64_t waitUntil = timeoutMs > 0 ? monotonicMs() + timeoutMs + 500 : 0;
   for (;;) {
     if (done->load()) return true;
-    if (waitUntil > 0 && monotonicMs() > waitUntil) return false;
+    if (waitUntil > 0 && monotonicMs() > waitUntil) {
+      cancelled->store(true);
+      return false;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 }
 
 void PluginJsWorker::post(std::function<void()> fn) {
-  if (!impl_->started) {
-    fn();
-    return;
-  }
+  auto shared = impl_;
+  if (!shared->started) return;
+  auto cancelled = std::make_shared<std::atomic<bool>>(false);
   {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->queue.emplace_back(std::move(fn));
+    std::lock_guard<std::mutex> lock(shared->mutex);
+    if (shared->stop || shared->queue.size() >= Impl::kMaxQueue) return;
+    shared->queue.push_back(Impl::Job{std::move(fn), nullptr, cancelled, true});
   }
-  impl_->cv.notify_one();
+  shared->cv.notify_one();
 }
 
 bool PluginJsWorker::isCurrentThread() const {
+  std::lock_guard<std::mutex> lock(impl_->threadIdMutex);
   return impl_->started && std::this_thread::get_id() == impl_->threadId;
 }
 

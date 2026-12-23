@@ -428,6 +428,8 @@ async function main() {
         {
           id: "checkin-demo",
           path: checkinDir.replace(/\\/g, "/"),
+          net_allowlist: ["127.0.0.1"],
+          allow_private: true,
           granted_capabilities: [
             "log",
             "metrics",
@@ -827,8 +829,24 @@ async function main() {
       headers: { Authorization: `Bearer ${adminToken}` },
     });
     eq(lastCheckin.status, 200, "plugin route returns 200");
-    const frontend = await apiFetch(base, "/plugins/checkin-demo/index.html");
+    const frontendAnon = await apiFetch(base, "/plugins/checkin-demo/index.html");
+    eq(frontendAnon.status, 401, "plugin frontend requires admin auth");
+    const frontend = await apiFetch(base, "/plugins/checkin-demo/index.html", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
     eq(frontend.status, 200, "plugin frontend entry served");
+    const manifestLeak = await apiFetch(base, "/plugins/checkin-demo/manifest.json", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    eq(manifestLeak.status, 404, "manifest.json is not exposed as a frontend asset");
+    const pkgLeak = await apiFetch(base, "/plugins/checkin-demo/index.js", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    eq(pkgLeak.status, 404, "package code is not exposed as frontend asset");
+    const appJs = await apiFetch(base, "/plugins/checkin-demo/app.js", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    eq(appJs.status, 200, "assetsDir file served with auth");
     ok(
       (frontend.headers.get("content-security-policy") || "").includes("frame-ancestors 'self'"),
       "plugin frontend has CSP header",
@@ -971,7 +989,7 @@ async function main() {
         });
         return { tpl, acct };
       };
-      await mkProvider("demo-a", "demo-chat", ["demo-model"]);
+      await mkProvider("demo-a", "provider-demo.demo-chat", ["demo-model"]);
       const modeA = await apiFetch(gw2.base, "/v1/chat/completions", {
         method: "POST",
         headers: { Authorization: `Bearer ${dave.apiKey}` },
@@ -982,7 +1000,7 @@ async function main() {
       const aReq = mock.state.requests.find((r) => r.path === "/custom/chat");
       ok(aReq && aReq.headers["x-demo-provider"] === "mode-a", "mode A transform header observed");
 
-      await mkProvider("demo-b", "demo-custom", ["demo-custom-model"]);
+      await mkProvider("demo-b", "provider-demo.demo-custom", ["demo-custom-model"]);
       const modeB = await apiFetch(gw2.base, "/v1/chat/completions", {
         method: "POST",
         headers: { Authorization: `Bearer ${dave.apiKey}` },

@@ -140,9 +140,16 @@ void registerPluginRoutes() {
           return;
         }
         std::string path = req->path();
-        // Frontend assets: /plugins/<id>/...
+        // Frontend assets: /plugins/<id>/... — admin-only. Plugin pages are
+        // admin console views; unauthenticated callers must not read package
+        // assets.
         std::string fePluginId, assetPath;
         if (handlePluginFrontendPath(path, fePluginId, assetPath)) {
+          AuthUser feUser = authenticatePluginRequest(req);
+          if (!feUser.isAdmin) {
+            cb(errorResponse(401, "unauthorized", "Authentication required"));
+            return;
+          }
           std::string content, contentType;
           bool isEntry = false;
           if (!state.plugins->readFrontendAsset(fePluginId, assetPath, content, contentType,
@@ -218,6 +225,9 @@ void registerPluginRoutes() {
             drogon::CT_CUSTOM, res.contentType.empty() ? "application/json" : res.contentType);
         resp->setBody(res.body);
         resp->addHeader("X-Content-Type-Options", "nosniff");
+        for (const auto& kv : res.headers) {
+          resp->addHeader(kv.first, kv.second);
+        }
         cb(resp);
       },
       {drogon::Get, drogon::Post, drogon::Put, drogon::Delete, drogon::Patch});

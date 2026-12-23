@@ -25,7 +25,9 @@ QuickJS（quickjs-ng）作为二级插件运行时内嵌在网关进程中，与
 }
 ```
 
-- 校验：`id` 匹配 `[a-z0-9][a-z0-9._-]{1,63}`；`entry` 必须位于包内（拒绝 `..`/绝对路径/符号链接）；`allow[].sha256` 可选，对整包摘要（manifest + 文件列表）校验；`capabilities` 必须在 `granted_capabilities` 之内，否则拒绝并写审计 `plugin_capability_denied`；`config_schema` 校验最终配置（`allow[].config` 与 `plugin_config` 管理配置合并）。
+- 校验：`id` 匹配 `[a-z0-9][a-z0-9._-]{1,63}`；`entry` 必须位于包内（拒绝 `..`/绝对路径/符号链接）；`allow[].sha256` 可选，对整包摘要（manifest + 文件名/内容哈希，**长度前缀规范编码**）校验；`capabilities` 必须在 `granted_capabilities` 之内，否则拒绝并写审计 `plugin_capability_denied`；`config_schema` 校验最终配置（`allow[].config` 与 `plugin_config` 管理配置合并）。
+- `.zip` 归档：条目上限 4096、总解压大小上限 64MiB、逐条校验 CRC32 与解压尺寸、拒绝重复条目与不安全路径。
+- 模块求值若返回被拒绝/未决 Promise（顶层 `throw`/`await`），加载失败并记录错误。
 - 每个插件独立 `JSRuntime` + `JSContext`：`JS_SetMemoryLimit`（`plugins.js_memory_mb`，默认 64）、`JS_SetMaxStackSize`、`JS_SetInterruptHandler`（超过 `plugins.js_timeout_ms` 即中止）。仅提供宿主模块 `"matrixrouter"` 与包内相对 `.js/.mjs` 模块，不加载 `std/`、`os/`，不允许外部网络 import。
 
 ## 2. 配置（`plugins` 段）
@@ -59,23 +61,26 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
          registerRoute, registerFrontend, defineProvider } from "matrixrouter";
 ```
 
-- `fetch(url, { method, headers, body, timeoutMs })`：宿主 `UpstreamConnection` 执行（不在 JS 线程阻塞），受 `net_allowlist` 约束；返回 `{status, ok, headers, text(), json(), bytes()}`。
+- `fetch(url, { method, headers, body, timeoutMs })`：宿主 `UpstreamConnection` 执行（不在 JS 线程阻塞），受**管理员** `allow[].net_allowlist` 约束（manifest `net_allowlist` 只能收窄，不能放宽）；回环/私网字面量需管理员授予 `allow_private`；超时会被钳制到当前调用剩余 deadline（≤120s）。返回 `{status, ok, headers, text(), json(), bytes()}`。
 - `kv.get/set/delete/list`：持久 KV（`plugin_kv`，需 `persistent_kv`）。
 - `requestKv.get/set/delete`：请求期 KV（需 `request_kv`，仅钩子内有效）。
 - `log.debug/info/warn/error`，`metric(name, value, labels?)`，`config(key?)`。
-- `secret(name)`：返回不透明引用对象，仅在 `fetch` 的 headers/body 中由宿主解析为明文；未配置返回 `secret_not_found`。
-- `timer.setTimeout/setInterval/clear/cron(expr, cb)`：宿主调度，重入时跳过并记 `timer_overlap`。
+- `secret(name)`：立即按名字解析（未配置抛 `secret_not_found`），返回**不透明 token 对象**（16 字节随机 token，仅本运行时内可解析）。任务 `auth_value` 同样以不透明 token 下发给 JS；JS 手写对象或猜测 token 均无法解析任何密钥（`secret_not_found`），明文只在 `fetch` 填充请求头/体时于宿主侧出现。
+- `timer.setTimeout/setInterval/clear/cron(expr, cb)`：宿主调度，重入时跳过并记 `timer_overlap`。`cron` 支持完整 5 字段 UTC cron（分/时/日/月/周，`*`、列表、范围、步长），表达式非法在注册时抛 `invalid_argument`。
 - `ctx`：当前调用上下文（`requestId, attemptNo, userId, model, protocol, stream, sessionId, provider?`），`user_context`/`provider_context` 门控。
 - `host.getUser/getUsageSummary/listProviderAccounts/getProviderAccount/reportCheckin/reportBalance`。
-- `registerRoute(method, path, {auth?: "admin"|"user"|"public", rateLimitPerMinute?, maxBodyBytes?}, handler)`：仅模块加载期调用；路径必须在 `/<ns>/api/` 下。
-- `registerFrontend({navLabel, navKey, icon, assetsDir})`：托管 `/<id>/assets` 与 `/plugins/<id>/index.html`。
-- `defineProvider(def)`：阶段 4 自定义供应商定义。
+- `registerRoute(method, path, [options,] handler)`：仅模块加载期调用、需 `route_register`；路径必须在 `/<ns>/api/` 下。`options = { auth?: "admin"|"user"|"public"（默认 admin）, rateLimitPerMinute?, maxBodyBytes? }`，非法 `auth` 使加载失败。Handler 返回 `{status, contentType?, headers?, body}`，status 限于 100–599，响应头禁止 `content-length/transfer-encoding/set-cookie/connection/CSP/XFO` 与 CRLF。传给 handler 的请求头已剔除 `Authorization/Cookie/Proxy-Authorization`。
+- `registerFrontend({navLabel, navKey, icon, assetsDir})`：托管 `/plugins/<id>/<assetsDir 内文件>`（需 `frontend_assets` 与管理员会话；仅 `assetsDir` 内文件可读，包代码/manifest 永不暴露）。未调用时回退 manifest `frontend` 字段（仅当授予 `frontend_assets`）。管理端 iframe 使用 `sandbox="allow-scripts allow-forms"`（无 `allow-same-origin`），插件页为不透明源，不能以同源身份调用管理 API。
+- `defineProvider(def)`：阶段 4 自定义供应商定义。内置协议 id（`openai_chat/openai_responses/anthropic_messages`）保留不可占用（`reserved_protocol`）；`def.id` 会自动加上 `<pluginId>.` 命名空间前缀，模板协议引用该命名空间 id。
+
+**能力门控**：每个阶段除要求相应能力外还必须在授权集中（`capabilityAllowsPhase`）：`IngressRequest`（`middleware_ingress` 或 `request_header_modify`）、`ProviderSelected`（`middleware_provider_selected` 或 `candidate_select`）、`UpstreamRequest`（`middleware_upstream_request`）、`ResponseChunk`/`ResponseComplete`（`middleware_response_chunk`/`middleware_response_complete` 或 `response_observe`）、`Log`（`log`）。未授予能力的钩子**根本不会被调用**（不会收到 payload）。`UpstreamRequest` 阶段传给插件的 `headers` 已剔除 `authorization/x-api-key/api-key/cookie/...` 等凭据头；插件 `endpoint` patch 仅允许同 scheme+host+port（禁止改 host）。`method` 仅允许 GET/POST/PUT/PATCH/DELETE。
 
 **Middleware 导出约定**：模块命名导出 `onRequest / onProviderSelected / onUpstreamRequest / onResponseChunk / onResponseComplete / onLog`，或 `export default { middleware: { ingress, providerSelected, upstreamRequest, responseChunk, responseComplete, onLog }, hooks: {...} }`。返回值：`{continue: true}`、`{headers:{...}}`（`null` 表示删除，黑名单 header 报 `plugin_forbidden_header`）、`{abort: true, errorCode, errorMessage}`、`{drop: true}` / `{delta: "..."}`（ResponseChunk）、`{patch:{endpoint?, headers?, body?}}`（UpstreamRequest）、`{shortCircuit:{status, headers, body}}`（Ingress/Upstream）。
 
 ## 5. 线程模型
 
-- 每个 QuickJS 插件有专用单线程 `PluginJsWorker`；所有钩子、路由 handler、定时回调、任务函数都在该线程执行。WorkerPool/Drogon IO 线程仅投递并带超时等待，**从不执行 JS**。
+- 每个 QuickJS 插件有专用单线程 `PluginJsWorker`（队列上限 256）；所有钩子、路由 handler、定时回调、任务函数都在该线程执行。WorkerPool/Drogon IO 线程仅投递并带超时等待，**从不执行 JS**。作业以 `shared_ptr` 持有插件状态与值参数、结果写入互斥保护的结果盒；调用方超时后取消作业，若尚未开始直接丢弃，不会触及已销毁的栈帧。
+- 插件任务调度器与定时器扫描在独立后台线程运行（不在 Drogon IO loop）；fetch 完成通过 `wakeup` 投递到该插件的 worker 线程恢复 Promise。
 - `fetch` 在插件专属 fetch 线程调用阻塞 `UpstreamConnection`，完成后再投递回 JS 线程 resolve Promise。
 - 定时器由 Drogon loop 每 `timer_poll_ms` 轮询触发；同一回调仍运行时跳过。
 - 插件路由/前端资源经 `backend/src/ingress/plugin_routes.cpp` 单通配 handler 分发；IO 线程仅做鉴权/限流/大小校验。
@@ -83,7 +88,7 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
 ## 6. 生命周期与管理 API
 
 - 启动：原生插件先加载，再加载 QuickJS 包（manifest → runtime → 执行入口 → 快照路由/前端/供应商登记 → 接入管线）。
-- 热重载/卸载仅限 QuickJS 插件：`POST /admin/api/plugins/{id}/reload`、`POST /admin/api/plugins/{id}/unload`（`requireAdmin`，写审计 `plugin_reloaded/plugin_unloaded`）；原生插件仍只启动加载（#11）。
+- 热重载/卸载仅限 QuickJS 插件（重载在锁外构建新实例、锁内原子替换并重新登记路由，旧实例在锁外 `shutdown()`）：`POST /admin/api/plugins/{id}/reload`、`POST /admin/api/plugins/{id}/unload`（`requireAdmin`，写审计 `plugin_reloaded/plugin_unloaded`）；原生插件仍只启动加载（#11）。
 - 其它：`GET /admin/api/plugins`（含 `kind, priority, hooks_registered, routes, providers, circuit, frontend`）、`POST /admin/api/plugins/{id}/reset-circuit`、`POST /admin/api/plugins/{id}/config`、`GET /admin/api/plugin-frontends`、`GET /admin/api/plugin-tasks`、`POST /admin/api/plugin-tasks/{id}/cancel`、`POST /admin/api/provider-accounts/{id}/tasks`（手动触发，body `{type, plugin_id?, idempotency_key?}`）。
 
 ## 7. 签到示例（checkin-demo）

@@ -170,7 +170,7 @@ export function onRequest(req) {
 }
 
 // Plugin HTTP route: GET /p-checkin-demo/api/last-checkin
-registerRoute("GET", "/p-checkin-demo/api/last-checkin", async (request) => {
+registerRoute("GET", "/p-checkin-demo/api/last-checkin", { auth: "public" }, async (request) => {
   try {
     const raw = kv.get("last_checkin");
     if (!raw) {
