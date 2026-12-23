@@ -13,6 +13,7 @@
 #include "matrixrouter/execution/store.h"
 #include "matrixrouter/identity/store.h"
 #include "matrixrouter/protocol/protocol.h"
+#include "matrixrouter/plugins/ir_json.h"
 #include "matrixrouter/protocol/stream.h"
 #include "matrixrouter/provider/store.h"
 #include "matrixrouter/routing/router.h"
@@ -237,6 +238,13 @@ bool isValidHeaderField(const std::string& s, bool name) {
     }
   }
   return true;
+}
+
+bool isAllowedHeaderModification(const std::string& lname) {
+  return !(lname == "authorization" || lname == "x-api-key" || lname == "host" ||
+           lname == "content-length" || lname == "connection" ||
+           lname == "transfer-encoding" || lname == "cookie" ||
+           lname == "proxy-authorization");
 }
 
 void applyPluginHeaders(std::map<std::string, std::string>& headers,
@@ -970,6 +978,36 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
 
     // 9. Candidate selection.
     Router router(db_, cfg_);
+    router.setPluginProtocolResolver([this](const std::string& protocolId, Protocol& wire,
+                                             std::vector<std::string>& models,
+                                             std::string& endpointTemplate) -> bool {
+      for (const auto& def : plugins_.listProviderDefs()) {
+        if (def.id != protocolId && def.pluginId != protocolId) continue;
+        Protocol p;
+        if (def.customProtocol) {
+          // Custom protocols bypass built-in encode/decode; the wire protocol
+          // is only used for capability gating (placeholder OpenAI chat).
+          wire = Protocol::OpenAIChat;
+          if (def.models.isArray()) {
+            for (const auto& m : def.models) {
+              if (m.isString()) models.push_back(m.asString());
+            }
+          }
+          endpointTemplate = def.endpointTemplate;
+          return true;
+        }
+        if (!tryParseProtocolName(def.protocol, p)) continue;
+        wire = p;
+        if (def.models.isArray()) {
+          for (const auto& m : def.models) {
+            if (m.isString()) models.push_back(m.asString());
+          }
+        }
+        endpointTemplate = def.endpointTemplate;
+        return true;
+      }
+      return false;
+    });
     RouteSelection selection = router.selectCandidates(auth.userId, nreq, req.wsFrames);
     if (selection.candidates.empty()) {
       bool anyAccount = false;
@@ -1128,6 +1166,250 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       requestStore.updateRoute(requestId, selection.policy.id, upProto, cand.tpl.id,
                                cand.account.id, cand.key.id);
 
+      // UpstreamRequest middleware phase (after encode + header assembly,
+      // before the connection is opened): plugins may patch endpoint/method/
+      // body/headers or short-circuit the request.
+      std::string upstreamUrl = buildUpstreamUrl(cand, cand.useWebSocket);
+      std::string upstreamMethod = "POST";
+      std::string upstreamBodyOverride;
+      bool hasBodyOverride = false;
+      // Plugin provider (mode A): apply endpointTemplate and transform hook.
+      // Copy the matched definition: listProviderDefs returns by value, so a
+      // pointer into the temporary would dangle after the loop.
+      std::optional<PluginProviderDef> pluginProviderOpt;
+      std::optional<PluginProviderDef> customProviderOpt;
+      for (const auto& def : plugins_.listProviderDefs()) {
+        if (def.id != cand.tpl.protocol) continue;
+        if (def.customProtocol) customProviderOpt = def;
+        else pluginProviderOpt = def;
+      }
+      const PluginProviderDef* pluginProvider =
+          pluginProviderOpt ? &*pluginProviderOpt : nullptr;
+      const PluginProviderDef* customProvider =
+          customProviderOpt ? &*customProviderOpt : nullptr;
+      if (customProvider) {
+        Json::Value reqCtx(Json::objectValue);
+        reqCtx["requestId"] = requestId;
+        reqCtx["attemptNo"] = attemptNo;
+        reqCtx["model"] = nreq.model;
+        reqCtx["protocol"] = protoName;
+        reqCtx["accountId"] = cand.account.id;
+        reqCtx["templateId"] = cand.tpl.id;
+        reqCtx["baseUrl"] = cand.tpl.baseUrl;
+        reqCtx["endpoint"] = cand.account.endpoint;
+        Json::Value irReqJson = irRequestSummaryToJson(effectiveReq);
+        irReqJson["upstream_model"] = cand.upstreamModel;
+        Json::Value built;
+        std::string errCode, errMsg;
+        bool okBuild = plugins_.invokeProviderDefFn(customProvider->pluginId,
+                                                    customProvider->defIndex, "buildRequest",
+                                                    {irReqJson, reqCtx}, built, errCode, errMsg);
+        if (!okBuild || !built.isObject()) {
+          failPreCommit(503, "plugin_error",
+                        errMsg.empty() ? "Custom provider buildRequest failed" : errMsg,
+                        errCode.empty() ? "plugin_error" : errCode);
+          return;
+        }
+        std::string burl = built.isMember("url") && built["url"].isString()
+                               ? built["url"].asString()
+                               : "";
+        if (!startsWith(burl, "http://") && !startsWith(burl, "https://")) {
+          failPreCommit(503, "plugin_error", "Custom provider buildRequest returned invalid url",
+                        "plugin_error");
+          return;
+        }
+        upstreamUrl = burl;
+        if (built.isMember("method") && built["method"].isString()) {
+          std::string m = built["method"].asString();
+          for (char& c : m) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+          upstreamMethod = m;
+        }
+        if (built.isMember("headers") && built["headers"].isObject()) {
+          for (const auto& name : built["headers"].getMemberNames()) {
+            if (!built["headers"][name].isString()) continue;
+            if (!isAllowedHeaderModification(toLower(name))) continue;
+            setHeaderCaseInsensitive(upHeaders, name, built["headers"][name].asString());
+          }
+        }
+        if (built.isMember("body_base64") && built["body_base64"].isString()) {
+          try {
+            upstreamBodyOverride = base64Decode(built["body_base64"].asString());
+            hasBodyOverride = true;
+          } catch (...) {
+          }
+        } else if (built.isMember("body") && built["body"].isString()) {
+          upstreamBodyOverride = built["body"].asString();
+          hasBodyOverride = true;
+        }
+      }
+      if (pluginProvider) {
+        if (!pluginProvider->endpointTemplate.empty()) {
+          std::string base = trim(cand.account.endpoint.empty() ? cand.tpl.baseUrl
+                                                                 : cand.account.endpoint);
+          while (!base.empty() && base.back() == '/') base.pop_back();
+          std::string path = pluginProvider->endpointTemplate;
+          std::string tmpl = path;
+          auto replaceAll = [](std::string& str, const std::string& from, const std::string& to) {
+            size_t pos = 0;
+            while ((pos = str.find(from, pos)) != std::string::npos) {
+              str.replace(pos, from.size(), to);
+              pos += to.size();
+            }
+          };
+          replaceAll(tmpl, "{{base_url}}", base);
+          replaceAll(tmpl, "{{path}}", endpointPath(cand.protocol));
+          if (startsWith(tmpl, "http://") || startsWith(tmpl, "https://")) {
+            upstreamUrl = tmpl;
+          } else {
+            upstreamUrl = base + (startsWith(tmpl, "/") ? tmpl : "/" + tmpl);
+          }
+          if (cand.useWebSocket) {
+            if (startsWith(upstreamUrl, "https://")) upstreamUrl = "wss://" + upstreamUrl.substr(8);
+            else if (startsWith(upstreamUrl, "http://"))
+              upstreamUrl = "ws://" + upstreamUrl.substr(7);
+          }
+        }
+        // transform(irRequestJson, ctx) -> { headers?, body? }
+        Json::Value trCtx(Json::objectValue);
+        trCtx["requestId"] = requestId;
+        trCtx["attemptNo"] = attemptNo;
+        trCtx["model"] = nreq.model;
+        trCtx["protocol"] = protoName;
+        trCtx["accountId"] = cand.account.id;
+        trCtx["templateId"] = cand.tpl.id;
+        trCtx["endpoint"] = upstreamUrl;
+        trCtx["baseUrl"] = cand.tpl.baseUrl;
+        Json::Value irJson(Json::objectValue);
+        irJson["model"] = cand.upstreamModel;
+        irJson["messages"] = dumpJson(upBody);
+        Json::Value out;
+        std::string errCode, errMsg;
+        bool transformed = plugins_.invokeProviderDefFn(
+            pluginProvider->pluginId, pluginProvider->defIndex, "transform",
+            {irJson, trCtx}, out, errCode, errMsg);
+        if (!transformed) {
+          // Missing transform is allowed (mode A provider with no transform).
+          if (errCode != "provider_missing") {
+            failPreCommit(503, "plugin_error",
+                          errMsg.empty() ? "Plugin provider transform failed" : errMsg,
+                          errCode.empty() ? "plugin_error" : errCode);
+            return;
+          }
+        } else if (out.isObject()) {
+          if (out.isMember("headers") && out["headers"].isObject()) {
+            for (const auto& name : out["headers"].getMemberNames()) {
+              std::string ln = toLower(name);
+              if (!isAllowedHeaderModification(ln)) continue;
+              if (out["headers"][name].isNull()) {
+                for (auto hit = upHeaders.begin(); hit != upHeaders.end();) {
+                  if (toLower(hit->first) == ln) hit = upHeaders.erase(hit);
+                  else ++hit;
+                }
+              } else if (out["headers"][name].isString()) {
+                setHeaderCaseInsensitive(upHeaders, name, out["headers"][name].asString());
+              }
+            }
+          }
+          if (out.isMember("body") && out["body"].isString()) {
+            upstreamBodyOverride = out["body"].asString();
+            hasBodyOverride = true;
+          }
+        }
+      }
+      {
+        ExtensionHostContext upCtx;
+        upCtx.requestId = requestId;
+        upCtx.attemptNo = static_cast<uint32_t>(attemptNo);
+        upCtx.userId = auth.userId;
+        upCtx.model = nreq.model;
+        upCtx.protocol = protoName;
+        upCtx.sessionId = sessionId;
+        upCtx.stream = clientStreaming;
+        upCtx.accountId = cand.account.id;
+        upCtx.templateId = cand.tpl.id;
+        upCtx.providerProtocol = upProto;
+        upCtx.providerModel = cand.upstreamModel;
+        upCtx.endpoint = cand.account.endpoint;
+        upCtx.baseUrl = cand.tpl.baseUrl;
+        Json::Value payload(Json::objectValue);
+        payload["method"] = upstreamMethod;
+        payload["url"] = upstreamUrl;
+        Json::Value hdrJson(Json::objectValue);
+        for (const auto& kv : upHeaders) hdrJson[kv.first] = kv.second;
+        payload["headers"] = hdrJson;
+        payload["body"] = dumpJson(upBody);
+        PluginDecision upDecision = plugins_.invokePhase(
+            ExtensionPhase::UpstreamRequest, pstate, pmeta, upCtx, &payload);
+        if (upDecision.abort) {
+          std::string code = upDecision.errorCode.empty() ? "plugin_error" : upDecision.errorCode;
+          std::string message = upDecision.errorMessage.empty()
+                                    ? "Upstream request rejected by plugin"
+                                    : upDecision.errorMessage;
+          failPreCommit(503, "plugin_error", message, code);
+          return;
+        }
+        if (upDecision.shortCircuit) {
+          const PluginHttpResponse& sc = *upDecision.shortCircuit;
+          requestStore.finishAttempt(attemptId, "failed", 0, "plugin_short_circuit",
+                                     "request short-circuited by plugin", false);
+          requestStore.finishAttempt(attemptId, "failed", 0, "plugin_short_circuit", "", false);
+          SettlementInput si;
+          si.requestStatus = "failed";
+          si.errorCategory = "plugin_short_circuit";
+          si.errorMessage = "request short-circuited by plugin";
+          si.clientStatusCode = sc.status;
+          si.committed = false;
+          si.usageSource = "gateway_estimate";
+          si.gatewayEstimateJson = "{\"prompt_tokens\":0,\"completion_tokens\":0}";
+          si.billingMetadataJson = "{}";
+          si.attemptId = attemptId;
+          si.providerAccountId = cand.account.id;
+          si.providerKeyId = cand.key.id;
+          si.providerTemplateId = cand.tpl.id;
+          si.upstreamProtocol = upProto;
+          si.routePolicyId = selection.policy.id;
+          finalize(si, nullptr);
+          HttpResult hr;
+          hr.status = sc.status;
+          hr.contentType = sc.contentType.empty() ? "application/json" : sc.contentType;
+          hr.body = sc.body;
+          hr.headers = sc.headers;
+          finish(std::move(hr));
+          return;
+        }
+        if (upDecision.upstreamPatch) {
+          const UpstreamPatch& up = *upDecision.upstreamPatch;
+          if (up.endpoint && !up.endpoint->empty()) {
+            std::string es, eh, ep, ee;
+            int eport = 0;
+            if (parseHttpUrl(*up.endpoint, es, eh, eport, ep, ee)) {
+              upstreamUrl = *up.endpoint;
+            }
+          }
+          if (up.method && !up.method->empty()) {
+            std::string m = *up.method;
+            for (char& c : m) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            upstreamMethod = m;
+          }
+          if (up.body) {
+            upstreamBodyOverride = *up.body;
+            hasBodyOverride = true;
+          }
+          for (const auto& kv : up.headers) {
+            std::string ln = toLower(kv.first);
+            if (!isAllowedHeaderModification(ln)) continue;
+            if (kv.second.empty()) {
+              for (auto hit = upHeaders.begin(); hit != upHeaders.end();) {
+                if (toLower(hit->first) == ln) hit = upHeaders.erase(hit);
+                else ++hit;
+              }
+            } else {
+              setHeaderCaseInsensitive(upHeaders, kv.first, kv.second);
+            }
+          }
+        }
+      }
+
       auto conn = std::make_shared<UpstreamConnection>(topts);
       const std::string connKey = requestId + ":" + std::to_string(attemptNo);
       {
@@ -1142,8 +1424,6 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           self->activeConnections_.erase(key);
         }
       } connGuard{this, connKey};
-
-      const std::string upstreamUrl = buildUpstreamUrl(cand, cand.useWebSocket);
 
       auto completeFailure = [&](int clientStatus, const std::string& category,
                                  const std::string& message, const std::string& code,
@@ -1230,6 +1510,10 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           return;
         }
         Json::Value frameBody = upBody;
+        if (hasBodyOverride) {
+          Json::Value parsedBody;
+          if (tryParseJson(upstreamBodyOverride, parsedBody)) frameBody = parsedBody;
+        }
         if (cand.protocol == Protocol::OpenAIResponses) {
           frameBody["type"] = "response.create";
           frameBody.removeMember("stream");
@@ -1250,10 +1534,10 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         httpStatus = 101;
       } else {
         UpstreamRequest ureq;
-        ureq.method = "POST";
+        ureq.method = upstreamMethod;
         ureq.url = upstreamUrl;
         ureq.headers = upHeaders;
-        ureq.body = dumpJson(upBody);
+        ureq.body = hasBodyOverride ? upstreamBodyOverride : dumpJson(upBody);
         std::string ec, em;
         bool sentBody = false;
         int64_t remMs = requestDeadlineMs - nowMs();
@@ -1371,7 +1655,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       const std::string ctype = toLower(conn->responseHeader("content-type"));
       const bool isSse = wsUpstream || ctype.find("text/event-stream") != std::string::npos;
       std::optional<IRResponse> fallbackResp;
-      if (!wsUpstream && !isSse) {
+      if (!wsUpstream && !isSse && !customProvider) {
         std::string body;
         std::string rerr;
         int64_t remMs = requestDeadlineMs - nowMs();
@@ -1518,6 +1802,10 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
                 pluginErrorMessage = cpd.errorMessage;
                 break;
               }
+              if (cpd.chunkPatch) {
+                if (cpd.chunkPatch->drop) continue;
+                if (cpd.chunkPatch->delta) ev.delta = *cpd.chunkPatch->delta;
+              }
             }
             if (!emitEvent(ev)) {
               clientClosed = true;
@@ -1574,7 +1862,80 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         }
       };
 
-      if (fallbackResp) {
+      if (customProvider) {
+        firstEventSeen = true;
+        std::string fullBody;
+        std::string rerr;
+        int64_t remainingMs = std::max<int64_t>(1, requestDeadlineMs - nowMs());
+        int readTimeout = static_cast<int>(
+            std::min<int64_t>(cfg_.gateway.request_timeout_ms, remainingMs));
+        ReadResult rr = conn->readAll(fullBody, cfg_.gateway.max_upstream_response_bytes,
+                                      std::max(1000, readTimeout), rerr);
+        if (rr == ReadResult::Error || rr == ReadResult::Timeout ||
+            rr == ReadResult::Cancelled) {
+          upstreamErrorCode = rr == ReadResult::Timeout ? "timeout" : "stream_interrupted";
+          upstreamErrorMessage = rerr.empty() ? "Upstream read failed" : rerr;
+        } else {
+          Json::Value parseArg(Json::objectValue);
+          parseArg["status"] = httpStatus;
+          Json::Value hdrs(Json::objectValue);
+          for (const auto& kv : conn->responseHeaders()) hdrs[kv.first] = kv.second;
+          parseArg["headers"] = hdrs;
+          parseArg["body_base64"] = base64Encode(fullBody);
+          Json::Value parseCtx(Json::objectValue);
+          parseCtx["requestId"] = requestId;
+          parseCtx["attemptNo"] = attemptNo;
+          parseCtx["model"] = nreq.model;
+          parseCtx["protocol"] = protoName;
+          parseCtx["stream"] = clientStreaming;
+          Json::Value outEvents;
+          std::string errCode, errMsg;
+          bool okParse = plugins_.invokeProviderDefFn(
+              customProvider->pluginId, customProvider->defIndex, "parseResponse",
+              {parseArg, parseCtx}, outEvents, errCode, errMsg);
+          if (!okParse) {
+            gotError = true;
+            finalErrorCode = errCode.empty() ? "plugin_error" : errCode;
+            finalErrorMessage =
+                errMsg.empty() ? "Custom provider parseResponse failed" : errMsg;
+          } else {
+            std::vector<IREvent> events;
+            uint64_t lastSeq = 0;
+            bool monotonicOk = true;
+            std::string parseErr;
+            if (outEvents.isArray()) {
+              for (const auto& evj : outEvents) {
+                IREvent ev;
+                if (!irEventFromJson(evj, ev, parseErr)) {
+                  monotonicOk = false;
+                  break;
+                }
+                if (ev.sequence != 0) {
+                  if (ev.sequence <= lastSeq) {
+                    monotonicOk = false;
+                    break;
+                  }
+                  lastSeq = ev.sequence;
+                } else {
+                  ev.sequence = ++lastSeq;
+                }
+                events.push_back(std::move(ev));
+              }
+            } else {
+              monotonicOk = false;
+              parseErr = "parseResponse must return an array of events";
+            }
+            if (!monotonicOk) {
+              gotError = true;
+              finalErrorCode = "plugin_invalid_event_sequence";
+              finalErrorMessage = parseErr.empty() ? "plugin events must have monotonic sequence"
+                                                   : parseErr;
+            } else {
+              processEvents(events);
+            }
+          }
+        }
+      } else if (fallbackResp) {
         firstEventSeen = true;
         auto events = irResponseToEvents(*fallbackResp);
         processEvents(events);
@@ -1735,6 +2096,49 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           };
         }
         finalize(si, sessionCommit);
+        // ResponseComplete observation phase (after settlement, read-only).
+        {
+          ExtensionHostContext completeCtx;
+          completeCtx.requestId = requestId;
+          completeCtx.attemptNo = static_cast<uint32_t>(attemptNo);
+          completeCtx.userId = auth.userId;
+          completeCtx.model = nreq.model;
+          completeCtx.protocol = protoName;
+          completeCtx.sessionId = sessionId;
+          completeCtx.stream = clientStreaming;
+          completeCtx.accountId = cand.account.id;
+          completeCtx.templateId = cand.tpl.id;
+          completeCtx.providerProtocol = upProto;
+          completeCtx.providerModel = cand.upstreamModel;
+          Json::Value summary(Json::objectValue);
+          summary["request_id"] = requestId;
+          summary["status"] = si.requestStatus;
+          summary["stop_reason"] = irResp.finishReason;
+          summary["model"] = nreq.model;
+          summary["usage"] = [&]() {
+            Json::Value u(Json::objectValue);
+            u["prompt_tokens"] = static_cast<Json::Int64>(lastMerged.tokens.promptTokens);
+            u["completion_tokens"] =
+                static_cast<Json::Int64>(lastMerged.tokens.completionTokens);
+            u["total_tokens"] = static_cast<Json::Int64>(lastMerged.tokens.promptTokens +
+                                                         lastMerged.tokens.completionTokens);
+            u["cache_read_tokens"] = static_cast<Json::Int64>(lastMerged.tokens.cacheReadTokens);
+            u["cache_write_tokens"] =
+                static_cast<Json::Int64>(lastMerged.tokens.cacheWriteTokens);
+            u["reasoning_tokens"] = static_cast<Json::Int64>(lastMerged.tokens.reasoningTokens);
+            return u;
+          }();
+          summary["billing"] = [&]() {
+            Json::Value b(Json::objectValue);
+            b["amount_micros"] = static_cast<Json::Int64>(lastMerged.userCostMicros);
+            b["provider_cost_micros"] =
+                static_cast<Json::Int64>(lastMerged.providerCostMicros);
+            b["currency"] = price.currency;
+            return b;
+          }();
+          plugins_.invokePhase(ExtensionPhase::ResponseComplete, pstate, pmeta, completeCtx,
+                               &summary);
+        }
         if (req.protocol == Protocol::OpenAIResponses) {
           StoredResponseState st;
           st.items = conversationInput;

@@ -1,0 +1,179 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <json/json.h>
+
+#include "matrixrouter/plugins/extension.h"
+#include "matrixrouter/plugins/loader.h"
+
+namespace mr {
+
+class PluginKvStore;
+class PluginSecretStore;
+
+// Pending async fetch handle shared between the JS runtime and the host fetch
+// executor. `resumeFetch` must run on the plugin's JS worker thread.
+struct JsFetchHandle {
+  virtual ~JsFetchHandle() = default;
+  virtual void resume(const Json::Value& result) = 0;
+  virtual bool cancelled() const = 0;
+  virtual void cancel() = 0;
+};
+
+// Host services injected into a QuickJS plugin instance. All JS-facing
+// callbacks are invoked on the plugin's dedicated JS worker thread.
+struct QuickJsHostServices {
+  std::string pluginId;
+  ExtensionCapabilitySet granted;
+  Json::Value config = Json::Value(Json::objectValue);
+  Json::Value configSchema = Json::Value(Json::objectValue);
+  Json::Value netAllowlist = Json::Value(Json::arrayValue);
+  bool allowPrivate = false;
+  std::string failPolicy;
+  int priority = 100;
+  std::string displayName;
+  std::string packageDigest;
+
+  size_t memoryLimitBytes = 64 * 1024 * 1024;
+  size_t maxStackBytes = 1024 * 1024;
+  int jsTimeoutMs = 500;
+  int loadTimeoutMs = 5000;
+  int defaultFetchTimeoutMs = 10000;
+
+  std::function<void(int level, const std::string& msg)> log;
+  PluginKvStore* kv = nullptr;
+  PluginSecretStore* secrets = nullptr;
+  // Starts an asynchronous outbound HTTP fetch. The host performs the network
+  // call (on a helper thread) and then calls handle->resume(result) on the JS
+  // worker thread. result = {status, headers, body_base64} | {error}.
+  // Returns false when the request was rejected before dispatch (error
+  // written to errorMessage).
+  std::function<void(const std::string& method, const std::string& url,
+                     const std::map<std::string, std::string>& headers,
+                     const std::string& body, int timeoutMs,
+                     std::shared_ptr<JsFetchHandle> handle)>
+      fetchHttp;
+  // Requests a one-shot timer wakeup from the host (scheduler polls takeDueTimers).
+  std::function<void()> notifyTimer;
+  // host.* calls; magic: 0 usageSummary, 1 getUser, 2 listProviderAccounts,
+  // 3 getProviderAccount, 4 reportCheckin, 5 reportBalance.
+  std::function<Json::Value(int magic, const Json::Value& args)> hostCall;
+};
+
+// Single QuickJS plugin instance. JSRuntime is single-threaded: every method
+// must be called from the PluginJsWorker thread that owns it.
+class PluginJsRuntime {
+ public:
+  PluginJsRuntime(QuickJsHostServices services, const PluginPackage& pkg);
+  ~PluginJsRuntime();
+
+  PluginJsRuntime(const PluginJsRuntime&) = delete;
+  PluginJsRuntime& operator=(const PluginJsRuntime&) = delete;
+
+  // Executes the entry module and snapshots lifecycle registrations. Returns
+  // false with errorCode/errorMessage on failure.
+  bool load(std::string& errorCode, std::string& errorMessage);
+
+  const ExtensionDescriptor& descriptor() const { return descriptor_; }
+
+  bool hasHook(ExtensionPhase phase) const;
+  bool hasExport(const std::string& name) const;
+
+  // Invokes a phase hook. `payload` becomes the JS hook argument (plus ctx).
+  // `dsState` (optional) carries the request-private KV state used by requestKv.
+  ExtensionInvokeResult invokePhase(ExtensionPhase phase, const Json::Value& payload,
+                                    const ExtensionHostContext& hostCtx,
+                                    PluginRequestState* dsState = nullptr,
+                                    const PluginRequestMeta* dsMeta = nullptr);
+
+  // Sets the ctx snapshot exposed through ctx() during the next call (used by
+  // plugin tasks and route handlers).
+  void setTaskContext(const Json::Value& ctxJson);
+  void resetTaskContext();
+  // Registers the one-shot secret used by the current task's auth reference
+  // (resolved only inside fetch); cleared after the task.
+  void setTaskSecretValue(const std::string& value);
+  // Replaces the plugin config seen by config().
+  void updateConfig(const Json::Value& config);
+
+  // Calls a module export (named export or `default` object member). Resolved
+  // JS values are converted to JSON.
+  bool callExport(const std::string& name, const std::vector<Json::Value>& args,
+                  Json::Value& outJson, std::string& errorCode, std::string& errorMessage,
+                  int timeoutMs);
+
+  // Invokes a lifecycle-registered route handler by index.
+  bool invokeRoute(int handlerIndex, const Json::Value& requestArg, Json::Value& outJson,
+                   std::string& errorCode, std::string& errorMessage);
+
+  // Invokes a provider definition member: def index + member name (e.g.
+  // "transform" / "checkin" / "balance" / "buildRequest" / "parseChunk").
+  bool invokeProviderDef(int defIndex, const std::string& member,
+                         const std::vector<Json::Value>& args, Json::Value& outJson,
+                         std::string& errorCode, std::string& errorMessage, int timeoutMs);
+
+  // Runs a registered timer callback by id. Returns false when it overlapped a
+  // previous still-running invocation (timer_overlap).
+  bool invokeTimer(uint64_t timerId, std::string& errorMessage);
+  struct DueTimer {
+    uint64_t id = 0;
+    int intervalMs = 0;
+  };
+  std::vector<DueTimer> takeDueTimers(int64_t nowMs);
+
+  Json::Value lifecycleJson() const;
+  void setWorkerWakeup(std::function<void()> wakeup);
+  void shutdown();
+
+  uint64_t calls() const { return calls_; }
+  uint64_t errors() const { return errors_; }
+  const std::string& lastError() const { return lastError_; }
+
+  // Implementation detail shared with the translation unit's anonymous helpers.
+  struct Impl;
+
+ private:
+  std::unique_ptr<Impl> impl_;
+  ExtensionDescriptor descriptor_;
+  uint64_t calls_ = 0;
+  uint64_t errors_ = 0;
+  std::string lastError_;
+  friend struct PluginJsRuntimeImplAccess;
+};
+
+// ---------------------------------------------------------------------------
+// Dedicated single-thread executor for one QuickJS runtime.
+// ---------------------------------------------------------------------------
+class PluginJsWorker {
+ public:
+  PluginJsWorker();
+  ~PluginJsWorker();
+
+  PluginJsWorker(const PluginJsWorker&) = delete;
+  PluginJsWorker& operator=(const PluginJsWorker&) = delete;
+
+  void start(const std::string& pluginId);
+  void stop();
+
+  // Runs fn on the worker thread and waits up to timeoutMs. Returns false on
+  // timeout (the caller treats it as a plugin_timeout failure).
+  bool run(const std::function<void()>& fn, int timeoutMs);
+
+  // Posts an asynchronous job (does not wait). Used for timer callbacks.
+  void post(std::function<void()> fn);
+
+  bool isCurrentThread() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+} // namespace mr

@@ -71,7 +71,7 @@ Features:
 - **Prepaid wallet accounting** — integer micro-unit money, append-only ledger and idempotent terminal settlement.
 - **Persistent sessions** — session turns with compaction; session commit runs in a SQLite savepoint so it cannot lose billing.
 - **Provider key pool** — AES-256-GCM encrypted keys, health tracking, routing, cooldowns and pre-commit retries.
-- **Node sidecar** — dependency-free check-in/balance worker polling `/internal/sidecar/*` over loopback.
+- **QuickJS plugins** — embedded quickjs-ng tier-2 plugin runtime (check-in example `plugins/examples/checkin-demo`) sharing the unified extension interface and capability grants with native ABI v1 plugins; the Node sidecar process was removed.
 - **Native plugins** — in-process C ABI v1 plugins with capability flags, allowlist/SHA-256 checks and synchronous hooks.
 - **Embedded admin console** — Vue 3 SPA served at `/admin/` with 24-hour charts.
 
@@ -88,7 +88,7 @@ Features:
 - [SQLite](https://www.sqlite.org/)
 - [JsonCpp](https://github.com/open-source-parsers/jsoncpp)
 - [Vue 3](https://vuejs.org/) + [Vite 6](https://vite.dev/)
-- [Node.js](https://nodejs.org/) (sidecar, e2e tests)
+- [Node.js](https://nodejs.org/) (e2e tests)
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -122,7 +122,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish -Version 0.1.0
 powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 ```
 
-`dev` uses `config.json` when present (otherwise `config.example.json`) and bootstraps the admin account with `-AdminPassword` or `MATRIXROUTER_ADMIN_PASSWORD` (falling back to a local development password that it prints). Add `-SkipFrontend` to skip the embedded admin build. `publish` runs CTest, sidecar tests and e2e by default; add `-SkipTests` to skip them.
+`dev` uses `config.json` when present (otherwise `config.example.json`) and bootstraps the admin account with `-AdminPassword` or `MATRIXROUTER_ADMIN_PASSWORD` (falling back to a local development password that it prints). Add `-SkipFrontend` to skip the embedded admin build. `publish` runs CTest and e2e by default; add `-SkipTests` to skip them.
 
 ### Prebuilt Release
 
@@ -144,7 +144,7 @@ Open `http://127.0.0.1:8080/admin/` and sign in as `admin`.
 3. Create a user in **Users & Wallet**, accept the invite link, top up the wallet, and create a gateway API key.
 4. Call `/v1/chat/completions`, `/v1/responses` (including WebSocket Upgrade) or `/v1/messages`.
 
-See [`docs/deployment.md`](docs/deployment.md) for configuration, master key rotation, backup/restore, sidecar and plugin operations.
+See [`docs/deployment.md`](docs/deployment.md) for configuration, master key rotation, backup/restore, plugin operations.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -153,8 +153,7 @@ See [`docs/deployment.md`](docs/deployment.md) for configuration, master key rot
 
 ```powershell
 ctest --test-dir build --output-on-failure     # backend unit/integration (207 checks)
-cd sidecar; node --test test/                  # sidecar idempotency/queue/version tests
-node scripts\e2e_test.mjs                      # live e2e: protocols, SSE, WS, accounting, sessions, sidecar, plugins
+node scripts\e2e_test.mjs                      # live e2e: protocols, SSE, WS, accounting, sessions, QuickJS/native plugins
 ```
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -163,9 +162,8 @@ node scripts\e2e_test.mjs                      # live e2e: protocols, SSE, WS, a
 ## Repository Layout
 
 ```text
-backend/        C++20 gateway (Drogon ingress, transport, protocol, routing, accounting, sessions, plugins, sidecar IPC)
+backend/        C++20 gateway (Drogon ingress, transport, protocol, routing, accounting, sessions, plugins (incl. QuickJS runtime))
 frontend/       Vue 3 + Vite admin console (embedded into the gateway binary)
-sidecar/        Node.js check-in/balance worker (no npm dependencies)
 plugin-sdk/     C ABI v1 header, C/C++ example plugins, ABI compile test
 migrations/     SQLite schema migrations (embedded at build time)
 manage.ps1       Project manager (setup, build, publish, dev)
@@ -180,8 +178,8 @@ docs/           Spec, plan, decisions, protocol matrix, state machine, transport
 
 > Detailed documentation under [`docs/`](docs/) is currently written in Simplified Chinese.
 
-- [`docs/features/README.md`](docs/features/README.md) — feature documentation index (admin API, gateway API, protocols, routing, billing, providers, sessions, sidecar, plugins, security, admin UI)
-- [`docs/tutorials/README.md`](docs/tutorials/README.md) — step-by-step tutorials (first start, providers, users, first request, streaming/WebSocket, routing, sessions, sidecar, plugins)
+- [`docs/features/README.md`](docs/features/README.md) — feature documentation index (admin API, gateway API, protocols, routing, billing, providers, sessions, plugins, security, admin UI)
+- [`docs/tutorials/README.md`](docs/tutorials/README.md) — step-by-step tutorials (first start, providers, users, first request, streaming/WebSocket, routing, sessions, plugins)
 - [`docs/spec.md`](docs/spec.md) — system specification and design baseline
 - [`docs/plan.md`](docs/plan.md) — phased implementation and acceptance plan
 - [`docs/decisions.md`](docs/decisions.md) — frozen design decisions
@@ -206,7 +204,7 @@ docs/           Spec, plan, decisions, protocol matrix, state machine, transport
 
 1. Fork the project.
 2. Follow the conventions in [`AGENTS.md`](AGENTS.md) (code style, migrations, protocol/state updates, frontend routes).
-3. Build and verify with `manage.ps1 build`, `ctest --test-dir build --output-on-failure`, sidecar tests and `node scripts\e2e_test.mjs` as applicable.
+3. Build and verify with `manage.ps1 build`, `ctest --test-dir build --output-on-failure`, and `node scripts\e2e_test.mjs` as applicable.
 4. Open a pull request.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>

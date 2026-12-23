@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,17 @@ class Router {
  public:
   Router(SqliteDb& db, const Config& cfg);
 
+  // Optional provider-protocol resolver (phase 4): returns the wire protocol
+  // and models for a plugin-registered protocol id. Set by the executor via
+  // setPluginProtocolResolver() before selectCandidates().
+  using PluginProtocolResolver = std::function<bool(const std::string& protocolId,
+                                                    Protocol& wireProtocol,
+                                                    std::vector<std::string>& models,
+                                                    std::string& endpointTemplate)>;
+  void setPluginProtocolResolver(PluginProtocolResolver resolver) {
+    pluginProtocolResolver_ = std::move(resolver);
+  }
+
   RouteSelection selectCandidates(const std::string& userId, const IRRequest& req,
                                   bool wsClient);
 
@@ -59,6 +71,7 @@ class Router {
  private:
   SqliteDb& db_;
   const Config& cfg_;
+  PluginProtocolResolver pluginProtocolResolver_;
 };
 
 } // namespace mr

@@ -278,13 +278,6 @@ void registerHealthRoute() {
         root["status"] = "ok";
         root["version"] = "0.1.0";
         root["time"] = nowIso();
-        Json::Value sc(Json::objectValue);
-        sc["enabled"] = state.cfg.sidecar.enabled;
-        auto st = state.sidecar->getState();
-        sc["last_heartbeat_at"] = st.lastHeartbeatAt.empty() ? Json::Value(Json::nullValue)
-                                                             : Json::Value(st.lastHeartbeatAt);
-        sc["version"] = st.version;
-        root["sidecar"] = sc;
         root["plugins_loaded"] = state.plugins->hasPlugins();
         cb(jsonResponse(200, root));
       },

@@ -245,6 +245,7 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
     CapabilitySet caps;
     std::string upstreamModel;
     std::vector<ProviderKey> keys;
+    Protocol proto = Protocol::OpenAIChat;
   };
   std::vector<AccountEntry> eligible;
 
@@ -257,7 +258,19 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
     const ProviderTemplate resolved = resolveTemplate(tit->second, defaultTpl);
     const ProviderTemplate& tpl = resolved;
     Protocol proto;
-    if (!tryParseProtocolName(tpl.protocol, proto)) continue;
+    bool builtinProtocol = tryParseProtocolName(tpl.protocol, proto);
+    std::vector<std::string> pluginModels;
+    std::string pluginEndpointTemplate;
+    if (!builtinProtocol) {
+      if (pluginProtocolResolver_) {
+        Protocol wire;
+        if (pluginProtocolResolver_(tpl.protocol, wire, pluginModels, pluginEndpointTemplate)) {
+          proto = wire;
+          builtinProtocol = true;
+        }
+      }
+      if (!builtinProtocol) continue;
+    }
     if (!allowedProtocols.empty() && !containsString(allowedProtocols, tpl.protocol)) continue;
 
     Json::Value capsJson = parseCapabilitiesJson(tpl.capabilitiesJson);
@@ -267,6 +280,9 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
       mapping = Json::Value(Json::objectValue);
     }
     std::string upstreamModel = mapModelForTemplate(mapping, req.model);
+    if (!pluginModels.empty()) {
+      for (const auto& m : pluginModels) caps.models.push_back(m);
+    }
     if (!caps.models.empty()) {
       bool allowed = containsString(caps.models, req.model) ||
                      containsString(caps.models, upstreamModel) || mapping.isMember(req.model);
@@ -288,6 +304,7 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
     entry.caps = caps;
     entry.upstreamModel = upstreamModel;
     entry.keys = std::move(usableKeys);
+    entry.proto = proto;
     eligible.push_back(std::move(entry));
   }
 
@@ -321,7 +338,7 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
     auto keys = weightedShuffle(std::move(entry.keys), [](const ProviderKey& k) -> uint64_t {
       return static_cast<uint64_t>(std::max(1, k.weight));
     });
-    Protocol proto = parseProtocolName(entry.tpl.protocol);
+    Protocol proto = entry.proto;
     bool useWs = wsClient && entry.caps.websocket && proto == Protocol::OpenAIResponses;
     for (auto& key : keys) {
       Candidate c;

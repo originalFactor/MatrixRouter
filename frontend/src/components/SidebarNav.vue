@@ -7,7 +7,6 @@ import {
   LogOutIcon,
   MessagesSquareIcon,
   PuzzleIcon,
-  RadioTowerIcon,
   RouteIcon,
   ScrollTextIcon,
   ServerIcon,
@@ -19,7 +18,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { enumLabel, t } from "@/i18n.js";
-import { NAV_ITEMS, isAdmin, store } from "@/store.js";
+import { NAV_ITEMS, PLUGIN_NAVS, isAdmin, store } from "@/store.js";
 
 defineProps({
   active: { type: String, default: "" },
@@ -35,13 +34,23 @@ const NAV_ICONS = {
   Tags: TagsIcon,
   ListChecks: ListChecksIcon,
   MessagesSquare: MessagesSquareIcon,
-  RadioTower: RadioTowerIcon,
   Puzzle: PuzzleIcon,
   ScrollText: ScrollTextIcon,
   UserCircle: UserCircleIcon,
 };
 
-const visibleNav = computed(() => NAV_ITEMS.filter((item) => (item.admin ? isAdmin() : true)));
+const visibleNav = computed(() => {
+  const base = NAV_ITEMS.filter((item) => (item.admin ? isAdmin() : true));
+  const pluginItems = PLUGIN_NAVS.filter((item) => isAdmin()).map((item) => ({
+    name: `plugin:${item.plugin_id}`,
+    labelKey: "",
+    label: item.navLabel,
+    icon: item.icon || "Puzzle",
+    admin: true,
+    path: `/admin/plugin/${item.plugin_id}`,
+  }));
+  return [...base, ...pluginItems];
+});
 </script>
 
 <template>
@@ -71,7 +80,7 @@ const visibleNav = computed(() => NAV_ITEMS.filter((item) => (item.admin ? isAdm
         @click="$emit('navigate', item)"
       >
         <component :is="NAV_ICONS[item.icon]" />
-        <span class="truncate">{{ t(item.labelKey) }}</span>
+        <span class="truncate">{{ item.label || t(item.labelKey) }}</span>
       </Button>
     </nav>
 

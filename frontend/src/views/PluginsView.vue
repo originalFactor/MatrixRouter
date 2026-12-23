@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from "vue";
+import { onMounted, onUnmounted, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
 import { api, fmtTime } from "../api.js";
 import { enumLabel, t } from "../i18n.js";
@@ -26,13 +26,19 @@ import CodeBlock from "../components/CodeBlock.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 
 const plugins = ref([]);
+const tasks = ref([]);
 const loading = ref(false);
+let timer = null;
 
 async function load() {
   loading.value = true;
   try {
-    const res = await api("/admin/api/plugins");
+    const [res, taskRes] = await Promise.all([
+      api("/admin/api/plugins"),
+      api("/admin/api/plugin-tasks?limit=100"),
+    ]);
     plugins.value = res.plugins || [];
+    tasks.value = taskRes.tasks || [];
   } catch (e) {
     toast(e.message, "error");
   } finally {
@@ -40,7 +46,41 @@ async function load() {
   }
 }
 
-onMounted(load);
+async function action(p, kind) {
+  try {
+    await api(`/admin/api/plugins/${encodeURIComponent(p.id)}/${kind}`, { method: "POST" });
+    const key =
+      kind === "reload"
+        ? "plugins.reloaded"
+        : kind === "unload"
+          ? "plugins.unloaded"
+          : "plugins.circuitReset";
+    toast(t(key), "success");
+    await load();
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function cancelTask(task) {
+  try {
+    await api(`/admin/api/plugin-tasks/${encodeURIComponent(task.id)}/cancel`, {
+      method: "POST",
+    });
+    toast(t("plugins.taskCancelled"), "success");
+    await load();
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+onMounted(() => {
+  load();
+  timer = setInterval(load, 5000);
+});
+onUnmounted(() => {
+  if (timer) clearInterval(timer);
+});
 </script>
 
 <template>
@@ -62,16 +102,17 @@ onMounted(load);
             <TableHeader>
               <TableRow>
                 <TableHead>{{ t("plugins.plugin") }}</TableHead>
+                <TableHead>{{ t("plugins.kind") }}</TableHead>
                 <TableHead>{{ t("common.status") }}</TableHead>
                 <TableHead>{{ t("plugins.failPolicy") }}</TableHead>
+                <TableHead>{{ t("plugins.hooks") }}</TableHead>
                 <TableHead>{{ t("plugins.requestedCaps") }}</TableHead>
                 <TableHead>{{ t("plugins.grantedCaps") }}</TableHead>
+                <TableHead>{{ t("plugins.circuit") }}</TableHead>
                 <TableHead class="text-right">{{ t("plugins.hookCalls") }}</TableHead>
                 <TableHead class="text-right">{{ t("plugins.errors") }}</TableHead>
                 <TableHead class="text-right">{{ t("plugins.slow") }}</TableHead>
-                <TableHead class="text-right">{{ t("plugins.active") }}</TableHead>
-                <TableHead>{{ t("plugins.loadedAt") }}</TableHead>
-                <TableHead>{{ t("common.error") }}</TableHead>
+                <TableHead>{{ t("plugins.actions") }}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -81,6 +122,7 @@ onMounted(load);
                   <div class="font-mono text-xs text-muted-foreground">{{ p.id }} v{{ p.version }}</div>
                   <div class="font-mono text-xs break-all text-muted-foreground">{{ p.path }}</div>
                 </TableCell>
+                <TableCell class="align-top">{{ p.kind }}</TableCell>
                 <TableCell class="align-top">
                   <StatusBadge
                     :tone="p.status === 'loaded' ? 'success' : 'destructive'"
@@ -89,21 +131,95 @@ onMounted(load);
                 </TableCell>
                 <TableCell class="align-top">{{ enumLabel("failPolicy", p.fail_policy) }}</TableCell>
                 <TableCell class="align-top font-mono text-xs whitespace-normal">
+                  {{ (p.hooks_registered || []).join(", ") || "-" }}
+                </TableCell>
+                <TableCell class="align-top font-mono text-xs whitespace-normal">
                   {{ (p.requested_capabilities || []).join(", ") || "-" }}
                 </TableCell>
                 <TableCell class="align-top font-mono text-xs whitespace-normal">
                   {{ (p.granted_capabilities || []).join(", ") || "-" }}
                 </TableCell>
+                <TableCell class="align-top text-xs whitespace-normal">
+                  <span v-if="p.circuit?.open" class="text-destructive">{{ p.circuit.reason || "open" }}</span>
+                  <span v-else class="text-muted-foreground">closed</span>
+                </TableCell>
                 <TableCell class="align-top text-right tabular-nums">{{ p.hook_calls }}</TableCell>
                 <TableCell class="align-top text-right tabular-nums">{{ p.hook_errors }}</TableCell>
                 <TableCell class="align-top text-right tabular-nums">{{ p.slow_calls }}</TableCell>
-                <TableCell class="align-top text-right tabular-nums">{{ p.active_calls }}</TableCell>
-                <TableCell class="align-top">{{ p.loaded_at ? fmtTime(p.loaded_at) : "-" }}</TableCell>
-                <TableCell class="max-w-[240px] align-top text-xs whitespace-normal">
-                  {{ p.error || "-" }}
+                <TableCell class="align-top">
+                  <div class="flex flex-wrap gap-1">
+                    <Button
+                      v-if="p.kind === 'quickjs'"
+                      variant="outline"
+                      size="sm"
+                      @click="action(p, 'reload')"
+                    >
+                      {{ t("plugins.reload") }}
+                    </Button>
+                    <Button
+                      v-if="p.kind === 'quickjs'"
+                      variant="outline"
+                      size="sm"
+                      @click="action(p, 'unload')"
+                    >
+                      {{ t("plugins.unload") }}
+                    </Button>
+                    <Button variant="outline" size="sm" @click="action(p, 'reset-circuit')">
+                      {{ t("plugins.resetCircuit") }}
+                    </Button>
+                  </div>
                 </TableCell>
               </TableRow>
-              <TableEmpty v-if="!plugins.length" :colspan="11">{{ t("plugins.empty") }}</TableEmpty>
+              <TableEmpty v-if="!plugins.length" :colspan="12">{{ t("plugins.empty") }}</TableEmpty>
+            </TableBody>
+          </Table>
+        </div>
+      </CardContent>
+    </Card>
+
+    <Card>
+      <CardHeader>
+        <CardTitle>{{ t("plugins.tasks") }}</CardTitle>
+        <CardDescription>{{ t("plugins.tasksSubtitle") }}</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <div class="rounded-lg border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{{ t("plugins.task") }}</TableHead>
+                <TableHead>{{ t("plugins.taskType") }}</TableHead>
+                <TableHead>{{ t("plugins.taskStatus") }}</TableHead>
+                <TableHead>{{ t("plugins.taskAttempts") }}</TableHead>
+                <TableHead>{{ t("plugins.taskLastError") }}</TableHead>
+                <TableHead>{{ t("plugins.taskScheduled") }}</TableHead>
+                <TableHead>{{ t("plugins.taskCompleted") }}</TableHead>
+                <TableHead></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow v-for="task in tasks" :key="task.id" class="align-top">
+                <TableCell class="font-mono text-xs">{{ task.id.slice(0, 8) }}</TableCell>
+                <TableCell>{{ enumLabel("taskType", task.task_type) }}</TableCell>
+                <TableCell>{{ task.status }}</TableCell>
+                <TableCell class="tabular-nums">{{ task.attempts }} / {{ task.max_attempts }}</TableCell>
+                <TableCell class="max-w-[240px] text-xs whitespace-normal">
+                  {{ task.last_error || "-" }}
+                </TableCell>
+                <TableCell>{{ task.scheduled_at ? fmtTime(task.scheduled_at) : "-" }}</TableCell>
+                <TableCell>{{ task.completed_at ? fmtTime(task.completed_at) : "-" }}</TableCell>
+                <TableCell>
+                  <Button
+                    v-if="task.status === 'pending' || task.status === 'running'"
+                    variant="outline"
+                    size="sm"
+                    @click="cancelTask(task)"
+                  >
+                    {{ t("plugins.taskCancel") }}
+                  </Button>
+                </TableCell>
+              </TableRow>
+              <TableEmpty v-if="!tasks.length" :colspan="8">{{ t("plugins.taskNoTasks") }}</TableEmpty>
             </TableBody>
           </Table>
         </div>

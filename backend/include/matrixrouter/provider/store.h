@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -93,6 +94,9 @@ Json::Value quotaPolicyToJson(const QuotaPolicy& p);
 class ProviderStore {
  public:
   explicit ProviderStore(SqliteDb& db) : db_(db) {}
+
+  // Optional validator for plugin-registered provider protocol ids (phase 4).
+  std::function<bool(const std::string&)> protocolValidator;
 
   // Templates
   std::vector<ProviderTemplate> listTemplates();

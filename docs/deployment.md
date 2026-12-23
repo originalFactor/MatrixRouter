@@ -7,7 +7,6 @@
 | 组件 | 位置 | 说明 |
 |---|---|---|
 | 网关二进制 | `matrixrouter.exe` + 同目录运行库 DLL | Drogon/Trantor/OpenSSL/JsonCpp/SQLite/zlib/brotli/c-ares |
-| Node sidecar | `sidecar/` | 仅使用 Node 内置模块（Node ≥ 20），无需 `npm install` 即可运行 |
 | 插件目录 | `plugins/`（示例：`gw_example_c.dll`、`gw_example_cpp.dll`） | 原生动态库，按配置 allowlist 加载 |
 | 数据目录 | 默认 `data/` | `matrixrouter.db`（SQLite）与 `master.key`（首次启动生成） |
 | 配置 | `config.json`（参考 `config.example.json`） | 可用 `--config <path>` 或 `MR_CONFIG` 指定 |
@@ -69,7 +68,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 | `gateway.*` | 见示例 | 请求体/缓冲/上游 chunk 上限、连接/TTFT/空闲/总超时、worker 线程、并发上限、默认重试次数、预留下限、key 冷却与失败阈值、WS 回退、SSE 队列上限 |
 | `session.*` | `enabled=true, ttl_hours=24` | 会话开关、TTL、清理周期、压缩阈值与保留 token 数 |
 | `admin.*` | 见示例 | 管理会话 TTL、邀请 TTL、首次管理员用户名/密码环境变量名、登录与 API 限流 |
-| `sidecar.*` | `enabled=false` | sidecar 内部 API 开关、token 环境变量名、租约、是否允许非回环、调度周期、最大重试 |
+| `plugins.*` | `enabled=false` | 插件总开关、超时/熔断/JS 运行时上限、KV 配额、路由限额、`allow[]` 白名单；详见 `docs/features/plugins-quickjs.md` |
 | `plugins.*` | `enabled=false` | 插件总开关、超时、慢 hook 告警阈值、观察 hook 失败策略（`fail_open|fail_closed`）、`allow` 列表 |
 | `retention.*` | `0`（永久保留） | `usage_days` / `billing_days` / `audit_days`，由清理定时器执行 |
 
@@ -87,22 +86,17 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 - **恢复**：停止网关，恢复数据库文件与对应主密钥（若使用环境变量则设置相同值），启动后检查 `/health` 与管理员登录。旧备份中的会话可能已过期，清理定时器会自动删除过期会话，不影响 billing/usage/audit。
 - **会话数据保留**：默认 24 小时 TTL；删除会话只删除 `sessions` 与 `session_messages`，不删除账务、usage 与审计记录。需要保留更久时调整 `session.ttl_hours` 并自行制定备份策略。
 
-## 6. Sidecar 部署
+## 6. QuickJS 插件（替代 Sidecar）
 
-Sidecar 通过受限回环 HTTP 主动轮询网关，不监听外部端口。
+Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删除。签到/余额逻辑由 QuickJS 插件承载（示例 `plugins/examples/checkin-demo/`）。
 
-1. 在网关配置启用 `sidecar.enabled=true`，设置 `MATRIXROUTER_SIDECAR_TOKEN=<random-token>`（与 sidecar 共享，长度建议 ≥ 32 字节）；保持 `allow_non_loopback=false`。
-2. 在供应商账户的 `nonsecret_config.sidecar` 中配置 `checkin` / `balance` 的 URL、方法、headers、body、`response_path`、`scale`。
-3. 先启动网关，再启动 sidecar：
-   ```powershell
-   $env:MR_GATEWAY_URL = "http://127.0.0.1:8080"
-   $env:MATRIXROUTER_SIDECAR_TOKEN = "<same-token>"
-   node sidecar\src\index.mjs
-   ```
-4. 其他 sidecar 环境变量：`MR_SIDECAR_STATE`（本地状态文件，默认 `data/sidecar-state.json`）、`MR_SIDECAR_POLL_MS`（默认 1000）、`MR_SIDECAR_WORKER_ID`、`MR_SIDECAR_LEASE_SECONDS`（默认 60）、`MR_SIDECAR_MAX_QUEUE`（默认 256，主进程不可用时本地结果队列上限）；`--once` 或 `MR_SIDECAR_ONCE=1` 执行一轮后退出。
-5. 幂等与重启：已执行结果按 `idempotency_key` 持久化在本地状态文件，任务被重新投递时直接回放结果而不重复调用供应商；可重试的上游失败不缓存。结果队列满或主进程不可用时停止 claim 新任务。
-6. 版本兼容：sidecar 在心跳中携带版本，主进程返回 `server_version`；主版本不一致时 sidecar 以非零码退出（`version_mismatch`）。token 错误（401/403）同样致命退出，需修复配置后重启。
-7. 在管理后台 **Sidecar** 页面查看心跳（`stale` 表示超过 3 倍租约无心跳）、任务状态、取消任务与最后错误。
+1. `plugins.enabled=true`，在 `plugins.allow[]` 加入目录 `plugins/examples/checkin-demo` 并授予能力（`outbound_fetch, persistent_kv, timers, provider_context, secrets, log, config_schema, route_register, frontend_assets` 等）。
+2. 供应商账户 `nonsecret_config.sidecar.checkin/balance` 配置保持兼容（URL/方法/headers/body/`response_path`/`scale`）。
+3. 任务由网关内置调度器（每 5s）执行并写回 `provider_accounts` 余额/签到时间；任务记录在 `plugin_task`，通过 `/admin/api/plugin-tasks` 查看。
+4. 旧表 `sidecar_tasks/sidecar_state` 保留只读不再写入，可按需 `DELETE FROM sidecar_tasks`。
+5. 旧配置文件中的 `sidecar` 段会被记为未知 key 警告并忽略，不阻断启动；请删除该段。
+6. 详见 `docs/features/plugins-quickjs.md`。
+
 
 ## 7. 插件部署
 
@@ -121,14 +115,14 @@ Sidecar 通过受限回环 HTTP 主动轮询网关，不监听外部端口。
 
 ## 9. 监控与排障
 
-- `GET /health`：`status`、版本、sidecar 状态（enabled、last heartbeat、version）、`plugins_loaded`。
-- 管理 API：`/admin/api/stats/summary`、`/admin/api/stats/timeseries`（24h 折线图数据源，按本地时区显示）、`/admin/api/requests/{id}`（attempts/usage/billing）、`/admin/api/sidecar/tasks`、`/admin/api/plugins`、`/admin/api/audit`、`/admin/api/config-versions`。
+- `GET /health`：`status`、版本、`plugins_loaded`。
+- 管理 API：`/admin/api/stats/summary`、`/admin/api/stats/timeseries`（24h 折线图数据源，按本地时区显示）、`/admin/api/requests/{id}`（attempts/usage/billing）、`/admin/api/plugin-tasks`、`/admin/api/plugins`、`/admin/api/audit`、`/admin/api/config-versions`。
 - 日志：标准输出/错误；请求错误信息经脱敏（上游密钥不会出现在错误或日志中）。
 - 常见问题：
   - `price_not_configured`：未配置生效中的价格版本或模型不匹配 `model_pattern`。
   - `insufficient_balance`：钱包余额低于预留估算（`default_output_tokens` 与输出单价决定预留量），需在 **Users & Wallet** 充值。
   - `unsupported_capability` / `unsupported_parameter`：跨协议不支持的字段或模板缺少对应能力位（如 `vision`、`json_schema`、`tools`），检查模板 `capabilities`。
-  - `sidecar` 页面 `stale=true`：检查 sidecar 进程、`MR_GATEWAY_URL` 与 token。
+  - 插件任务失败：查看 `/admin/api/plugin-tasks` 的 `last_error` 与插件加载日志。
 
 ## 10. 配置版本与回滚
 
@@ -140,11 +134,11 @@ Sidecar 通过受限回环 HTTP 主动轮询网关，不监听外部端口。
 
 ## 11. 升级与回滚
 
-1. 停止 sidecar，再停止网关（避免结果回写中断）。
+1. 停止网关。
 2. 备份数据库与主密钥。
-3. 替换 `matrixrouter.exe` 与运行库 DLL、插件库（核对 sha256）与 sidecar 源码。
+3. 替换 `matrixrouter.exe` 与运行库 DLL、原生插件库（核对 sha256）与 QuickJS 插件目录。
 4. 启动网关：自动执行新的 SQLite 迁移；检查 `/health`、管理员登录与 **Audit & Config**。
-5. 启动 sidecar；观察 **Sidecar** 页面心跳与任务。
+5. 启动网关；在 **Plugins** 页面观察插件与任务。
 6. 回滚：恢复旧二进制与数据库备份（新迁移可能已修改库结构，需同时恢复备份）。
 
 ## 12. 验证命令
@@ -153,9 +147,7 @@ Sidecar 通过受限回环 HTTP 主动轮询网关，不监听外部端口。
 # 后端单元/集成测试
 ctest --test-dir build --output-on-failure
 
-# sidecar 测试
-cd sidecar; node --test test/
 
-# 端到端（自启网关 + 本地 mock 上游，覆盖协议/SSE/WS/账务/会话/sidecar/插件）
+# 端到端（自启网关 + 本地 mock 上游，覆盖协议/SSE/WS/账务/会话/QuickJS 与原生插件）
 node scripts\e2e_test.mjs
 ```

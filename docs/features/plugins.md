@@ -84,3 +84,14 @@
 - 编译测试：`plugin-sdk/tests/abi_header_test.c`（编译期 ABI 头检查，作为对象目标参与构建）。
 - 运行时验证：`node scripts\e2e_test.mjs` 覆盖插件加载与钩子执行；管理后台 `/admin/plugins` 与 `GET /admin/api/plugins` 查看加载状态与指标（hook 调用/错误/慢调用计数）。
 - ABI v1 冻结、仅可追加；修改头文件须同步 `plugin-sdk/tests/abi_header_test.c` 并在 `docs/decisions.md` 记录。
+
+
+## 统一扩展接口与扩展能力（阶段 0/1）
+
+原生 ABI v1 与 QuickJS 插件落在同一内部接口 `ExtensionProvider`/`ExtensionPhase`（`backend/include/matrixrouter/plugins/extension.h`）上，共享能力字符串与失败策略：
+
+- 阶段：`IngressRequest / ProviderSelected / UpstreamRequest / ResponseChunk / ResponseComplete / Log`（顺序与语义见 `docs/decisions.md` #18）。
+- 能力名（`plugins.allow[].granted_capabilities`）在原有六个之上新增 `middleware_ingress, middleware_provider_selected, middleware_upstream_request, middleware_response_chunk, middleware_response_complete, route_register, frontend_assets, provider_register, provider_custom_protocol, outbound_fetch, persistent_kv, timers, config_schema, secrets, provider_context, user_context`。未授权调用返回错误（原生 `GW_ERR_DENIED`，JS 抛 `capability_denied`）。
+- 原生 ABI 向后兼容：既有结构体与 `GW_ABI_MAJOR=1`/`GW_ABI_MINOR=0` 不变；新增能力通过 host extension 表暴露（`plugin-sdk/include/mr/gw_plugin_ext.h`：`gw_host_api_v2`、`gw_hooks_v2`、`gw_provider_hooks`、`gw_phase_call`/`gw_phase_result`，经 `gw_host_api::extension_get` 查询；插件在 `create_instance` 内用 `gw_host_api_v2::register_extension` 注册 `mr.hooks.v2` / `mr.provider.hooks.v1`）。旧插件无需改动。
+- 熔断：超时或连续错误（`plugins.error_budget`/`error_budget_window_seconds`）触发 `plugins.circuit_breaker_seconds` 熔断，可通过 `POST /admin/api/plugins/{id}/reset-circuit` 重置。
+- QuickJS 运行时、包格式、JS 宿主 API、线程模型与签到示例见 `docs/features/plugins-quickjs.md`；决策见 `docs/decisions.md` #16–#19。

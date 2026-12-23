@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
-#include <shared_mutex>
+#include <set>
 #include <sstream>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -22,9 +25,15 @@
 #endif
 
 #include <mr/gw_plugin.h>
+#include <mr/gw_plugin_ext.h>
 
 #include "matrixrouter/audit/store.h"
+#include "matrixrouter/core/crypto.h"
 #include "matrixrouter/core/util.h"
+#include "matrixrouter/plugins/loader.h"
+#include "matrixrouter/plugins/plugin_store.h"
+#include "matrixrouter/plugins/quickjs/runtime.h"
+#include "matrixrouter/transport/upstream.h"
 
 namespace mr {
 namespace {
@@ -41,26 +50,10 @@ gw_string stdToGw(const std::string& s) {
   return g;
 }
 
-std::string capabilityNamesText(uint32_t mask) {
-  std::vector<std::string> names;
-  if (mask & GW_CAP_LOG) names.push_back("log");
-  if (mask & GW_CAP_METRICS) names.push_back("metrics");
-  if (mask & GW_CAP_REQUEST_KV) names.push_back("request_kv");
-  if (mask & GW_CAP_CANDIDATE_SELECT) names.push_back("candidate_select");
-  if (mask & GW_CAP_REQUEST_HEADER_MODIFY) names.push_back("request_header_modify");
-  if (mask & GW_CAP_RESPONSE_OBSERVE) names.push_back("response_observe");
-  return join(names, ",");
-}
-
-Json::Value capabilityNamesJson(uint32_t mask) {
-  Json::Value arr(Json::arrayValue);
-  if (mask & GW_CAP_LOG) arr.append("log");
-  if (mask & GW_CAP_METRICS) arr.append("metrics");
-  if (mask & GW_CAP_REQUEST_KV) arr.append("request_kv");
-  if (mask & GW_CAP_CANDIDATE_SELECT) arr.append("candidate_select");
-  if (mask & GW_CAP_REQUEST_HEADER_MODIFY) arr.append("request_header_modify");
-  if (mask & GW_CAP_RESPONSE_OBSERVE) arr.append("response_observe");
-  return arr;
+int64_t monotonicMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
 }
 
 std::string levelName(uint32_t level) {
@@ -77,51 +70,6 @@ std::string levelName(uint32_t level) {
       return "info";
   }
 }
-
-struct PluginRuntime {
-  std::string configId;
-  std::string pluginId;
-  std::string displayName;
-  std::string version;
-  std::string path;
-  std::string sha256;
-  std::string factoryId;
-  uint32_t requestedCaps = 0;
-  uint32_t grantedCaps = 0;
-  std::string failPolicy; // observation fail policy: fail_open | fail_closed
-  Json::Value configObj = Json::Value(Json::objectValue);
-  std::string configJson = "{}";
-  std::function<void(const std::string&)> logFn;
-
-  gw_host_api hostApi{};
-  const gw_factory* factory = nullptr;
-  gw_plugin_instance* instance = nullptr;
-  const gw_plugin_hooks* hooks = nullptr;
-  void* libHandle = nullptr;
-  bool loaded = false;
-  std::string error;
-  std::atomic<bool> accepting{true};
-  std::string loadedAt;
-
-  mutable std::mutex callMutex;
-  uint64_t nextCallId = 0;
-  std::unordered_map<uint64_t, int64_t> activeCalls;
-  std::atomic<int64_t> hookCalls{0};
-  std::atomic<int64_t> hookErrors{0};
-  std::atomic<int64_t> slowCalls{0};
-
-  std::mutex metricsMutex;
-  std::map<std::string, double> metrics;
-};
-
-struct InvocationContext {
-  PluginRuntime* plugin = nullptr;
-  PluginRequestState* state = nullptr;
-  std::string requestId;
-  uint32_t attemptNo = 0;
-};
-
-thread_local InvocationContext* t_invocation = nullptr;
 
 std::string copyToBuffer(const std::string& value, char* outBuf, size_t* inoutLen) {
   if (!inoutLen) return "invalid";
@@ -140,20 +88,181 @@ std::string copyToBuffer(const std::string& value, char* outBuf, size_t* inoutLe
   return "ok";
 }
 
-void hostLog(void* ctx, uint32_t level, const char* message) {
-  auto* p = static_cast<PluginRuntime*>(ctx);
-  if (!p || !(p->grantedCaps & GW_CAP_LOG)) return;
-  std::string msg = message ? sanitizeForLog(message, 1024) : std::string();
-  if (p->logFn) {
-    p->logFn("plugin[" + p->pluginId + "] " + levelName(level) + ": " + msg);
-  }
+bool isAllowedHeaderModification(const std::string& lname) {
+  return !(lname == "authorization" || lname == "x-api-key" || lname == "host" ||
+           lname == "content-length" || lname == "connection" ||
+           lname == "transfer-encoding" || lname == "cookie" ||
+           lname == "proxy-authorization");
 }
 
-int32_t hostConfigGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen) {
-  auto* p = static_cast<PluginRuntime*>(ctx);
+bool isHeaderFieldName(const std::string& name) {
+  if (name.empty() || name.size() > 128) return false;
+  for (unsigned char c : name) {
+    if (c <= 0x20 || c >= 0x7f || c == ':' || c == '(' || c == ')' || c == ',' ||
+        c == '/' || c == ';' || c == '<' || c == '=' || c == '>' || c == '?' ||
+        c == '@' || c == '[' || c == '\\' || c == ']' || c == '{' || c == '}' ||
+        c == '"') {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool containsHeaderBreak(const std::string& s) {
+  for (char c : s) {
+    if (c == '\r' || c == '\n' || c == '\0') return true;
+  }
+  return false;
+}
+
+std::string joinNames(const std::vector<std::string>& v) {
+  std::string out;
+  for (size_t i = 0; i < v.size(); ++i) {
+    if (i) out += ",";
+    out += v[i];
+  }
+  return out;
+}
+
+std::string contentTypeFromPath(const std::string& path) {
+  std::string ext;
+  size_t dot = path.find_last_of('.');
+  if (dot != std::string::npos) ext = toLower(path.substr(dot));
+  if (ext == ".html" || ext == ".htm") return "text/html; charset=utf-8";
+  if (ext == ".js" || ext == ".mjs") return "text/javascript; charset=utf-8";
+  if (ext == ".css") return "text/css; charset=utf-8";
+  if (ext == ".json") return "application/json";
+  if (ext == ".png") return "image/png";
+  if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+  if (ext == ".svg") return "image/svg+xml";
+  if (ext == ".ico") return "image/x-icon";
+  if (ext == ".woff2") return "font/woff2";
+  if (ext == ".woff") return "font/woff";
+  if (ext == ".txt") return "text/plain; charset=utf-8";
+  return "application/octet-stream";
+}
+
+// Per-provider circuit breaker.
+struct CircuitBreaker {
+  mutable std::mutex mutex;
+  int64_t openUntilMs = 0;
+  std::deque<int64_t> recentErrors;
+  std::string reason;
+
+  bool isOpen(int64_t now) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return openUntilMs > now;
+  }
+  void recordError(int errorBudget, int windowSeconds, int breakerSeconds, int64_t now,
+                   const std::string& why) {
+    std::lock_guard<std::mutex> lock(mutex);
+    recentErrors.push_back(now);
+    while (!recentErrors.empty() &&
+           recentErrors.front() < now - static_cast<int64_t>(windowSeconds) * 1000) {
+      recentErrors.pop_front();
+    }
+    if (static_cast<int>(recentErrors.size()) >= errorBudget) {
+      openUntilMs = now + static_cast<int64_t>(breakerSeconds) * 1000;
+      reason = why;
+      recentErrors.clear();
+    }
+  }
+  void trip(int breakerSeconds, int64_t now, const std::string& why) {
+    std::lock_guard<std::mutex> lock(mutex);
+    openUntilMs = now + static_cast<int64_t>(breakerSeconds) * 1000;
+    reason = why;
+  }
+  void reset() {
+    std::lock_guard<std::mutex> lock(mutex);
+    openUntilMs = 0;
+    recentErrors.clear();
+    reason.clear();
+  }
+  Json::Value toJson(int64_t now) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    Json::Value j(Json::objectValue);
+    j["open"] = openUntilMs > now;
+    j["open_until_ms"] = static_cast<Json::Int64>(openUntilMs);
+    j["recent_errors"] = static_cast<int>(recentErrors.size());
+    j["reason"] = reason;
+    return j;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Native ABI v1 runtime wrapper.
+// ---------------------------------------------------------------------------
+struct NativeInvocation {
+  PluginRequestState* state = nullptr;
+  std::string requestId;
+  uint32_t attemptNo = 0;
+  ExtensionHostContext* hostCtx = nullptr;
+  Json::Value* config = nullptr;
+  const std::string* pluginId = nullptr;
+  const ExtensionCapabilitySet* granted = nullptr;
+  std::function<void(int, const std::string&)>* log = nullptr;
+};
+
+thread_local NativeInvocation* t_nativeInvocation = nullptr;
+
+struct NativeRuntime {
+  std::string configId;
+  std::string pluginId;
+  std::string displayName;
+  std::string version;
+  std::string path;
+  std::string sha256;
+  std::string factoryId;
+  ExtensionCapabilitySet requested;
+  ExtensionCapabilitySet granted;
+  std::string failPolicy;
+  int priority = 100;
+  Json::Value configObj = Json::Value(Json::objectValue);
+  std::string configJson = "{}";
+  std::function<void(const std::string&)> logFn;
+  std::mutex metricsMutex;
+  std::map<std::string, double> metrics;
+
+  gw_host_api hostApi{};
+  gw_host_api_v2 hostApiV2{};
+  const gw_factory* factory = nullptr;
+  gw_plugin_instance* instance = nullptr;
+  const gw_plugin_hooks* hooks = nullptr;
+  const gw_hooks_v2* hooksV2 = nullptr;
+  const gw_provider_hooks* providerHooks = nullptr;
+  std::string providerHooksJson;
+  void* libHandle = nullptr;
+  bool loaded = false;
+  bool accepting = true;
+  std::string loadedAt;
+  std::string error;
+
+  mutable std::mutex callMutex;
+  std::unordered_map<uint64_t, int64_t> activeCalls;
+  std::atomic<int64_t> hookCalls{0};
+  std::atomic<int64_t> hookErrors{0};
+  std::atomic<int64_t> slowCalls{0};
+};
+
+NativeRuntime* nativeFromCtx(void* ctx) { return static_cast<NativeRuntime*>(ctx); }
+
+void nativeHostLog(void* ctx, uint32_t level, const char* message) {
+  auto* p = nativeFromCtx(ctx);
+  if (!p) return;
+  const ExtensionCapabilitySet* granted = &p->granted;
+  if (t_nativeInvocation && t_nativeInvocation->granted) granted = t_nativeInvocation->granted;
+  if (!granted->log) return;
+  std::string msg = message ? sanitizeForLog(message, 1024) : std::string();
+  if (p->logFn) p->logFn("plugin[" + p->pluginId + "] " + levelName(level) + ": " + msg);
+}
+
+int32_t nativeHostConfigGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen) {
+  auto* p = nativeFromCtx(ctx);
   if (!p || !key || !inoutLen) return GW_ERR_INVALID_ARGUMENT;
-  if (!p->configObj.isObject() || !p->configObj.isMember(key)) return GW_ERR_NOT_FOUND;
-  const Json::Value& v = p->configObj[key];
+  const Json::Value* cfg = &p->configObj;
+  if (t_nativeInvocation && t_nativeInvocation->config) cfg = t_nativeInvocation->config;
+  if (!cfg->isObject() || !cfg->isMember(key)) return GW_ERR_NOT_FOUND;
+  const Json::Value& v = (*cfg)[key];
   if (v.isNull()) return GW_ERR_NOT_FOUND;
   std::string value = v.isString() ? v.asString() : dumpJson(v);
   std::string r = copyToBuffer(value, outBuf, inoutLen);
@@ -162,18 +271,15 @@ int32_t hostConfigGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen
   return GW_ERR_INVALID_ARGUMENT;
 }
 
-PluginRequestState* currentRequestState(PluginRuntime* p) {
-  if (!t_invocation || !t_invocation->plugin || t_invocation->plugin != p ||
-      !t_invocation->state) {
-    return nullptr;
-  }
-  return t_invocation->state;
+PluginRequestState* nativeCurrentState() {
+  return t_nativeInvocation ? t_nativeInvocation->state : nullptr;
 }
 
-int32_t hostKvSet(void* ctx, const char* key, const char* value) {
-  auto* p = static_cast<PluginRuntime*>(ctx);
-  if (!p || !(p->grantedCaps & GW_CAP_REQUEST_KV)) return GW_ERR_DENIED;
-  PluginRequestState* state = currentRequestState(p);
+int32_t nativeHostKvSet(void* ctx, const char* key, const char* value) {
+  auto* p = nativeFromCtx(ctx);
+  if (!p) return GW_ERR_INVALID_ARGUMENT;
+  if (!p->granted.requestKv) return GW_ERR_DENIED;
+  PluginRequestState* state = nativeCurrentState();
   if (!state) return GW_ERR_DENIED;
   if (!key || !*key || std::strlen(key) > 128 || !value) return GW_ERR_INVALID_ARGUMENT;
   size_t valueLen = std::strlen(value);
@@ -189,10 +295,11 @@ int32_t hostKvSet(void* ctx, const char* key, const char* value) {
   return GW_OK;
 }
 
-int32_t hostKvGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen) {
-  auto* p = static_cast<PluginRuntime*>(ctx);
-  if (!p || !(p->grantedCaps & GW_CAP_REQUEST_KV)) return GW_ERR_DENIED;
-  PluginRequestState* state = currentRequestState(p);
+int32_t nativeHostKvGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen) {
+  auto* p = nativeFromCtx(ctx);
+  if (!p) return GW_ERR_INVALID_ARGUMENT;
+  if (!p->granted.requestKv) return GW_ERR_DENIED;
+  PluginRequestState* state = nativeCurrentState();
   if (!state) return GW_ERR_DENIED;
   if (!key || !inoutLen) return GW_ERR_INVALID_ARGUMENT;
   auto it = state->kv.find(p->pluginId);
@@ -205,10 +312,11 @@ int32_t hostKvGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen) {
   return GW_ERR_INVALID_ARGUMENT;
 }
 
-int32_t hostKvDelete(void* ctx, const char* key) {
-  auto* p = static_cast<PluginRuntime*>(ctx);
-  if (!p || !(p->grantedCaps & GW_CAP_REQUEST_KV)) return GW_ERR_DENIED;
-  PluginRequestState* state = currentRequestState(p);
+int32_t nativeHostKvDelete(void* ctx, const char* key) {
+  auto* p = nativeFromCtx(ctx);
+  if (!p) return GW_ERR_INVALID_ARGUMENT;
+  if (!p->granted.requestKv) return GW_ERR_DENIED;
+  PluginRequestState* state = nativeCurrentState();
   if (!state) return GW_ERR_DENIED;
   if (!key) return GW_ERR_INVALID_ARGUMENT;
   auto it = state->kv.find(p->pluginId);
@@ -216,9 +324,12 @@ int32_t hostKvDelete(void* ctx, const char* key) {
   return GW_OK;
 }
 
-void hostMetricAdd(void* ctx, const char* name, double value, const char* labelsJson) {
-  auto* p = static_cast<PluginRuntime*>(ctx);
-  if (!p || !(p->grantedCaps & GW_CAP_METRICS) || !name || !*name) return;
+void nativeHostMetricAdd(void* ctx, const char* name, double value, const char* labelsJson) {
+  auto* p = nativeFromCtx(ctx);
+  if (!p || !name || !*name) return;
+  const ExtensionCapabilitySet* granted = &p->granted;
+  if (t_nativeInvocation && t_nativeInvocation->granted) granted = t_nativeInvocation->granted;
+  if (!granted->metrics) return;
   std::string key = sanitizeForLog(name, 128);
   if (labelsJson && *labelsJson && std::strcmp(labelsJson, "{}") != 0) {
     key += "|" + sanitizeForLog(labelsJson, 256);
@@ -228,15 +339,56 @@ void hostMetricAdd(void* ctx, const char* name, double value, const char* labels
   p->metrics[key] += value;
 }
 
-int32_t hostExtensionGet(void* ctx, const char* extensionId, uint32_t revision,
-                         gw_extension_view* outView) {
-  auto* p = static_cast<PluginRuntime*>(ctx);
+int32_t nativeHostExtensionGet(void* ctx, const char* extensionId, uint32_t revision,
+                               gw_extension_view* outView) {
+  auto* p = nativeFromCtx(ctx);
   if (!p || !extensionId || !outView) return GW_ERR_INVALID_ARGUMENT;
   if ((outView->abi_version >> 16) != GW_ABI_MAJOR ||
       outView->struct_size < sizeof(gw_extension_view)) {
     return GW_ERR_INVALID_ARGUMENT;
   }
-  PluginRequestState* state = currentRequestState(p);
+  std::string id = extensionId;
+  if (id == GW_EXT_HOST_API_V2_ID) {
+    outView->abi_version = GW_ABI_VERSION;
+    outView->struct_size = static_cast<uint32_t>(sizeof(gw_extension_view));
+    outView->revision = 1;
+    outView->reserved = 0;
+    outView->data.data = reinterpret_cast<const char*>(&p->hostApiV2);
+    outView->data.len = sizeof(gw_host_api_v2);
+    return GW_OK;
+  }
+  if (id == GW_EXT_PROVIDER_HOOKS_ID) {
+    if (p->providerHooks) {
+      outView->abi_version = GW_ABI_VERSION;
+      outView->struct_size = static_cast<uint32_t>(sizeof(gw_extension_view));
+      outView->revision = 1;
+      outView->reserved = 0;
+      outView->data.data = reinterpret_cast<const char*>(p->providerHooks);
+      outView->data.len = sizeof(gw_provider_hooks);
+      return GW_OK;
+    }
+    if (!p->providerHooksJson.empty()) {
+      outView->abi_version = GW_ABI_VERSION;
+      outView->struct_size = static_cast<uint32_t>(sizeof(gw_extension_view));
+      outView->revision = 1;
+      outView->reserved = 0;
+      outView->data.data = p->providerHooksJson.data();
+      outView->data.len = p->providerHooksJson.size();
+      return GW_OK;
+    }
+    return GW_ERR_NOT_FOUND;
+  }
+  if (id == GW_EXT_HOOKS_V2_ID) {
+    if (!p->hooksV2) return GW_ERR_NOT_FOUND;
+    outView->abi_version = GW_ABI_VERSION;
+    outView->struct_size = static_cast<uint32_t>(sizeof(gw_extension_view));
+    outView->revision = 1;
+    outView->reserved = 0;
+    outView->data.data = reinterpret_cast<const char*>(p->hooksV2);
+    outView->data.len = sizeof(gw_hooks_v2);
+    return GW_OK;
+  }
+  PluginRequestState* state = nativeCurrentState();
   if (!state) return GW_ERR_DENIED;
   auto it = state->extensions.find(extensionId);
   if (it == state->extensions.end() || it->second.empty()) return GW_ERR_NOT_FOUND;
@@ -261,93 +413,763 @@ int32_t hostExtensionGet(void* ctx, const char* extensionId, uint32_t revision,
   return GW_OK;
 }
 
-void* loadLibrary(const std::string& path, std::string& err) {
-#if defined(_WIN32)
-  HMODULE h = LoadLibraryA(path.c_str());
-  if (!h) err = "LoadLibrary failed (error " + std::to_string(GetLastError()) + ")";
-  return static_cast<void*>(h);
-#else
-  void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (!h) {
-    const char* e = dlerror();
-    err = e ? e : "dlopen failed";
+int nativeV2RegisterExtension(void* ctx, const char* extensionId, uint32_t revision,
+                              const void* ops) {
+  auto* p = nativeFromCtx(ctx);
+  if (!p || !extensionId || !ops) return GW_ERR_INVALID_ARGUMENT;
+  (void)revision;
+  if (!p->accepting) return GW_ERR_DENIED;
+  std::string id = extensionId;
+  if (id == GW_EXT_HOOKS_V2_ID) {
+    p->hooksV2 = static_cast<const gw_hooks_v2*>(ops);
+    return GW_OK;
   }
-  return h;
-#endif
+  if (id == GW_EXT_PROVIDER_HOOKS_ID) {
+    p->providerHooks = static_cast<const gw_provider_hooks*>(ops);
+    return GW_OK;
+  }
+  return GW_ERR_INVALID_ARGUMENT;
 }
 
-void unloadLibrary(void* handle) {
-  if (!handle) return;
-#if defined(_WIN32)
-  FreeLibrary(static_cast<HMODULE>(handle));
-#else
-  dlclose(handle);
-#endif
+int nativeV2RequestContext(void* ctx, char* outBuf, size_t* inoutLen) {
+  auto* p = nativeFromCtx(ctx);
+  if (!p || !inoutLen) return GW_ERR_INVALID_ARGUMENT;
+  auto* inv = t_nativeInvocation;
+  if (!inv || !inv->hostCtx) return GW_ERR_NOT_FOUND;
+  Json::Value j(Json::objectValue);
+  if (p->granted.userContext) {
+    j["userId"] = inv->hostCtx->userId;
+    j["username"] = inv->hostCtx->username;
+    j["role"] = inv->hostCtx->userRole;
+  }
+  if (p->granted.providerContext) {
+    Json::Value prov(Json::objectValue);
+    prov["accountId"] = inv->hostCtx->accountId;
+    prov["templateId"] = inv->hostCtx->templateId;
+    prov["protocol"] = inv->hostCtx->providerProtocol;
+    prov["model"] = inv->hostCtx->providerModel;
+    prov["endpoint"] = inv->hostCtx->endpoint;
+    prov["baseUrl"] = inv->hostCtx->baseUrl;
+    j["provider"] = prov;
+  }
+  j["requestId"] = inv->hostCtx->requestId;
+  j["attemptNo"] = static_cast<int>(inv->hostCtx->attemptNo);
+  j["model"] = inv->hostCtx->model;
+  j["protocol"] = inv->hostCtx->protocol;
+  j["stream"] = inv->hostCtx->stream;
+  std::string r = copyToBuffer(dumpJson(j), outBuf, inoutLen);
+  if (r == "ok") return GW_OK;
+  if (r == "too_small") return GW_ERR_TOO_SMALL;
+  return GW_ERR_INVALID_ARGUMENT;
 }
 
-gw_entry_fn lookupEntry(void* handle, std::string& err) {
-#if defined(_WIN32)
-  FARPROC p = GetProcAddress(static_cast<HMODULE>(handle), "gw_entry");
-  if (!p) err = "missing gw_entry export";
-  return reinterpret_cast<gw_entry_fn>(p);
-#else
-  dlerror();
-  void* p = dlsym(handle, "gw_entry");
-  const char* e = dlerror();
-  if (e) {
-    err = std::string("missing gw_entry export: ") + e;
-    return nullptr;
-  }
-  return reinterpret_cast<gw_entry_fn>(p);
-#endif
+int32_t nativeV2KvGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen) {
+  auto* p = nativeFromCtx(ctx);
+  if (!p || !key || !inoutLen) return GW_ERR_INVALID_ARGUMENT;
+  if (!p->granted.persistentKv) return GW_ERR_DENIED;
+  return GW_ERR_NOT_FOUND;
 }
+
+// ---------------------------------------------------------------------------
+// ExtensionProvider: native adapter
+// ---------------------------------------------------------------------------
+struct NativeExtensionProvider : public ExtensionProvider {
+  std::unique_ptr<NativeRuntime> rt;
+  std::function<void(const std::string&)> log;
+  CircuitBreaker breaker;
+  ExtensionDescriptor descInfo;
+  int errorBudget = 5;
+  int errorWindowSeconds = 60;
+  int breakerSeconds = 30;
+
+  const ExtensionDescriptor& descriptor() const override { return descInfo; }
+
+  bool hasHook(ExtensionPhase phase) const override {
+    if (!rt || !rt->loaded) return false;
+    switch (phase) {
+      case ExtensionPhase::IngressRequest:
+        return rt->hooks && rt->hooks->on_request != nullptr;
+      case ExtensionPhase::ProviderSelected:
+        return rt->hooks && rt->hooks->on_upstream_select && rt->granted.candidateSelect;
+      case ExtensionPhase::ResponseChunk:
+        return rt->hooks && rt->hooks->on_response_chunk && rt->granted.responseObserve;
+      case ExtensionPhase::Log:
+        return rt->hooks && rt->hooks->on_log != nullptr;
+      case ExtensionPhase::UpstreamRequest:
+      case ExtensionPhase::ResponseComplete:
+        return rt->hooksV2 && rt->hooksV2->invoke_phase != nullptr;
+    }
+    return false;
+  }
+
+  ExtensionInvokeResult invoke(ExtensionPhase phase, ExtensionCall& call) override;
+  void shutdown() override;
+  Json::Value runtimeJson() const override;
+  void noteFailure(const std::string& code, const std::string& msg);
+};
+
+// ---------------------------------------------------------------------------
+// ExtensionProvider: QuickJS adapter
+// ---------------------------------------------------------------------------
+struct JsExtensionProvider : public ExtensionProvider {
+  PluginPackage pkg;
+  std::unique_ptr<PluginJsRuntime> js;
+  std::unique_ptr<PluginJsWorker> worker;
+  std::unique_ptr<QuickJsHostServices> services;
+  std::atomic<bool> loaded{false};
+  std::atomic<bool> stopping{false};
+  CircuitBreaker breaker;
+  std::atomic<uint64_t> calls{0};
+  std::atomic<uint64_t> errors{0};
+  ExtensionDescriptor descInfo;
+  int errorBudget = 5;
+  int errorWindowSeconds = 60;
+  int breakerSeconds = 30;
+  Json::Value lifecycle = Json::Value(Json::objectValue);
+  std::mutex lifecycleMutex;
+
+  // Fetch worker thread for blocking HTTP.
+  std::thread fetchThread;
+  std::mutex fetchMutex;
+  std::condition_variable fetchCv;
+  struct FetchJob {
+    std::string method;
+    std::string url;
+    std::map<std::string, std::string> headers;
+    std::string body;
+    int timeoutMs = 10000;
+    std::shared_ptr<JsFetchHandle> handle;
+  };
+  std::deque<FetchJob> fetchQueue;
+  bool fetchStop = false;
+  TransportOptions transportOptions;
+
+  explicit JsExtensionProvider(PluginPackage package) : pkg(std::move(package)) {
+    worker = std::make_unique<PluginJsWorker>();
+    descInfo.id = pkg.id;
+    descInfo.displayName = pkg.name;
+    descInfo.version = pkg.version;
+    descInfo.kind = "quickjs";
+    descInfo.requested = pkg.requestedCapabilities;
+    descInfo.failPolicy = pkg.failPolicy;
+    descInfo.priority = pkg.priority;
+    descInfo.configSchema = pkg.configSchema;
+  }
+
+  const ExtensionDescriptor& descriptor() const override { return descInfo; }
+
+  void startFetchThread() {
+    fetchThread = std::thread([this]() {
+      for (;;) {
+        FetchJob job;
+        {
+          std::unique_lock<std::mutex> lock(fetchMutex);
+          fetchCv.wait(lock, [this]() { return fetchStop || !fetchQueue.empty(); });
+          if (fetchStop && fetchQueue.empty()) break;
+          job = std::move(fetchQueue.front());
+          fetchQueue.pop_front();
+        }
+        if (stopping.load()) {
+          Json::Value err(Json::objectValue);
+          err["error"] = "plugin unloading";
+          job.handle->resume(err);
+          continue;
+        }
+        Json::Value result = performHttp(job);
+        job.handle->resume(result);
+      }
+    });
+  }
+
+  Json::Value performHttp(const FetchJob& job) {
+    UpstreamConnection conn(transportOptions);
+    UpstreamRequest req;
+    req.method = job.method;
+    req.url = job.url;
+    req.headers = job.headers;
+    req.body = job.body;
+    std::string errCat, errMsg;
+    bool sentAny = false;
+    if (!conn.openHttp(req, errCat, errMsg, sentAny, job.timeoutMs)) {
+      Json::Value out(Json::objectValue);
+      out["error"] = "fetch failed: " + errCat + " " + errMsg;
+      return out;
+    }
+    std::string body;
+    std::string readErr;
+    int status = conn.statusCode();
+    size_t maxBytes = 8 * 1024 * 1024;
+    ReadResult rr = conn.readAll(body, maxBytes, std::max(1000, job.timeoutMs), readErr);
+    if (rr == ReadResult::Error || rr == ReadResult::Timeout) {
+      Json::Value out(Json::objectValue);
+      out["error"] = "fetch read failed: " + readErr;
+      return out;
+    }
+    Json::Value out(Json::objectValue);
+    out["status"] = status;
+    Json::Value hdrs(Json::objectValue);
+    for (const auto& kv : conn.responseHeaders()) hdrs[kv.first] = kv.second;
+    out["headers"] = hdrs;
+    out["body_base64"] = base64Encode(body);
+    return out;
+  }
+
+  void enqueueFetch(const std::string& method, const std::string& url,
+                    const std::map<std::string, std::string>& headers, const std::string& body,
+                    int timeoutMs, std::shared_ptr<JsFetchHandle> handle) {
+    if (stopping.load()) {
+      Json::Value err(Json::objectValue);
+      err["error"] = "plugin unloading";
+      handle->resume(err);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(fetchMutex);
+      fetchQueue.push_back(FetchJob{method, url, headers, body, timeoutMs, std::move(handle)});
+    }
+    fetchCv.notify_one();
+  }
+
+  void stopFetchThread() {
+    {
+      std::lock_guard<std::mutex> lock(fetchMutex);
+      fetchStop = true;
+    }
+    fetchCv.notify_all();
+    if (fetchThread.joinable()) fetchThread.join();
+  }
+
+  void notifyTimer() {}
+
+  bool hasHook(ExtensionPhase phase) const override {
+    if (!js || !loaded.load()) return false;
+    return js->hasHook(phase);
+  }
+
+  ExtensionInvokeResult invoke(ExtensionPhase phase, ExtensionCall& call) override;
+  void shutdown() override;
+  Json::Value runtimeJson() const override;
+  void noteFailure(const std::string& code, const std::string& msg);
+  Json::Value lifecycleJson() const {
+    std::lock_guard<std::mutex> lock(const_cast<JsExtensionProvider*>(this)->lifecycleMutex);
+    return lifecycle;
+  }
+};
 
 } // namespace
 
-void PluginRequestState::setExtension(const std::string& id, uint32_t revision,
-                                      const std::string& data) {
-  extensions[id][revision] = data;
+// ---------------------------------------------------------------------------
+// NativeExtensionProvider methods
+// ---------------------------------------------------------------------------
+void NativeExtensionProvider::noteFailure(const std::string& code, const std::string& msg) {
+  breaker.recordError(errorBudget, errorWindowSeconds, breakerSeconds, monotonicMs(), code + ": " + msg);
 }
 
+ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
+                                                      ExtensionCall& call) {
+  ExtensionInvokeResult out;
+  if (!rt || !rt->loaded) return out;
+  NativeRuntime& p = *rt;
+  int64_t now = monotonicMs();
+  if (breaker.isOpen(now)) {
+    out.failed = true;
+    out.failureCode = "plugin_circuit_open";
+    out.failureMessage = "plugin circuit breaker is open";
+    return out;
+  }
+  out.hookFound = true;
+  p.hookCalls.fetch_add(1);
+
+  NativeInvocation inv;
+  inv.state = call.state;
+  inv.requestId = call.meta.requestId;
+  inv.attemptNo = call.attemptNo;
+  inv.hostCtx = call.hostCtx;
+  inv.config = &p.configObj;
+  inv.pluginId = &p.pluginId;
+  inv.granted = &p.granted;
+  NativeInvocation* prevInv = t_nativeInvocation;
+  t_nativeInvocation = &inv;
+  int64_t startedAt = monotonicMs();
+
+  auto fail = [&](const std::string& code, const std::string& msg) {
+    p.hookErrors.fetch_add(1);
+    out.failed = true;
+    out.failureCode = code;
+    out.failureMessage = msg;
+    t_nativeInvocation = prevInv;
+    return out;
+  };
+
+  switch (phase) {
+    case ExtensionPhase::IngressRequest: {
+      if (!p.hooks || !p.hooks->on_request) {
+        t_nativeInvocation = prevInv;
+        out.hookFound = false;
+        return out;
+      }
+      gw_request_info info{};
+      info.abi_version = GW_ABI_VERSION;
+      info.struct_size = static_cast<uint32_t>(sizeof(gw_request_info));
+      info.request_id = stdToGw(call.meta.requestId);
+      info.user_id = stdToGw(call.meta.userId);
+      info.session_id = stdToGw(call.meta.sessionId);
+      info.model = stdToGw(call.meta.model);
+      info.client_protocol = stdToGw(call.meta.protocol);
+      info.trace_id = stdToGw(call.meta.traceId);
+      info.metadata_json = stdToGw(call.meta.metadataJson);
+      info.stream = call.meta.stream ? 1u : 0u;
+      info.attempt_budget = call.meta.attemptBudget;
+
+      gw_hook_result res{};
+      res.abi_version = GW_ABI_VERSION;
+      res.struct_size = static_cast<uint32_t>(sizeof(gw_hook_result));
+      res.decision = GW_DECISION_CONTINUE;
+      int32_t rc = p.hooks->on_request(p.instance, &info, &res);
+      if (monotonicMs() - startedAt > 50) p.slowCalls.fetch_add(1);
+      if (rc != 0) return fail("plugin_error", "plugin " + p.pluginId + " on_request failed");
+      if (res.decision == GW_DECISION_ABORT) {
+        out.decision.abort = true;
+        out.decision.errorCode = gwToStd(res.error_code);
+        if (out.decision.errorCode.empty()) out.decision.errorCode = "request_rejected";
+        out.decision.errorMessage = sanitizeForLog(gwToStd(res.error_message), 300);
+        if (out.decision.errorMessage.empty())
+          out.decision.errorMessage = "Request rejected by plugin";
+      }
+      if (res.header_ops && res.header_op_count > 0) {
+        if (!p.granted.requestHeaderModify) {
+          return fail("plugin_capability_denied",
+                      "plugin attempted header modification without capability");
+        }
+        if (res.header_op_count > 32) {
+          return fail("plugin_error", "too many plugin header operations");
+        }
+        for (uint32_t i = 0; i < res.header_op_count; ++i) {
+          const gw_header_op& op = res.header_ops[i];
+          if ((op.abi_version >> 16) != GW_ABI_MAJOR || op.struct_size < sizeof(gw_header_op)) {
+            return fail("plugin_error", "invalid plugin header op ABI");
+          }
+          std::string name = trim(gwToStd(op.name));
+          std::string lname = toLower(name);
+          if (name.empty() || name.size() > 128 ||
+              (op.kind != GW_HEADER_SET && op.kind != GW_HEADER_REMOVE)) {
+            return fail("plugin_error", "invalid plugin header op");
+          }
+          if (!isAllowedHeaderModification(lname)) {
+            return fail("plugin_forbidden_header",
+                        "plugin attempted to modify a forbidden header");
+          }
+          std::string value = gwToStd(op.value);
+          if (!isHeaderFieldName(name) || containsHeaderBreak(gwToStd(op.name)) ||
+              containsHeaderBreak(value)) {
+            return fail("plugin_forbidden_header", "plugin attempted to set an invalid header");
+          }
+          PluginHeaderOp hop;
+          hop.remove = op.kind == GW_HEADER_REMOVE;
+          hop.name = name;
+          hop.value = std::move(value);
+          if (hop.value.size() > 4096) return fail("plugin_error", "plugin header value too large");
+          out.decision.headerOps.push_back(std::move(hop));
+        }
+      }
+      t_nativeInvocation = prevInv;
+      return out;
+    }
+    case ExtensionPhase::ProviderSelected: {
+      if (!p.hooks || !p.hooks->on_upstream_select || !p.granted.candidateSelect) {
+        t_nativeInvocation = prevInv;
+        out.hookFound = false;
+        return out;
+      }
+      std::vector<gw_candidate> gwCands;
+      if (call.candidates) {
+        gwCands.reserve(call.candidates->size());
+        for (const auto& c : *call.candidates) {
+          gw_candidate g{};
+          g.abi_version = GW_ABI_VERSION;
+          g.struct_size = static_cast<uint32_t>(sizeof(gw_candidate));
+          g.account_id = stdToGw(c.accountId);
+          g.template_id = stdToGw(c.templateId);
+          g.protocol = stdToGw(c.protocol);
+          g.model = stdToGw(c.model);
+          g.priority = c.priority;
+          g.weight = c.weight;
+          gwCands.push_back(g);
+        }
+      }
+      gw_upstream_select_ctx ctx{};
+      ctx.abi_version = GW_ABI_VERSION;
+      ctx.struct_size = static_cast<uint32_t>(sizeof(gw_upstream_select_ctx));
+      ctx.request_id = stdToGw(call.meta.requestId);
+      ctx.policy_id = stdToGw("");
+      ctx.previous_error_category = stdToGw("");
+      ctx.candidates = gwCands.empty() ? nullptr : gwCands.data();
+      ctx.candidate_count = static_cast<uint32_t>(gwCands.size());
+      ctx.attempt_no = call.attemptNo;
+      uint32_t selected = 0xFFFFFFFFu;
+      gw_hook_result res{};
+      res.abi_version = GW_ABI_VERSION;
+      res.struct_size = static_cast<uint32_t>(sizeof(gw_hook_result));
+      res.decision = GW_DECISION_CONTINUE;
+      int32_t rc = p.hooks->on_upstream_select(p.instance, &ctx, &selected, &res);
+      if (rc != 0) {
+        return fail("plugin_error", "plugin " + p.pluginId + " on_upstream_select failed");
+      }
+      if (res.decision == GW_DECISION_ABORT) {
+        out.decision.abort = true;
+        out.decision.errorCode = gwToStd(res.error_code);
+        if (out.decision.errorCode.empty()) out.decision.errorCode = "upstream_selection_aborted";
+        out.decision.errorMessage = sanitizeForLog(gwToStd(res.error_message), 300);
+        if (out.decision.errorMessage.empty())
+          out.decision.errorMessage = "Upstream selection rejected by plugin";
+      }
+      if (selected != 0xFFFFFFFFu) {
+        if (!call.candidates || selected >= call.candidates->size()) {
+          return fail("plugin_invalid_selection",
+                      "plugin selected an out-of-range candidate index");
+        }
+        out.decision.selectedCandidate = selected;
+      }
+      t_nativeInvocation = prevInv;
+      return out;
+    }
+    case ExtensionPhase::ResponseChunk: {
+      if (!p.hooks || !p.hooks->on_response_chunk || !p.granted.responseObserve) {
+        t_nativeInvocation = prevInv;
+        out.hookFound = false;
+        return out;
+      }
+      gw_response_chunk chunk{};
+      chunk.abi_version = GW_ABI_VERSION;
+      chunk.struct_size = static_cast<uint32_t>(sizeof(gw_response_chunk));
+      chunk.request_id = stdToGw(call.meta.requestId);
+      chunk.protocol = stdToGw(call.meta.protocol);
+      chunk.delta_type = stdToGw(call.deltaType ? *call.deltaType : std::string());
+      chunk.delta_text = stdToGw(call.deltaText ? *call.deltaText : std::string());
+      chunk.sequence = call.sequence;
+      chunk.attempt_no = call.attemptNo;
+      chunk.is_final = call.isFinal ? 1u : 0u;
+      gw_hook_result res{};
+      res.abi_version = GW_ABI_VERSION;
+      res.struct_size = static_cast<uint32_t>(sizeof(gw_hook_result));
+      res.decision = GW_DECISION_CONTINUE;
+      int32_t rc = p.hooks->on_response_chunk(p.instance, &chunk, &res);
+      if (rc != 0) {
+        return fail("plugin_error", "plugin " + p.pluginId + " on_response_chunk failed");
+      }
+      if (res.decision == GW_DECISION_ABORT) {
+        out.decision.abort = true;
+        out.decision.errorCode = gwToStd(res.error_code);
+        if (out.decision.errorCode.empty()) out.decision.errorCode = "response_aborted";
+        out.decision.errorMessage = sanitizeForLog(gwToStd(res.error_message), 300);
+        if (out.decision.errorMessage.empty())
+          out.decision.errorMessage = "Response aborted by plugin";
+      }
+      t_nativeInvocation = prevInv;
+      return out;
+    }
+    case ExtensionPhase::Log: {
+      if (!p.hooks || !p.hooks->on_log) {
+        t_nativeInvocation = prevInv;
+        out.hookFound = false;
+        return out;
+      }
+      gw_log_event ev{};
+      ev.abi_version = GW_ABI_VERSION;
+      ev.struct_size = static_cast<uint32_t>(sizeof(gw_log_event));
+      ev.request_id = stdToGw(call.meta.requestId);
+      ev.level = static_cast<uint32_t>(call.logLevel);
+      ev.message =
+          stdToGw(sanitizeForLog(call.logMessage ? *call.logMessage : std::string(), 1024));
+      gw_hook_result res{};
+      res.abi_version = GW_ABI_VERSION;
+      res.struct_size = static_cast<uint32_t>(sizeof(gw_hook_result));
+      res.decision = GW_DECISION_CONTINUE;
+      int32_t rc = p.hooks->on_log(p.instance, &ev, &res);
+      if (rc != 0) p.hookErrors.fetch_add(1);
+      t_nativeInvocation = prevInv;
+      return out;
+    }
+    case ExtensionPhase::UpstreamRequest:
+    case ExtensionPhase::ResponseComplete: {
+      if (!p.hooksV2 || !p.hooksV2->invoke_phase) {
+        t_nativeInvocation = prevInv;
+        out.hookFound = false;
+        return out;
+      }
+      gw_phase_call pc{};
+      pc.abi_version = GW_ABI_VERSION;
+      pc.struct_size = static_cast<uint32_t>(sizeof(gw_phase_call));
+      pc.phase = phase == ExtensionPhase::UpstreamRequest ? GW_PHASE_UPSTREAM_REQUEST
+                                                          : GW_PHASE_RESPONSE_COMPLETE;
+      pc.attempt_no = call.attemptNo;
+      gw_request_info info{};
+      info.abi_version = GW_ABI_VERSION;
+      info.struct_size = static_cast<uint32_t>(sizeof(gw_request_info));
+      info.request_id = stdToGw(call.meta.requestId);
+      info.user_id = stdToGw(call.meta.userId);
+      info.session_id = stdToGw(call.meta.sessionId);
+      info.model = stdToGw(call.meta.model);
+      info.client_protocol = stdToGw(call.meta.protocol);
+      info.trace_id = stdToGw(call.meta.traceId);
+      info.metadata_json = stdToGw(call.meta.metadataJson);
+      info.stream = call.meta.stream ? 1u : 0u;
+      info.attempt_budget = call.meta.attemptBudget;
+      pc.request = &info;
+      std::string payloadJson = "{}";
+      if (call.irRequestJson && call.irRequestJson->isObject()) {
+        payloadJson = dumpJson(*call.irRequestJson);
+      } else if (call.responseSummaryJson && call.responseSummaryJson->isObject()) {
+        payloadJson = dumpJson(*call.responseSummaryJson);
+      }
+      pc.payload_json = stdToGw(payloadJson);
+      gw_phase_result pr{};
+      pr.abi_version = GW_ABI_VERSION;
+      pr.struct_size = static_cast<uint32_t>(sizeof(gw_phase_result));
+      int32_t rc = p.hooksV2->invoke_phase(p.instance, &pc, &pr);
+      if (rc != 0) {
+        return fail("plugin_error", "plugin " + p.pluginId + " invoke_phase failed");
+      }
+      if (pr.decision == GW_DECISION_ABORT) {
+        out.decision.abort = true;
+        out.decision.errorCode = gwToStd(pr.error_code);
+        if (out.decision.errorCode.empty()) out.decision.errorCode = "request_rejected";
+        out.decision.errorMessage = sanitizeForLog(gwToStd(pr.error_message), 300);
+        if (out.decision.errorMessage.empty())
+          out.decision.errorMessage = "Request rejected by plugin";
+      }
+      if (pr.header_ops && pr.header_op_count > 0 && p.granted.requestHeaderModify) {
+        for (uint32_t i = 0; i < pr.header_op_count && i < 32; ++i) {
+          const gw_header_op& op = pr.header_ops[i];
+          std::string name = trim(gwToStd(op.name));
+          if (name.empty() || name.size() > 128) continue;
+          if (!isAllowedHeaderModification(toLower(name))) {
+            return fail("plugin_forbidden_header",
+                        "plugin attempted to modify a forbidden header");
+          }
+          std::string value = gwToStd(op.value);
+          if (containsHeaderBreak(value)) continue;
+          PluginHeaderOp hop;
+          hop.remove = op.kind == GW_HEADER_REMOVE;
+          hop.name = name;
+          hop.value = value;
+          out.decision.headerOps.push_back(std::move(hop));
+        }
+      }
+      if (pr.short_circuit_status > 0) {
+        PluginHttpResponse resp;
+        resp.status = pr.short_circuit_status;
+        resp.contentType = gwToStd(pr.short_circuit_content_type);
+        if (resp.contentType.empty()) resp.contentType = "application/json";
+        resp.body = gwToStd(pr.short_circuit_body);
+        out.decision.shortCircuit = std::move(resp);
+      }
+      t_nativeInvocation = prevInv;
+      return out;
+    }
+  }
+  t_nativeInvocation = prevInv;
+  return out;
+}
+
+void NativeExtensionProvider::shutdown() {
+  if (!rt) return;
+  rt->accepting = false;
+  if (rt->instance) {
+    if (rt->instance->destroy) rt->instance->destroy(rt->instance);
+    rt->instance = nullptr;
+  }
+  rt->hooks = nullptr;
+  rt->hooksV2 = nullptr;
+  if (rt->factory && rt->factory->deinit) rt->factory->deinit();
+  rt->factory = nullptr;
+  if (rt->libHandle) {
+#if defined(_WIN32)
+    FreeLibrary(static_cast<HMODULE>(rt->libHandle));
+#else
+    dlclose(rt->libHandle);
+#endif
+    rt->libHandle = nullptr;
+  }
+  rt->loaded = false;
+}
+
+Json::Value NativeExtensionProvider::runtimeJson() const {
+  Json::Value j(Json::objectValue);
+  if (!rt) return j;
+  j["hook_calls"] = static_cast<Json::Int64>(rt->hookCalls.load());
+  j["hook_errors"] = static_cast<Json::Int64>(rt->hookErrors.load());
+  j["slow_calls"] = static_cast<Json::Int64>(rt->slowCalls.load());
+  j["active_calls"] = static_cast<Json::UInt64>(0);
+  Json::Value metrics(Json::objectValue);
+  {
+    std::lock_guard<std::mutex> mlock(rt->metricsMutex);
+    for (const auto& kv : rt->metrics) metrics[kv.first] = kv.second;
+  }
+  j["metrics"] = metrics;
+  j["circuit"] = breaker.toJson(monotonicMs());
+  return j;
+}
+
+// ---------------------------------------------------------------------------
+// JsExtensionProvider methods
+// ---------------------------------------------------------------------------
+void JsExtensionProvider::noteFailure(const std::string& code, const std::string& msg) {
+  breaker.recordError(errorBudget, errorWindowSeconds, breakerSeconds, monotonicMs(),
+                      code + ": " + msg);
+}
+
+ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, ExtensionCall& call) {
+  ExtensionInvokeResult out;
+  if (!js || !loaded.load() || stopping.load()) return out;
+  int64_t now = monotonicMs();
+  if (breaker.isOpen(now)) {
+    out.failed = true;
+    out.failureCode = "plugin_circuit_open";
+    out.failureMessage = "plugin circuit breaker is open";
+    return out;
+  }
+  if (!js->hasHook(phase)) {
+    out.hookFound = false;
+    return out;
+  }
+  calls.fetch_add(1);
+  Json::Value payload(Json::objectValue);
+  switch (phase) {
+    case ExtensionPhase::IngressRequest:
+      if (call.irRequestJson && call.irRequestJson->isObject()) payload = *call.irRequestJson;
+      break;
+    case ExtensionPhase::ProviderSelected: {
+      if (call.irRequestJson && call.irRequestJson->isObject()) payload = *call.irRequestJson;
+      Json::Value cands(Json::arrayValue);
+      if (call.candidates) {
+        for (const auto& c : *call.candidates) {
+          Json::Value cj(Json::objectValue);
+          cj["account_id"] = c.accountId;
+          cj["template_id"] = c.templateId;
+          cj["protocol"] = c.protocol;
+          cj["model"] = c.model;
+          cj["priority"] = c.priority;
+          cj["weight"] = static_cast<Json::UInt64>(c.weight);
+          cands.append(cj);
+        }
+      }
+      payload["candidates"] = cands;
+      payload["selected_index"] = static_cast<Json::UInt>(call.selectedIndex);
+      break;
+    }
+    case ExtensionPhase::UpstreamRequest:
+      if (call.irRequestJson && call.irRequestJson->isObject()) payload = *call.irRequestJson;
+      break;
+    case ExtensionPhase::ResponseChunk:
+      payload["delta_type"] = call.deltaType ? *call.deltaType : std::string();
+      payload["delta_text"] = call.deltaText ? *call.deltaText : std::string();
+      payload["sequence"] = static_cast<Json::UInt64>(call.sequence);
+      payload["is_final"] = call.isFinal;
+      if (call.irRequestJson && call.irRequestJson->isObject()) {
+        payload["event"] = *call.irRequestJson;
+      }
+      break;
+    case ExtensionPhase::ResponseComplete:
+      if (call.responseSummaryJson && call.responseSummaryJson->isObject())
+        payload = *call.responseSummaryJson;
+      break;
+    case ExtensionPhase::Log:
+      payload["level"] = call.logLevel;
+      payload["message"] = call.logMessage ? *call.logMessage : std::string();
+      break;
+  }
+  ExtensionHostContext hostCtx;
+  if (call.hostCtx) hostCtx = *call.hostCtx;
+  hostCtx.requestId = call.meta.requestId;
+  hostCtx.attemptNo = call.attemptNo;
+  hostCtx.userId = call.meta.userId;
+  hostCtx.model = call.meta.model;
+  hostCtx.protocol = call.meta.protocol;
+  hostCtx.sessionId = call.meta.sessionId;
+  hostCtx.stream = call.meta.stream;
+  if (call.logMessage) hostCtx.logMessage = *call.logMessage;
+  hostCtx.logLevel = call.logLevel;
+
+  ExtensionInvokeResult result;
+  bool ran = worker->run(
+      [&]() { result = js->invokePhase(phase, payload, hostCtx, call.state, &call.meta); },
+      services->jsTimeoutMs);
+  if (!ran) {
+    out.failed = true;
+    out.failureCode = "plugin_timeout";
+    out.failureMessage = "plugin invocation exceeded worker timeout";
+    errors.fetch_add(1);
+    breaker.trip(breakerSeconds, monotonicMs(), "plugin_timeout");
+  } else {
+    out = result;
+    if (out.failed) {
+      errors.fetch_add(1);
+      if (out.failureCode == "plugin_timeout") {
+        breaker.trip(breakerSeconds, monotonicMs(), "plugin_timeout");
+      } else {
+        noteFailure(out.failureCode, out.failureMessage);
+      }
+    }
+  }
+  return out;
+}
+
+void JsExtensionProvider::shutdown() {
+  if (stopping.exchange(true)) return;
+  stopFetchThread();
+  if (worker) worker->stop();
+  if (js) {
+    js->shutdown();
+    js.reset();
+  }
+  if (services) services->fetchHttp = nullptr;
+  loaded.store(false);
+}
+
+Json::Value JsExtensionProvider::runtimeJson() const {
+  Json::Value j(Json::objectValue);
+  j["hook_calls"] = static_cast<Json::Int64>(calls.load());
+  j["hook_errors"] = static_cast<Json::Int64>(errors.load());
+  j["slow_calls"] = 0;
+  j["active_calls"] = static_cast<Json::UInt64>(0);
+  j["circuit"] = breaker.toJson(monotonicMs());
+  if (js) j["last_error"] = js->lastError();
+  return j;
+}
+
+// ---------------------------------------------------------------------------
+// PluginManager::Impl
+// ---------------------------------------------------------------------------
 struct PluginManager::Impl {
   SqliteDb& db;
   Config cfg;
   std::function<void(const std::string&)> log;
+  const MasterKey* masterKey = nullptr;
+  std::string databasePath;
   mutable std::shared_mutex mutex;
-  std::vector<std::unique_ptr<PluginRuntime>> plugins;
+  std::vector<std::unique_ptr<NativeExtensionProvider>> nativeProviders;
+  std::vector<std::unique_ptr<JsExtensionProvider>> jsProviders;
+  std::vector<ExtensionProvider*> ordered; // sorted view
   std::atomic<bool> stopping{false};
+  std::unique_ptr<PluginKvStore> kvStore;
+  std::unique_ptr<PluginSecretStore> secretStore;
+  std::unique_ptr<PluginConfigStore> configStore;
+  std::unique_ptr<PluginTaskStore> taskStore;
+  std::map<std::string, PluginRouteInfo> routes;
+  std::map<std::string, Json::Value> routesWithHandler;
+  std::map<std::string, Json::Value> lifecycleByPlugin;
+  std::map<std::string, std::string> namespaceByPlugin;
+  std::map<std::string, std::vector<PluginProviderDef>> providersByPlugin;
 
-  Impl(SqliteDb& d, Config c, std::function<void(const std::string&)> l)
-      : db(d), cfg(std::move(c)), log(std::move(l)) {}
-
-  ~Impl() { shutdown(); }
-
-  void persistPluginState(const std::string& pluginId, const std::string& name,
-                          const std::string& version, const std::string& path,
-                          const std::string& sha256, uint32_t requested, uint32_t granted,
-                          const std::string& status, const std::string& error,
-                          const std::string& loadedAt) {
-    try {
-      db.execute(
-          "INSERT INTO plugin_state(plugin_id, name, version, library_path, library_sha256, "
-          "requested_capabilities, granted_capabilities, status, last_error, loaded_at, "
-          "updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
-          "ON CONFLICT(plugin_id) DO UPDATE SET name=excluded.name, version=excluded.version, "
-          "library_path=excluded.library_path, library_sha256=excluded.library_sha256, "
-          "requested_capabilities=excluded.requested_capabilities, "
-          "granted_capabilities=excluded.granted_capabilities, status=excluded.status, "
-          "last_error=excluded.last_error, loaded_at=excluded.loaded_at, "
-          "updated_at=excluded.updated_at",
-          {SqlValue::text(pluginId), SqlValue::text(name), SqlValue::text(version),
-           SqlValue::text(path), SqlValue::text(sha256), SqlValue::integer(requested),
-           SqlValue::integer(granted), SqlValue::text(status),
-           error.empty() ? SqlValue::null() : SqlValue::text(error),
-           loadedAt.empty() ? SqlValue::null() : SqlValue::text(loadedAt),
-           SqlValue::text(nowIso())});
-    } catch (const std::exception& e) {
-      if (log) log(std::string("plugin state persistence failed: ") + e.what());
-    }
+  Impl(SqliteDb& d, Config c, std::function<void(const std::string&)> l,
+       const MasterKey* mk = nullptr, const std::string& dbPath = "")
+      : db(d), cfg(std::move(c)), log(std::move(l)), masterKey(mk), databasePath(dbPath) {
+    kvStore = std::make_unique<PluginKvStore>(db, cfg.plugins.kv_max_bytes);
+    configStore = std::make_unique<PluginConfigStore>(db);
+    taskStore = std::make_unique<PluginTaskStore>(db);
   }
+  ~Impl() { shutdown(); }
 
   void auditPlugin(const std::string& action, const std::string& pluginId,
                    const std::string& detailJson) {
@@ -357,9 +1179,40 @@ struct PluginManager::Impl {
     }
   }
 
+  void persistPluginState(const std::string& pluginId, const std::string& name,
+                          const std::string& version, const std::string& path,
+                          const std::string& sha256, const std::string& requestedText,
+                          const std::string& grantedText, const std::string& status,
+                          const std::string& error, const std::string& loadedAt,
+                          const std::string& kind, const std::string& manifestJson) {
+    try {
+      db.execute(
+          "INSERT INTO plugin_state(plugin_id, name, version, library_path, library_sha256, "
+          "requested_capabilities, granted_capabilities, status, last_error, loaded_at, "
+          "updated_at, kind, manifest_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+          "ON CONFLICT(plugin_id) DO UPDATE SET name=excluded.name, version=excluded.version, "
+          "library_path=excluded.library_path, library_sha256=excluded.library_sha256, "
+          "requested_capabilities=excluded.requested_capabilities, "
+          "granted_capabilities=excluded.granted_capabilities, status=excluded.status, "
+          "last_error=excluded.last_error, loaded_at=excluded.loaded_at, "
+          "updated_at=excluded.updated_at, kind=excluded.kind, "
+          "manifest_json=excluded.manifest_json",
+          {SqlValue::text(pluginId), SqlValue::text(name), SqlValue::text(version),
+           SqlValue::text(path), SqlValue::text(sha256), SqlValue::text(requestedText),
+           SqlValue::text(grantedText), SqlValue::text(status),
+           error.empty() ? SqlValue::null() : SqlValue::text(error),
+           loadedAt.empty() ? SqlValue::null() : SqlValue::text(loadedAt),
+           SqlValue::text(nowIso()), SqlValue::text(kind),
+           manifestJson.empty() ? SqlValue::null() : SqlValue::text(manifestJson)});
+    } catch (const std::exception& e) {
+      if (log) log(std::string("plugin state persistence failed: ") + e.what());
+    }
+  }
+
   void recordFailure(const std::string& id, const std::string& path, const std::string& sha,
-                     const std::string& error, const std::string& action = "plugin_load_failed") {
-    persistPluginState(id, "", "", path, sha, 0, 0, "failed", error, "");
+                     const std::string& error, const std::string& action = "plugin_load_failed",
+                     const std::string& kind = "native") {
+    persistPluginState(id, "", "", path, sha, "", "", "failed", error, "", kind, "");
     Json::Value detail(Json::objectValue);
     detail["path"] = path;
     detail["sha256"] = sha;
@@ -368,9 +1221,126 @@ struct PluginManager::Impl {
     if (log) log("plugin load rejected [" + id + "]: " + error);
   }
 
-  std::unique_ptr<PluginRuntime> loadOne(const PluginsConfig::Entry& entry) {
-    std::string path = entry.path;
-    std::string configId = entry.id.empty() ? path : entry.id;
+  Json::Value effectiveConfig(const std::string& pluginId, const std::string& allowJson) {
+    Json::Value out(Json::objectValue);
+    Json::Value allow;
+    if (!allowJson.empty() && tryParseJson(allowJson, allow) && allow.isObject()) out = allow;
+    if (configStore) {
+      auto stored = configStore->get(pluginId);
+      if (stored) {
+        Json::Value s;
+        if (tryParseJson(*stored, s) && s.isObject()) {
+          for (const auto& k : s.getMemberNames()) out[k] = s[k];
+        }
+      }
+    }
+    return out;
+  }
+
+  void rebuildOrdered() {
+    ordered.clear();
+    struct Item {
+      ExtensionProvider* p;
+      int priority;
+      size_t seq;
+    };
+    std::vector<Item> items;
+    size_t seq = 0;
+    for (auto& p : nativeProviders) {
+      if (p->rt && p->rt->loaded) items.push_back({p.get(), p->descInfo.priority, seq++});
+    }
+    for (auto& p : jsProviders) {
+      if (p->loaded.load()) items.push_back({p.get(), p->descInfo.priority, seq++});
+    }
+    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+      if (a.priority != b.priority) return a.priority < b.priority;
+      return a.seq < b.seq;
+    });
+    for (auto& it : items) ordered.push_back(it.p);
+  }
+
+  // Registers JS lifecycle entries for a plugin (routes, frontends, providers).
+  bool registerLifecycle(const std::string& pluginId, const std::string& namespaceId,
+                         const Json::Value& lifecycle, std::string& error) {
+    if (!lifecycle.isObject()) return true;
+    std::vector<PluginRouteInfo> pending;
+    if (lifecycle.isMember("routes") && lifecycle["routes"].isArray()) {
+      for (const auto& r : lifecycle["routes"]) {
+        PluginRouteInfo info;
+        info.pluginId = pluginId;
+        info.namespaceId = namespaceId;
+        std::string method = r.isMember("method") ? r["method"].asString() : "GET";
+        std::string rawPath = r.isMember("path") ? r["path"].asString() : "";
+        if (rawPath.find("..") != std::string::npos) {
+          error = "route path must not contain ..";
+          return false;
+        }
+        std::string fullPath;
+        if (startsWith(rawPath, "/")) {
+          fullPath = rawPath;
+        } else {
+          fullPath = "/" + namespaceId + "/api/" + rawPath;
+        }
+        std::string requiredPrefix = "/" + namespaceId + "/api/";
+        if (!startsWith(fullPath, requiredPrefix)) {
+          error = "route path must live under " + requiredPrefix;
+          return false;
+        }
+        info.method = method;
+        info.path = fullPath;
+        if (r.isMember("auth") && r["auth"].isString()) info.auth = r["auth"].asString();
+        if (info.auth != "admin" && info.auth != "user" && info.auth != "public") {
+          error = "route auth must be admin|user|public";
+          return false;
+        }
+        if (r.isMember("rateLimitPerMinute") && r["rateLimitPerMinute"].isNumeric())
+          info.rateLimitPerMinute = r["rateLimitPerMinute"].asInt();
+        if (r.isMember("maxBodyBytes") && r["maxBodyBytes"].isNumeric())
+          info.maxBodyBytes = static_cast<size_t>(r["maxBodyBytes"].asInt64());
+        if (info.rateLimitPerMinute <= 0) info.rateLimitPerMinute = cfg.plugins.route_rate_limit_per_minute;
+        size_t capBody = cfg.plugins.route_max_body_bytes;
+        if (cfg.gateway.max_request_bytes < capBody) capBody = cfg.gateway.max_request_bytes;
+        if (info.maxBodyBytes == 0 || info.maxBodyBytes > capBody) info.maxBodyBytes = capBody;
+        std::string key = info.method + " " + info.path;
+        for (const auto& existing : pending) {
+          if (existing.method + " " + existing.path == key) {
+            error = "route conflict: " + key;
+            return false;
+          }
+        }
+        if (routes.count(key)) {
+          error = "route conflict: " + key;
+          return false;
+        }
+        pending.push_back(info);
+        routesWithHandler[key] = r;
+      }
+    }
+    for (const auto& info : pending) {
+      routes[info.method + " " + info.path] = info;
+    }
+    lifecycleByPlugin[pluginId] = lifecycle;
+    namespaceByPlugin[pluginId] = namespaceId;
+    return true;
+  }
+
+  void unregisterLifecycle(const std::string& pluginId) {
+    for (auto it = routes.begin(); it != routes.end();) {
+      if (it->second.pluginId == pluginId) {
+        routesWithHandler.erase(it->first);
+        it = routes.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    lifecycleByPlugin.erase(pluginId);
+    namespaceByPlugin.erase(pluginId);
+    providersByPlugin.erase(pluginId);
+  }
+
+  std::unique_ptr<NativeExtensionProvider> loadNative(const PluginsConfig::Entry& entry,
+                                                      const std::string& configId,
+                                                      const std::string& path) {
     std::string sha;
     try {
       std::ifstream in(path, std::ios::binary);
@@ -389,135 +1359,347 @@ struct PluginManager::Impl {
       recordFailure(configId, path, sha, "sha256 does not match allowlist");
       return nullptr;
     }
-
     std::string err;
-    void* lib = loadLibrary(path, err);
+#if defined(_WIN32)
+    HMODULE h = LoadLibraryA(path.c_str());
+    void* lib = static_cast<void*>(h);
+    if (!h) err = "LoadLibrary failed (error " + std::to_string(GetLastError()) + ")";
+#else
+    void* lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+      const char* e = dlerror();
+      err = e ? e : "dlopen failed";
+    }
+#endif
     if (!lib) {
       recordFailure(configId, path, sha, err);
       return nullptr;
     }
-    gw_entry_fn entryFn = lookupEntry(lib, err);
+    gw_entry_fn entryFn = nullptr;
+#if defined(_WIN32)
+    FARPROC p = GetProcAddress(static_cast<HMODULE>(lib), "gw_entry");
+    if (!p) err = "missing gw_entry export";
+    entryFn = reinterpret_cast<gw_entry_fn>(p);
+#else
+    dlerror();
+    void* p = dlsym(lib, "gw_entry");
+    const char* e = dlerror();
+    if (e) {
+      err = std::string("missing gw_entry export: ") + e;
+    } else {
+      entryFn = reinterpret_cast<gw_entry_fn>(p);
+    }
+#endif
     if (!entryFn) {
-      unloadLibrary(lib);
+      if (log) log("load native plugin failed: " + err);
       recordFailure(configId, path, sha, err);
       return nullptr;
     }
     const gw_factory* factory = nullptr;
     int32_t rc = entryFn(entry.factory_id.c_str(), GW_ABI_MAJOR, GW_ABI_MINOR, &factory);
     if (rc != 0 || !factory) {
-      unloadLibrary(lib);
       recordFailure(configId, path, sha, "gw_entry rejected host ABI or factory id");
       return nullptr;
     }
     if ((factory->abi_version >> 16) != GW_ABI_MAJOR ||
         factory->struct_size < sizeof(gw_factory) || !factory->get_descriptor ||
         !factory->create_instance) {
-      unloadLibrary(lib);
       recordFailure(configId, path, sha, "invalid gw_factory ABI or missing functions");
       return nullptr;
     }
     const gw_plugin_descriptor* desc = factory->get_descriptor();
     if (!desc || (desc->abi_version >> 16) != GW_ABI_MAJOR ||
         desc->struct_size < sizeof(gw_plugin_descriptor)) {
-      unloadLibrary(lib);
       recordFailure(configId, path, sha, "invalid plugin descriptor");
       return nullptr;
     }
     std::string pluginId = gwToStd(desc->plugin_id);
     if (pluginId.empty() || pluginId.size() > 128) {
-      unloadLibrary(lib);
       recordFailure(configId, path, sha, "invalid plugin_id");
       return nullptr;
     }
     uint32_t requested = desc->requested_capabilities;
+    ExtensionCapabilitySet grantedSet =
+        ExtensionCapabilitySet::fromMask(entry.granted_capabilities,
+                                         entry.granted_capabilities_v2);
     if ((requested & ~entry.granted_capabilities) != 0) {
-      std::string detail = "requested capabilities (" + capabilityNamesText(requested) +
-                           ") exceed granted (" + capabilityNamesText(entry.granted_capabilities) +
-                           ")";
-      unloadLibrary(lib);
+      std::string detail =
+          "requested capabilities (" +
+          joinNames(capabilityNames(ExtensionCapabilitySet::fromMask(requested, requested))) +
+          ") exceed granted (" + joinNames(capabilityNames(grantedSet)) + ")";
       recordFailure(pluginId, path, sha, detail, "plugin_capability_denied");
       return nullptr;
     }
 
-    auto rt = std::make_unique<PluginRuntime>();
-    rt->configId = configId;
-    rt->pluginId = pluginId;
-    rt->displayName = gwToStd(desc->display_name);
-    rt->version = gwToStd(desc->plugin_version);
-    rt->path = path;
-    rt->sha256 = sha;
-    rt->factoryId = entry.factory_id;
-    rt->requestedCaps = requested;
-    rt->grantedCaps = entry.granted_capabilities;
-    rt->failPolicy = entry.fail_policy.empty() ? cfg.plugins.observation_fail_policy
-                                               : entry.fail_policy;
-    rt->configJson = entry.config_json.empty() ? "{}" : entry.config_json;
-    rt->logFn = log;
-    rt->libHandle = lib;
-    rt->factory = factory;
-    Json::Value cfgObj;
-    if (!tryParseJson(rt->configJson, cfgObj) || !cfgObj.isObject()) {
-      unloadLibrary(lib);
+    auto provider = std::make_unique<NativeExtensionProvider>();
+    provider->log = log;
+    provider->errorBudget = cfg.plugins.error_budget;
+    provider->errorWindowSeconds = cfg.plugins.error_budget_window_seconds;
+    provider->breakerSeconds = cfg.plugins.circuit_breaker_seconds;
+    provider->rt = std::make_unique<NativeRuntime>();
+    NativeRuntime& rt = *provider->rt;
+    rt.configId = configId;
+    rt.pluginId = pluginId;
+    rt.displayName = gwToStd(desc->display_name);
+    rt.version = gwToStd(desc->plugin_version);
+    rt.path = path;
+    rt.sha256 = sha;
+    rt.factoryId = entry.factory_id;
+    rt.requested = ExtensionCapabilitySet::fromMask(requested, requested);
+    rt.granted = grantedSet;
+    rt.failPolicy =
+        entry.fail_policy.empty() ? cfg.plugins.observation_fail_policy : entry.fail_policy;
+    rt.priority = entry.priority;
+    rt.configJson = entry.config_json.empty() ? "{}" : entry.config_json;
+    rt.logFn = log;
+    rt.libHandle = lib;
+    rt.factory = factory;
+    rt.configObj = effectiveConfig(pluginId, rt.configJson);
+    if (!rt.configObj.isObject()) {
       recordFailure(pluginId, path, sha, "plugin config is not a JSON object");
       return nullptr;
     }
-    rt->configObj = cfgObj;
 
-    rt->hostApi.abi_version = GW_ABI_VERSION;
-    rt->hostApi.struct_size = static_cast<uint32_t>(sizeof(gw_host_api));
-    rt->hostApi.host_ctx = rt.get();
-    rt->hostApi.log = hostLog;
-    rt->hostApi.config_get = hostConfigGet;
-    rt->hostApi.kv_set = hostKvSet;
-    rt->hostApi.kv_get = hostKvGet;
-    rt->hostApi.kv_delete = hostKvDelete;
-    rt->hostApi.metric_add = hostMetricAdd;
-    rt->hostApi.extension_get = hostExtensionGet;
+    rt.hostApi.abi_version = GW_ABI_VERSION;
+    rt.hostApi.struct_size = static_cast<uint32_t>(sizeof(gw_host_api));
+    rt.hostApi.host_ctx = &rt;
+    rt.hostApi.log = nativeHostLog;
+    rt.hostApi.config_get = nativeHostConfigGet;
+    rt.hostApi.kv_set = nativeHostKvSet;
+    rt.hostApi.kv_get = nativeHostKvGet;
+    rt.hostApi.kv_delete = nativeHostKvDelete;
+    rt.hostApi.metric_add = nativeHostMetricAdd;
+    rt.hostApi.extension_get = nativeHostExtensionGet;
 
-    gw_string cfgGw = stdToGw(rt->configJson);
+    rt.hostApiV2.abi_version = GW_ABI_VERSION;
+    rt.hostApiV2.struct_size = static_cast<uint32_t>(sizeof(gw_host_api_v2));
+    rt.hostApiV2.host_ctx = &rt;
+    rt.hostApiV2.config_get = nativeHostConfigGet;
+    rt.hostApiV2.register_extension = nativeV2RegisterExtension;
+    rt.hostApiV2.request_context = nativeV2RequestContext;
+    rt.hostApiV2.kv_perm_get = nativeV2KvGet;
+
+    gw_string cfgGw = stdToGw(rt.configJson);
     gw_plugin_instance* inst = nullptr;
-    rc = factory->create_instance(&rt->hostApi, &cfgGw, &inst);
+    rc = factory->create_instance(&rt.hostApi, &cfgGw, &inst);
     if (rc != 0 || !inst) {
       if (factory->deinit) factory->deinit();
-      unloadLibrary(lib);
       recordFailure(pluginId, path, sha, "create_instance failed");
       return nullptr;
     }
+    bool hooksOk = inst->hooks && (inst->hooks->abi_version >> 16) == GW_ABI_MAJOR &&
+                   inst->hooks->struct_size >= sizeof(gw_plugin_hooks);
     if ((inst->abi_version >> 16) != GW_ABI_MAJOR ||
-        inst->struct_size < sizeof(gw_plugin_instance) || !inst->hooks || !inst->destroy ||
-        (inst->hooks->abi_version >> 16) != GW_ABI_MAJOR ||
-        inst->hooks->struct_size < sizeof(gw_plugin_hooks)) {
+        inst->struct_size < sizeof(gw_plugin_instance) || !inst->destroy ||
+        (!hooksOk && !rt.hooksV2)) {
       if (inst->destroy) inst->destroy(inst);
       if (factory->deinit) factory->deinit();
-      unloadLibrary(lib);
       recordFailure(pluginId, path, sha, "invalid plugin instance or hooks ABI");
       return nullptr;
     }
-    if (!inst->hooks->on_request) {
+    if ((!hooksOk || !inst->hooks->on_request) && !rt.hooksV2) {
       inst->destroy(inst);
       if (factory->deinit) factory->deinit();
-      unloadLibrary(lib);
       recordFailure(pluginId, path, sha, "required hook on_request is missing");
       return nullptr;
     }
-    rt->instance = inst;
-    rt->hooks = inst->hooks;
-    rt->loaded = true;
-    rt->loadedAt = nowIso();
+    rt.instance = inst;
+    rt.hooks = hooksOk ? inst->hooks : nullptr;
+    rt.loaded = true;
+    rt.loadedAt = nowIso();
+    rt.accepting = true;
 
-    persistPluginState(rt->pluginId, rt->displayName, rt->version, path, sha, requested,
-                       rt->grantedCaps, "loaded", "", rt->loadedAt);
+    provider->descInfo.id = rt.pluginId;
+    provider->descInfo.displayName = rt.displayName;
+    provider->descInfo.version = rt.version;
+    provider->descInfo.kind = "native";
+    provider->descInfo.requested = rt.requested;
+    provider->descInfo.granted = rt.granted;
+    provider->descInfo.failPolicy = rt.failPolicy;
+    provider->descInfo.priority = rt.priority;
+
+    {
+      std::unique_lock<std::shared_mutex> lock(mutex);
+      Json::Value lifecycle(Json::objectValue);
+      lifecycle["path"] = path;
+      lifecycleByPlugin[rt.pluginId] = lifecycle;
+    }
     Json::Value detail(Json::objectValue);
     detail["path"] = path;
     detail["sha256"] = sha;
-    detail["version"] = rt->version;
-    detail["granted_capabilities"] = capabilityNamesText(rt->grantedCaps);
-    auditPlugin("plugin_loaded", rt->pluginId, dumpJson(detail));
+    detail["version"] = rt.version;
+    detail["granted_capabilities"] = joinNames(capabilityNames(rt.granted));
+    auditPlugin("plugin_loaded", rt.pluginId, dumpJson(detail));
     if (log) {
-      log("loaded plugin " + rt->pluginId + " v" + rt->version + " caps=" +
-          capabilityNamesText(rt->grantedCaps));
+      log("loaded native plugin " + rt.pluginId + " v" + rt.version +
+          " caps=" + joinNames(capabilityNames(rt.granted)));
     }
-    return rt;
+    return provider;
+  }
+
+  std::unique_ptr<JsExtensionProvider> loadQuickJs(const PluginsConfig::Entry& entry,
+                                                   const std::string& configId,
+                                                   const std::string& path, int jsPluginCount) {
+    if (jsPluginCount >= cfg.plugins.max_quickjs_plugins) {
+      recordFailure(configId, path, "", "max_quickjs_plugins limit reached",
+                    "plugin_load_failed", "quickjs");
+      return nullptr;
+    }
+    PluginPackage pkg;
+    std::string errorCode, errorMessage;
+    if (!loadPluginPackage(path, pkg, errorCode, errorMessage)) {
+      recordFailure(configId, path, "", errorMessage, "plugin_load_failed", "quickjs");
+      return nullptr;
+    }
+    if (!entry.sha256.empty() && toLower(entry.sha256) != pkg.sha256) {
+      recordFailure(pkg.id, path, pkg.sha256, "sha256 does not match allowlist",
+                    "plugin_load_failed", "quickjs");
+      return nullptr;
+    }
+    ExtensionCapabilitySet grantedSet =
+        ExtensionCapabilitySet::fromMask(entry.granted_capabilities,
+                                         entry.granted_capabilities_v2);
+    for (const auto& name : capabilityNames(pkg.requestedCapabilities)) {
+      if (!grantedSet.has(name)) {
+        recordFailure(pkg.id, path, pkg.sha256,
+                      "requested capability '" + name + "' exceeds granted capabilities",
+                      "plugin_capability_denied", "quickjs");
+        return nullptr;
+      }
+    }
+    Json::Value effective = effectiveConfig(pkg.id, entry.config_json);
+    if (pkg.configSchema.isObject() && !pkg.configSchema.empty()) {
+      std::string schemaErr;
+      if (!validateConfigSchema(pkg.configSchema, effective, schemaErr)) {
+        recordFailure(pkg.id, path, pkg.sha256,
+                      "config_schema validation failed: " + schemaErr, "plugin_load_failed",
+                      "quickjs");
+        return nullptr;
+      }
+    }
+
+    auto provider = std::make_unique<JsExtensionProvider>(pkg);
+    provider->errorBudget = cfg.plugins.error_budget;
+    provider->errorWindowSeconds = cfg.plugins.error_budget_window_seconds;
+    provider->breakerSeconds = cfg.plugins.circuit_breaker_seconds;
+    provider->descInfo.granted = grantedSet;
+    provider->transportOptions.connectTimeoutMs = cfg.gateway.connect_timeout_ms;
+    provider->transportOptions.idleTimeoutMs = cfg.gateway.idle_timeout_ms;
+    provider->transportOptions.maxChunkBytes =
+        static_cast<int>(cfg.gateway.max_upstream_chunk_bytes);
+    provider->transportOptions.caBundlePath = cfg.ca_bundle_path.value_or("");
+    provider->transportOptions.insecureSkipTlsVerify = cfg.insecure_skip_tls_verify;
+
+    auto services = std::make_unique<QuickJsHostServices>();
+    QuickJsHostServices& svc = *services;
+    svc.pluginId = pkg.id;
+    svc.granted = grantedSet;
+    svc.config = effective;
+    svc.configSchema = pkg.configSchema;
+    svc.netAllowlist = pkg.netAllowlist;
+    svc.allowPrivate = pkg.allowPrivate || entry.allow_private;
+    svc.failPolicy = entry.fail_policy.empty()
+                         ? (pkg.failPolicy.empty() ? cfg.plugins.observation_fail_policy
+                                                   : pkg.failPolicy)
+                         : entry.fail_policy;
+    svc.priority = entry.priority;
+    svc.displayName = pkg.name;
+    svc.packageDigest = pkg.sha256;
+    svc.memoryLimitBytes = static_cast<size_t>(cfg.plugins.js_memory_mb) * 1024 * 1024;
+    svc.maxStackBytes = static_cast<size_t>(cfg.plugins.js_stack_kb) * 1024;
+    svc.jsTimeoutMs = cfg.plugins.js_timeout_ms;
+    svc.loadTimeoutMs = std::max(5000, cfg.plugins.js_timeout_ms * 10);
+    svc.defaultFetchTimeoutMs = cfg.plugins.js_fetch_timeout_ms;
+    svc.log = [pluginId = pkg.id, l = log](int level, const std::string& msg) {
+      if (l) l("plugin[" + pluginId + "] js: " + msg);
+    };
+    svc.kv = kvStore.get();
+    if (masterKey && !secretStore) {
+      secretStore = std::make_unique<PluginSecretStore>(db, *masterKey);
+    }
+    svc.secrets = secretStore.get();
+
+    provider->worker->start(pkg.id);
+    auto* provPtr = provider.get();
+    svc.fetchHttp = [provPtr](const std::string& method, const std::string& url,
+                              const std::map<std::string, std::string>& headers,
+                              const std::string& body, int timeoutMs,
+                              std::shared_ptr<JsFetchHandle> handle) {
+      provPtr->enqueueFetch(method, url, headers, body, timeoutMs, std::move(handle));
+    };
+    svc.hostCall = [](int magic, const Json::Value& args) -> Json::Value {
+      (void)magic;
+      (void)args;
+      return Json::Value(Json::nullValue);
+    };
+    svc.notifyTimer = []() {};
+    provider->services = std::move(services);
+
+    provider->js =
+        std::make_unique<PluginJsRuntime>(*provider->services, pkg);
+    provider->startFetchThread();
+    provider->js->setWorkerWakeup([provPtr]() { provPtr->notifyTimer(); });
+
+    std::string loadErrCode, loadErrMsg;
+    bool ok = false;
+    provider->worker->run(
+        [&]() { ok = provider->js->load(loadErrCode, loadErrMsg); },
+        cfg.plugins.js_timeout_ms * 20);
+    if (!ok) {
+      std::string msg = loadErrMsg.empty() ? "quickjs load failed" : loadErrMsg;
+      recordFailure(pkg.id, path, pkg.sha256, msg, "plugin_load_failed", "quickjs");
+      provider->shutdown();
+      return nullptr;
+    }
+    provider->lifecycle = provider->js->lifecycleJson();
+    provider->loaded.store(true);
+    std::string ns = "p-" + pkg.id;
+    if (startsWith(entry.id, "ns:") && entry.id.size() > 3) ns = entry.id.substr(3);
+    std::string regError;
+    {
+      std::unique_lock<std::shared_mutex> lock(mutex);
+      if (!registerLifecycle(pkg.id, ns, provider->lifecycle, regError)) {
+        lock.unlock();
+        recordFailure(pkg.id, path, pkg.sha256, regError, "plugin_load_failed", "quickjs");
+        provider->shutdown();
+        return nullptr;
+      }
+      lifecycleByPlugin[pkg.id]["path"] = path;
+      if (provider->lifecycle.isMember("providers") &&
+          provider->lifecycle["providers"].isArray()) {
+        std::vector<PluginProviderDef> defs;
+        for (const auto& pj : provider->lifecycle["providers"]) {
+          PluginProviderDef def;
+          def.pluginId = pkg.id;
+          def.id = pj.isMember("id") ? pj["id"].asString() : pkg.id;
+          def.displayName = pj.isMember("displayName") ? pj["displayName"].asString() : def.id;
+          def.protocol = pj.isMember("protocol") ? pj["protocol"].asString() : "";
+          def.endpointTemplate =
+              pj.isMember("endpointTemplate") ? pj["endpointTemplate"].asString() : "";
+          def.customProtocol = pj.isMember("customProtocol") && pj["customProtocol"].isBool() &&
+                               pj["customProtocol"].asBool();
+          if (pj.isMember("models")) def.models = pj["models"];
+          def.defIndex = pj.isMember("def_index") ? pj["def_index"].asInt() : 0;
+          defs.push_back(std::move(def));
+        }
+        providersByPlugin[pkg.id] = std::move(defs);
+      }
+    }
+    persistPluginState(pkg.id, pkg.name, pkg.version, path, pkg.sha256,
+                       joinNames(capabilityNames(pkg.requestedCapabilities)),
+                       joinNames(capabilityNames(grantedSet)), "loaded", "", nowIso(), "quickjs",
+                       dumpJson(pkg.manifest));
+    Json::Value detail(Json::objectValue);
+    detail["path"] = path;
+    detail["sha256"] = pkg.sha256;
+    detail["version"] = pkg.version;
+    detail["granted_capabilities"] = joinNames(capabilityNames(grantedSet));
+    auditPlugin("plugin_loaded", pkg.id, dumpJson(detail));
+    if (log) {
+      log("loaded quickjs plugin " + pkg.id + " v" + pkg.version +
+          " caps=" + joinNames(capabilityNames(grantedSet)));
+    }
+    return provider;
   }
 
   void loadConfigured() {
@@ -525,42 +1707,94 @@ struct PluginManager::Impl {
       if (log) log("plugins disabled by configuration");
       return;
     }
-    std::unique_lock<std::shared_mutex> lock(mutex);
+    auto isQuickEntry = [](const PluginsConfig::Entry& entry) {
+      std::string path = entry.path;
+      std::error_code ec;
+      bool isDir = std::filesystem::is_directory(path, ec);
+      std::string lower = toLower(path);
+      bool isQuick = isDir || endsWith(lower, ".zip") || endsWith(lower, ".js") ||
+                     endsWith(lower, ".mjs") || entry.kind == "quickjs";
+      if (entry.kind == "native") isQuick = false;
+      return isQuick;
+    };
+    // Load native plugins first (no lock held: loaders lock internally).
     for (const auto& entry : cfg.plugins.entries) {
-      auto rt = loadOne(entry);
-      if (rt) plugins.push_back(std::move(rt));
+      if (isQuickEntry(entry)) continue;
+      std::string path = entry.path;
+      std::string configId = entry.id.empty() ? path : entry.id;
+      auto prov = loadNative(entry, configId, path);
+      if (prov) {
+        std::unique_lock<std::shared_mutex> lock(mutex);
+        nativeProviders.push_back(std::move(prov));
+      }
     }
+    int jsCount = 0;
+    for (const auto& entry : cfg.plugins.entries) {
+      if (!isQuickEntry(entry)) continue;
+      std::string path = entry.path;
+      std::string configId = entry.id.empty() ? path : entry.id;
+      auto prov = loadQuickJs(entry, configId, path, jsCount);
+      if (prov) {
+        jsCount++;
+        std::unique_lock<std::shared_mutex> lock(mutex);
+        jsProviders.push_back(std::move(prov));
+      }
+    }
+    std::unique_lock<std::shared_mutex> lock(mutex);
+    rebuildOrdered();
   }
 
   void shutdown() {
     if (stopping.exchange(true)) return;
     std::unique_lock<std::shared_mutex> lock(mutex);
-    for (auto& rt : plugins) {
-      rt->accepting.store(false);
-      if (rt->instance) {
-        if (rt->instance->destroy) rt->instance->destroy(rt->instance);
-        rt->instance = nullptr;
+    for (auto& p : jsProviders) {
+      if (p->loaded.load()) {
+        persistPluginState(p->descInfo.id, p->descInfo.displayName, p->descInfo.version,
+                           p->pkg.rootPath, p->pkg.sha256, "", "", "unloaded", "", nowIso(),
+                           "quickjs", dumpJson(p->pkg.manifest));
       }
-      rt->hooks = nullptr;
-      if (rt->factory && rt->factory->deinit) rt->factory->deinit();
-      rt->factory = nullptr;
-      if (rt->libHandle) {
-        unloadLibrary(rt->libHandle);
-        rt->libHandle = nullptr;
-      }
-      if (rt->loaded) {
-        persistPluginState(rt->pluginId, rt->displayName, rt->version, rt->path, rt->sha256,
-                           rt->requestedCaps, rt->grantedCaps, "unloaded", "", rt->loadedAt);
-      }
-      rt->loaded = false;
+      p->shutdown();
     }
-    plugins.clear();
+    for (auto& p : nativeProviders) {
+      if (p->rt && p->rt->loaded) {
+        persistPluginState(p->rt->pluginId, p->rt->displayName, p->rt->version, p->rt->path,
+                           p->rt->sha256, "", "", "unloaded", "", p->rt->loadedAt, "native",
+                           "");
+      }
+      p->shutdown();
+    }
+    jsProviders.clear();
+    nativeProviders.clear();
+    ordered.clear();
+    routes.clear();
+    routesWithHandler.clear();
+    lifecycleByPlugin.clear();
+    providersByPlugin.clear();
+  }
+
+  JsExtensionProvider* findJs(const std::string& pluginId) {
+    for (auto& p : jsProviders) {
+      if (p->descInfo.id == pluginId) return p.get();
+    }
+    return nullptr;
+  }
+  ExtensionProvider* findAny(const std::string& pluginId) {
+    for (auto& p : nativeProviders) {
+      if (p->descInfo.id == pluginId) return p.get();
+    }
+    for (auto& p : jsProviders) {
+      if (p->descInfo.id == pluginId) return p.get();
+    }
+    return nullptr;
   }
 };
 
-PluginManager::PluginManager(SqliteDb& db, Config cfg,
-                             std::function<void(const std::string&)> log)
-    : impl_(std::make_unique<Impl>(db, std::move(cfg), std::move(log))) {}
+// ---------------------------------------------------------------------------
+// PluginManager: lifecycle
+// ---------------------------------------------------------------------------
+PluginManager::PluginManager(SqliteDb& db, Config cfg, std::function<void(const std::string&)> log,
+                             const MasterKey* masterKey, const std::string& databasePath)
+    : impl_(std::make_unique<Impl>(db, std::move(cfg), std::move(log), masterKey, databasePath)) {}
 
 PluginManager::~PluginManager() {
   if (impl_) impl_->shutdown();
@@ -572,291 +1806,178 @@ void PluginManager::shutdown() { impl_->shutdown(); }
 
 bool PluginManager::hasPlugins() const {
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
-  for (const auto& p : impl_->plugins) {
-    if (p->loaded) return true;
+  return !impl_->ordered.empty();
+}
+
+bool PluginManager::hasPhaseHooks(ExtensionPhase phase) const {
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  for (auto* p : impl_->ordered) {
+    if (p->hasHook(phase)) return true;
   }
   return false;
 }
 
-namespace {
-
-bool hasStuckCall(PluginRuntime& p, int timeoutMs) {
-  std::lock_guard<std::mutex> lock(p.callMutex);
-  int64_t now = nowMs();
-  for (const auto& kv : p.activeCalls) {
-    if (now - kv.second > timeoutMs) return true;
-  }
-  return false;
-}
-
-uint64_t beginCall(PluginRuntime& p) {
-  std::lock_guard<std::mutex> lock(p.callMutex);
-  uint64_t id = ++p.nextCallId;
-  p.activeCalls[id] = nowMs();
-  return id;
-}
-
-int64_t endCall(PluginRuntime& p, uint64_t id) {
-  std::lock_guard<std::mutex> lock(p.callMutex);
-  int64_t start = nowMs();
-  auto it = p.activeCalls.find(id);
-  if (it != p.activeCalls.end()) {
-    start = it->second;
-    p.activeCalls.erase(it);
-  }
-  return nowMs() - start;
-}
-
-bool isHeaderFieldName(const std::string& name) {
-  if (name.empty() || name.size() > 128) return false;
-  for (unsigned char c : name) {
-    if (c <= 0x20 || c >= 0x7f || c == ':' || c == '(' || c == ')' || c == ',' ||
-        c == '/' || c == ';' || c == '<' || c == '=' || c == '>' || c == '?' ||
-        c == '@' || c == '[' || c == '\\' || c == ']' || c == '{' || c == '}' ||
-        c == '"') {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool containsHeaderBreak(const std::string& s) {
-  for (char c : s) {
-    if (c == '\r' || c == '\n' || c == '\0') return true;
-  }
-  return false;
-}
-
-void applyPolicyFailure(PluginRuntime& p, bool policyHook, const std::string& code,
-                        const std::string& message, PluginDecision& decision,
-                        const std::function<void(const std::string&)>& log) {
-  bool failClosed = policyHook || p.failPolicy == "fail_closed";
-  if (failClosed) {
-    decision.abort = true;
-    if (decision.errorCode.empty()) decision.errorCode = code;
-    if (decision.errorMessage.empty()) decision.errorMessage = message;
-  } else if (log) {
-    log("plugin " + p.pluginId + " observation hook error ignored (fail_open): " + message);
-  }
-}
-
-void recordSlow(PluginRuntime& p, const char* hookName, int64_t durationMs, int slowWarnMs,
-                const std::function<void(const std::string&)>& log) {
-  p.hookCalls.fetch_add(1);
-  if (durationMs > slowWarnMs) {
-    p.slowCalls.fetch_add(1);
-    if (log) {
-      log("slow plugin hook: plugin=" + p.pluginId + " hook=" + hookName + " duration_ms=" +
-          std::to_string(durationMs) + " threshold_ms=" + std::to_string(slowWarnMs));
-    }
-  }
-}
-
-} // namespace
-
-PluginDecision PluginManager::onRequest(PluginRequestState& state, const PluginRequestMeta& meta) {
+// ---------------------------------------------------------------------------
+// Phase invocation (unified)
+// ---------------------------------------------------------------------------
+PluginDecision PluginManager::invokePhase(ExtensionPhase phase, PluginRequestState& state,
+                                          const PluginRequestMeta& meta,
+                                          const ExtensionHostContext& hostCtx,
+                                          const Json::Value* payload,
+                                          const std::vector<PluginCandidateView>* candidates,
+                                          uint32_t* inOutSelectedIndex) {
   PluginDecision decision;
   if (impl_->stopping.load()) return decision;
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
   if (impl_->stopping.load()) return decision;
-  const int slowWarn = impl_->cfg.plugins.slow_hook_warn_ms;
-  const int timeoutMs = impl_->cfg.plugins.timeout_ms;
+  const bool policyPhase = isPolicyPhase(phase);
 
-  for (auto& rt : impl_->plugins) {
-    if (!rt->loaded || !rt->hooks) continue;
-    PluginRuntime& p = *rt;
-    if (!p.accepting.load() || hasStuckCall(p, timeoutMs)) {
-      applyPolicyFailure(p, true, "plugin_timeout", "plugin is unavailable or timed out",
-                         decision, impl_->log);
-      return decision;
+  for (auto* prov : impl_->ordered) {
+    if (!prov->hasHook(phase)) continue;
+    ExtensionCall call;
+    call.state = &state;
+    call.meta = meta;
+    call.hostCtx = const_cast<ExtensionHostContext*>(&hostCtx);
+    call.irRequestJson = payload;
+    call.candidates = candidates;
+    if (inOutSelectedIndex) call.selectedIndex = *inOutSelectedIndex;
+    switch (phase) {
+      case ExtensionPhase::ProviderSelected:
+        call.attemptNo = meta.attemptBudget > 0 ? 0 : 0;
+        break;
+      default:
+        break;
     }
-    gw_request_info info{};
-    info.abi_version = GW_ABI_VERSION;
-    info.struct_size = static_cast<uint32_t>(sizeof(gw_request_info));
-    info.request_id = stdToGw(meta.requestId);
-    info.user_id = stdToGw(meta.userId);
-    info.session_id = stdToGw(meta.sessionId);
-    info.model = stdToGw(meta.model);
-    info.client_protocol = stdToGw(meta.protocol);
-    info.trace_id = stdToGw(meta.traceId);
-    info.metadata_json = stdToGw(meta.metadataJson);
-    info.stream = meta.stream ? 1u : 0u;
-    info.attempt_budget = meta.attemptBudget;
+    ExtensionInvokeResult r = prov->invoke(phase, call);
 
-    gw_hook_result res{};
-    res.abi_version = GW_ABI_VERSION;
-    res.struct_size = static_cast<uint32_t>(sizeof(gw_hook_result));
-    res.decision = GW_DECISION_CONTINUE;
-
-    uint64_t callId = beginCall(p);
-    InvocationContext ctx{&p, &state, meta.requestId, 0};
-    t_invocation = &ctx;
-    int32_t rc = p.hooks->on_request(p.instance, &info, &res);
-    t_invocation = nullptr;
-    int64_t duration = endCall(p, callId);
-    recordSlow(p, "on_request", duration, slowWarn, impl_->log);
-
-    if (rc != 0) {
-      p.hookErrors.fetch_add(1);
-      applyPolicyFailure(p, true, "plugin_error",
-                         "plugin " + p.pluginId + " on_request failed", decision, impl_->log);
-      return decision;
+    // Fail policy: policy phases fail closed; observation phases follow the
+    // plugin's fail_policy.
+    if (r.failed) {
+      bool failClosed = policyPhase || prov->descriptor().failPolicy == "fail_closed";
+      if (failClosed) {
+        decision.abort = true;
+        decision.errorCode = r.failureCode.empty() ? "plugin_error" : r.failureCode;
+        decision.errorMessage =
+            r.failureMessage.empty() ? "Plugin hook failed" : r.failureMessage;
+        return decision;
+      }
+      if (impl_->log) {
+        impl_->log("plugin " + prov->descriptor().id +
+                   " observation hook error ignored (fail_open): " + r.failureMessage);
+      }
+      continue;
     }
-    if (res.decision == GW_DECISION_ABORT) {
+    if (r.decision.abort) {
       decision.abort = true;
-      decision.errorCode = gwToStd(res.error_code);
-      if (decision.errorCode.empty()) decision.errorCode = "request_rejected";
-      decision.errorMessage = sanitizeForLog(gwToStd(res.error_message), 300);
-      if (decision.errorMessage.empty()) decision.errorMessage = "Request rejected by plugin";
+      decision.errorCode = r.decision.errorCode.empty() ? "request_rejected"
+                                                        : r.decision.errorCode;
+      decision.errorMessage = r.decision.errorMessage.empty() ? "Request rejected by plugin"
+                                                              : r.decision.errorMessage;
       return decision;
     }
-    if (res.header_ops && res.header_op_count > 0) {
-      if (!(p.grantedCaps & GW_CAP_REQUEST_HEADER_MODIFY)) {
-        applyPolicyFailure(p, true, "plugin_capability_denied",
-                           "plugin attempted header modification without capability", decision,
-                           impl_->log);
+    // Validate and merge header ops from plugins.
+    for (auto& hop : r.decision.headerOps) {
+      std::string lname = toLower(hop.name);
+      if (!isAllowedHeaderModification(lname) || !isHeaderFieldName(hop.name) ||
+          containsHeaderBreak(hop.name) || containsHeaderBreak(hop.value)) {
+        decision.abort = true;
+        decision.errorCode = "plugin_forbidden_header";
+        decision.errorMessage = "plugin attempted to modify a forbidden header";
         return decision;
       }
-      if (res.header_op_count > 32) {
-        applyPolicyFailure(p, true, "plugin_error", "too many plugin header operations",
-                           decision, impl_->log);
+      if (hop.value.size() > 4096) {
+        decision.abort = true;
+        decision.errorCode = "plugin_error";
+        decision.errorMessage = "plugin header value too large";
         return decision;
       }
-      for (uint32_t i = 0; i < res.header_op_count; ++i) {
-        const gw_header_op& op = res.header_ops[i];
-        if ((op.abi_version >> 16) != GW_ABI_MAJOR || op.struct_size < sizeof(gw_header_op)) {
-          applyPolicyFailure(p, true, "plugin_error", "invalid plugin header op ABI",
-                             decision, impl_->log);
-          return decision;
-        }
-        std::string name = trim(gwToStd(op.name));
-        std::string lname = toLower(name);
-        if (name.empty() || name.size() > 128 ||
-            (op.kind != GW_HEADER_SET && op.kind != GW_HEADER_REMOVE)) {
-          applyPolicyFailure(p, true, "plugin_error", "invalid plugin header op", decision,
-                             impl_->log);
-          return decision;
-        }
-        if (lname == "authorization" || lname == "x-api-key" || lname == "host" ||
-            lname == "content-length" || lname == "connection" ||
-            lname == "transfer-encoding" || lname == "cookie" ||
-            lname == "proxy-authorization") {
-          applyPolicyFailure(p, true, "plugin_forbidden_header",
-                             "plugin attempted to modify a forbidden header", decision,
-                             impl_->log);
-          return decision;
-        }
-        std::string value = gwToStd(op.value);
-        if (!isHeaderFieldName(name) || containsHeaderBreak(gwToStd(op.name)) ||
-            containsHeaderBreak(value)) {
-          applyPolicyFailure(p, true, "plugin_forbidden_header",
-                             "plugin attempted to set an invalid header", decision,
-                             impl_->log);
-          return decision;
-        }
-        PluginHeaderOp hop;
-        hop.remove = op.kind == GW_HEADER_REMOVE;
-        hop.name = name;
-        hop.value = std::move(value);
-        if (hop.value.size() > 4096) {
-          applyPolicyFailure(p, true, "plugin_error", "plugin header value too large", decision,
-                             impl_->log);
-          return decision;
-        }
-        decision.headerOps.push_back(std::move(hop));
-      }
+      decision.headerOps.push_back(std::move(hop));
     }
+    if (r.decision.selectedCandidate) {
+      uint32_t idx = *r.decision.selectedCandidate;
+      if (candidates && idx >= candidates->size()) {
+        decision.abort = true;
+        decision.errorCode = "plugin_invalid_selection";
+        decision.errorMessage = "plugin selected an out-of-range candidate index";
+        return decision;
+      }
+      if (inOutSelectedIndex) *inOutSelectedIndex = idx;
+      decision.selectedCandidate = idx;
+    }
+    if (r.decision.upstreamPatch) {
+      // Copy header validation into upstream patch.
+      UpstreamPatch patched = *r.decision.upstreamPatch;
+      bool bad = false;
+      for (const auto& kv : patched.headers) {
+        if (!isAllowedHeaderModification(toLower(kv.first)) || !isHeaderFieldName(kv.first) ||
+            containsHeaderBreak(kv.first) || containsHeaderBreak(kv.second)) {
+          bad = true;
+          break;
+        }
+        if (kv.second.size() > 4096) {
+          bad = true;
+          break;
+        }
+      }
+      if (bad) {
+        decision.abort = true;
+        decision.errorCode = "plugin_forbidden_header";
+        decision.errorMessage = "plugin attempted to modify a forbidden header";
+        return decision;
+      }
+      decision.upstreamPatch = std::move(patched);
+    }
+    if (r.decision.chunkPatch) decision.chunkPatch = r.decision.chunkPatch;
+    if (r.decision.shortCircuit) decision.shortCircuit = r.decision.shortCircuit;
   }
   return decision;
+}
+
+PluginDecision PluginManager::onRequest(PluginRequestState& state, const PluginRequestMeta& meta) {
+  ExtensionHostContext hostCtx;
+  hostCtx.requestId = meta.requestId;
+  hostCtx.userId = meta.userId;
+  hostCtx.model = meta.model;
+  hostCtx.protocol = meta.protocol;
+  hostCtx.sessionId = meta.sessionId;
+  hostCtx.stream = meta.stream;
+  return invokePhase(ExtensionPhase::IngressRequest, state, meta, hostCtx);
 }
 
 PluginDecision PluginManager::onUpstreamSelect(
     PluginRequestState& state, const std::string& requestId, const std::string& policyId,
     const std::string& previousErrorCategory, const std::vector<PluginCandidateView>& candidates,
     uint32_t attemptNo, uint32_t& inOutSelectedIndex) {
-  PluginDecision decision;
-  if (impl_->stopping.load()) return decision;
-  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
-  const int slowWarn = impl_->cfg.plugins.slow_hook_warn_ms;
-  const int timeoutMs = impl_->cfg.plugins.timeout_ms;
-
-  std::vector<gw_candidate> gwCands;
-  gwCands.reserve(candidates.size());
+  (void)policyId;
+  (void)previousErrorCategory;
+  ExtensionHostContext hostCtx;
+  hostCtx.requestId = requestId;
+  hostCtx.attemptNo = attemptNo;
+  PluginRequestMeta meta;
+  meta.requestId = requestId;
+  meta.attemptBudget = attemptNo;
+  // Candidate list JSON payload for JS plugins.
+  Json::Value payload(Json::objectValue);
+  payload["requestId"] = requestId;
+  payload["policyId"] = policyId;
+  payload["previousErrorCategory"] = previousErrorCategory;
+  payload["attemptNo"] = static_cast<int>(attemptNo);
+  Json::Value cands(Json::arrayValue);
   for (const auto& c : candidates) {
-    gw_candidate g{};
-    g.abi_version = GW_ABI_VERSION;
-    g.struct_size = static_cast<uint32_t>(sizeof(gw_candidate));
-    g.account_id = stdToGw(c.accountId);
-    g.template_id = stdToGw(c.templateId);
-    g.protocol = stdToGw(c.protocol);
-    g.model = stdToGw(c.model);
-    g.priority = c.priority;
-    g.weight = c.weight;
-    gwCands.push_back(g);
+    Json::Value cj(Json::objectValue);
+    cj["account_id"] = c.accountId;
+    cj["template_id"] = c.templateId;
+    cj["protocol"] = c.protocol;
+    cj["model"] = c.model;
+    cj["priority"] = c.priority;
+    cj["weight"] = static_cast<Json::UInt64>(c.weight);
+    cands.append(cj);
   }
-
-  for (auto& rt : impl_->plugins) {
-    if (!rt->loaded || !rt->hooks) continue;
-    PluginRuntime& p = *rt;
-    if (!(p.grantedCaps & GW_CAP_CANDIDATE_SELECT)) continue;
-    if (!p.hooks->on_upstream_select) continue;
-    if (!p.accepting.load() || hasStuckCall(p, timeoutMs)) {
-      applyPolicyFailure(p, true, "plugin_timeout", "plugin is unavailable or timed out",
-                         decision, impl_->log);
-      return decision;
-    }
-    gw_upstream_select_ctx ctx{};
-    ctx.abi_version = GW_ABI_VERSION;
-    ctx.struct_size = static_cast<uint32_t>(sizeof(gw_upstream_select_ctx));
-    ctx.request_id = stdToGw(requestId);
-    ctx.policy_id = stdToGw(policyId);
-    ctx.previous_error_category = stdToGw(previousErrorCategory);
-    ctx.candidates = gwCands.empty() ? nullptr : gwCands.data();
-    ctx.candidate_count = static_cast<uint32_t>(gwCands.size());
-    ctx.attempt_no = attemptNo;
-
-    uint32_t selected = 0xFFFFFFFFu;
-    gw_hook_result res{};
-    res.abi_version = GW_ABI_VERSION;
-    res.struct_size = static_cast<uint32_t>(sizeof(gw_hook_result));
-    res.decision = GW_DECISION_CONTINUE;
-
-    uint64_t callId = beginCall(p);
-    InvocationContext ictx{&p, &state, requestId, attemptNo};
-    t_invocation = &ictx;
-    int32_t rc = p.hooks->on_upstream_select(p.instance, &ctx, &selected, &res);
-    t_invocation = nullptr;
-    int64_t duration = endCall(p, callId);
-    recordSlow(p, "on_upstream_select", duration, slowWarn, impl_->log);
-
-    if (rc != 0) {
-      p.hookErrors.fetch_add(1);
-      applyPolicyFailure(p, true, "plugin_error",
-                         "plugin " + p.pluginId + " on_upstream_select failed", decision,
-                         impl_->log);
-      return decision;
-    }
-    if (res.decision == GW_DECISION_ABORT) {
-      decision.abort = true;
-      decision.errorCode = gwToStd(res.error_code);
-      if (decision.errorCode.empty()) decision.errorCode = "upstream_selection_aborted";
-      decision.errorMessage = sanitizeForLog(gwToStd(res.error_message), 300);
-      if (decision.errorMessage.empty()) {
-        decision.errorMessage = "Upstream selection rejected by plugin";
-      }
-      return decision;
-    }
-    if (selected != 0xFFFFFFFFu) {
-      if (selected >= candidates.size()) {
-        applyPolicyFailure(p, true, "plugin_invalid_selection",
-                           "plugin selected an out-of-range candidate index", decision,
-                           impl_->log);
-        return decision;
-      }
-      inOutSelectedIndex = selected;
-    }
-  }
-  return decision;
+  payload["candidates"] = cands;
+  payload["selected_index"] = static_cast<Json::UInt>(inOutSelectedIndex);
+  PluginDecision d = invokePhase(ExtensionPhase::ProviderSelected, state, meta, hostCtx, &payload,
+                                 &candidates, &inOutSelectedIndex);
+  return d;
 }
 
 PluginDecision PluginManager::onResponseChunk(PluginRequestState& state,
@@ -868,58 +1989,59 @@ PluginDecision PluginManager::onResponseChunk(PluginRequestState& state,
   PluginDecision decision;
   if (impl_->stopping.load()) return decision;
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
-  const int slowWarn = impl_->cfg.plugins.slow_hook_warn_ms;
-  const int timeoutMs = impl_->cfg.plugins.timeout_ms;
-
-  for (auto& rt : impl_->plugins) {
-    if (!rt->loaded || !rt->hooks || !rt->hooks->on_response_chunk) continue;
-    PluginRuntime& p = *rt;
-    if (!(p.grantedCaps & GW_CAP_RESPONSE_OBSERVE)) continue;
-    if (hasStuckCall(p, timeoutMs)) {
-      applyPolicyFailure(p, false, "plugin_timeout", "plugin observation hook timed out",
-                         decision, impl_->log);
-      if (decision.abort) return decision;
+  if (impl_->stopping.load()) return decision;
+  ExtensionHostContext hostCtx;
+  hostCtx.requestId = requestId;
+  hostCtx.attemptNo = attemptNo;
+  hostCtx.protocol = protocol;
+  PluginRequestMeta meta;
+  meta.requestId = requestId;
+  meta.protocol = protocol;
+  for (auto* prov : impl_->ordered) {
+    if (!prov->hasHook(ExtensionPhase::ResponseChunk)) continue;
+    ExtensionCall call;
+    call.state = &state;
+    call.meta = meta;
+    call.hostCtx = &hostCtx;
+    call.deltaType = &deltaType;
+    call.deltaText = &deltaText;
+    call.sequence = sequence;
+    call.isFinal = isFinal;
+    call.attemptNo = attemptNo;
+    ExtensionInvokeResult r = prov->invoke(ExtensionPhase::ResponseChunk, call);
+    if (r.failed) {
+      // Response chunk observation errors follow plugin fail_policy unless the
+      // plugin explicitly granted middleware_response_chunk (policy failure).
+      bool failClosed = prov->descriptor().granted.middlewareResponseChunk ||
+                        prov->descriptor().failPolicy == "fail_closed";
+      if (failClosed) {
+        decision.abort = true;
+        decision.errorCode = r.failureCode.empty() ? "plugin_error" : r.failureCode;
+        decision.errorMessage =
+            r.failureMessage.empty() ? "Plugin hook failed" : r.failureMessage;
+        return decision;
+      }
+      if (impl_->log) {
+        impl_->log("plugin " + prov->descriptor().id +
+                   " observation hook error ignored (fail_open): " + r.failureMessage);
+      }
       continue;
     }
-    gw_response_chunk chunk{};
-    chunk.abi_version = GW_ABI_VERSION;
-    chunk.struct_size = static_cast<uint32_t>(sizeof(gw_response_chunk));
-    chunk.request_id = stdToGw(requestId);
-    chunk.protocol = stdToGw(protocol);
-    chunk.delta_type = stdToGw(deltaType);
-    chunk.delta_text = stdToGw(deltaText);
-    chunk.sequence = sequence;
-    chunk.attempt_no = attemptNo;
-    chunk.is_final = isFinal ? 1u : 0u;
-
-    gw_hook_result res{};
-    res.abi_version = GW_ABI_VERSION;
-    res.struct_size = static_cast<uint32_t>(sizeof(gw_hook_result));
-    res.decision = GW_DECISION_CONTINUE;
-
-    uint64_t callId = beginCall(p);
-    InvocationContext ictx{&p, &state, requestId, attemptNo};
-    t_invocation = &ictx;
-    int32_t rc = p.hooks->on_response_chunk(p.instance, &chunk, &res);
-    t_invocation = nullptr;
-    int64_t duration = endCall(p, callId);
-    recordSlow(p, "on_response_chunk", duration, slowWarn, impl_->log);
-
-    if (rc != 0) {
-      p.hookErrors.fetch_add(1);
-      applyPolicyFailure(p, false, "plugin_error",
-                         "plugin " + p.pluginId + " on_response_chunk failed", decision,
-                         impl_->log);
-      if (decision.abort) return decision;
-      continue;
-    }
-    if (res.decision == GW_DECISION_ABORT) {
+    if (r.decision.abort) {
       decision.abort = true;
-      decision.errorCode = gwToStd(res.error_code);
-      if (decision.errorCode.empty()) decision.errorCode = "response_aborted";
-      decision.errorMessage = sanitizeForLog(gwToStd(res.error_message), 300);
-      if (decision.errorMessage.empty()) decision.errorMessage = "Response aborted by plugin";
+      decision.errorCode = r.decision.errorCode.empty() ? "response_aborted"
+                                                        : r.decision.errorCode;
+      decision.errorMessage = r.decision.errorMessage.empty() ? "Response aborted by plugin"
+                                                              : r.decision.errorMessage;
       return decision;
+    }
+    if (r.decision.chunkPatch) {
+      if (!decision.chunkPatch) {
+        decision.chunkPatch = r.decision.chunkPatch;
+      } else {
+        if (r.decision.chunkPatch->drop) decision.chunkPatch->drop = true;
+        if (r.decision.chunkPatch->delta) decision.chunkPatch->delta = r.decision.chunkPatch->delta;
+      }
     }
   }
   return decision;
@@ -929,65 +2051,547 @@ void PluginManager::onLog(PluginRequestState& state, const std::string& requestI
                           const std::string& message) {
   if (impl_->stopping.load()) return;
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
-  for (auto& rt : impl_->plugins) {
-    if (!rt->loaded || !rt->hooks || !rt->hooks->on_log) continue;
-    PluginRuntime& p = *rt;
-    if (hasStuckCall(p, impl_->cfg.plugins.timeout_ms)) continue;
-    gw_log_event ev{};
-    ev.abi_version = GW_ABI_VERSION;
-    ev.struct_size = static_cast<uint32_t>(sizeof(gw_log_event));
-    ev.request_id = stdToGw(requestId);
-    ev.level = static_cast<uint32_t>(std::max(0, std::min(level, 3)));
-    ev.message = stdToGw(sanitizeForLog(message, 1024));
-    gw_hook_result res{};
-    res.abi_version = GW_ABI_VERSION;
-    res.struct_size = static_cast<uint32_t>(sizeof(gw_hook_result));
-    res.decision = GW_DECISION_CONTINUE;
-    uint64_t callId = beginCall(p);
-    InvocationContext ictx{&p, &state, requestId, 0};
-    t_invocation = &ictx;
-    int32_t rc = p.hooks->on_log(p.instance, &ev, &res);
-    t_invocation = nullptr;
-    int64_t duration = endCall(p, callId);
-    recordSlow(p, "on_log", duration, impl_->cfg.plugins.slow_hook_warn_ms, impl_->log);
-    if (rc != 0) p.hookErrors.fetch_add(1);
+  ExtensionHostContext hostCtx;
+  hostCtx.requestId = requestId;
+  hostCtx.logLevel = level;
+  hostCtx.logMessage = sanitizeForLog(message, 1024);
+  PluginRequestMeta meta;
+  meta.requestId = requestId;
+  for (auto* prov : impl_->ordered) {
+    if (!prov->hasHook(ExtensionPhase::Log)) continue;
+    ExtensionCall call;
+    call.state = &state;
+    call.meta = meta;
+    call.hostCtx = &hostCtx;
+    call.logLevel = level;
+    call.logMessage = &hostCtx.logMessage;
+    prov->invoke(ExtensionPhase::Log, call);
   }
 }
 
 Json::Value PluginManager::listPluginsJson() const {
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
   Json::Value arr(Json::arrayValue);
-  for (const auto& rt : impl_->plugins) {
-    Json::Value j(Json::objectValue);
-    j["id"] = rt->pluginId;
-    j["display_name"] = rt->displayName;
-    j["version"] = rt->version;
-    j["path"] = rt->path;
-    j["sha256"] = rt->sha256;
-    j["status"] = rt->loaded ? "loaded" : "failed";
-    j["requested_capabilities"] = capabilityNamesJson(rt->requestedCaps);
-    j["granted_capabilities"] = capabilityNamesJson(rt->grantedCaps);
-    j["fail_policy"] = rt->failPolicy;
-    j["loaded_at"] = rt->loadedAt;
-    j["error"] = rt->error;
-    j["hook_calls"] = static_cast<Json::Int64>(rt->hookCalls.load());
-    j["hook_errors"] = static_cast<Json::Int64>(rt->hookErrors.load());
-    j["slow_calls"] = static_cast<Json::Int64>(rt->slowCalls.load());
-    size_t active = 0;
+  for (auto* p : impl_->ordered) {
+    const ExtensionDescriptor& d = p->descriptor();
+    Json::Value j = p->runtimeJson();
+    j["id"] = d.id;
+    j["display_name"] = d.displayName;
+    j["version"] = d.version;
+    j["kind"] = d.kind;
+    j["status"] = "loaded";
+    j["requested_capabilities"] = capabilityNamesToJson(d.requested);
+    j["granted_capabilities"] = capabilityNamesToJson(d.granted);
+    j["fail_policy"] = d.failPolicy;
+    j["priority"] = d.priority;
+    j["config_schema"] = d.configSchema;
+    j["loaded_at"] = nowIso();
+    j["error"] = "";
     {
-      std::lock_guard<std::mutex> clock(rt->callMutex);
-      active = rt->activeCalls.size();
+      auto git = impl_->lifecycleByPlugin.find(d.id);
+      if (git != impl_->lifecycleByPlugin.end() && git->second.isMember("path") &&
+          git->second["path"].isString()) {
+        j["path"] = git->second["path"].asString();
+      }
     }
-    j["active_calls"] = static_cast<Json::UInt64>(active);
-    Json::Value metrics(Json::objectValue);
-    {
-      std::lock_guard<std::mutex> mlock(rt->metricsMutex);
-      for (const auto& kv : rt->metrics) metrics[kv.first] = kv.second;
+    // hook names registered
+    Json::Value hooks(Json::arrayValue);
+    for (ExtensionPhase ph : {ExtensionPhase::IngressRequest, ExtensionPhase::ProviderSelected,
+                              ExtensionPhase::UpstreamRequest, ExtensionPhase::ResponseChunk,
+                              ExtensionPhase::ResponseComplete, ExtensionPhase::Log}) {
+      if (p->hasHook(ph)) hooks.append(extensionPhaseName(ph));
     }
-    j["metrics"] = metrics;
+    j["hooks_registered"] = hooks;
+    Json::Value routesArr(Json::arrayValue);
+    Json::Value providersArr(Json::arrayValue);
+    Json::Value frontendsArr(Json::arrayValue);
+    for (const auto& kv : impl_->routes) {
+      if (kv.second.pluginId == d.id) {
+        Json::Value rj(Json::objectValue);
+        rj["method"] = kv.second.method;
+        rj["path"] = kv.second.path;
+        rj["auth"] = kv.second.auth;
+        routesArr.append(rj);
+      }
+    }
+    for (const auto& kv : impl_->providersByPlugin) {
+      if (kv.first != d.id) continue;
+      for (const auto& def : kv.second) {
+        Json::Value pj(Json::objectValue);
+        pj["id"] = def.id;
+        pj["displayName"] = def.displayName;
+        pj["protocol"] = def.protocol;
+        pj["customProtocol"] = def.customProtocol;
+        providersArr.append(pj);
+      }
+    }
+    auto lit = impl_->lifecycleByPlugin.find(d.id);
+    if (lit != impl_->lifecycleByPlugin.end() && lit->second.isMember("frontends") &&
+        lit->second["frontends"].isArray()) {
+      frontendsArr = lit->second["frontends"];
+    }
+    j["routes"] = routesArr;
+    j["providers"] = providersArr;
+    j["frontend"] = frontendsArr;
+    if (lit != impl_->lifecycleByPlugin.end() && lit->second.isMember("paths")) {
+      j["path"] = lit->second["paths"];
+    }
     arr.append(j);
   }
   return arr;
+}
+
+bool PluginManager::reloadPlugin(const std::string& pluginId, std::string& errorMessage) {
+  errorMessage.clear();
+  std::unique_lock<std::shared_mutex> lock(impl_->mutex);
+  for (auto it = impl_->jsProviders.begin(); it != impl_->jsProviders.end(); ++it) {
+    if ((*it)->descriptor().id != pluginId) continue;
+    const PluginsConfig::Entry* entry = nullptr;
+    for (const auto& e : impl_->cfg.plugins.entries) {
+      std::error_code ec;
+      std::string path = e.path;
+      std::string lower = toLower(path);
+      bool isQuick = std::filesystem::is_directory(path, ec) || endsWith(lower, ".zip") ||
+                     endsWith(lower, ".js") || endsWith(lower, ".mjs") || e.kind == "quickjs";
+      if (e.kind == "native") isQuick = false;
+      if (!isQuick) continue;
+      // Match by config path package id: the id in entry is the allow id.
+      std::string allowId = e.id.empty() ? path : e.id;
+      if (allowId == pluginId) {
+        entry = &e;
+        break;
+      }
+      PluginPackage probe;
+      std::string code, msg;
+      if (loadPluginPackage(e.path, probe, code, msg) && probe.id == pluginId) {
+        entry = &e;
+        break;
+      }
+    }
+    if (!entry) {
+      errorMessage = "plugin is not configured in plugins.allow";
+      return false;
+    }
+    // Build the new provider before swapping so failure keeps the old one.
+    int jsCount = static_cast<int>(impl_->jsProviders.size());
+    std::unique_ptr<JsExtensionProvider> replacement =
+        impl_->loadQuickJs(*entry, entry->id.empty() ? entry->path : entry->id, entry->path,
+                           jsCount);
+    if (!replacement) {
+      errorMessage = "reload failed; previous instance kept";
+      return false;
+    }
+    std::string regError;
+    if (!impl_->registerLifecycle(pluginId, "p-" + pluginId, replacement->lifecycle, regError)) {
+      replacement->shutdown();
+      errorMessage = regError;
+      return false;
+    }
+    (*it)->shutdown();
+    *it = std::move(replacement);
+    impl_->rebuildOrdered();
+    impl_->auditPlugin("plugin_reloaded", pluginId, "{}");
+    return true;
+  }
+  for (auto& p : impl_->nativeProviders) {
+    if (p->descInfo.id == pluginId) {
+      errorMessage = "native plugins cannot be hot reloaded (decision #11)";
+      return false;
+    }
+  }
+  errorMessage = "plugin not found";
+  return false;
+}
+
+bool PluginManager::unloadPlugin(const std::string& pluginId, std::string& errorMessage) {
+  errorMessage.clear();
+  std::unique_lock<std::shared_mutex> lock(impl_->mutex);
+  for (auto& p : impl_->nativeProviders) {
+    if (p->descInfo.id == pluginId) {
+      errorMessage = "native plugins cannot be hot unloaded (decision #11)";
+      return false;
+    }
+  }
+  for (auto it = impl_->jsProviders.begin(); it != impl_->jsProviders.end(); ++it) {
+    if ((*it)->descriptor().id != pluginId) continue;
+    impl_->unregisterLifecycle(pluginId);
+    (*it)->shutdown();
+    impl_->jsProviders.erase(it);
+    impl_->rebuildOrdered();
+    impl_->auditPlugin("plugin_unloaded", pluginId, "{}");
+    return true;
+  }
+  errorMessage = "plugin not found";
+  return false;
+}
+
+bool PluginManager::resetCircuit(const std::string& pluginId, std::string& errorMessage) {
+  errorMessage.clear();
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  for (auto& p : impl_->nativeProviders) {
+    if (p->descInfo.id == pluginId) {
+      p->breaker.reset();
+      return true;
+    }
+  }
+  for (auto& p : impl_->jsProviders) {
+    if (p->descInfo.id == pluginId) {
+      p->breaker.reset();
+      return true;
+    }
+  }
+  errorMessage = "plugin not found";
+  return false;
+}
+
+bool PluginManager::updatePluginConfig(const std::string& pluginId, const Json::Value& config,
+                                       std::string& errorMessage) {
+  errorMessage.clear();
+  std::unique_lock<std::shared_mutex> lock(impl_->mutex);
+  for (auto& p : impl_->jsProviders) {
+    if (p->descInfo.id != pluginId) continue;
+    if (!config.isObject()) {
+      errorMessage = "config must be a JSON object";
+      return false;
+    }
+    std::string err;
+    if (p->descInfo.configSchema.isObject() && !p->descInfo.configSchema.empty() &&
+        !validateConfigSchema(p->descInfo.configSchema, config, err)) {
+      errorMessage = "config_schema validation failed: " + err;
+      return false;
+    }
+    if (!impl_->configStore) {
+      errorMessage = "config store unavailable";
+      return false;
+    }
+    impl_->configStore->set(pluginId, dumpJson(config));
+    // Apply to the live runtime via worker.
+    auto* prov = p.get();
+    prov->worker->run([prov, config]() {
+      if (prov->services) prov->services->config = config;
+      if (prov->js) prov->js->updateConfig(config);
+    }, impl_->cfg.plugins.js_timeout_ms * 4);
+    impl_->auditPlugin("plugin_config_updated", pluginId, "{}");
+    return true;
+  }
+  errorMessage = "plugin not found or not a quickjs plugin";
+  return false;
+}
+
+std::vector<PluginRouteInfo> PluginManager::listRoutes() const {
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  std::vector<PluginRouteInfo> out;
+  out.reserve(impl_->routes.size());
+  for (const auto& kv : impl_->routes) out.push_back(kv.second);
+  return out;
+}
+
+PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request) {
+  PluginRouteResult result;
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  std::string key = request.method + " " + request.path;
+  auto it = impl_->routes.find(key);
+  if (it == impl_->routes.end()) return result;
+  result.handled = true;
+  const PluginRouteInfo& info = it->second;
+  auto handlerIt = impl_->routesWithHandler.find(key);
+  auto provIt = [&]() -> JsExtensionProvider* {
+    for (auto* p : impl_->ordered) {
+      if (p->descriptor().id == info.pluginId) return dynamic_cast<JsExtensionProvider*>(p);
+    }
+    return nullptr;
+  }();
+  if (!provIt) {
+    result.handled = false;
+    return result;
+  }
+  if (impl_->stopping.load() || provIt->stopping.load()) {
+    result.status = 503;
+    result.body = dumpJson(Json::Value(Json::objectValue));
+    result.errorCode = "plugin_unloading";
+    return result;
+  }
+  int handlerIndex = 0;
+  if (handlerIt != impl_->routesWithHandler.end() && handlerIt->second.isMember("handler_index")) {
+    handlerIndex = handlerIt->second["handler_index"].asInt();
+  }
+  Json::Value reqArg(Json::objectValue);
+  reqArg["method"] = request.method;
+  reqArg["path"] = request.path;
+  reqArg["query"] = request.query;
+  Json::Value hdrs(Json::objectValue);
+  for (const auto& kv : request.headers) hdrs[kv.first] = kv.second;
+  reqArg["headers"] = hdrs;
+  reqArg["body"] = request.body;
+  if (request.authenticated) {
+    Json::Value uj(Json::objectValue);
+    uj["id"] = request.userId;
+    uj["username"] = request.username;
+    uj["role"] = request.role;
+    reqArg["user"] = uj;
+  }
+  Json::Value out;
+  std::string errCode, errMsg;
+  bool ok = false;
+  bool ran = provIt->worker->run(
+      [&]() { ok = provIt->js->invokeRoute(handlerIndex, reqArg, out, errCode, errMsg); },
+      info.rateLimitPerMinute > 0 ? impl_->cfg.plugins.js_timeout_ms : 500);
+  if (!ran || !ok) {
+    result.status = 500;
+    result.errorCode = errCode.empty() ? "plugin_timeout" : errCode;
+    result.errorMessage = errMsg.empty() ? "plugin route handler failed" : errMsg;
+    result.body = dumpJson(Json::Value(Json::objectValue));
+    return result;
+  }
+  if (out.isObject()) {
+    result.status = out.isMember("status") && out["status"].isNumeric()
+                        ? out["status"].asInt()
+                        : 200;
+    if (out.isMember("body")) {
+      result.body = out["body"].isString() ? out["body"].asString() : dumpJson(out["body"]);
+    }
+    if (out.isMember("contentType") && out["contentType"].isString())
+      result.contentType = out["contentType"].asString();
+    if (out.isMember("headers") && out["headers"].isObject()) {
+      for (const auto& name : out["headers"].getMemberNames()) {
+        result.headers[name] = out["headers"][name].isString()
+                                   ? out["headers"][name].asString()
+                                   : dumpJson(out["headers"][name]);
+      }
+    }
+  }
+  if (result.body.size() > impl_->cfg.plugins.route_max_response_bytes) {
+    result.status = 413;
+    result.errorCode = "response_too_large";
+    result.errorMessage = "plugin route response exceeds route_max_response_bytes";
+    result.body = dumpJson(Json::Value(Json::objectValue));
+    return result;
+  }
+  return result;
+}
+
+Json::Value PluginManager::listFrontendsJson() const {
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  Json::Value arr(Json::arrayValue);
+  for (const auto& kv : impl_->lifecycleByPlugin) {
+    if (!kv.second.isMember("frontends") || !kv.second["frontends"].isArray()) continue;
+    for (const auto& f : kv.second["frontends"]) {
+      Json::Value j(Json::objectValue);
+      j["plugin_id"] = kv.first;
+      j["navLabel"] = f.isMember("navLabel") ? f["navLabel"].asString() : kv.first;
+      j["navKey"] = f.isMember("navKey") ? f["navKey"].asString() : kv.first;
+      j["icon"] = f.isMember("icon") ? f["icon"].asString() : "Puzzle";
+      j["entry_path"] = "/plugins/" + kv.first + "/index.html";
+      arr.append(j);
+    }
+  }
+  return arr;
+}
+
+bool PluginManager::readFrontendAsset(const std::string& pluginId, const std::string& assetPath,
+                                      std::string& content, std::string& contentType,
+                                      bool& isEntry) {
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  for (auto& p : impl_->jsProviders) {
+    if (p->descInfo.id != pluginId) continue;
+    std::string rel = assetPath;
+    if (startsWith(rel, "/")) rel = rel.substr(1);
+    if (rel.empty()) rel = "index.html";
+    if (rel.find("..") != std::string::npos) return false;
+    std::string assetsDir = "web";
+    if (p->lifecycle.isMember("frontends") && p->lifecycle["frontends"].isArray() &&
+        p->lifecycle["frontends"].size() > 0 && p->lifecycle["frontends"][0].isMember("assetsDir")) {
+      assetsDir = p->lifecycle["frontends"][0]["assetsDir"].asString();
+    }
+    std::string candidate = rel;
+    auto it = p->pkg.files.find(candidate);
+    if (it == p->pkg.files.end()) {
+      candidate = assetsDir + "/" + rel;
+      it = p->pkg.files.find(candidate);
+    }
+    if (it == p->pkg.files.end()) return false;
+    content = it->second;
+    contentType = contentTypeFromPath(candidate);
+    isEntry = (rel == "index.html");
+    return true;
+  }
+  return false;
+}
+
+std::vector<PluginProviderDef> PluginManager::listProviderDefs() const {
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  std::vector<PluginProviderDef> out;
+  for (const auto& kv : impl_->providersByPlugin) {
+    for (const auto& def : kv.second) out.push_back(def);
+  }
+  return out;
+}
+
+bool PluginManager::hasProviderProtocol(const std::string& protocol) const {
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  for (const auto& kv : impl_->providersByPlugin) {
+    for (const auto& def : kv.second) {
+      if (def.id == protocol || def.protocol == protocol) return true;
+    }
+  }
+  return false;
+}
+
+bool PluginManager::invokeProviderDefFn(const std::string& pluginId, int defIndex,
+                                        const std::string& member,
+                                        const std::vector<Json::Value>& args, Json::Value& out,
+                                        std::string& errorCode, std::string& errorMessage) {
+  errorCode.clear();
+  errorMessage.clear();
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  for (auto& p : impl_->jsProviders) {
+    if (p->descInfo.id != pluginId) continue;
+    int timeout = impl_->cfg.plugins.js_timeout_ms * 10;
+    bool ok = false;
+    bool ran = p->worker->run(
+        [&]() {
+          ok = p->js->invokeProviderDef(defIndex, member, args, out, errorCode, errorMessage,
+                                        timeout);
+        },
+        timeout);
+    if (!ran) {
+      errorCode = "plugin_timeout";
+      errorMessage = "plugin provider hook exceeded worker timeout";
+      return false;
+    }
+    return ok;
+  }
+  errorCode = "plugin_not_found";
+  errorMessage = "plugin not found";
+  return false;
+}
+
+PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
+  PluginTaskOutcome outcome;
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  JsExtensionProvider* prov = nullptr;
+  for (auto& p : impl_->jsProviders) {
+    if (p->descInfo.id == ctx.pluginId) {
+      prov = p.get();
+      break;
+    }
+  }
+  if (!prov) {
+    // Fall back to any plugin that exports onPluginTask.
+    for (auto& p : impl_->jsProviders) {
+      if (p->loaded.load() && p->js && p->js->hasExport("onPluginTask")) {
+        prov = p.get();
+        break;
+      }
+    }
+  }
+  if (!prov || !prov->loaded.load()) {
+    outcome.error = "plugin_task_unavailable";
+    return outcome;
+  }
+  if (prov->stopping.load()) {
+    outcome.error = "plugin_unloading";
+    return outcome;
+  }
+  Json::Value arg(Json::objectValue);
+  arg["plugin_id"] = prov->descriptor().id;
+  arg["task_id"] = ctx.taskId;
+  arg["task_type"] = ctx.taskType;
+  arg["account_id"] = ctx.accountId;
+  arg["provider_key_id"] = ctx.providerKeyId;
+  arg["auth_style"] = ctx.authStyle.empty() ? "bearer" : ctx.authStyle;
+  arg["request"] = ctx.requestSnapshot;
+  // The provider API key is exposed to the plugin only as an opaque secret
+  // reference; fetch() resolves it into the outbound header without the
+  // plaintext ever entering a JS variable.
+  if (!ctx.providerKey.empty()) {
+    Json::Value ref(Json::objectValue);
+    ref["name"] = "__task_auth_value";
+    ref["__mr_secret_ref"] = true;
+    arg["auth_value"] = ref;
+  }
+  Json::Value out;
+  std::string errCode, errMsg;
+  bool ok = false;
+  int timeoutMs = impl_->cfg.plugins.js_timeout_ms * 20;
+  bool ran = prov->worker->run(
+      [&]() {
+        std::string authValue;
+        if (!ctx.providerKey.empty()) {
+          authValue = (ctx.authStyle == "x-api-key") ? ctx.providerKey
+                                                      : ("Bearer " + ctx.providerKey);
+        }
+        prov->js->setTaskSecretValue(authValue);
+        if (prov->js->hasExport("onPluginTask")) {
+          ok = prov->js->callExport("onPluginTask", {arg}, out, errCode, errMsg, timeoutMs);
+        } else if (prov->js->hasExport("checkin") || prov->js->hasExport("balance")) {
+          ok = prov->js->callExport(ctx.taskType, {arg, prov->lifecycleJson()}, out, errCode,
+                                    errMsg, timeoutMs);
+        } else {
+          errCode = "plugin_task_unavailable";
+          errMsg = "plugin does not export onPluginTask or checkin/balance";
+        }
+        prov->js->setTaskSecretValue("");
+      },
+      timeoutMs + 1000);
+  if (!ran) {
+    outcome.error = "plugin_timeout";
+    outcome.retryable = true;
+    return outcome;
+  }
+  if (!ok) {
+    outcome.error = errCode + ": " + errMsg;
+    outcome.retryable = (errCode == "plugin_timeout" || errCode == "plugin_error");
+    return outcome;
+  }
+  if (out.isObject()) {
+    outcome.ok = out.isMember("ok") && out["ok"].isBool() ? out["ok"].asBool() : true;
+    outcome.retryable = out.isMember("retryable") && out["retryable"].isBool()
+                            ? out["retryable"].asBool()
+                            : false;
+    outcome.httpStatus = out.isMember("httpStatus") && out["httpStatus"].isNumeric()
+                             ? out["httpStatus"].asInt()
+                             : 0;
+    outcome.result = out.isMember("result") ? out["result"] : out;
+    if (out.isMember("error")) {
+      outcome.error = out["error"].isString() ? out["error"].asString() : dumpJson(out["error"]);
+    }
+  } else {
+    outcome.ok = true;
+  }
+  return outcome;
+}
+
+bool PluginManager::hasTaskHandler(const std::string& taskType) const {
+  (void)taskType;
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  for (auto& p : impl_->jsProviders) {
+    if (!p->loaded.load() || !p->js) continue;
+    if (p->js->hasExport("onPluginTask") || p->js->hasExport("checkin") ||
+        p->js->hasExport("balance")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void PluginManager::runDueTimers() {
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  if (impl_->stopping.load()) return;
+  int64_t now = monotonicMs();
+  for (auto& p : impl_->jsProviders) {
+    if (!p->loaded.load() || !p->js) continue;
+    std::vector<PluginJsRuntime::DueTimer> due;
+    p->worker->run([&]() { due = p->js->takeDueTimers(now); }, 50);
+    for (const auto& t : due) {
+      std::string err;
+      p->worker->run(
+          [&]() { p->js->invokeTimer(t.id, err); }, impl_->cfg.plugins.js_timeout_ms + 500);
+      if (err == "timer_overlap" && impl_->log) {
+        impl_->log("plugin timer_overlap skipped: plugin=" + p->descInfo.id);
+      }
+    }
+  }
 }
 
 } // namespace mr

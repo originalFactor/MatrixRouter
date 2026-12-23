@@ -1,0 +1,10 @@
+{
+  "id": "provider-demo",
+  "name": "自定义供应商示例",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "type": "quickjs",
+  "capabilities": ["provider_register", "provider_custom_protocol", "log", "config_schema"],
+  "priority": 100,
+  "fail_policy": "fail_open"
+}

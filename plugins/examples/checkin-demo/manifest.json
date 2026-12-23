@@ -1,0 +1,34 @@
+{
+  "id": "checkin-demo",
+  "name": "签到示例",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "type": "quickjs",
+  "capabilities": [
+    "outbound_fetch",
+    "persistent_kv",
+    "timers",
+    "provider_context",
+    "secrets",
+    "log",
+    "config_schema",
+    "route_register",
+    "frontend_assets"
+  ],
+  "net_allowlist": ["*"],
+  "allow_private": true,
+  "frontend": {
+    "assetsDir": "web",
+    "navLabel": "签到",
+    "navKey": "checkin"
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "interval_minutes": { "type": "integer", "minimum": 1, "default": 1440 },
+      "auto_schedule": { "type": "boolean", "default": true }
+    }
+  },
+  "priority": 100,
+  "fail_policy": "fail_open"
+}

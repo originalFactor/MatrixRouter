@@ -53,29 +53,41 @@ struct AdminConfig {
   int api_rate_limit_per_minute = 600;
 };
 
-struct SidecarConfig {
-  bool enabled = false;
-  std::string token_env = "MATRIXROUTER_SIDECAR_TOKEN";
-  int lease_seconds = 60;
-  bool allow_non_loopback = false;
-  int scheduler_interval_seconds = 30;
-  int max_attempts = 5;
-  std::string sidecar_url = "http://127.0.0.1:8090";
-};
-
 struct PluginsConfig {
   struct Entry {
     std::string id;
     std::string path;
     std::string factory_id = "default";
     std::string sha256;
-    uint32_t granted_capabilities = 0;
+    uint32_t granted_capabilities = 0;   // legacy ABI v1 bits
+    uint32_t granted_capabilities_v2 = 0; // extended capability bits
     std::string config_json = "{}";
     std::string fail_policy; // "" = use default; "fail_open" | "fail_closed"
+    int priority = 100;
+    std::string kind; // "" = auto; "native" | "quickjs"
+    std::vector<std::string> net_allowlist;
+    bool allow_private = false;
+    std::vector<std::string> secrets; // secret names injected from env at startup
+    std::string secret_env_prefix;    // optional env prefix override
   };
   bool enabled = false;
   int slow_hook_warn_ms = 50;
   int timeout_ms = 500;
+  int js_timeout_ms = 500;
+  int circuit_breaker_seconds = 30;
+  int error_budget = 5;
+  int error_budget_window_seconds = 60;
+  int max_quickjs_plugins = 32;
+  int js_memory_mb = 64;
+  int js_stack_kb = 1024;
+  int js_fetch_timeout_ms = 10000;
+  size_t kv_max_bytes = 4 * 1024 * 1024;
+  int timer_poll_ms = 250;
+  bool timer_catch_up = false;
+  int max_task_attempts = 5;
+  int route_rate_limit_per_minute = 60;
+  size_t route_max_response_bytes = 1024 * 1024;
+  size_t route_max_body_bytes = 1024 * 1024;
   std::string observation_fail_policy = "fail_open";
   std::vector<Entry> entries;
 };
@@ -107,7 +119,6 @@ struct Config {
   SessionConfig session;
   AccountingConfig accounting;
   AdminConfig admin;
-  SidecarConfig sidecar;
   PluginsConfig plugins;
   RetentionConfig retention;
 

@@ -17,8 +17,16 @@ export function toast(message, type = "info") {
 export function routeName() {
   const path = store.path.replace(/\/+$/, "") || "/admin";
   if (path === "/admin") return "dashboard";
+  if (path.startsWith("/admin/plugin/")) return "plugin-frame";
   if (path.startsWith("/admin/")) return path.slice("/admin/".length).split("/")[0] || "dashboard";
   return "dashboard";
+}
+
+export function pluginIdFromPath() {
+  const path = store.path.replace(/\/+$/, "");
+  const prefix = "/admin/plugin/";
+  if (!path.startsWith(prefix)) return "";
+  return decodeURIComponent(path.slice(prefix.length).split("/")[0] || "");
 }
 
 export function navigate(path) {
@@ -39,6 +47,8 @@ export function isAdmin() {
   return store.user?.role === "admin";
 }
 
+export const PLUGIN_NAVS = reactive([]);
+
 export const NAV_ITEMS = [
   { name: "dashboard", labelKey: "nav.dashboard", icon: "LayoutDashboard", admin: true },
   { name: "users", labelKey: "nav.users", icon: "Users", admin: true },
@@ -48,7 +58,6 @@ export const NAV_ITEMS = [
   { name: "pricing", labelKey: "nav.pricing", icon: "Tags", admin: true },
   { name: "requests", labelKey: "nav.requests", icon: "ListChecks", admin: true },
   { name: "sessions", labelKey: "nav.sessions", icon: "MessagesSquare", admin: true },
-  { name: "sidecar", labelKey: "nav.sidecar", icon: "RadioTower", admin: true },
   { name: "plugins", labelKey: "nav.plugins", icon: "Puzzle", admin: true },
   { name: "audit", labelKey: "nav.audit", icon: "ScrollText", admin: true },
   { name: "account", labelKey: "nav.account", icon: "UserCircle", admin: false },

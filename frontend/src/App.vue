@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import { Loader2Icon, MenuIcon } from "@lucide/vue";
 import { api } from "./api.js";
 import { t } from "./i18n.js";
-import { NAV_ITEMS, isAdmin, navigate, routeName, store } from "./store.js";
+import { NAV_ITEMS, PLUGIN_NAVS, isAdmin, navigate, pluginIdFromPath, routeName, store } from "./store.js";
 import { theme } from "./lib/theme.js";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -22,10 +22,10 @@ import RoutingView from "./views/RoutingView.vue";
 import PricingView from "./views/PricingView.vue";
 import RequestsView from "./views/RequestsView.vue";
 import SessionsView from "./views/SessionsView.vue";
-import SidecarView from "./views/SidecarView.vue";
 import PluginsView from "./views/PluginsView.vue";
 import AuditView from "./views/AuditView.vue";
 import AccountView from "./views/AccountView.vue";
+import PluginFrameView from "./views/PluginFrameView.vue";
 
 const VIEWS = {
   dashboard: DashboardView,
@@ -36,10 +36,10 @@ const VIEWS = {
   pricing: PricingView,
   requests: RequestsView,
   sessions: SessionsView,
-  sidecar: SidecarView,
   plugins: PluginsView,
   audit: AuditView,
   account: AccountView,
+  "plugin-frame": PluginFrameView,
 };
 
 const mobileNavOpen = ref(false);
@@ -50,16 +50,22 @@ const showLogin = computed(() => !store.user && !showInvite.value);
 const effectiveRoute = computed(() => {
   if (!store.user) return "dashboard";
   if (!admin.value) return "account";
+  if (route.value === "plugin-frame") return "plugin-frame";
   return VIEWS[route.value] ? route.value : "dashboard";
 });
 const currentView = computed(() => VIEWS[effectiveRoute.value] || DashboardView);
 const activeLabel = computed(() => {
+  if (effectiveRoute.value === "plugin-frame") {
+    const p = PLUGIN_NAVS.find((f) => pluginIdFromPath.value === f.plugin_id);
+    return p?.navLabel || "Plugin";
+  }
   const item = NAV_ITEMS.find((i) => i.name === effectiveRoute.value);
   return item ? t(item.labelKey) : t("nav.dashboard");
 });
 
 function go(item) {
-  navigate(item.name === "dashboard" ? "/admin/" : `/admin/${item.name}`);
+  if (item.path) navigate(item.path);
+  else navigate(item.name === "dashboard" ? "/admin/" : `/admin/${item.name}`);
 }
 
 function onMobileNavigate(item) {
@@ -83,6 +89,19 @@ async function logout() {
   navigate("/admin/login");
 }
 
+async function loadPluginFrontends() {
+  if (!isAdmin()) {
+    PLUGIN_NAVS.splice(0, PLUGIN_NAVS.length);
+    return;
+  }
+  try {
+    const res = await api("/admin/api/plugin-frontends");
+    PLUGIN_NAVS.splice(0, PLUGIN_NAVS.length, ...(res.frontends || []));
+  } catch {
+    PLUGIN_NAVS.splice(0, PLUGIN_NAVS.length);
+  }
+}
+
 onMounted(async () => {
   try {
     const res = await api("/admin/api/auth/me");
@@ -90,6 +109,7 @@ onMounted(async () => {
   } catch {
     store.user = null;
   }
+  await loadPluginFrontends();
   store.ready = true;
   if (store.user) {
     if (route.value === "login" || route.value === "invite") {

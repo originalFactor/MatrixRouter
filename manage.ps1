@@ -244,17 +244,6 @@ function Invoke-Publish {
             throw "CTest failed (exit code $LASTEXITCODE)."
         }
 
-        Write-Step "Running sidecar tests"
-        Push-Location (Join-Path $root "sidecar")
-        try {
-            & node --test test/
-            if ($LASTEXITCODE -ne 0) {
-                throw "Sidecar tests failed (exit code $LASTEXITCODE)."
-            }
-        } finally {
-            Pop-Location
-        }
-
         Write-Step "Running live e2e tests"
         & node (Join-Path $root "scripts\e2e_test.mjs")
         if ($LASTEXITCODE -ne 0) {
@@ -281,7 +270,7 @@ function Invoke-Publish {
         if (Test-Path $src) { Copy-Item $src $pluginsDir }
     }
 
-    foreach ($dir in @("sidecar\src", "docs", "migrations", "plugin-sdk", "assets")) {
+    foreach ($dir in @("docs", "migrations", "plugin-sdk", "assets", "plugins")) {
         $src = Join-Path $root $dir
         if (Test-Path $src) {
             $dest = Join-Path $stage $dir
@@ -289,7 +278,6 @@ function Invoke-Publish {
             Copy-Item -Recurse $src $dest
         }
     }
-    Copy-Item (Join-Path $root "sidecar\package.json") (Join-Path $stage "sidecar")
     Copy-Item (Join-Path $root "config.example.json") $stage
     Copy-Item (Join-Path $root "README.md") $stage
     Copy-Item (Join-Path $root "README-en.md") $stage
@@ -420,7 +408,7 @@ function Show-Usage {
         "",
         "Options:",
         "  -Version <ver>        Release version for publish (default: 0.1.0).",
-        "  -SkipTests            Skip CTest, sidecar tests, and e2e during publish.",
+        "  -SkipTests            Skip CTest and e2e during publish.",
         "  -Config <path>        Gateway config for dev (default: config.json, then config.example.json).",
         "  -AdminPassword <pw>   First-admin bootstrap password for dev (default: env or local dev value).",
         "  -SkipFrontend         Skip the frontend build during build and dev.",

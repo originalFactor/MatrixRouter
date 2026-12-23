@@ -4,14 +4,14 @@
 
 | 文档 | 内容 |
 |---|---|
-| [`admin-api.md`](admin-api.md) | 管理 API `/admin/api/*` 全端点参考（认证、用户、钱包、供应商、密钥、路由、定价、请求、审计、统计、会话、sidecar、插件） |
+| [`admin-api.md`](admin-api.md) | 管理 API `/admin/api/*` 全端点参考（认证、用户、钱包、供应商、密钥、路由、定价、请求、审计、统计、会话、插件） |
 | [`gateway-api.md`](gateway-api.md) | 网关调用 `/v1/*`、API 密钥鉴权、请求/响应头、错误码、流式与 WebSocket |
 | [`protocol.md`](protocol.md) | 统一 IR、三协议入口/出口、跨协议转换、Responses WebSocket |
 | [`routing.md`](routing.md) | 候选选择、重试与提交边界、冷却与失效、并发与限流 |
 | [`billing.md`](billing.md) | 预付钱包、只追加账本、预留/结算、usage 来源、价格版本 |
 | [`providers.md`](providers.md) | 供应商模板/账户/密钥池、加密存储、能力位、上游传输 |
 | [`sessions.md`](sessions.md) | 会话续接、压缩规则、TTL 与删除、`previous_response_id` |
-| [`sidecar.md`](sidecar.md) | 签到/余额 sidecar 架构、配置、任务与内部 API |
+| [`plugins-quickjs.md`](plugins-quickjs.md) | QuickJS 插件运行时、包格式、能力清单、JS 宿主 API、线程模型与签到示例（取代原 sidecar） |
 | [`plugins.md`](plugins.md) | 原生 C ABI v1 插件：能力位、加载校验、钩子、fail 策略 |
 | [`security.md`](security.md) | 主密钥、供应商密钥加密、账号/API key 访问控制、审计 |
 | [`admin-ui.md`](admin-ui.md) | 内嵌 Vue 3 管理后台页面、路由、构建与嵌入 |

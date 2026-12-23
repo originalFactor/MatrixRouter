@@ -17,7 +17,6 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const E2E_DIR = path.join(ROOT, "build", "e2e");
 const BINARY = path.join(ROOT, "build", process.platform === "win32" ? "matrixrouter.exe" : "matrixrouter");
 const ADMIN_PASSWORD = "E2eAdminPass!";
-const SIDECAR_TOKEN = "e2e-sidecar-token";
 
 let assertionCount = 0;
 function ok(cond, message) {
@@ -126,7 +125,7 @@ function runProcess(command, args, { cwd, env, timeoutMs = 20000 } = {}) {
   });
 }
 
-async function startGateway({ port, dbPath, keyPath, plugins, logName, sidecar = true }) {
+async function startGateway({ port, dbPath, keyPath, plugins, logName }) {
   const config = {
     listen: "127.0.0.1",
     port,
@@ -135,13 +134,6 @@ async function startGateway({ port, dbPath, keyPath, plugins, logName, sidecar =
     master_key_file: keyPath,
     log_level: "info",
     gateway: { worker_threads: 4, default_max_attempts: 3 },
-    sidecar: {
-      enabled: sidecar,
-      token_env: "MATRIXROUTER_SIDECAR_TOKEN",
-      allow_non_loopback: false,
-      lease_seconds: 30,
-      scheduler_interval_seconds: 3600,
-    },
     plugins: plugins || { enabled: false },
   };
   const cfgPath = path.join(E2E_DIR, `${logName}.config.json`);
@@ -153,7 +145,6 @@ async function startGateway({ port, dbPath, keyPath, plugins, logName, sidecar =
     env: {
       ...process.env,
       MATRIXROUTER_ADMIN_PASSWORD: ADMIN_PASSWORD,
-      MATRIXROUTER_SIDECAR_TOKEN: SIDECAR_TOKEN,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -426,12 +417,39 @@ async function main() {
 
   try {
     console.log(`[e2e] mock upstream ${mockBase}; gateway port ${mainPort}`);
+    const checkinDir = path.join(ROOT, "plugins", "examples", "checkin-demo");
+    const mainPlugins = {
+      enabled: true,
+      timeout_ms: 500,
+      js_timeout_ms: 3000,
+      slow_hook_warn_ms: 50,
+      observation_fail_policy: "fail_open",
+      allow: [
+        {
+          id: "checkin-demo",
+          path: checkinDir.replace(/\\/g, "/"),
+          granted_capabilities: [
+            "log",
+            "metrics",
+            "request_kv",
+            "outbound_fetch",
+            "persistent_kv",
+            "timers",
+            "provider_context",
+            "secrets",
+            "config_schema",
+            "route_register",
+            "frontend_assets",
+          ],
+        },
+      ],
+    };
     gw = await startGateway({
       port: mainPort,
       dbPath: path.join("build", "e2e", "main.db"),
       keyPath: path.join("build", "e2e", "main.key"),
       logName: "gateway",
-      sidecar: true,
+      plugins: mainPlugins,
     });
     const base = gw.base;
     const adminToken = await login(base, "admin", ADMIN_PASSWORD);
@@ -744,7 +762,7 @@ async function main() {
     ws.close();
     console.log("[e2e] responses websocket ok");
 
-    // 8. Sidecar live integration ------------------------------------------
+    // 8. QuickJS plugin check-in/balance integration ------------------------
     await adminReq(base, adminToken, "PATCH", `/admin/api/provider-accounts/${providers.chat.acct.id}`, {
       nonsecret_config: {
         sidecar: {
@@ -752,7 +770,7 @@ async function main() {
             url: `${mockBase}/checkin`,
             method: "POST",
             headers: { "X-Sidecar-Test": "1" },
-            body: { hello: "sidecar" },
+            body: { hello: "checkin-plugin" },
           },
           balance: {
             url: `${mockBase}/balance`,
@@ -763,6 +781,11 @@ async function main() {
         },
       },
     });
+    // Wait until the plugin is loaded and able to run tasks.
+    await waitFor(async () => {
+      const pl = await adminReq(base, adminToken, "GET", "/admin/api/plugins");
+      return pl.plugins.some((p) => p.id === "checkin-demo" && p.status === "loaded");
+    }, 10000);
     await adminReq(base, adminToken, "POST", `/admin/api/provider-accounts/${providers.chat.acct.id}/tasks`, {
       type: "checkin",
       idempotency_key: `e2e-checkin-${Date.now()}`,
@@ -771,37 +794,25 @@ async function main() {
       type: "balance",
       idempotency_key: `e2e-balance-${Date.now()}`,
     });
-    const sidecarState = path.join(E2E_DIR, "sidecar-state.json");
-    const sidecarEnv = {
-      ...process.env,
-      MR_GATEWAY_URL: base,
-      MATRIXROUTER_SIDECAR_TOKEN: SIDECAR_TOKEN,
-      MR_SIDECAR_STATE: sidecarState,
-      MR_SIDECAR_POLL_MS: "50",
-    };
-    for (let i = 0; i < 2; i++) {
-      const run = await runProcess(
-        process.execPath,
-        [path.join("sidecar", "src", "index.mjs"), "--once"],
-        { cwd: ROOT, env: sidecarEnv, timeoutMs: 20000 },
-      );
-      if (run.status !== 0) {
-        throw new Error(`sidecar run ${i} failed (${run.status}): ${run.stdout}\n${run.stderr}`);
-      }
-    }
-    const sidecarReqs = mock.state.requests.filter((r) => r.path === "/checkin" || r.path === "/balance");
-    eq(sidecarReqs.length, 2, "sidecar executed checkin and balance");
+    // The gateway's plugin task scheduler runs every 5s; wait for completion.
+    const tasks = await waitFor(async () => {
+      const res = await adminReq(base, adminToken, "GET", "/admin/api/plugin-tasks?limit=50");
+      const done = res.tasks.filter((t) => t.task_type === "checkin" || t.task_type === "balance")
+        .filter((t) => t.status === "completed" || t.status === "failed");
+      return done.length >= 2 ? done : null;
+    }, 30000);
+    const completed = tasks.filter((t) => t.status === "completed");
+    ok(completed.length >= 2, "plugin tasks completed");
+    const scReqs = mock.state.requests.filter((r) => r.path === "/checkin" || r.path === "/balance");
+    eq(scReqs.length, 2, "plugin executed checkin and balance");
     ok(
-      sidecarReqs.every((r) => r.headers.authorization === "Bearer sk-e2e-key"),
-      "sidecar sent decrypted provider key",
+      scReqs.every((r) => r.headers.authorization === "Bearer sk-e2e-key"),
+      "plugin sent decrypted provider key",
     );
     ok(
-      sidecarReqs.every((r) => typeof r.headers["idempotency-key"] === "string" && r.headers["idempotency-key"].length > 0),
-      "sidecar sent idempotency key",
+      scReqs.every((r) => typeof r.headers["idempotency-key"] === "string" && r.headers["idempotency-key"].length > 0),
+      "plugin sent idempotency key",
     );
-    const tasks = await adminReq(base, adminToken, "GET", "/admin/api/sidecar/tasks?limit=50");
-    const completed = tasks.tasks.filter((t) => t.status === "completed");
-    ok(completed.length >= 2, "sidecar tasks completed");
     const chatAcct = await adminReq(
       base,
       adminToken,
@@ -811,7 +822,21 @@ async function main() {
     ok(chatAcct.last_checkin_at, "account last_checkin_at updated");
     eq(chatAcct.balance_micros, 12_500_000, "account balance_micros updated (12.5 * 1e6)");
     eq(chatAcct.balance_currency, "CNY", "account balance currency updated");
-    console.log("[e2e] sidecar ok");
+    // Plugin route and frontend asset are reachable with CSP headers.
+    const lastCheckin = await apiFetch(base, "/p-checkin-demo/api/last-checkin", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    eq(lastCheckin.status, 200, "plugin route returns 200");
+    const frontend = await apiFetch(base, "/plugins/checkin-demo/index.html");
+    eq(frontend.status, 200, "plugin frontend entry served");
+    ok(
+      (frontend.headers.get("content-security-policy") || "").includes("frame-ancestors 'self'"),
+      "plugin frontend has CSP header",
+    );
+    // The removed sidecar internal endpoint must be gone.
+    const noSidecar = await apiFetch(base, "/internal/sidecar/heartbeat", { method: "POST", body: {} });
+    ok(noSidecar.status === 404 || noSidecar.status === 405, "sidecar internal endpoint removed");
+    console.log("[e2e] checkin plugin ok");
 
     // 9. Auth and balance errors -------------------------------------------
     const noKey = await apiFetch(base, "/v1/models");
@@ -878,6 +903,12 @@ async function main() {
           granted_capabilities: caps,
           fail_policy: "fail_open",
         },
+        {
+          id: "provider-demo",
+          path: path.join(ROOT, "plugins", "examples", "provider-demo").replace(/\\/g, "/"),
+          granted_capabilities: ["provider_register", "provider_custom_protocol", "log", "config_schema"],
+          fail_policy: "fail_open",
+        },
       ],
     };
     gw2 = await startGateway({
@@ -907,12 +938,62 @@ async function main() {
     eq(pChat.status, 200, `chat request with plugins (${pChat.text})`);
     const pluginList = await adminReq(gw2.base, adminToken2, "GET", "/admin/api/plugins");
     const loaded = pluginList.plugins.filter((p) => p.status === "loaded");
-    eq(loaded.length, 2, `both C and C++ plugins loaded (${JSON.stringify(pluginList.plugins)})`);
-    for (const p of loaded) {
+    const nativeLoaded = loaded.filter((p) => p.kind === "native");
+    eq(nativeLoaded.length, 2, `both C and C++ plugins loaded (${JSON.stringify(pluginList.plugins)})`);
+    ok(loaded.some((p) => p.id === "provider-demo" && p.kind === "quickjs"), "provider-demo quickjs plugin loaded");
+    for (const p of nativeLoaded) {
       ok(p.hook_calls > 0, `plugin ${p.id} hooks called (${p.hook_calls})`);
       eq(p.active_calls, 0, `plugin ${p.id} no active calls after request`);
     }
     console.log("[e2e] plugins ok");
+
+    // 12. Custom providers (phase 4): mode A (built-in protocol adapter) and
+    //     mode B (custom protocol buildRequest/parseResponse).
+    {
+      const pl2 = await adminReq(gw2.base, adminToken2, "GET", "/admin/api/plugins");
+      ok(pl2.plugins.some((p) => p.id === "provider-demo" && p.status === "loaded"), "provider-demo plugin loaded");
+      const mkProvider = async (name, protocol, models) => {
+        const tpl = await adminReq(gw2.base, adminToken2, "POST", "/admin/api/provider-templates", {
+          name,
+          protocol,
+          base_url: `${mockBase}`,
+          auth_style: "bearer",
+          capabilities: { stream: true, tools: true, json_mode: true, models },
+          model_mapping: {},
+        });
+        const acct = await adminReq(gw2.base, adminToken2, "POST", "/admin/api/provider-accounts", {
+          template_id: tpl.id,
+          name: `${name}-acct`,
+        });
+        await adminReq(gw2.base, adminToken2, "POST", `/admin/api/provider-accounts/${acct.id}/keys`, {
+          name: "k1",
+          secret: "sk-e2e-key",
+        });
+        return { tpl, acct };
+      };
+      await mkProvider("demo-a", "demo-chat", ["demo-model"]);
+      const modeA = await apiFetch(gw2.base, "/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${dave.apiKey}` },
+        body: { model: "demo-model", stream: false, messages: [{ role: "user", content: "hi" }] },
+      });
+      eq(modeA.status, 200, `custom provider mode A returns 200 (${modeA.text})`);
+      ok(modeA.text.includes("custom-mode-a"), "mode A response text transformed by endpoint template");
+      const aReq = mock.state.requests.find((r) => r.path === "/custom/chat");
+      ok(aReq && aReq.headers["x-demo-provider"] === "mode-a", "mode A transform header observed");
+
+      await mkProvider("demo-b", "demo-custom", ["demo-custom-model"]);
+      const modeB = await apiFetch(gw2.base, "/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${dave.apiKey}` },
+        body: { model: "demo-custom-model", stream: false, messages: [{ role: "user", content: "hi" }] },
+      });
+      eq(modeB.status, 200, `custom provider mode B returns 200 (${modeB.text})`);
+      ok(modeB.text.includes("custom-mode-b"), `mode B parseResponse produced client response text (${modeB.text})`);
+      const bReq = mock.state.requests.find((r) => r.path === "/custom/proto");
+      ok(bReq && typeof bReq.headers.authorization === "string", "mode B request carried auth header");
+      console.log("[e2e] custom providers ok");
+    }
 
     console.log(`\nE2E OK: ${assertionCount} assertions passed`);
   } finally {

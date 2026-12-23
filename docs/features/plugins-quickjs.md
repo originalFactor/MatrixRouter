@@ -1,0 +1,111 @@
+# QuickJS 插件与签到示例
+
+QuickJS（quickjs-ng）作为二级插件运行时内嵌在网关进程中，与原生 ABI v1 插件共用同一套内部扩展接口、能力授权与失败策略。Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删除；签到/余额逻辑迁为 QuickJS 插件示例 `plugins/examples/checkin-demo/`。
+
+决策记录见 `docs/decisions.md` #16–#19。原生 ABI 见 `docs/features/plugins.md`。
+
+## 1. 包格式与加载
+
+- 插件以**目录**或 `.zip` 归档分发，`plugins.allow[]` 的 `path` 指向目录/zip（`.dll/.so/.dylib` 视为原生）。
+- `manifest.json`：
+
+```json
+{
+  "id": "checkin-demo",
+  "name": "签到示例",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "type": "quickjs",
+  "capabilities": ["outbound_fetch", "persistent_kv", "timers", "provider_context", "log", "config_schema", "route_register", "frontend_assets"],
+  "net_allowlist": ["api.example.com", ".example.org"],
+  "frontend": { "assetsDir": "web", "navLabel": "签到", "navKey": "checkin" },
+  "config_schema": { "type": "object", "properties": { "interval_minutes": { "type": "integer", "default": 1440 } } },
+  "priority": 100,
+  "fail_policy": "fail_open"
+}
+```
+
+- 校验：`id` 匹配 `[a-z0-9][a-z0-9._-]{1,63}`；`entry` 必须位于包内（拒绝 `..`/绝对路径/符号链接）；`allow[].sha256` 可选，对整包摘要（manifest + 文件列表）校验；`capabilities` 必须在 `granted_capabilities` 之内，否则拒绝并写审计 `plugin_capability_denied`；`config_schema` 校验最终配置（`allow[].config` 与 `plugin_config` 管理配置合并）。
+- 每个插件独立 `JSRuntime` + `JSContext`：`JS_SetMemoryLimit`（`plugins.js_memory_mb`，默认 64）、`JS_SetMaxStackSize`、`JS_SetInterruptHandler`（超过 `plugins.js_timeout_ms` 即中止）。仅提供宿主模块 `"matrixrouter"` 与包内相对 `.js/.mjs` 模块，不加载 `std/`、`os/`，不允许外部网络 import。
+
+## 2. 配置（`plugins` 段）
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `plugins.enabled` | `false` | 总开关 |
+| `plugins.timeout_ms` | `500` | 原生钩子超时/慢调用阈值 |
+| `plugins.js_timeout_ms` | `500` | QuickJS 钩子/导出函数执行超时 |
+| `plugins.slow_hook_warn_ms` | `50` | 慢钩子日志阈值 |
+| `plugins.circuit_breaker_seconds` | `30` | 熔断持续秒数 |
+| `plugins.error_budget` / `error_budget_window_seconds` | `5` / `60` | 窗口内连续错误阈值，触发熔断 |
+| `plugins.max_quickjs_plugins` | `32` | QuickJS 插件数量上限（每插件一个线程） |
+| `plugins.js_memory_mb` / `js_stack_kb` | `64` / `1024` | 运行时内存/栈上限 |
+| `plugins.js_fetch_timeout_ms` | `10000` | 宿主 fetch 默认超时 |
+| `plugins.kv_max_bytes` | `4194304` | 每插件持久 KV 配额 |
+| `plugins.timer_poll_ms` | `250` | 定时器扫描周期 |
+| `plugins.route_rate_limit_per_minute` | `60` | 插件路由默认限流 |
+| `plugins.route_max_body_bytes` / `route_max_response_bytes` | `1MiB` / `1MiB` | 插件路由请求/响应上限 |
+| `plugins.observation_fail_policy` | `fail_open` | 观察钩子默认失败策略 |
+| `plugins.allow[]` | `[]` | 白名单：`id, path, sha256?, granted_capabilities, config, fail_policy, priority, kind, net_allowlist, allow_private, secrets` |
+
+## 3. 能力清单
+
+`log, metrics, request_kv, candidate_select, request_header_modify, response_observe`（与 ABI v1 位等价）以及 `middleware_ingress, middleware_provider_selected, middleware_upstream_request, middleware_response_chunk, middleware_response_complete, route_register, frontend_assets, provider_register, provider_custom_protocol, outbound_fetch, persistent_kv, timers, config_schema, secrets, provider_context, user_context`。未授权调用返回 JS 异常 `code="capability_denied"`（原生侧 `GW_ERR_DENIED`）。能力位**不是**安全沙箱。
+
+## 4. JS 宿主模块 `"matrixrouter"`
+
+```js
+import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
+         registerRoute, registerFrontend, defineProvider } from "matrixrouter";
+```
+
+- `fetch(url, { method, headers, body, timeoutMs })`：宿主 `UpstreamConnection` 执行（不在 JS 线程阻塞），受 `net_allowlist` 约束；返回 `{status, ok, headers, text(), json(), bytes()}`。
+- `kv.get/set/delete/list`：持久 KV（`plugin_kv`，需 `persistent_kv`）。
+- `requestKv.get/set/delete`：请求期 KV（需 `request_kv`，仅钩子内有效）。
+- `log.debug/info/warn/error`，`metric(name, value, labels?)`，`config(key?)`。
+- `secret(name)`：返回不透明引用对象，仅在 `fetch` 的 headers/body 中由宿主解析为明文；未配置返回 `secret_not_found`。
+- `timer.setTimeout/setInterval/clear/cron(expr, cb)`：宿主调度，重入时跳过并记 `timer_overlap`。
+- `ctx`：当前调用上下文（`requestId, attemptNo, userId, model, protocol, stream, sessionId, provider?`），`user_context`/`provider_context` 门控。
+- `host.getUser/getUsageSummary/listProviderAccounts/getProviderAccount/reportCheckin/reportBalance`。
+- `registerRoute(method, path, {auth?: "admin"|"user"|"public", rateLimitPerMinute?, maxBodyBytes?}, handler)`：仅模块加载期调用；路径必须在 `/<ns>/api/` 下。
+- `registerFrontend({navLabel, navKey, icon, assetsDir})`：托管 `/<id>/assets` 与 `/plugins/<id>/index.html`。
+- `defineProvider(def)`：阶段 4 自定义供应商定义。
+
+**Middleware 导出约定**：模块命名导出 `onRequest / onProviderSelected / onUpstreamRequest / onResponseChunk / onResponseComplete / onLog`，或 `export default { middleware: { ingress, providerSelected, upstreamRequest, responseChunk, responseComplete, onLog }, hooks: {...} }`。返回值：`{continue: true}`、`{headers:{...}}`（`null` 表示删除，黑名单 header 报 `plugin_forbidden_header`）、`{abort: true, errorCode, errorMessage}`、`{drop: true}` / `{delta: "..."}`（ResponseChunk）、`{patch:{endpoint?, headers?, body?}}`（UpstreamRequest）、`{shortCircuit:{status, headers, body}}`（Ingress/Upstream）。
+
+## 5. 线程模型
+
+- 每个 QuickJS 插件有专用单线程 `PluginJsWorker`；所有钩子、路由 handler、定时回调、任务函数都在该线程执行。WorkerPool/Drogon IO 线程仅投递并带超时等待，**从不执行 JS**。
+- `fetch` 在插件专属 fetch 线程调用阻塞 `UpstreamConnection`，完成后再投递回 JS 线程 resolve Promise。
+- 定时器由 Drogon loop 每 `timer_poll_ms` 轮询触发；同一回调仍运行时跳过。
+- 插件路由/前端资源经 `backend/src/ingress/plugin_routes.cpp` 单通配 handler 分发；IO 线程仅做鉴权/限流/大小校验。
+
+## 6. 生命周期与管理 API
+
+- 启动：原生插件先加载，再加载 QuickJS 包（manifest → runtime → 执行入口 → 快照路由/前端/供应商登记 → 接入管线）。
+- 热重载/卸载仅限 QuickJS 插件：`POST /admin/api/plugins/{id}/reload`、`POST /admin/api/plugins/{id}/unload`（`requireAdmin`，写审计 `plugin_reloaded/plugin_unloaded`）；原生插件仍只启动加载（#11）。
+- 其它：`GET /admin/api/plugins`（含 `kind, priority, hooks_registered, routes, providers, circuit, frontend`）、`POST /admin/api/plugins/{id}/reset-circuit`、`POST /admin/api/plugins/{id}/config`、`GET /admin/api/plugin-frontends`、`GET /admin/api/plugin-tasks`、`POST /admin/api/plugin-tasks/{id}/cancel`、`POST /admin/api/provider-accounts/{id}/tasks`（手动触发，body `{type, plugin_id?, idempotency_key?}`）。
+
+## 7. 签到示例（checkin-demo）
+
+`plugins/examples/checkin-demo/`：
+
+- `manifest.json`：声明 `outbound_fetch, persistent_kv, timers, provider_context, secrets, log, config_schema, route_register, frontend_assets`。
+- `index.js`：导出 `onPluginTask(task)`，等价原 `sidecar.mjs::executeUpstream`：
+  - 方法默认签到 `POST`、余额 `GET`；`headers` 原样合并；
+  - 认证头通过宿主注入的 `task.auth_value` 引用（`bearer` → `Authorization: Bearer <key>`；`x-api-key` → `X-Api-Key`），明文不进入 JS 变量；
+  - 自动补 `Idempotency-Key`；
+  - `extractPath` 支持点路径与数组下标（`data.balance`、`data.0.balance`、`data[0].balance`）；
+  - `balance_micros = Math.round(numeric * scale)`；`currency = parsed.currency || parsed.balance_currency || config.currency`；
+  - 签到成功 `checked_in=true`；返回 `{ok, retryable, httpStatus, result, error}`；
+  - 路由 `GET /p-checkin-demo/api/last-checkin` 读取 `kv` 中最近结果；`web/index.html` 作为 iframe 前端入口。
+- 宿主调度器 `runPluginTaskScheduler`（`backend/src/plugins/scheduler.cpp`）每 5s 领取到期 `plugin_task`，在插件 JS 线程执行 `onPluginTask`，成功后把 `balance_micros/currency/checked_in` 写回 `provider_accounts`（`balance_micros/balance_currency/last_checkin_at/last_balance_at`）；可重试失败按 `min(300, 5*attempts²)` 秒退避（最多 `plugins.max_task_attempts`，默认 5）；同时扫描 `nonsecret_config.sidecar.<type>`（或 `nonsecret_config.<type>`）中 `enabled` 的配置按 `interval_minutes` 分桶去重入队（替代原 sidecar 调度）。
+
+**迁移步骤**（从旧 sidecar 升级）：
+
+1. 删除 sidecar 进程与 systemd/supervisor 单元，删除 `MATRIXROUTER_SIDECAR_TOKEN` 等环境变量。
+2. 从配置文件中删除 `sidecar` 段（旧段会被记为未知 key 警告并忽略，不阻断启动）。
+3. 在 `plugins.enabled=true` 下把 `plugins/examples/checkin-demo` 目录加入 `plugins.allow[]`，授予所需能力。
+4. 保留供应商账户 `nonsecret_config.sidecar.checkin/balance` 配置（兼容原结构）。
+5. 旧表 `sidecar_tasks/sidecar_state` 不再写入；确认无需历史后可 `DELETE FROM sidecar_tasks`。
+6. 管理后台 **Sidecar** 页面移除，任务改在 **Plugins** 页面查看/取消（`/admin/api/plugin-tasks`）。

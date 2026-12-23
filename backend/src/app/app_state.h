@@ -19,9 +19,9 @@
 #include "matrixrouter/identity/store.h"
 #include "matrixrouter/persistence/db.h"
 #include "matrixrouter/plugins/manager.h"
+#include "matrixrouter/plugins/plugin_store.h"
 #include "matrixrouter/provider/store.h"
 #include "matrixrouter/session/store.h"
-#include "matrixrouter/sidecar/store.h"
 
 namespace mr {
 
@@ -35,11 +35,10 @@ struct AppState {
   std::unique_ptr<ProviderStore> providers;
   std::unique_ptr<RequestStore> requests;
   std::unique_ptr<SessionStore> sessions;
-  std::unique_ptr<SidecarStore> sidecar;
   std::unique_ptr<PluginManager> plugins;
+  std::unique_ptr<PluginTaskStore> pluginTasks;
   std::unique_ptr<WorkerPool> pool;
   std::unique_ptr<GatewayExecutor> executor;
-  std::string sidecarToken;
   std::atomic<bool> shuttingDown{false};
   std::chrono::steady_clock::time_point startedAt;
 

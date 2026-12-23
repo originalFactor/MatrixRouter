@@ -262,6 +262,37 @@ export function createMockUpstream(options = {}) {
       return sendJson(res, 200, msg);
     }
 
+    // Phase 4 custom protocol / provider demo endpoints ----------------------
+    if (url.pathname === "/custom/chat" && req.method === "POST") {
+      if (req.headers.authorization !== `Bearer ${chatKey}`) {
+        return sendJson(res, 401, { error: { message: "bad bearer key" } });
+      }
+      startSse(res);
+      const created = Math.floor(Date.now() / 1000);
+      sseData(res, {
+        id: "chatcmpl-custom",
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [{ index: 0, delta: { role: "assistant", content: "custom-mode-a" }, finish_reason: null }],
+      });
+      sseData(res, {
+        id: "chatcmpl-custom",
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+      });
+      res.write("data: [DONE]\n\n");
+      return res.end();
+    }
+    if (url.pathname === "/custom/proto" && req.method === "POST") {
+      if (req.headers.authorization !== `Bearer ${chatKey}`) {
+        return sendJson(res, 401, { error: { message: "bad bearer key" } });
+      }
+      return sendJson(res, 200, { custom: true, text: "custom-mode-b", usage: { prompt_tokens: 4, completion_tokens: 3 } });
+    }
     sendJson(res, 404, { error: { message: `mock upstream: unknown path ${url.pathname}` } });
   });
 

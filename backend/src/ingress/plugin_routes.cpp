@@ -1,0 +1,226 @@
+#include "ingress/plugin_routes.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <drogon/drogon.h>
+
+#include "app/app_state.h"
+#include "ingress/http_helpers.h"
+#include "matrixrouter/core/util.h"
+#include "matrixrouter/plugins/manager.h"
+
+namespace mr {
+namespace {
+
+struct RateBucket {
+  int64_t windowStart = 0;
+  int count = 0;
+};
+
+// Per (plugin, route, user) fixed-window rate limiting for plugin routes.
+std::mutex g_rateMutex;
+std::map<std::string, RateBucket> g_rate;
+
+bool checkRateLimit(const std::string& key, int perMinute) {
+  if (perMinute <= 0) return true;
+  std::lock_guard<std::mutex> lock(g_rateMutex);
+  int64_t now = nowMs();
+  auto& b = g_rate[key];
+  if (b.windowStart == 0 || now - b.windowStart >= 60000) {
+    b.windowStart = now;
+    b.count = 0;
+  }
+  if (b.count >= perMinute) return false;
+  b.count++;
+  return true;
+}
+
+std::string upperMethod(const drogon::HttpRequestPtr& req) {
+  std::string m = req->methodString();
+  std::transform(m.begin(), m.end(), m.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+  return m;
+}
+
+struct AuthUser {
+  bool ok = false;
+  bool isAdmin = false;
+  std::string id;
+  std::string username;
+  std::string role;
+};
+
+AuthUser authenticatePluginRequest(const drogon::HttpRequestPtr& req) {
+  AuthUser out;
+  AppState& state = appState();
+  std::string token;
+  auto authHeader = req->getHeader("authorization");
+  if (startsWith(toLower(authHeader), "bearer ")) {
+    token = trim(authHeader.substr(7));
+  }
+  if (token.empty()) {
+    auto cookie = req->getCookie("mr_admin_session");
+    if (!cookie.empty()) token = cookie;
+  }
+  if (token.empty()) return out;
+  auto sess = state.identity->findAdminSessionByTokenHash(sha256Hex(token));
+  if (!sess) return out;
+  if (sess->expiresAt < nowIso()) return out;
+  auto user = state.identity->findUserById(sess->userId);
+  if (!user || user->status != "active") return out;
+  out.ok = true;
+  out.id = user->id;
+  out.username = user->username;
+  out.role = user->role;
+  out.isAdmin = user->role == "admin";
+  return out;
+}
+
+void setPluginAssetHeaders(const drogon::HttpResponsePtr& resp, bool isEntry) {
+  resp->addHeader("Content-Security-Policy",
+                  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                  "img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'self'");
+  resp->addHeader("X-Content-Type-Options", "nosniff");
+  if (isEntry) {
+    resp->addHeader("Cache-Control", "no-store");
+  } else {
+    resp->addHeader("Cache-Control", "public, max-age=31536000, immutable");
+  }
+}
+
+// Handles /<ns>/api/<tail> plugin routes. Returns false when the path is not a
+// plugin route (caller falls through to 404).
+bool handlePluginApi(const drogon::HttpRequestPtr& req, std::string& ns, std::string& tail) {
+  std::string path = req->path();
+  if (path.empty() || path[0] != '/') return false;
+  size_t apiPos = path.find("/api/");
+  if (apiPos == std::string::npos || apiPos < 2) return false;
+  ns = path.substr(1, apiPos - 1);
+  if (ns.find('/') != std::string::npos) return false;
+  tail = path.substr(apiPos + 5);
+  return !ns.empty() && !tail.empty();
+}
+
+bool handlePluginFrontendPath(const std::string& path, std::string& pluginId,
+                              std::string& assetPath) {
+  const std::string prefix = "/plugins/";
+  if (!startsWith(path, prefix)) return false;
+  std::string rest = path.substr(prefix.size());
+  size_t slash = rest.find('/');
+  if (slash == std::string::npos || slash == 0) {
+    pluginId = rest;
+    assetPath = "index.html";
+    return !pluginId.empty();
+  }
+  pluginId = rest.substr(0, slash);
+  assetPath = rest.substr(slash + 1);
+  if (assetPath.empty()) assetPath = "index.html";
+  return !pluginId.empty();
+}
+
+} // namespace
+
+void registerPluginRoutes() {
+  // Single catch-all regex handler: Drogon path patterns cannot express a
+  // variable-length multi-segment tail, and Drogon has no route removal API,
+  // so plugin routes are dispatched through one handler and a registry lookup.
+  drogon::app().registerHandlerViaRegex(
+      "^/(?:[a-z0-9-]+)/api/.*|^/plugins/.*",
+      [](const drogon::HttpRequestPtr& req,
+         std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        AppState& state = appState();
+        if (!state.plugins) {
+          cb(errorResponse(404, "not_found", "Not found"));
+          return;
+        }
+        std::string path = req->path();
+        // Frontend assets: /plugins/<id>/...
+        std::string fePluginId, assetPath;
+        if (handlePluginFrontendPath(path, fePluginId, assetPath)) {
+          std::string content, contentType;
+          bool isEntry = false;
+          if (!state.plugins->readFrontendAsset(fePluginId, assetPath, content, contentType,
+                                                isEntry)) {
+            cb(errorResponse(404, "not_found", "Not found"));
+            return;
+          }
+          auto resp = drogon::HttpResponse::newHttpResponse();
+          resp->setStatusCode(drogon::k200OK);
+          resp->setContentTypeCodeAndCustomString(drogon::CT_CUSTOM, contentType);
+          resp->setBody(content);
+          setPluginAssetHeaders(resp, isEntry);
+          cb(resp);
+          return;
+        }
+        // Plugin API routes: /<ns>/api/<tail>
+        std::string ns, tail;
+        if (!handlePluginApi(req, ns, tail)) {
+          cb(errorResponse(404, "not_found", "Not found"));
+          return;
+        }
+        std::string method = upperMethod(req);
+        std::string fullPath = "/" + ns + "/api/" + tail;
+        PluginRouteRequest pr;
+        pr.method = method;
+        pr.path = fullPath;
+        pr.query = req->query();
+        auto headers = req->getHeaders();
+        for (const auto& kv : headers) pr.headers[toLower(kv.first)] = kv.second;
+        pr.body = std::string(req->body());
+        AuthUser user = authenticatePluginRequest(req);
+        pr.authenticated = user.ok;
+        pr.isAdmin = user.isAdmin;
+        pr.userId = user.id;
+        pr.username = user.username;
+        pr.role = user.role;
+
+        auto routes = state.plugins->listRoutes();
+        const PluginRouteInfo* match = nullptr;
+        for (const auto& r : routes) {
+          if (r.method == method && r.path == fullPath) {
+            match = &r;
+            break;
+          }
+        }
+        if (!match) {
+          cb(errorResponse(404, "not_found", "Not found"));
+          return;
+        }
+        if (match->auth == "admin" && !user.isAdmin) {
+          cb(errorResponse(401, "unauthorized", "Authentication required"));
+          return;
+        }
+        if (match->auth == "user" && !user.ok) {
+          cb(errorResponse(401, "unauthorized", "Authentication required"));
+          return;
+        }
+        if (pr.body.size() > match->maxBodyBytes) {
+          cb(errorResponse(413, "payload_too_large", "Request body too large"));
+          return;
+        }
+        std::string rateKey = match->pluginId + "|" + fullPath + "|" + user.id;
+        if (!checkRateLimit(rateKey, match->rateLimitPerMinute)) {
+          cb(errorResponse(429, "rate_limited", "Too many requests"));
+          return;
+        }
+        // Dispatches to the plugin JS worker; the caller thread waits at most
+        // the plugin js_timeout_ms (bounded, not an unbounded stall).
+        PluginRouteResult res = state.plugins->dispatchRoute(pr);
+        auto resp = drogon::HttpResponse::newHttpResponse();
+        resp->setStatusCode(static_cast<drogon::HttpStatusCode>(res.status));
+        resp->setContentTypeCodeAndCustomString(
+            drogon::CT_CUSTOM, res.contentType.empty() ? "application/json" : res.contentType);
+        resp->setBody(res.body);
+        resp->addHeader("X-Content-Type-Options", "nosniff");
+        cb(resp);
+      },
+      {drogon::Get, drogon::Post, drogon::Put, drogon::Delete, drogon::Patch});
+}
+
+} // namespace mr

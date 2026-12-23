@@ -21,8 +21,8 @@
 #include "matrixrouter/identity/store.h"
 #include "matrixrouter/provider/store.h"
 #include "matrixrouter/session/store.h"
-#include "matrixrouter/sidecar/service.h"
-#include "matrixrouter/sidecar/store.h"
+#include "matrixrouter/plugins/plugin_store.h"
+#include "plugins/scheduler.h"
 
 namespace mr {
 namespace {
@@ -231,17 +231,17 @@ Json::Value sessionJson(const SessionRecord& s) {
   return j;
 }
 
-Json::Value taskJson(const SidecarTask& t) {
+Json::Value taskJson(const PluginTask& t) {
   Json::Value j(Json::objectValue);
   j["id"] = t.id;
-  j["account_id"] = t.accountId;
-  j["provider_key_id"] = t.providerKeyId;
+  j["plugin_id"] = t.pluginId;
+  j["account_id"] = t.accountId.empty() ? Json::Value(Json::nullValue) : Json::Value(t.accountId);
   j["task_type"] = t.taskType;
   j["status"] = t.status;
   j["idempotency_key"] = t.idempotencyKey;
-  j["request"] = Json::Value(Json::objectValue);
-  Json::Value snap;
-  if (tryParseJson(t.requestSnapshotJson, snap)) j["request"] = snap;
+  j["payload"] = Json::Value(Json::objectValue);
+  Json::Value payload;
+  if (tryParseJson(t.payloadJson, payload)) j["payload"] = payload;
   j["result"] = Json::Value(Json::nullValue);
   Json::Value res;
   if (!t.resultJson.empty() && tryParseJson(t.resultJson, res)) j["result"] = res;
@@ -1269,9 +1269,11 @@ void registerAdminProviderRoutes() {
           Json::Value body = bodyJson(req);
           std::string type = reqStr(body, "type", "checkin");
           std::string idem = reqStr(body, "idempotency_key");
-          std::string taskId = enqueueSidecarTask(state, accountId, type, actor->id, idem);
+          std::string pluginId = reqStr(body, "plugin_id");
+          std::string taskId = enqueuePluginTask(state, accountId, type, actor->id, idem, pluginId);
           Json::Value out(Json::objectValue);
           out["task_id"] = taskId;
+          out["plugin_task"] = true;
           reply(jsonResponse(201, out));
         } catch (const ApiError& e) {
           reply(errorResponse(e.status, e.code, e.what()));
@@ -1981,7 +1983,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/sidecar/tasks",
+      "/admin/api/plugin-tasks",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1990,47 +1992,129 @@ void registerAdminInspectionRoutes() {
         Json::Value out(Json::objectValue);
         Json::Value arr(Json::arrayValue);
         int limit = std::max(1, std::min(500, queryInt(req, "limit", 100)));
-        for (const auto& t : state.sidecar->listTasks(limit, queryStr(req, "status"))) {
+        for (const auto& t : state.pluginTasks->listTasks(limit, queryStr(req, "status"),
+                                                         queryStr(req, "plugin_id"))) {
           arr.append(taskJson(t));
         }
         out["tasks"] = arr;
-        SidecarState st = state.sidecar->getState();
-        Json::Value sj(Json::objectValue);
-        sj["version"] = st.version;
-        sj["last_heartbeat_at"] = st.lastHeartbeatAt.empty() ? Json::Value(Json::nullValue)
-                                                              : Json::Value(st.lastHeartbeatAt);
-        sj["last_claim_at"] = st.lastClaimAt.empty() ? Json::Value(Json::nullValue)
-                                                     : Json::Value(st.lastClaimAt);
-        sj["queued_tasks"] = st.queuedTasks;
-        int64_t staleMs = int64_t(std::max(30, state.cfg.sidecar.lease_seconds * 3)) * 1000;
-        sj["stale"] = st.lastHeartbeatAt.empty() ||
-                      st.lastHeartbeatAt < isoFromMs(nowMs() - staleMs);
-        out["state"] = sj;
-        out["enabled"] = state.cfg.sidecar.enabled;
         reply(jsonResponse(200, out));
       },
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/sidecar/tasks/{1}/cancel",
+      "/admin/api/plugin-tasks/{1}/cancel",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& taskId) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
         if (!actor) return;
-        auto t = appState().sidecar->getTask(taskId);
+        auto t = appState().pluginTasks->getTask(taskId);
         if (!t) {
-          reply(errorResponse(404, "not_found", "Sidecar task not found"));
+          reply(errorResponse(404, "not_found", "Plugin task not found"));
           return;
         }
-        appState().sidecar->cancelTask(taskId);
-        appState().audit->record("admin", actor->id, "sidecar_task_cancelled", "sidecar_task",
+        appState().pluginTasks->cancelTask(taskId);
+        appState().audit->record("admin", actor->id, "plugin_task_cancelled", "plugin_task",
                                  taskId, "{}");
         Json::Value out(Json::objectValue);
         out["ok"] = true;
         reply(jsonResponse(200, out));
       },
       {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/plugins/{1}/reset-circuit",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& pluginId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        std::string err;
+        if (!appState().plugins->resetCircuit(pluginId, err)) {
+          reply(errorResponse(404, "not_found", err.empty() ? "Plugin not found" : err));
+          return;
+        }
+        appState().audit->record("admin", actor->id, "plugin_circuit_reset", "plugin", pluginId,
+                                 "{}");
+        Json::Value out(Json::objectValue);
+        out["ok"] = true;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/plugins/{1}/reload",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& pluginId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        std::string err;
+        if (!appState().plugins->reloadPlugin(pluginId, err)) {
+          reply(errorResponse(400, "plugin_reload_failed", err.empty() ? "Reload failed" : err));
+          return;
+        }
+        Json::Value out(Json::objectValue);
+        out["ok"] = true;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/plugins/{1}/unload",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& pluginId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        std::string err;
+        if (!appState().plugins->unloadPlugin(pluginId, err)) {
+          reply(errorResponse(400, "plugin_unload_failed", err.empty() ? "Unload failed" : err));
+          return;
+        }
+        Json::Value out(Json::objectValue);
+        out["ok"] = true;
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/plugins/{1}/config",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& pluginId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          Json::Value body = bodyJson(req);
+          Json::Value cfg = body.isMember("config") ? body["config"] : body;
+          std::string err;
+          if (!appState().plugins->updatePluginConfig(pluginId, cfg, err)) {
+            reply(errorResponse(400, "plugin_config_invalid", err.empty() ? "Invalid config" : err));
+            return;
+          }
+          Json::Value out(Json::objectValue);
+          out["ok"] = true;
+          reply(jsonResponse(200, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/admin/api/plugin-frontends",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        Json::Value out(Json::objectValue);
+        out["frontends"] = appState().plugins->listFrontendsJson();
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
 }
 
 } // namespace

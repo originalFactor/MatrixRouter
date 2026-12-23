@@ -77,10 +77,10 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | GET | `/admin/api/provider-accounts?template_id=` | 账户列表（可带 `template_name`/`protocol`） |
 | POST | `/admin/api/provider-accounts` | 创建，Body `{template_id, name, endpoint?, priority?, weight?, status?, nonsecret_config?}` |
 | GET/PATCH/DELETE | `/admin/api/provider-accounts/{id}` | 查看/更新/删除 |
-| POST | `/admin/api/provider-accounts/{id}/tasks` | 入队 sidecar 任务，Body `{type:"checkin"|"balance", idempotency_key?}` |
+| POST | `/admin/api/provider-accounts/{id}/tasks` | 入队插件任务，Body `{type:"checkin"|"balance", plugin_id?, idempotency_key?}`；无可用插件返回 404 `plugin_task_unavailable` |
 
 - `priority` 缺省 100（数值越小优先级越高），`weight` 缺省 1，`status` 缺省 `active`（另有 `disabled`）。
-- `nonsecret_config` 用于 sidecar 配置，形如 `{"sidecar":{"checkin":{"enabled":true,"interval_minutes":1440,"url":"https://...","method":"POST","headers":{},"body":{},"response_path":"data.checkin","scale":1}}}`（`balance` 同构）。`enabled=true` 时由调度器按 `interval_minutes` 自动入队，否则仅能手动 `POST .../tasks`。字段见 `docs/features/sidecar.md`。
+- `nonsecret_config` 用于插件（签到/余额）任务配置，形如 `{"sidecar":{"checkin":{"enabled":true,"interval_minutes":1440,"url":"https://...","method":"POST","headers":{},"body":{},"response_path":"data.checkin","scale":1}}}`（`balance` 同构，也兼容平铺 `nonsecret_config.checkin`）。`enabled=true` 时由插件任务调度器按 `interval_minutes` 自动入队，否则仅能手动 `POST .../tasks`。字段见 `docs/features/plugins-quickjs.md`。
 
 **密钥 `provider-keys`**：明文仅在创建时提交，服务端以主密钥 AES-256-GCM 加密，界面仅显示短前缀。
 
@@ -136,22 +136,27 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 `stats/summary` 字段：`requests_total`、`requests_succeeded`、`requests_failed`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`user_revenue_micros`、`provider_cost_micros`、`error_count`。
 `stats/timeseries` 按 15 分钟（96 桶）聚合上列指标，时间戳 UTC；前端每 30 秒轮询。
 
-## 8. 会话与 sidecar 运维
+## 8. 会话与插件任务运维
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/admin/api/sessions` | 全局会话列表 |
 | GET/DELETE | `/admin/api/sessions/{id}` | 查看/删除会话（删除仅移除会话与消息，不动账务） |
-| GET | `/admin/api/sidecar/tasks` | sidecar 任务列表 |
-| POST | `/admin/api/sidecar/tasks/{id}/cancel` | 取消 pending 任务 |
+| GET | `/admin/api/plugin-tasks?status=&plugin_id=&limit=` | 插件任务列表 |
+| POST | `/admin/api/plugin-tasks/{id}/cancel` | 取消 pending/running 任务 |
 
 ## 9. 插件
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/admin/api/plugins` | 插件加载状态与指标 |
+| GET | `/admin/api/plugins` | 插件加载状态、指标、`kind/priority/hooks_registered/routes/providers/circuit/frontend` |
+| POST | `/admin/api/plugins/{id}/reload` | 重载 QuickJS 插件（原生插件不支持，返回 400） |
+| POST | `/admin/api/plugins/{id}/unload` | 卸载 QuickJS 插件（原生插件不支持） |
+| POST | `/admin/api/plugins/{id}/reset-circuit` | 重置插件熔断 |
+| POST | `/admin/api/plugins/{id}/config` | 校验 `config_schema` 并保存插件配置 `{config:{...}}` |
+| GET | `/admin/api/plugin-frontends` | 插件前端导航清单 `[{plugin_id, navLabel, navKey, icon, entry_path}]` |
 
-返回每个 allowlist 条目的加载结果（`loaded`、`error`、请求/授权能力位、hook 调用/错误/慢调用计数）。插件不提供热加载，变更配置后需重启网关。详见 `docs/features/plugins.md`。
+返回每个 allowlist 条目的加载结果（`loaded`、`error`、请求/授权能力位、hook 调用/错误/慢调用计数、熔断状态等）。原生插件仍只启动加载（不热卸载）；QuickJS 插件可 `reload/unload`。详见 `docs/features/plugins.md` 与 `docs/features/plugins-quickjs.md`。
 
 ## 10. 健康检查
 
@@ -161,4 +166,4 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 
 ## 11. 前端路由
 
-Spa 路径：`/admin/login`、`/admin/invite`、`/admin/account`、`/admin/users`、`/admin/providers`、`/admin/routing`、`/admin/pricing`、`/admin/requests`、`/admin/sessions`、`/admin/sidecar`、`/admin/plugins`、`/admin/audit`、`/admin/playground`。这些路径需与 `backend/src/control/static_routes.cpp` 的 `spaPaths` 保持同步。
+Spa 路径：`/admin/login`、`/admin/invite`、`/admin/account`、`/admin/users`、`/admin/providers`、`/admin/routing`、`/admin/pricing`、`/admin/requests`、`/admin/sessions`、`/admin/plugins`、`/admin/audit`、`/admin/playground`。这些路径需与 `backend/src/control/static_routes.cpp` 的 `spaPaths` 保持同步。

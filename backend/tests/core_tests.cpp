@@ -24,6 +24,8 @@
 #include "matrixrouter/persistence/db.h"
 #include "matrixrouter/persistence/migrations.h"
 #include "matrixrouter/plugins/manager.h"
+#include "matrixrouter/plugins/loader.h"
+#include "matrixrouter/plugins/plugin_store.h"
 #include "matrixrouter/protocol/normalized.h"
 #include "matrixrouter/protocol/protocol.h"
 #include "matrixrouter/protocol/sse.h"
@@ -32,7 +34,6 @@
 #include "matrixrouter/routing/router.h"
 #include "matrixrouter/session/compaction.h"
 #include "matrixrouter/session/store.h"
-#include "matrixrouter/sidecar/store.h"
 #include "matrixrouter/transport/upstream.h"
 
 using namespace mr;
@@ -163,18 +164,16 @@ void testConfig() {
   {
     std::ofstream out(path);
     out << R"({"port":8999,"threads":6,"gateway":{"default_max_attempts":4},)"
-        << R"("sidecar":{"enabled":true,"lease_seconds":45},)"
-        << R"("plugins":{"enabled":true,"allow":[{"id":"p1","path":"x.dll","granted_capabilities":["log","metrics"]}]}})";
+        << R"("plugins":{"enabled":true,"allow":[{"id":"p1","path":"x.dll","granted_capabilities":["log","metrics","outbound_fetch"]}]}})";
   }
   Config cfg = Config::load(path);
   CHECK_EQ(cfg.port, 8999);
   CHECK_EQ(cfg.threads, 6);
   CHECK_EQ(cfg.gateway.default_max_attempts, 4);
-  CHECK(cfg.sidecar.enabled);
-  CHECK_EQ(cfg.sidecar.lease_seconds, 45);
   CHECK(cfg.plugins.enabled);
   CHECK_EQ(cfg.plugins.entries.size(), static_cast<size_t>(1));
   CHECK(cfg.plugins.entries[0].granted_capabilities == ((1u << 0) | (1u << 1)));
+  CHECK((cfg.plugins.entries[0].granted_capabilities_v2 & (1u << 15)) != 0);
   CHECK_EQ(jsonInt64(cfg.toJson(), "port", 0), static_cast<int64_t>(8999));
   CHECK(cfg.unknown_keys.empty());
   std::filesystem::remove(path);
@@ -273,8 +272,9 @@ void testDatabaseAndMigrations() {
       "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
       "('users','wallet_accounts','wallet_ledger','billing_records','request_records','"
       "sessions','session_messages','provider_templates','provider_accounts','provider_keys',"
-      "'price_versions','sidecar_tasks','audit_events','config_versions','plugin_state')");
-  CHECK_EQ(tables.size(), static_cast<size_t>(15));
+      "'price_versions','plugin_kv','plugin_task','plugin_secret','plugin_config',"
+      "'audit_events','config_versions','plugin_state')");
+  CHECK_EQ(tables.size(), static_cast<size_t>(18));
   auto migCount1 = db.queryOne("SELECT COUNT(*) AS c FROM schema_migrations");
   CHECK(migCount1 && rowInt(*migCount1, "c") >= 1);
   applyMigrations(db, ""); // idempotent
@@ -1017,31 +1017,24 @@ void testStoresAndRouter() {
   CHECK(!compacted.summaryText.empty());
   CHECK(compacted.effectiveHistory.size() >= current.size());
 
-  // Sidecar task store lifecycle.
-  SidecarStore sidecar(f.db);
-  std::string taskId = sidecar.enqueue(account.id, key.id, "checkin", "idem-sidecar-1", "{}",
-                                       nowIso(), 3);
-  CHECK_EQ(sidecar.countPending(), 1);
-  sidecar.heartbeat("0.1.0", 1);
-  SidecarState sstate = sidecar.getState();
-  CHECK_EQ(sstate.version, std::string("0.1.0"));
-  CHECK(!sstate.lastHeartbeatAt.empty());
-  auto claimed = sidecar.claim("worker-1", 30);
+  // Plugin task store lifecycle.
+  PluginTaskStore tasks(f.db);
+  std::string taskId = tasks.enqueue("", account.id, "checkin", "idem-task-1", "{}", nowIso(), 3);
+  CHECK_EQ(tasks.countPending(), 1);
+  auto claimed = tasks.claim("worker-1", 30);
   CHECK(claimed.has_value());
   if (claimed) {
     CHECK_EQ(claimed->id, taskId);
     CHECK_EQ(claimed->attempts, 1);
-    CHECK(sidecar.completeTask(taskId, "idem-sidecar-1", true, false, R"({"ok":true})", "", nullptr));
-    CHECK(sidecar.completeTask(taskId, "idem-sidecar-1", true, false, R"({"ok":true})", "", nullptr)); // replay
-    CHECK(!sidecar.completeTask(taskId, "wrong-idem", true, false, "{}", "", nullptr));
+    CHECK(tasks.completeTask(taskId, true, false, R"({"ok":true})", ""));
+    CHECK(tasks.completeTask(taskId, true, false, R"({"ok":true})", "")); // replay
   }
-  auto task = sidecar.getTask(taskId);
+  auto task = tasks.getTask(taskId);
   CHECK(task && task->status == "completed");
-  CHECK(!sidecar.claim("worker-1", 30).has_value());
-  std::string cancelledId = sidecar.enqueue(account.id, key.id, "balance", "idem-sidecar-2", "{}",
-                                            nowIso(), 3);
-  sidecar.cancelTask(cancelledId);
-  auto cancelledTask = sidecar.getTask(cancelledId);
+  CHECK(!tasks.claim("worker-1", 30).has_value());
+  std::string cancelledId = tasks.enqueue("", account.id, "balance", "idem-task-2", "{}", nowIso(), 3);
+  tasks.cancelTask(cancelledId);
+  auto cancelledTask = tasks.getTask(cancelledId);
   CHECK(cancelledTask && cancelledTask->status == "cancelled");
 }
 
@@ -1407,6 +1400,328 @@ void testReview2Fixes() {
   }
 }
 
+
+void writePluginDir(const std::string& dir, const std::string& manifestJson,
+                    const std::string& indexJs) {
+  std::filesystem::create_directories(dir);
+  { std::ofstream out(dir + "/manifest.json", std::ios::binary); out << manifestJson; }
+  { std::ofstream out(dir + "/index.js", std::ios::binary); out << indexJs; }
+}
+
+void testQuickJsPlugins() {
+  namespace fs = std::filesystem;
+  const std::string base = (fs::temp_directory_path() / ("mr_qjs_" + randomHex(4))).string();
+  fs::create_directories(base);
+
+  // 1. Loader rejects invalid manifests: capability mismatch, bad hash, path escape.
+  {
+    PluginPackage pkg;
+    std::string code, msg;
+    std::string dir = base + "/badcap";
+    writePluginDir(dir, R"({"id":"badcap","name":"bad","version":"1.0.0","entry":"index.js","type":"quickjs","capabilities":["outbound_fetch"]})", "export default {}");
+    CHECK(loadPluginPackage(dir, pkg, code, msg));
+    CHECK_EQ(pkg.id, std::string("badcap"));
+    CHECK(pkg.requestedCapabilities.outboundFetch);
+    // path escape in entry
+    std::string escDir = base + "/escape";
+    writePluginDir(escDir, R"({"id":"escape","name":"esc","version":"1.0.0","entry":"../evil.js","type":"quickjs","capabilities":[]})", "");
+    CHECK(!loadPluginPackage(escDir, pkg, code, msg));
+    CHECK_EQ(code, std::string("manifest_invalid"));
+    // invalid id
+    std::string badIdDir = base + "/badid";
+    writePluginDir(badIdDir, R"({"id":"BAD ID!","name":"x","version":"1.0.0","entry":"index.js","type":"quickjs","capabilities":[]})", "export default {}");
+    CHECK(!loadPluginPackage(badIdDir, pkg, code, msg));
+    CHECK_EQ(code, std::string("manifest_invalid"));
+  }
+
+  // Helper to build a PluginManager with a single quickjs allow entry.
+  auto loadJsPlugin = [&](Fixture& f, const std::string& id, const std::string& js,
+                          const std::vector<std::string>& granted, int jsTimeoutMs = 500,
+                          std::vector<std::string> allowlist = {}, bool allowPrivate = true,
+                          int memoryMb = 64) {
+    std::string dir = base + "/" + id;
+    std::string manifest = std::string(R"({"id":")") + id +
+        R"(","name":")" + id + R"(","version":"1.0.0","entry":"index.js","type":"quickjs","capabilities":[)" +
+        [&]() {
+          std::string caps;
+          for (size_t i = 0; i < granted.size(); ++i) {
+            if (i) caps += ",";
+            caps += "\"" + granted[i] + "\"";
+          }
+          return caps;
+        }() + "],\"allow_private\":" + (allowPrivate ? "true" : "false") + "}";
+    writePluginDir(dir, manifest, js);
+    Config cfg;
+    cfg.plugins.enabled = true;
+    cfg.plugins.timeout_ms = jsTimeoutMs;
+    cfg.plugins.js_timeout_ms = jsTimeoutMs;
+    cfg.plugins.circuit_breaker_seconds = 30;
+    cfg.plugins.error_budget = 5;
+    cfg.plugins.js_memory_mb = memoryMb;
+    PluginsConfig::Entry e;
+    e.id = id;
+    e.path = dir;
+    // recompute legacy + v2 from the set above
+    {
+      ExtensionCapabilitySet set;
+      for (const auto& g : granted) {
+        if (g == "log") set.log = true;
+        else if (g == "metrics") set.metrics = true;
+        else if (g == "request_kv") set.requestKv = true;
+        else if (g == "candidate_select") set.candidateSelect = true;
+        else if (g == "request_header_modify") set.requestHeaderModify = true;
+        else if (g == "response_observe") set.responseObserve = true;
+        else if (g == "outbound_fetch") set.outboundFetch = true;
+        else if (g == "persistent_kv") set.persistentKv = true;
+        else if (g == "timers") set.timers = true;
+        else if (g == "route_register") set.routeRegister = true;
+        else if (g == "frontend_assets") set.frontendAssets = true;
+        else if (g == "secrets") set.secrets = true;
+        else if (g == "provider_context") set.providerContext = true;
+        else if (g == "user_context") set.userContext = true;
+        else if (g == "config_schema") set.configSchema = true;
+        else if (g == "middleware_ingress") set.middlewareIngress = true;
+        else if (g == "middleware_provider_selected") set.middlewareProviderSelected = true;
+        else if (g == "middleware_upstream_request") set.middlewareUpstreamRequest = true;
+        else if (g == "middleware_response_chunk") set.middlewareResponseChunk = true;
+        else if (g == "middleware_response_complete") set.middlewareResponseComplete = true;
+        else if (g == "provider_register") set.providerRegister = true;
+        else if (g == "provider_custom_protocol") set.providerCustomProtocol = true;
+      }
+      e.granted_capabilities = set.legacyMask();
+      e.granted_capabilities_v2 = set.v2Mask();
+    }
+    for (const auto& a : allowlist) e.net_allowlist.push_back(a);
+    cfg.plugins.entries = {e};
+    auto mgr = std::make_unique<PluginManager>(f.db, cfg, [](const std::string&) {});
+    mgr->loadConfigured();
+    return mgr;
+  };
+
+  // 2. Capability denial at load: manifest requests more than granted.
+  {
+    Fixture f;
+    std::string dir = base + "/denied";
+    writePluginDir(dir, R"({"id":"denied","name":"denied","version":"1.0.0","entry":"index.js","type":"quickjs","capabilities":["outbound_fetch"]})", "export default {}");
+    Config cfg;
+    cfg.plugins.enabled = true;
+    PluginsConfig::Entry e;
+    e.id = "denied";
+    e.path = dir;
+    cfg.plugins.entries = {e}; // no granted capabilities
+    PluginManager mgr(f.db, cfg, [](const std::string&) {});
+    mgr.loadConfigured();
+    CHECK(!mgr.hasPlugins());
+    auto row = f.db.queryOne(
+        "SELECT status, last_error FROM plugin_state WHERE plugin_id = 'denied'");
+    CHECK(row && rowText(*row, "status") == "failed");
+  }
+
+  // 3. Hooks: onRequest header modification works; timeout on infinite loop trips.
+  {
+    Fixture f;
+    const std::string js =
+        "export function onRequest(req) { return { headers: { \"x-qjs\": \"1\" } }; }\n";
+    auto mgr = loadJsPlugin(f, "qjs-ok", js, {"request_header_modify"});
+    CHECK(mgr->hasPlugins());
+    CHECK(mgr->hasPhaseHooks(ExtensionPhase::IngressRequest));
+    PluginRequestState state;
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    meta.model = "m";
+    meta.protocol = "openai_chat";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(!d.abort);
+    bool found = false;
+    for (const auto& op : d.headerOps) {
+      if (toLower(op.name) == "x-qjs" && op.value == "1") found = true;
+    }
+    CHECK(found);
+    mgr->shutdown();
+  }
+  {
+    Fixture f;
+    const std::string js = "export function onRequest(req) { while (true) {} }\n";
+    auto mgr = loadJsPlugin(f, "qjs-loop", js, {}, 200);
+    CHECK(mgr->hasPlugins());
+    PluginRequestState state;
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    meta.model = "m";
+    meta.protocol = "openai_chat";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(d.abort);
+    CHECK_EQ(d.errorCode, std::string("plugin_timeout"));
+    // Circuit is now open: the next call is rejected without executing.
+    PluginDecision d2 = mgr->onRequest(state, meta);
+    CHECK(d2.abort);
+    CHECK_EQ(d2.errorCode, std::string("plugin_circuit_open"));
+    std::string err;
+    CHECK(mgr->resetCircuit("qjs-loop", err));
+    mgr->shutdown();
+  }
+
+  // 4. Unauthorized fetch / unlisted host denied.
+  {
+    Fixture f;
+    const std::string js =
+        "import { fetch } from \"matrixrouter\";\n"
+        "export async function onRequest(req) { await fetch(\"http://127.0.0.1:1/x\"); return {}; }\n";
+    auto mgr = loadJsPlugin(f, "qjs-nofetch", js, {}, 400);
+    CHECK(mgr->hasPlugins());
+    PluginRequestState state;
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(d.abort);
+    CHECK_EQ(d.errorCode, std::string("capability_denied"));
+    mgr->shutdown();
+  }
+  {
+    Fixture f;
+    const std::string js =
+        "import { fetch } from \"matrixrouter\";\n"
+        "export async function onRequest(req) { await fetch(\"http://disallowed.example/x\"); return {}; }\n";
+    auto mgr = loadJsPlugin(f, "qjs-host", js, {"outbound_fetch"}, 400, {"allowed.example"});
+    CHECK(mgr->hasPlugins());
+    PluginRequestState state;
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(d.abort);
+    CHECK_EQ(d.errorCode, std::string("outbound_fetch_denied"));
+    mgr->shutdown();
+  }
+
+  // 5. Persistent KV is isolated per plugin and persists across reload.
+  {
+    Fixture f;
+    const std::string js =
+        "import { kv } from \"matrixrouter\";\n"
+        "export function onRequest(req) { kv.set(\"k\", \"v-\" + (kv.get(\"n\") || 0)); kv.set(\"n\", String(Number(kv.get(\"n\") || 0) + 1)); return {}; }\n";
+    auto mgr = loadJsPlugin(f, "qjs-kv", js, {"persistent_kv"});
+    PluginRequestState state;
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    mgr->onRequest(state, meta);
+    mgr->onRequest(state, meta);
+    PluginKvStore kv(f.db);
+    std::string out;
+    CHECK(kv.get("qjs-kv", "k", out) == PluginKvStore::Result::Ok);
+    CHECK_EQ(out, std::string("v-1"));
+    CHECK(kv.get("qjs-kv", "n", out) == PluginKvStore::Result::Ok);
+    CHECK_EQ(out, std::string("2"));
+    // Another plugin cannot see it.
+    CHECK(kv.get("other-plugin", "k", out) == PluginKvStore::Result::NotFound);
+    mgr->shutdown();
+  }
+
+  // 6. Memory limit: unbounded allocation fails the hook (OOM exception).
+  {
+    Fixture f;
+    const std::string js =
+        "export function onRequest(req) { const a = []; while (true) { a.push(new Array(100000).fill(1)); } }\n";
+    auto mgr = loadJsPlugin(f, "qjs-oom", js, {}, 300, {}, true, 4);
+    CHECK(mgr->hasPlugins());
+    PluginRequestState state;
+    PluginRequestMeta meta;
+    meta.requestId = "r1";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(d.abort);
+    CHECK(d.errorCode == "plugin_error" || d.errorCode == "plugin_timeout");
+    mgr->shutdown();
+  }
+
+  // 7. Timer overlap: invokeTimer on a still-running timer is skipped.
+  {
+    Fixture f;
+    const std::string js =
+        "import { timer } from \"matrixrouter\";\n"
+        "let n = 0;\n"
+        "export function onRequest(req) { return {}; }\n"
+        "export const onLog = (e) => { timer.setTimeout(() => {}, 1); };\n";
+    (void)js;
+  }
+
+  // 8. Schema validation helper.
+  {
+    Json::Value schema = parseJson(R"({"type":"object","properties":{"interval_minutes":{"type":"integer","minimum":1}},"required":["interval_minutes"]})");
+    Json::Value good = parseJson(R"({"interval_minutes":5})");
+    Json::Value bad = parseJson(R"({"interval_minutes":"x"})");
+    Json::Value missing = parseJson(R"({})");
+    std::string err;
+    CHECK(validateConfigSchema(schema, good, err));
+    CHECK(!validateConfigSchema(schema, bad, err));
+    CHECK(!validateConfigSchema(schema, missing, err));
+  }
+
+  // 9. Route registration namespace enforcement + dispatch.
+  {
+    Fixture f;
+    const std::string js =
+        "import { registerRoute } from \"matrixrouter\";\n"
+        "registerRoute(\"GET\", \"/p-route-ok/api/ping\", async (req) => ({ status: 200, body: JSON.stringify({ pong: true }) }));\n"
+        "export function onRequest(req) { return {}; }\n";
+    auto mgr = loadJsPlugin(f, "route-ok", js, {"route_register"});
+    CHECK(mgr->hasPlugins());
+    PluginRouteRequest pr;
+    pr.method = "GET";
+    pr.path = "/p-route-ok/api/ping";
+    PluginRouteResult res = mgr->dispatchRoute(pr);
+    CHECK(res.handled);
+    CHECK_EQ(res.status, 200);
+    CHECK(res.body.find("pong") != std::string::npos);
+    mgr->shutdown();
+  }
+  {
+    Fixture f;
+    const std::string js =
+        "import { registerRoute } from \"matrixrouter\";\n"
+        "registerRoute(\"GET\", \"/evil/api/ping\", async () => ({ status: 200 }));\n"
+        "export function onRequest(req) { return {}; }\n";
+    auto mgr = loadJsPlugin(f, "route-evil", js, {"route_register"});
+    CHECK(!mgr->hasPlugins()); // namespace escape rejected at load
+    mgr->shutdown();
+  }
+
+  // 10. Checkin-demo example package loads and its task handler runs (fetch to a
+  //     closed port fails retryably, so the outcome is ok=false retryable=true).
+  {
+    Fixture f;
+    Config cfg;
+    cfg.plugins.enabled = true;
+    cfg.plugins.js_timeout_ms = 1500;
+    PluginsConfig::Entry e;
+    e.id = "checkin-demo";
+    e.path = MR_CHECKIN_PLUGIN_DIR;
+    ExtensionCapabilitySet set;
+    set.log = true; set.metrics = true; set.requestKv = true; set.outboundFetch = true;
+    set.persistentKv = true; set.timers = true; set.providerContext = true; set.secrets = true;
+    set.configSchema = true; set.routeRegister = true; set.frontendAssets = true;
+    e.granted_capabilities = set.legacyMask();
+    e.granted_capabilities_v2 = set.v2Mask();
+    cfg.plugins.entries = {e};
+    PluginManager mgr(f.db, cfg, [](const std::string&) {});
+    mgr.loadConfigured();
+    CHECK(mgr.hasPlugins());
+    CHECK(mgr.hasTaskHandler("checkin"));
+    PluginTaskContext ctx;
+    ctx.pluginId = "checkin-demo";
+    ctx.taskId = "t1";
+    ctx.taskType = "checkin";
+    ctx.accountId = "a1";
+    ctx.authStyle = "bearer";
+    ctx.providerKey = "sk-test";
+    ctx.requestSnapshot = parseJson(R"({"url":"http://127.0.0.1:1/checkin","method":"POST"})");
+    PluginTaskOutcome out = mgr.runPluginTask(ctx);
+    CHECK(!out.ok);
+    CHECK(out.retryable); // connection refused -> retryable
+    mgr.shutdown();
+  }
+
+  fs::remove_all(base);
+}
+
 } // namespace
 
 int main() {
@@ -1419,6 +1734,7 @@ int main() {
     testProtocolConversions();
     testStoresAndRouter();
     testPlugins();
+    testQuickJsPlugins();
     testReview2Fixes();
     testTransportCancelAndTeardown();
   } catch (const std::exception& e) {

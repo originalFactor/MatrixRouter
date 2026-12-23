@@ -38,7 +38,7 @@ ProviderTemplate (协议/地址/能力/映射)
 | `priority` | 优先级，数值越小越优先，默认 100 |
 | `weight` | 同优先级权重，默认 1 |
 | `status` | `active` / `disabled`，默认 `active` |
-| `nonsecret_config` | 账户非敏感配置 JSON（含 sidecar 任务 URL/方法/headers/body/`response_path`/`scale`） |
+| `nonsecret_config` | 账户非敏感配置 JSON（含插件签到/余额任务 URL/方法/headers/body/`response_path`/`scale`，见 `plugins-quickjs.md`） |
 
 ## 4. 密钥存储与安全
 

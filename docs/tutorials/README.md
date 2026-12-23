@@ -11,5 +11,5 @@
 | [`05-multi-protocol-and-streaming.md`](05-multi-protocol-and-streaming.md) | 流式 SSE、Responses WebSocket、工具调用、模型映射 |
 | [`06-routing-and-retries.md`](06-routing-and-retries.md) | 多账户/多 key、路由策略、冷却与重试 |
 | [`07-sessions-and-compaction.md`](07-sessions-and-compaction.md) | 多轮会话续接与自动压缩 |
-| [`08-sidecar.md`](08-sidecar.md) | 配置并运行签到/余额 sidecar |
+| [`08-quickjs-plugin.md`](08-quickjs-plugin.md) | 配置并运行 QuickJS 签到插件（替代 sidecar） |
 | [`09-plugins.md`](09-plugins.md) | 编写/启用 C 插件并用钩子修改请求头 |

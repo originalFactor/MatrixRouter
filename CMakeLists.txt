@@ -19,6 +19,29 @@ find_package(JsonCpp CONFIG REQUIRED)
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
+# QuickJS (quickjs-ng) embedded as a static library. Prefer the vendored
+# submodule/checkout under third_party/quickjs-ng; fall back to FetchContent
+# when it is missing (network access or a populated source dir required).
+set(QJS_SOURCE_DIR "${CMAKE_SOURCE_DIR}/third_party/quickjs-ng")
+if(NOT EXISTS "${QJS_SOURCE_DIR}/quickjs.c")
+  include(FetchContent)
+  FetchContent_Declare(quickjs_ng
+    GIT_REPOSITORY https://github.com/quickjs-ng/quickjs.git
+    GIT_TAG v0.18.0
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_GetProperties(quickjs_ng)
+  if(NOT quickjs_ng_POPULATED)
+    FetchContent_Populate(quickjs_ng)
+  endif()
+  set(QJS_SOURCE_DIR "${quickjs_ng_SOURCE_DIR}")
+endif()
+set(QJS_BUILD_LIBC OFF CACHE BOOL "" FORCE)
+set(QJS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(QJS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${QJS_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/quickjs-ng" EXCLUDE_FROM_ALL)
+
 set(FRONTEND_DIST "${CMAKE_SOURCE_DIR}/frontend/dist")
 set(GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 set(GENERATED_FRONTEND "${GENERATED_DIR}/frontend_embedded.cpp")
@@ -60,6 +83,7 @@ target_include_directories(matrixrouter_core PUBLIC
 )
 
 target_link_libraries(matrixrouter_core PUBLIC
+  qjs
   Drogon::Drogon
   Boost::beast
   Boost::asio
@@ -131,6 +155,9 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/plugin-sdk/include/mr/gw_plugin.h")
 
   add_executable(backend_tests
     "${CMAKE_SOURCE_DIR}/backend/tests/core_tests.cpp")
+  target_compile_definitions(backend_tests PRIVATE
+    MR_CHECKIN_PLUGIN_DIR="${CMAKE_SOURCE_DIR}/plugins/examples/checkin-demo"
+  )
   target_link_libraries(backend_tests PRIVATE matrixrouter_core)
   target_compile_definitions(backend_tests PRIVATE
     MR_PLUGIN_C_PATH="$<TARGET_FILE:gw_example_c>"

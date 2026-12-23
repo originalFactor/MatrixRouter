@@ -5,27 +5,56 @@
 #include <sstream>
 
 #include "matrixrouter/core/util.h"
+#include "matrixrouter/plugins/extension.h"
 
 namespace mr {
 namespace {
 
-uint32_t parseCapabilities(const Json::Value& v) {
-  if (v.isUInt()) return v.asUInt();
-  if (v.isInt()) return static_cast<uint32_t>(v.asInt());
-  if (!v.isArray()) return 0;
-  uint32_t mask = 0;
+// Parses granted_capabilities into legacy ABI v1 bits + extended v2 bits.
+void parseCapabilities(const Json::Value& v, uint32_t& legacyMask, uint32_t& v2Mask) {
+  legacyMask = 0;
+  v2Mask = 0;
+  if (v.isUInt()) {
+    legacyMask = v.asUInt();
+    v2Mask = legacyMask;
+    return;
+  }
+  if (v.isInt()) {
+    legacyMask = static_cast<uint32_t>(v.asInt());
+    v2Mask = legacyMask;
+    return;
+  }
+  if (!v.isArray()) return;
+  ExtensionCapabilitySet set;
   for (const auto& item : v) {
     if (!item.isString()) continue;
     std::string s = toLower(item.asString());
-    if (s == "log") mask |= 1u << 0;
-    else if (s == "metrics") mask |= 1u << 1;
-    else if (s == "request_kv" || s == "kv") mask |= 1u << 2;
-    else if (s == "candidate_select") mask |= 1u << 3;
-    else if (s == "request_header_modify" || s == "header_modify") mask |= 1u << 4;
-    else if (s == "response_observe" || s == "observe") mask |= 1u << 5;
+    if (s == "log") set.log = true;
+    else if (s == "metrics") set.metrics = true;
+    else if (s == "request_kv" || s == "kv") set.requestKv = true;
+    else if (s == "candidate_select") set.candidateSelect = true;
+    else if (s == "request_header_modify" || s == "header_modify") set.requestHeaderModify = true;
+    else if (s == "response_observe" || s == "observe") set.responseObserve = true;
+    else if (s == "middleware_ingress") set.middlewareIngress = true;
+    else if (s == "middleware_provider_selected") set.middlewareProviderSelected = true;
+    else if (s == "middleware_upstream_request") set.middlewareUpstreamRequest = true;
+    else if (s == "middleware_response_chunk") set.middlewareResponseChunk = true;
+    else if (s == "middleware_response_complete") set.middlewareResponseComplete = true;
+    else if (s == "route_register") set.routeRegister = true;
+    else if (s == "frontend_assets") set.frontendAssets = true;
+    else if (s == "provider_register") set.providerRegister = true;
+    else if (s == "provider_custom_protocol") set.providerCustomProtocol = true;
+    else if (s == "outbound_fetch") set.outboundFetch = true;
+    else if (s == "persistent_kv") set.persistentKv = true;
+    else if (s == "timers") set.timers = true;
+    else if (s == "config_schema") set.configSchema = true;
+    else if (s == "secrets") set.secrets = true;
+    else if (s == "provider_context") set.providerContext = true;
+    else if (s == "user_context") set.userContext = true;
     else throw ConfigError("unknown plugin capability: " + item.asString());
   }
-  return mask;
+  legacyMask = set.legacyMask();
+  v2Mask = set.v2Mask();
 }
 
 void warnUnknownKeys(const Json::Value& j, const std::vector<const char*>& allowed,
@@ -104,28 +133,45 @@ void loadAdmin(const Json::Value& j, AdminConfig& a) {
       static_cast<int>(jsonInt64(j, "api_rate_limit_per_minute", a.api_rate_limit_per_minute));
 }
 
-void loadSidecar(const Json::Value& j, SidecarConfig& s) {
-  if (!j.isObject()) return;
-  s.enabled = jsonBool(j, "enabled", s.enabled);
-  s.token_env = jsonString(j, "token_env", s.token_env);
-  s.lease_seconds = static_cast<int>(jsonInt64(j, "lease_seconds", s.lease_seconds));
-  s.allow_non_loopback = jsonBool(j, "allow_non_loopback", s.allow_non_loopback);
-  s.scheduler_interval_seconds =
-      static_cast<int>(jsonInt64(j, "scheduler_interval_seconds", s.scheduler_interval_seconds));
-  s.max_attempts = static_cast<int>(jsonInt64(j, "max_attempts", s.max_attempts));
-  s.sidecar_url = jsonString(j, "sidecar_url", s.sidecar_url);
-}
-
 void loadPlugins(const Json::Value& j, PluginsConfig& p) {
   if (!j.isObject()) return;
   p.enabled = jsonBool(j, "enabled", p.enabled);
   p.slow_hook_warn_ms = static_cast<int>(jsonInt64(j, "slow_hook_warn_ms", p.slow_hook_warn_ms));
   p.timeout_ms = static_cast<int>(jsonInt64(j, "timeout_ms", p.timeout_ms));
+  p.js_timeout_ms = static_cast<int>(jsonInt64(j, "js_timeout_ms", p.js_timeout_ms));
+  p.circuit_breaker_seconds =
+      static_cast<int>(jsonInt64(j, "circuit_breaker_seconds", p.circuit_breaker_seconds));
+  p.error_budget = static_cast<int>(jsonInt64(j, "error_budget", p.error_budget));
+  p.error_budget_window_seconds = static_cast<int>(
+      jsonInt64(j, "error_budget_window_seconds", p.error_budget_window_seconds));
+  p.max_quickjs_plugins =
+      static_cast<int>(jsonInt64(j, "max_quickjs_plugins", p.max_quickjs_plugins));
+  p.js_memory_mb = static_cast<int>(jsonInt64(j, "js_memory_mb", p.js_memory_mb));
+  p.js_stack_kb = static_cast<int>(jsonInt64(j, "js_stack_kb", p.js_stack_kb));
+  p.js_fetch_timeout_ms =
+      static_cast<int>(jsonInt64(j, "js_fetch_timeout_ms", p.js_fetch_timeout_ms));
+  p.kv_max_bytes = static_cast<size_t>(jsonInt64(j, "kv_max_bytes", p.kv_max_bytes));
+  p.timer_poll_ms = static_cast<int>(jsonInt64(j, "timer_poll_ms", p.timer_poll_ms));
+  p.timer_catch_up = jsonBool(j, "timer_catch_up", p.timer_catch_up);
+  p.max_task_attempts = static_cast<int>(jsonInt64(j, "max_task_attempts", p.max_task_attempts));
+  p.route_rate_limit_per_minute = static_cast<int>(
+      jsonInt64(j, "route_rate_limit_per_minute", p.route_rate_limit_per_minute));
+  p.route_max_response_bytes =
+      static_cast<size_t>(jsonInt64(j, "route_max_response_bytes", p.route_max_response_bytes));
+  p.route_max_body_bytes =
+      static_cast<size_t>(jsonInt64(j, "route_max_body_bytes", p.route_max_body_bytes));
   p.observation_fail_policy =
       jsonString(j, "observation_fail_policy", p.observation_fail_policy);
   if (p.observation_fail_policy != "fail_open" && p.observation_fail_policy != "fail_closed") {
     throw ConfigError("plugins.observation_fail_policy must be fail_open or fail_closed");
   }
+  if (p.js_timeout_ms < 1) throw ConfigError("plugins.js_timeout_ms must be >= 1");
+  if (p.circuit_breaker_seconds < 1) {
+    throw ConfigError("plugins.circuit_breaker_seconds must be >= 1");
+  }
+  if (p.error_budget < 1) throw ConfigError("plugins.error_budget must be >= 1");
+  if (p.max_quickjs_plugins < 1) throw ConfigError("plugins.max_quickjs_plugins must be >= 1");
+  if (p.js_memory_mb < 1) throw ConfigError("plugins.js_memory_mb must be >= 1");
   if (!j["allow"].isArray()) return;
   for (const auto& item : j["allow"]) {
     if (!item.isObject()) throw ConfigError("plugins.allow entries must be objects");
@@ -134,7 +180,8 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
     e.id = jsonString(item, "id");
     e.factory_id = jsonString(item, "factory_id", e.factory_id);
     e.sha256 = toLower(jsonString(item, "sha256"));
-    e.granted_capabilities = parseCapabilities(item["granted_capabilities"]);
+    parseCapabilities(item["granted_capabilities"], e.granted_capabilities,
+                      e.granted_capabilities_v2);
     if (item.isMember("config")) {
       e.config_json = item["config"].isString() ? item["config"].asString()
                                                 : dumpJson(item["config"]);
@@ -144,6 +191,21 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
         e.fail_policy != "fail_closed") {
       throw ConfigError("plugins.allow fail_policy must be fail_open or fail_closed");
     }
+    e.priority = static_cast<int>(jsonInt64(item, "priority", e.priority));
+    e.kind = jsonString(item, "kind");
+    e.allow_private = jsonBool(item, "allow_private", e.allow_private);
+    if (item["net_allowlist"].isArray()) {
+      for (const auto& v : item["net_allowlist"]) {
+        if (v.isString() && !v.asString().empty()) e.net_allowlist.push_back(v.asString());
+      }
+    }
+    if (item["secrets"].isArray()) {
+      for (const auto& v : item["secrets"]) {
+        if (v.isString()) e.secrets.push_back(v.asString());
+        else if (v.isObject() && v["name"].isString()) e.secrets.push_back(v["name"].asString());
+      }
+    }
+    e.secret_env_prefix = jsonString(item, "secret_env_prefix");
     if (e.path.empty()) throw ConfigError("plugins.allow entry requires path");
     if (e.id.empty()) e.id = e.path;
     p.entries.push_back(std::move(e));
@@ -207,7 +269,6 @@ Config Config::load(const std::string& path) {
   cfg.accounting.default_currency =
       jsonString(root["accounting"], "default_currency", cfg.accounting.default_currency);
   loadAdmin(root["admin"], cfg.admin);
-  loadSidecar(root["sidecar"], cfg.sidecar);
   loadPlugins(root["plugins"], cfg.plugins);
   loadRetention(root["retention"], cfg.retention);
 
@@ -217,7 +278,7 @@ Config Config::load(const std::string& path) {
                    "master_key_file", "log_level", "insecure_skip_tls_verify",
                    "migrations_dir", "release_reservations_on_start", "ca_bundle_path",
                    "previous_master_keys", "gateway", "session", "accounting", "admin",
-                   "sidecar", "plugins", "retention"},
+                   "plugins", "retention"},
                   "", cfg.unknown_keys);
   warnUnknownKeys(root["gateway"],
                   {"max_request_bytes", "max_buffer_bytes", "max_upstream_chunk_bytes",
@@ -238,13 +299,13 @@ Config Config::load(const std::string& path) {
                    "bootstrap_password_env", "login_rate_limit_per_minute",
                    "api_rate_limit_per_minute"},
                   "admin.", cfg.unknown_keys);
-  warnUnknownKeys(root["sidecar"],
-                  {"enabled", "token_env", "lease_seconds", "allow_non_loopback",
-                   "scheduler_interval_seconds", "max_attempts", "sidecar_url"},
-                  "sidecar.", cfg.unknown_keys);
   warnUnknownKeys(root["plugins"],
-                  {"enabled", "slow_hook_warn_ms", "timeout_ms", "observation_fail_policy",
-                   "allow"},
+                  {"enabled", "slow_hook_warn_ms", "timeout_ms", "js_timeout_ms",
+                   "circuit_breaker_seconds", "error_budget", "error_budget_window_seconds",
+                   "max_quickjs_plugins", "js_memory_mb", "js_stack_kb", "js_fetch_timeout_ms",
+                   "kv_max_bytes", "timer_poll_ms", "timer_catch_up", "max_task_attempts",
+                   "route_rate_limit_per_minute", "route_max_response_bytes",
+                   "route_max_body_bytes", "observation_fail_policy", "allow"},
                   "plugins.", cfg.unknown_keys);
   warnUnknownKeys(root["retention"], {"usage_days", "billing_days", "audit_days"},
                   "retention.", cfg.unknown_keys);
@@ -253,7 +314,8 @@ Config Config::load(const std::string& path) {
       if (!item.isObject()) continue;
       warnUnknownKeys(item,
                       {"id", "path", "factory_id", "sha256", "granted_capabilities", "config",
-                       "fail_policy"},
+                       "fail_policy", "priority", "kind", "net_allowlist", "allow_private",
+                       "secrets", "secret_env_prefix"},
                       "plugins.allow[].", cfg.unknown_keys);
     }
   }
@@ -308,7 +370,6 @@ Config Config::load(const std::string& path) {
   if (cfg.admin.session_ttl_minutes < 1) {
     throw ConfigError("admin.session_ttl_minutes must be >= 1");
   }
-  if (cfg.sidecar.lease_seconds < 5) throw ConfigError("sidecar.lease_seconds must be >= 5");
   if (cfg.plugins.timeout_ms < 1) throw ConfigError("plugins.timeout_ms must be >= 1");
   if (cfg.database.empty()) throw ConfigError("database path must not be empty");
   if (cfg.log_level != "debug" && cfg.log_level != "info" && cfg.log_level != "warn" &&
@@ -368,14 +429,13 @@ Json::Value Config::toJson() const {
   root["admin"]["bootstrap_username"] = admin.bootstrap_username;
   root["admin"]["login_rate_limit_per_minute"] = admin.login_rate_limit_per_minute;
   root["admin"]["api_rate_limit_per_minute"] = admin.api_rate_limit_per_minute;
-  root["sidecar"]["enabled"] = sidecar.enabled;
-  root["sidecar"]["lease_seconds"] = sidecar.lease_seconds;
-  root["sidecar"]["allow_non_loopback"] = sidecar.allow_non_loopback;
-  root["sidecar"]["scheduler_interval_seconds"] = sidecar.scheduler_interval_seconds;
-  root["sidecar"]["max_attempts"] = sidecar.max_attempts;
   root["plugins"]["enabled"] = plugins.enabled;
   root["plugins"]["slow_hook_warn_ms"] = plugins.slow_hook_warn_ms;
   root["plugins"]["timeout_ms"] = plugins.timeout_ms;
+  root["plugins"]["js_timeout_ms"] = plugins.js_timeout_ms;
+  root["plugins"]["circuit_breaker_seconds"] = plugins.circuit_breaker_seconds;
+  root["plugins"]["error_budget"] = plugins.error_budget;
+  root["plugins"]["max_quickjs_plugins"] = plugins.max_quickjs_plugins;
   root["plugins"]["observation_fail_policy"] = plugins.observation_fail_policy;
   root["retention"]["usage_days"] = retention.usage_days;
   root["retention"]["billing_days"] = retention.billing_days;

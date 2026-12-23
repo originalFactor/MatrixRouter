@@ -73,7 +73,7 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - **预付钱包计费** — 整数微单位金额、只追加账本和幂等的终态结算。
 - **持久会话** — 会话轮次与压缩；会话提交在 SQLite SAVEPOINT 中执行，因此不会丢失计费。
 - **供应商密钥池** — AES-256-GCM 加密密钥、健康状态追踪、路由、冷却与提交前重试。
-- **Node sidecar** — 零依赖的签到/余额 worker，经回环地址轮询 `/internal/sidecar/*`。
+- **QuickJS 插件** — 内嵌 quickjs-ng 二级插件运行时（签到头示例 `plugins/examples/checkin-demo`），与原生 ABI v1 插件共享统一扩展接口与能力授权；Node sidecar 进程已删除。
 - **原生插件** — 进程内 C ABI v1 插件，支持能力位、allowlist/SHA-256 校验与同步钩子。
 - **内嵌管理后台** — 在 `/admin/` 提供的 Vue 3 SPA，包含 24 小时统计图表。
 
@@ -92,7 +92,7 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - [SQLite](https://www.sqlite.org/)
 - [JsonCpp](https://github.com/open-source-parsers/jsoncpp)
 - [Vue 3](https://vuejs.org/) + [Vite 6](https://vite.dev/)
-- [Node.js](https://nodejs.org/)（sidecar、e2e 测试）
+- [Node.js](https://nodejs.org/)（e2e 测试）
 
 <p align="right">(<a href="#readme-top">返回顶部</a>)</p>
 
@@ -132,7 +132,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish -Version 0.1.0
 powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 ```
 
-`dev` 在存在 `config.json` 时使用它（否则使用 `config.example.json`），并通过 `-AdminPassword` 或 `MATRIXROUTER_ADMIN_PASSWORD` 初始化管理员账号（都未提供时回退到本地开发密码并打印）。添加 `-SkipFrontend` 可跳过内嵌管理后台构建。`publish` 默认运行 CTest、sidecar 测试与 e2e；添加 `-SkipTests` 可跳过。
+`dev` 在存在 `config.json` 时使用它（否则使用 `config.example.json`），并通过 `-AdminPassword` 或 `MATRIXROUTER_ADMIN_PASSWORD` 初始化管理员账号（都未提供时回退到本地开发密码并打印）。添加 `-SkipFrontend` 可跳过内嵌管理后台构建。`publish` 默认运行 CTest 与 e2e；添加 `-SkipTests` 可跳过。
 
 <a id="prebuilt-release"></a>
 
@@ -158,7 +158,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 3. 在 **用户与钱包** 中创建用户，接受邀请链接，为钱包充值，并创建网关 API 密钥。
 4. 调用 `/v1/chat/completions`、`/v1/responses`（含 WebSocket Upgrade）、`/v1/messages`。
 
-配置、主密钥轮换、备份/恢复、sidecar 与插件运维见 [`docs/deployment.md`](docs/deployment.md)。
+配置、主密钥轮换、备份/恢复、插件运维见 [`docs/deployment.md`](docs/deployment.md)。
 
 <p align="right">(<a href="#readme-top">返回顶部</a>)</p>
 
@@ -169,8 +169,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 
 ```powershell
 ctest --test-dir build --output-on-failure     # 后端单元/集成测试（207 项检查）
-cd sidecar; node --test test/                  # sidecar 幂等/队列/版本测试
-node scripts\e2e_test.mjs                      # 实时 e2e：协议、SSE、WS、计费、会话、sidecar、插件
+node scripts\e2e_test.mjs                      # 实时 e2e：协议、SSE、WS、计费、会话、QuickJS/原生插件
 ```
 
 <p align="right">(<a href="#readme-top">返回顶部</a>)</p>
@@ -181,9 +180,8 @@ node scripts\e2e_test.mjs                      # 实时 e2e：协议、SSE、WS�
 ## 仓库结构
 
 ```text
-backend/        C++20 网关（Drogon 入口、传输、协议、路由、计费、会话、插件、sidecar IPC）
+backend/        C++20 网关（Drogon 入口、传输、协议、路由、计费、会话、插件（含 QuickJS 运行时））
 frontend/       Vue 3 + Vite 管理后台（内嵌进网关二进制）
-sidecar/        Node.js 签到/余额 worker（零 npm 依赖）
 plugin-sdk/     C ABI v1 头文件、C/C++ 示例插件、ABI 编译测试
 migrations/     SQLite 模式迁移（构建时内嵌）
 manage.ps1      项目管理脚本（setup、build、publish、dev）
@@ -198,8 +196,8 @@ docs/           规格、计划、决策、协议矩阵、状态机、传输、�
 
 ## 文档
 
-- [`docs/features/README.md`](docs/features/README.md) — 功能文档索引（管理 API、网关 API、协议、路由、计费、供应商、会话、sidecar、插件、安全、后台 UI）
-- [`docs/tutorials/README.md`](docs/tutorials/README.md) — 分步教程（从首次启动到供应商、用户、首次请求、流式/WebSocket、路由、会话、sidecar、插件）
+- [`docs/features/README.md`](docs/features/README.md) — 功能文档索引（管理 API、网关 API、协议、路由、计费、供应商、会话、插件、安全、后台 UI）
+- [`docs/tutorials/README.md`](docs/tutorials/README.md) — 分步教程（从首次启动到供应商、用户、首次请求、流式/WebSocket、路由、会话、插件）
 - [`docs/spec.md`](docs/spec.md) — 系统规格与设计基线
 - [`docs/plan.md`](docs/plan.md) — 分阶段实施与验收计划
 - [`docs/decisions.md`](docs/decisions.md) — 冻结的设计决策
@@ -228,7 +226,7 @@ docs/           规格、计划、决策、协议矩阵、状态机、传输、�
 
 1. Fork 本项目。
 2. 遵循 [`AGENTS.md`](AGENTS.md) 中的约定（代码风格、迁移、协议/状态更新、前端路由）。
-3. 根据改动范围运行 `manage.ps1 build`、`ctest --test-dir build --output-on-failure`、sidecar 测试和 `node scripts\e2e_test.mjs` 进行构建与验证。
+3. 根据改动范围运行 `manage.ps1 build`、`ctest --test-dir build --output-on-failure` 和 `node scripts\e2e_test.mjs` 进行构建与验证。
 4. 提交 Pull Request。
 
 <p align="right">(<a href="#readme-top">返回顶部</a>)</p>

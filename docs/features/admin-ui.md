@@ -17,8 +17,8 @@
 | `/admin/pricing` | 计费定价 | 价格版本（客户价/供应商价/生效区间） |
 | `/admin/requests` | 请求记录 | 请求与 attempt 详情、状态、错误 |
 | `/admin/sessions` | 会话管理 | 全局会话查看/删除 |
-| `/admin/sidecar` | Sidecar 任务 | 任务列表、取消 |
-| `/admin/plugins` | 插件 | 加载状态与钩子指标 |
+| `/admin/plugins` | 插件 | 插件列表（原生/QuickJS）、钩子、熔断、重载/卸载/重置熔断、插件任务列表与取消 |
+| `/admin/plugin/<id>` | 插件前端 | 以 iframe（sandbox + CSP）托管插件 `index.html`，侧边栏入口由 `/admin/api/plugin-frontends` 动态加载 |
 | `/admin/audit` | 审计与统计 | 24 小时汇总图表（96 个 15 分钟桶，每 30 秒轮询）、审计日志、配置版本 |
 | `/admin/playground` | Playground | 在线试调 `/v1/*` 接口 |
 

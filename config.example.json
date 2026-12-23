@@ -50,19 +50,16 @@
     "login_rate_limit_per_minute": 20,
     "api_rate_limit_per_minute": 600
   },
-  "sidecar": {
-    "enabled": false,
-    "token_env": "MATRIXROUTER_SIDECAR_TOKEN",
-    "lease_seconds": 60,
-    "allow_non_loopback": false,
-    "scheduler_interval_seconds": 30,
-    "max_attempts": 5,
-    "sidecar_url": "http://127.0.0.1:8090"
-  },
   "plugins": {
     "enabled": false,
     "slow_hook_warn_ms": 50,
     "timeout_ms": 500,
+    "js_timeout_ms": 500,
+    "circuit_breaker_seconds": 30,
+    "error_budget": 5,
+    "max_quickjs_plugins": 32,
+    "js_memory_mb": 64,
+    "kv_max_bytes": 4194304,
     "observation_fail_policy": "fail_open",
     "allow": []
   },

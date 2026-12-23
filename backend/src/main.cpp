@@ -11,9 +11,10 @@
 #include "app/app_state.h"
 #include "app/log.h"
 #include "control/admin_routes.h"
-#include "control/internal_routes.h"
+#include "plugins/scheduler.h"
 #include "control/static_routes.h"
 #include "ingress/gateway_routes.h"
+#include "ingress/plugin_routes.h"
 #include "matrixrouter/accounting/store.h"
 #include "matrixrouter/audit/store.h"
 #include "matrixrouter/core/config.h"
@@ -26,10 +27,9 @@
 #include "matrixrouter/persistence/db.h"
 #include "matrixrouter/persistence/migrations.h"
 #include "matrixrouter/plugins/manager.h"
+#include "matrixrouter/plugins/plugin_store.h"
 #include "matrixrouter/provider/store.h"
 #include "matrixrouter/session/store.h"
-#include "matrixrouter/sidecar/service.h"
-#include "matrixrouter/sidecar/store.h"
 
 namespace {
 
@@ -116,19 +116,10 @@ int main(int argc, char** argv) {
     state->providers = std::make_unique<ProviderStore>(*state->db);
     state->requests = std::make_unique<RequestStore>(*state->db);
     state->sessions = std::make_unique<SessionStore>(*state->db);
-    state->sidecar = std::make_unique<SidecarStore>(*state->db);
+    state->pluginTasks = std::make_unique<PluginTaskStore>(*state->db);
     state->plugins = std::make_unique<PluginManager>(
-        *state->db, state->cfg, [](const std::string& m) { logInfo(m); });
-
-    std::string sidecarToken = envString(cfg.sidecar.token_env.c_str());
-    if (sidecarToken.empty()) {
-      sidecarToken = randomHex(32);
-      if (cfg.sidecar.enabled) {
-        logWarn("sidecar enabled but " + cfg.sidecar.token_env +
-                " is not set; generated an ephemeral token for this process");
-      }
-    }
-    state->sidecarToken = sidecarToken;
+        *state->db, state->cfg, [](const std::string& m) { logInfo(m); }, state->masterKey.get(),
+        state->cfg.database);
 
     if (state->identity->countUsers() == 0) {
       std::string bootstrapPassword = envString(cfg.admin.bootstrap_password_env.c_str());
@@ -158,6 +149,9 @@ int main(int argc, char** argv) {
 
     setAppState(std::move(state));
     AppState& st = appState();
+    st.providers->protocolValidator = [&st](const std::string& protocol) {
+      return st.plugins && st.plugins->hasProviderProtocol(protocol);
+    };
 
     try {
       int recovered = executorPtr->recoverOnStartup();
@@ -170,8 +164,8 @@ int main(int argc, char** argv) {
 
     registerGatewayRoutes();
     registerAdminRoutes();
-    registerInternalRoutes();
     registerStaticRoutes();
+    registerPluginRoutes();
 
     auto& drogonApp = drogon::app();
     drogonApp.setThreadNum(cfg.threads);
@@ -193,12 +187,21 @@ int main(int argc, char** argv) {
               std::to_string(appState().cfg.port) + " (admin UI at /admin/)");
     });
 
+    // Plugin task scheduler (replaces the removed sidecar scheduler).
+    drogonApp.getLoop()->runEvery(5.0, []() {
+      try {
+        runPluginTaskScheduler(appState());
+      } catch (const std::exception& e) {
+        logWarn(std::string("plugin task scheduler error: ") + e.what());
+      }
+    });
+    // Plugin timer polling (JS setTimeout/setInterval/cron callbacks).
     drogonApp.getLoop()->runEvery(
-        static_cast<double>(std::max(5, cfg.sidecar.scheduler_interval_seconds)), []() {
+        static_cast<double>(std::max(50, cfg.plugins.timer_poll_ms)) / 1000.0, []() {
           try {
-            runSidecarScheduler(appState());
+            if (appState().plugins) appState().plugins->runDueTimers();
           } catch (const std::exception& e) {
-            logWarn(std::string("sidecar scheduler error: ") + e.what());
+            logWarn(std::string("plugin timer error: ") + e.what());
           }
         });
     drogonApp.getLoop()->runEvery(

@@ -1,0 +1,1981 @@
+// QuickJS plugin runtime: one JSRuntime + JSContext per plugin, a
+// "matrixrouter" native module, JSON/JS conversion, interrupt/memory limits.
+// Every JS API runs on the plugin's dedicated PluginJsWorker thread.
+//
+// Async fetch design: fetch() validates capability + allowlist synchronously,
+// returns a pending Promise, and hands the blocking HTTP request to the host's
+// fetchHttp callback. The host invokes `resumeFetch` (on the JS worker thread)
+// after the network call completes; `resumeFetch` resolves/rejects the promise
+// and drains pending jobs. Timer callbacks run through `invokeTimer` on the
+// same thread. This keeps the worker responsive while network I/O is pending.
+
+#include "matrixrouter/plugins/quickjs/runtime.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+#include <quickjs.h>
+
+#include "matrixrouter/core/util.h"
+#include "matrixrouter/plugins/plugin_store.h"
+#include "matrixrouter/transport/upstream.h"
+
+namespace mr {
+namespace {
+
+std::string toUpperLocal(std::string s) {
+  for (char& c : s) {
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+  }
+  return s;
+}
+
+int64_t monotonicMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string jsToStd(JSContext* ctx, JSValueConst v) {
+  if (JS_IsUndefined(v) || JS_IsNull(v)) return std::string();
+  const char* s = JS_ToCString(ctx, v);
+  if (!s) return std::string();
+  std::string out(s);
+  JS_FreeCString(ctx, s);
+  return out;
+}
+
+std::string errorToString(JSContext* ctx, JSValueConst exc) {
+  if (JS_IsUndefined(exc) || JS_IsNull(exc)) return "unknown error";
+  if (!JS_IsObject(exc)) {
+    const char* s = JS_ToCString(ctx, exc);
+    std::string out = s ? s : "script error";
+    if (s) JS_FreeCString(ctx, s);
+    return out;
+  }
+  JSValue nameV = JS_GetPropertyStr(ctx, exc, "name");
+  JSValue msgV = JS_GetPropertyStr(ctx, exc, "message");
+  JSValue codeV = JS_GetPropertyStr(ctx, exc, "code");
+  std::string name = jsToStd(ctx, nameV);
+  std::string msg = jsToStd(ctx, msgV);
+  std::string code = jsToStd(ctx, codeV);
+  JS_FreeValue(ctx, nameV);
+  JS_FreeValue(ctx, msgV);
+  JS_FreeValue(ctx, codeV);
+  std::string out;
+  if (!name.empty()) out += name;
+  if (!code.empty()) out += "[" + code + "]";
+  if (!msg.empty()) {
+    if (!out.empty()) out += ": ";
+    out += msg;
+  }
+  if (out.empty()) out = "script error";
+  return out;
+}
+
+double jsNumber(JSContext* ctx, JSValueConst v, double def = 0.0) {
+  if (!JS_IsNumber(v)) return def;
+  double d = def;
+  if (JS_ToFloat64(ctx, &d, v) != 0) return def;
+  return d;
+}
+
+int64_t jsInt(JSContext* ctx, JSValueConst v, int64_t def = 0) {
+  if (!JS_IsNumber(v)) return def;
+  int64_t i = def;
+  if (JS_ToInt64(ctx, &i, v) != 0) return def;
+  return i;
+}
+
+bool jsBool(JSContext* ctx, JSValueConst v) { return JS_ToBool(ctx, v) > 0; }
+
+JSValue jsonToJs(JSContext* ctx, const Json::Value& v, int depth = 0) {
+  if (depth > 64) return JS_UNDEFINED;
+  switch (v.type()) {
+    case Json::nullValue:
+      return JS_NULL;
+    case Json::booleanValue:
+      return JS_NewBool(ctx, v.asBool());
+    case Json::intValue:
+      return JS_NewInt64(ctx, static_cast<int64_t>(v.asInt()));
+    case Json::uintValue:
+      return JS_NewInt64(ctx, static_cast<int64_t>(v.asUInt()));
+    case Json::realValue:
+      return JS_NewFloat64(ctx, v.asDouble());
+    case Json::stringValue: {
+      const std::string& s = v.asString();
+      return JS_NewStringLen(ctx, s.data(), s.size());
+    }
+    case Json::arrayValue: {
+      JSValue arr = JS_NewArray(ctx);
+      for (Json::ArrayIndex i = 0; i < v.size(); ++i) {
+        JS_SetPropertyUint32(ctx, arr, i, jsonToJs(ctx, v[i], depth + 1));
+      }
+      return arr;
+    }
+    case Json::objectValue: {
+      JSValue obj = JS_NewObject(ctx);
+      for (const auto& name : v.getMemberNames()) {
+        JS_SetPropertyStr(ctx, obj, name.c_str(), jsonToJs(ctx, v[name], depth + 1));
+      }
+      return obj;
+    }
+  }
+  return JS_UNDEFINED;
+}
+
+// Copies string / ArrayBuffer / TypedArray bytes out of a JS value.
+bool bytesOfJsValue(JSContext* ctx, JSValueConst v, std::string& out) {
+  if (JS_IsString(v)) {
+    out = jsToStd(ctx, v);
+    return true;
+  }
+  if (JS_IsArrayBuffer(v)) {
+    size_t len = 0;
+    uint8_t* data = JS_GetArrayBuffer(ctx, &len, v);
+    out.assign(data ? reinterpret_cast<char*>(data) : "", data ? len : 0);
+    return true;
+  }
+  if (JS_IsObject(v)) {
+    JSValue ab = JS_GetTypedArrayBuffer(ctx, v, nullptr, nullptr, nullptr);
+    if (!JS_IsException(ab)) {
+      size_t len = 0;
+      uint8_t* data = JS_GetArrayBuffer(ctx, &len, ab);
+      out.assign(data ? reinterpret_cast<char*>(data) : "", data ? len : 0);
+      JS_FreeValue(ctx, ab);
+      return true;
+    }
+    JSValue exc = JS_GetException(ctx);
+    JS_FreeValue(ctx, exc);
+  }
+  return false;
+}
+
+// Returns true when the value is a typed array (not a plain ArrayBuffer).
+bool isTypedArray(JSContext* ctx, JSValueConst v) {
+  if (!JS_IsObject(v) || JS_IsArrayBuffer(v)) return false;
+  JSValue ab = JS_GetTypedArrayBuffer(ctx, v, nullptr, nullptr, nullptr);
+  if (JS_IsException(ab)) {
+    JSValue exc = JS_GetException(ctx);
+    JS_FreeValue(ctx, exc);
+    return false;
+  }
+  JS_FreeValue(ctx, ab);
+  return true;
+}
+
+Json::Value jsToJson(JSContext* ctx, JSValueConst v, int depth = 0) {
+  if (depth > 64) return Json::Value(Json::nullValue);
+  if (JS_IsUndefined(v) || JS_IsNull(v)) return Json::Value(Json::nullValue);
+  if (JS_IsBool(v)) return Json::Value(jsBool(ctx, v));
+  if (JS_IsNumber(v)) {
+    double d = 0;
+    if (JS_ToFloat64(ctx, &d, v) != 0) return Json::Value(Json::nullValue);
+    if (std::isfinite(d) && d == static_cast<double>(static_cast<int64_t>(d))) {
+      return Json::Value(static_cast<int64_t>(d));
+    }
+    return Json::Value(d);
+  }
+  if (JS_IsString(v)) return Json::Value(jsToStd(ctx, v));
+  if (JS_IsArray(v)) {
+    Json::Value arr(Json::arrayValue);
+    int64_t len = 0;
+    if (JS_GetLength(ctx, v, &len) == 0 && len > 0 && len < 1000000) {
+      for (int64_t i = 0; i < len; ++i) {
+        JSValue item = JS_GetPropertyUint32(ctx, v, static_cast<uint32_t>(i));
+        arr.append(jsToJson(ctx, item, depth + 1));
+        JS_FreeValue(ctx, item);
+      }
+    }
+    return arr;
+  }
+  if (isTypedArray(ctx, v) || JS_IsArrayBuffer(v)) {
+    std::string raw;
+    bytesOfJsValue(ctx, v, raw);
+    Json::Value o(Json::objectValue);
+    o["__bytes_b64"] = base64Encode(raw);
+    return o;
+  }
+  if (JS_IsObject(v)) {
+    Json::Value obj(Json::objectValue);
+    JSPropertyEnum* tab = nullptr;
+    uint32_t len = 0;
+    if (JS_GetOwnPropertyNames(ctx, &tab, &len, v, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+      for (uint32_t i = 0; i < len && i < 4096; ++i) {
+        const char* key = JS_AtomToCString(ctx, tab[i].atom);
+        if (!key) continue;
+        JSValue val = JS_GetProperty(ctx, v, tab[i].atom);
+        if (!JS_IsException(val)) obj[key] = jsToJson(ctx, val, depth + 1);
+        JS_FreeValue(ctx, val);
+        JS_FreeCString(ctx, key);
+      }
+      JS_FreePropertyEnum(ctx, tab, len);
+    }
+    return obj;
+  }
+  return Json::Value(Json::nullValue);
+}
+
+JSValue throwCodedError(JSContext* ctx, const std::string& code, const std::string& message) {
+  JSValue err = JS_NewError(ctx);
+  JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, message.c_str()));
+  JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, code.c_str()));
+  return JS_Throw(ctx, err);
+}
+
+// Resolves `value` into a ready-to-return Promise and pumps the settle microtask.
+int32_t resolvedPromise(JSContext* ctx, JSValueConst value) {
+  JSValue resolving[2];
+  JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+  if (JS_IsException(promise)) return 0;
+  JSValue r = JS_Call(ctx, resolving[0], JS_UNDEFINED, 1, &value);
+  JS_FreeValue(ctx, r);
+  JS_FreeValue(ctx, resolving[0]);
+  JS_FreeValue(ctx, resolving[1]);
+  JSContext* pctx = nullptr;
+  for (int i = 0; i < 64; ++i) {
+    if (JS_PromiseState(ctx, promise) != JS_PROMISE_PENDING) break;
+    if (JS_ExecutePendingJob(JS_GetRuntime(ctx), &pctx) <= 0) break;
+  }
+  int32_t tag = 0;
+  // Return the promise value by out-param (cannot return JSValue from helper
+  // in all builds); callers use makeResolvedPromise below.
+  return tag;
+}
+
+JSValue makeResolvedPromise(JSContext* ctx, JSValueConst value) {
+  JSValue resolving[2];
+  JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+  if (JS_IsException(promise)) return promise;
+  JSValue r = JS_Call(ctx, resolving[0], JS_UNDEFINED, 1, &value);
+  JS_FreeValue(ctx, r);
+  JS_FreeValue(ctx, resolving[0]);
+  JS_FreeValue(ctx, resolving[1]);
+  JSContext* pctx = nullptr;
+  for (int i = 0; i < 64; ++i) {
+    if (JS_PromiseState(ctx, promise) != JS_PROMISE_PENDING) break;
+    if (JS_ExecutePendingJob(JS_GetRuntime(ctx), &pctx) <= 0) break;
+  }
+  return promise;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Runtime state.
+// ---------------------------------------------------------------------------
+struct JsTimerState {
+  uint64_t id = 0;
+  int64_t dueMs = 0;
+  int intervalMs = 0;
+  bool oneShot = false;
+  bool cancelled = false;
+  bool running = false;
+  JSValue callback = JS_UNDEFINED;
+};
+
+struct JsFetchState : public JsFetchHandle {
+  uint64_t id = 0;
+  JSValue resolve = JS_UNDEFINED;
+  JSValue reject = JS_UNDEFINED;
+  std::atomic<bool> done{false};
+  std::atomic<bool> isCancelled{false};
+  std::function<void(const Json::Value&)> resumeFn; // set by runtime; posts to worker
+  void resume(const Json::Value& result) override;
+  bool cancelled() const override { return isCancelled.load(); }
+  void cancel() override { isCancelled.store(true); }
+};
+
+struct PluginJsRuntime::Impl {
+  QuickJsHostServices services;
+  PluginPackage pkg;
+  JSRuntime* rt = nullptr;
+  JSContext* ctx = nullptr;
+  JSModuleDef* entryModule = nullptr;
+  JSValue moduleNs = JS_UNDEFINED;
+  bool loaded = false;
+  bool shuttingDown = false;
+  std::atomic<bool> timedOut{false};
+  std::atomic<int64_t> deadlineMs{0};
+  bool loading = false;
+  bool inTimer = false;
+  std::vector<std::unique_ptr<JsTimerState>> timers;
+  uint64_t nextTimerId = 1;
+  std::unique_ptr<std::vector<JSValue>> routeHandlers;
+  std::unique_ptr<std::vector<JSValue>> providerDefs;
+  Json::Value lifecycle = Json::Value(Json::objectValue);
+  std::function<void()> wakeup;
+  std::mutex fetchMutex;
+  std::vector<std::shared_ptr<JsFetchState>> fetches;
+  uint64_t nextFetchId = 1;
+  PluginRequestState* activeState = nullptr; // borrowed during hook only
+  PluginRequestMeta activeMeta;
+  bool hasActiveState = false;
+  Json::Value explicitCtxHost; // explicit ctx snapshot provided by the caller
+  bool hasExplicitHost = false;
+  std::string taskSecretValue; // one-shot plaintext for secret refs during a task
+  std::atomic<bool> wakeupPending{false};
+  std::mutex resumeMutex;
+  std::vector<std::pair<std::shared_ptr<JsFetchState>, Json::Value>> pendingResumes;
+
+  void enqueueResume(std::shared_ptr<JsFetchState> fs, const Json::Value& result) {
+    {
+      std::lock_guard<std::mutex> lock(resumeMutex);
+      pendingResumes.emplace_back(std::move(fs), result);
+    }
+    if (wakeup) wakeup();
+  }
+};
+
+namespace {
+
+PluginJsRuntime::Impl* implOf(JSContext* ctx) {
+  return static_cast<PluginJsRuntime::Impl*>(JS_GetRuntimeOpaque(JS_GetRuntime(ctx)));
+}
+
+int interruptHandler(JSContext* ctx, void* opaque) {
+  (void)ctx;
+  auto* impl = static_cast<PluginJsRuntime::Impl*>(opaque);
+  if (!impl) return 0;
+  if (impl->timedOut.load()) return 1;
+  int64_t deadline = impl->deadlineMs.load();
+  if (deadline > 0 && monotonicMs() > deadline) {
+    impl->timedOut.store(true);
+    return 1;
+  }
+  return 0;
+}
+
+void rejectionTracker(JSContext* ctx, JSValueConst promise, JSValueConst reason, bool isHandled,
+                      void* opaque) {
+  (void)promise;
+  if (isHandled) return;
+  auto* impl = static_cast<PluginJsRuntime::Impl*>(opaque);
+  if (!impl) return;
+  std::string msg = errorToString(ctx, reason);
+  if (impl->services.log) {
+    impl->services.log(2, "unhandled promise rejection: " + sanitizeForLog(msg, 300));
+  }
+}
+
+bool drainJobs(PluginJsRuntime::Impl* impl) {
+  for (int i = 0; i < 10000; ++i) {
+    JSContext* pctx = nullptr;
+    int r = JS_ExecutePendingJob(impl->rt, &pctx);
+    if (r == 0) return true;
+    if (r < 0) {
+      JSValue exc = JS_GetException(pctx ? pctx : impl->ctx);
+      std::string msg = errorToString(impl->ctx, exc);
+      JS_FreeValue(impl->ctx, exc);
+      if (impl->services.log) {
+        impl->services.log(2, "promise job error: " + sanitizeForLog(msg, 300));
+      }
+    }
+    if (impl->timedOut.load()) return false;
+  }
+  return true;
+}
+
+int64_t beginDeadline(PluginJsRuntime::Impl* impl, int timeoutMs) {
+  int64_t prev = impl->deadlineMs.load();
+  impl->timedOut.store(false);
+  if (timeoutMs > 0) impl->deadlineMs.store(monotonicMs() + timeoutMs);
+  return prev;
+}
+
+void endDeadline(PluginJsRuntime::Impl* impl, int64_t prev) {
+  impl->deadlineMs.store(prev);
+  impl->timedOut.store(false);
+}
+
+bool hostAllowed(const std::string& host, const Json::Value& allowlist) {
+  std::string h = toLower(host);
+  if (!allowlist.isArray() || allowlist.empty()) return false;
+  for (const auto& item : allowlist) {
+    if (!item.isString()) continue;
+    std::string pat = toLower(item.asString());
+    if (pat == "*") return true;
+    if (!pat.empty() && pat[0] == '.') {
+      if (h.size() >= pat.size() && h.compare(h.size() - pat.size(), pat.size(), pat) == 0)
+        return true;
+      if (h == pat.substr(1)) return true;
+    } else if (h == pat) {
+      return true;
+    } else if (h.size() > pat.size() &&
+               h.compare(h.size() - pat.size() - 1, pat.size() + 1, "." + pat) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// module function implementations
+// ---------------------------------------------------------------------------
+JSValue jsLogFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.log) {
+    return throwCodedError(ctx, "capability_denied", "capability 'log' not granted");
+  }
+  std::string msg;
+  for (int i = 0; i < argc; ++i) {
+    if (i > 0) msg += " ";
+    msg += jsToStd(ctx, argv[i]);
+  }
+  if (impl->services.log) impl->services.log(magic, sanitizeForLog(msg, 1024));
+  return JS_UNDEFINED;
+}
+
+JSValue jsMetricFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.metrics) {
+    return throwCodedError(ctx, "capability_denied", "capability 'metrics' not granted");
+  }
+  std::string name = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
+  double value = argc > 1 ? jsNumber(ctx, argv[1]) : 1.0;
+  if (impl->services.log) {
+    impl->services.log(0, "metric " + sanitizeForLog(name, 128) + "=" + std::to_string(value));
+  }
+  return JS_UNDEFINED;
+}
+
+JSValue jsConfigFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (argc == 0) return jsonToJs(ctx, impl->services.config);
+  std::string key = jsToStd(ctx, argv[0]);
+  if (!impl->services.config.isObject() || !impl->services.config.isMember(key)) {
+    return JS_UNDEFINED;
+  }
+  return jsonToJs(ctx, impl->services.config[key]);
+}
+
+JSValue jsSecretFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.secrets) {
+    return throwCodedError(ctx, "capability_denied", "capability 'secrets' not granted");
+  }
+  std::string name = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
+  JSValue ref = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, ref, "name", JS_NewString(ctx, name.c_str()));
+  JS_SetPropertyStr(ctx, ref, "__mr_secret_ref", JS_NewBool(ctx, true));
+  return ref;
+}
+
+// Resolves a secret reference object to its plaintext (only used internally
+// when copying header values for fetch).
+bool resolveSecretRef(JSContext* ctx, PluginJsRuntime::Impl* impl, JSValueConst val,
+                      std::string& out, std::string& errCode, std::string& errMsg) {
+  JSValue marker = JS_GetPropertyStr(ctx, val, "__mr_secret_ref");
+  bool isRef = jsBool(ctx, marker);
+  JS_FreeValue(ctx, marker);
+  if (!isRef) return false;
+  JSValue nameV = JS_GetPropertyStr(ctx, val, "name");
+  std::string secretName = jsToStd(ctx, nameV);
+  JS_FreeValue(ctx, nameV);
+  bool found = false;
+  std::string plain;
+  if (secretName == "__task_auth_value" && !impl->taskSecretValue.empty()) {
+    out = impl->taskSecretValue;
+    return true;
+  }
+  if (impl->services.secrets) {
+    impl->services.secrets->resolve(impl->services.pluginId, secretName, plain, found);
+  }
+  if (!found) {
+    errCode = "secret_not_found";
+    errMsg = "secret reference not resolved: " + secretName;
+    return true;
+  }
+  out = plain;
+  return true;
+}
+
+JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.outboundFetch) {
+    return throwCodedError(ctx, "capability_denied", "capability 'outbound_fetch' not granted");
+  }
+  std::string url = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
+  if (url.empty()) return throwCodedError(ctx, "invalid_argument", "fetch url is required");
+  std::string method = "GET";
+  std::map<std::string, std::string> headers;
+  std::string body;
+  int timeoutMs = impl->services.defaultFetchTimeoutMs;
+  if (argc > 1 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
+    JSValue mv = JS_GetPropertyStr(ctx, argv[1], "method");
+    if (!JS_IsUndefined(mv)) method = toUpperLocal(jsToStd(ctx, mv));
+    JS_FreeValue(ctx, mv);
+    JSValue tv = JS_GetPropertyStr(ctx, argv[1], "timeoutMs");
+    if (JS_IsNumber(tv)) timeoutMs = static_cast<int>(jsInt(ctx, tv, timeoutMs));
+    JS_FreeValue(ctx, tv);
+    JSValue hv = JS_GetPropertyStr(ctx, argv[1], "headers");
+    if (JS_IsObject(hv) && !JS_IsNull(hv)) {
+      JSPropertyEnum* tab = nullptr;
+      uint32_t len = 0;
+      if (JS_GetOwnPropertyNames(ctx, &tab, &len, hv, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) ==
+          0) {
+        for (uint32_t i = 0; i < len && i < 64; ++i) {
+          const char* key = JS_AtomToCString(ctx, tab[i].atom);
+          if (!key) continue;
+          JSValue val = JS_GetProperty(ctx, hv, tab[i].atom);
+          std::string value;
+          std::string errCode, errMsg;
+          bool wasRef = false;
+          if (JS_IsObject(val) && !JS_IsNull(val)) {
+            std::string secretValue;
+            wasRef = resolveSecretRef(ctx, impl, val, secretValue, errCode, errMsg);
+            if (wasRef) value = secretValue;
+          }
+          if (wasRef && errCode == "secret_not_found") {
+            JS_FreeValue(ctx, val);
+            JS_FreeCString(ctx, key);
+            JS_FreePropertyEnum(ctx, tab, len);
+            JS_FreeValue(ctx, hv);
+            return throwCodedError(ctx, errCode, errMsg);
+          }
+          if (!wasRef) value = jsToStd(ctx, val);
+          JS_FreeValue(ctx, val);
+          JS_FreeCString(ctx, key);
+          headers[key] = value;
+        }
+        JS_FreePropertyEnum(ctx, tab, len);
+      }
+    }
+    JS_FreeValue(ctx, hv);
+    JSValue bv = JS_GetPropertyStr(ctx, argv[1], "body");
+    if (!JS_IsUndefined(bv) && !JS_IsNull(bv)) {
+      if (JS_IsObject(bv) && !JS_IsNull(bv)) {
+        std::string errCode, errMsg;
+        std::string secretValue;
+        if (resolveSecretRef(ctx, impl, bv, secretValue, errCode, errMsg)) {
+          if (errCode == "secret_not_found") {
+            JS_FreeValue(ctx, bv);
+            return throwCodedError(ctx, errCode, errMsg);
+          }
+          body = secretValue;
+        } else if (!bytesOfJsValue(ctx, bv, body)) {
+          body = dumpJson(jsToJson(ctx, bv));
+        }
+      } else if (!bytesOfJsValue(ctx, bv, body)) {
+        body = dumpJson(jsToJson(ctx, bv));
+      }
+    }
+    JS_FreeValue(ctx, bv);
+  }
+
+  std::string scheme, host, path, err;
+  int port = 0;
+  if (!parseHttpUrl(url, scheme, host, port, path, err)) {
+    return throwCodedError(ctx, "invalid_url", "invalid fetch url: " + err);
+  }
+  if (scheme != "http" && scheme != "https") {
+    return throwCodedError(ctx, "invalid_url", "fetch url must be http(s)");
+  }
+  if (!hostAllowed(host, impl->services.netAllowlist)) {
+    return throwCodedError(ctx, "outbound_fetch_denied",
+                           "host is not in the plugin net_allowlist: " + host);
+  }
+  for (const auto& h : headers) {
+    if (!isValidHeaderField(h.first, h.second)) {
+      return throwCodedError(ctx, "invalid_argument", "invalid outbound header");
+    }
+  }
+  if (!impl->services.fetchHttp) {
+    return throwCodedError(ctx, "fetch_unavailable", "fetch is unavailable");
+  }
+  JSValue resolving[2];
+  JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+  auto fs = std::make_shared<JsFetchState>();
+  fs->resolve = resolving[0];
+  fs->reject = resolving[1];
+  {
+    std::lock_guard<std::mutex> lock(impl->fetchMutex);
+    fs->id = impl->nextFetchId++;
+    impl->fetches.push_back(fs);
+  }
+  auto ownerImpl = impl;
+  fs->resumeFn = [ownerImpl, fs](const Json::Value& result) {
+    // Runs on the host fetch thread: marshal completion onto the JS thread via
+    // the runtime owner callback.
+    if (!ownerImpl) return;
+    ownerImpl->enqueueResume(fs, result);
+  };
+  impl->services.fetchHttp(method, url, headers, body, std::max(100, timeoutMs),
+                           std::static_pointer_cast<JsFetchHandle>(fs));
+  return promise;
+}
+
+// Called by the host (on the JS worker thread via PluginJsWorker::post) when an
+// async fetch completes. Resolves or rejects the pending promise.
+void resumeFetch(PluginJsRuntime::Impl* impl, std::shared_ptr<JsFetchState> fs,
+                 const Json::Value& res) {
+  if (!impl || !impl->ctx || fs->done.exchange(true)) return;
+  JSContext* ctx = impl->ctx;
+  int64_t prev = beginDeadline(impl, impl->services.jsTimeoutMs);
+  if (res.isObject() && res.isMember("error")) {
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "message", JS_NewString(ctx, res["error"].asString().c_str()));
+    JS_SetPropertyStr(ctx, e, "code", JS_NewString(ctx, "fetch_error"));
+    JSValue r = JS_Call(ctx, fs->reject, JS_UNDEFINED, 1, &e);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, e);
+  } else {
+    JSValue obj = JS_NewObject(ctx);
+    int status = res.isMember("status") ? res["status"].asInt() : 0;
+    JS_SetPropertyStr(ctx, obj, "status", JS_NewInt32(ctx, status));
+    JS_SetPropertyStr(ctx, obj, "ok", JS_NewBool(ctx, status >= 200 && status < 300));
+    JS_SetPropertyStr(ctx, obj, "headers", jsonToJs(ctx, res["headers"]));
+    std::string bodyText;
+    if (res.isMember("body_base64") && res["body_base64"].isString()) {
+      try {
+        bodyText = base64Decode(res["body_base64"].asString());
+      } catch (...) {
+        bodyText.clear();
+      }
+    }
+    JS_SetPropertyStr(ctx, obj, "body", JS_NewStringLen(ctx, bodyText.data(), bodyText.size()));
+    JS_SetPropertyStr(ctx, obj, "text",
+                      JS_NewCFunction(
+                          ctx,
+                          [](JSContext* c2, JSValueConst thisV, int, JSValueConst*) -> JSValue {
+                            JSValue b = JS_GetPropertyStr(c2, thisV, "body");
+                            std::string s = jsToStd(c2, b);
+                            JS_FreeValue(c2, b);
+                            return JS_NewStringLen(c2, s.data(), s.size());
+                          },
+                          "text", 0));
+    JS_SetPropertyStr(ctx, obj, "json",
+                      JS_NewCFunction(
+                          ctx,
+                          [](JSContext* c2, JSValueConst thisV, int, JSValueConst*) -> JSValue {
+                            JSValue b = JS_GetPropertyStr(c2, thisV, "body");
+                            std::string s = jsToStd(c2, b);
+                            JS_FreeValue(c2, b);
+                            JSValue parsed = JS_ParseJSON(c2, s.c_str(), s.size(), "<fetch-json>");
+                            if (JS_IsException(parsed)) {
+                              JSValue exc = JS_GetException(c2);
+                              JS_FreeValue(c2, exc);
+                              return throwCodedError(c2, "invalid_json",
+                                                     "response body is not valid JSON");
+                            }
+                            return parsed;
+                          },
+                          "json", 0));
+    JS_SetPropertyStr(ctx, obj, "bytes",
+                      JS_NewCFunction(
+                          ctx,
+                          [](JSContext* c2, JSValueConst thisV, int, JSValueConst*) -> JSValue {
+                            JSValue b = JS_GetPropertyStr(c2, thisV, "body");
+                            std::string s = jsToStd(c2, b);
+                            JS_FreeValue(c2, b);
+                            return JS_NewUint8ArrayCopy(
+                                c2, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+                          },
+                          "bytes", 0));
+    JSValue r = JS_Call(ctx, fs->resolve, JS_UNDEFINED, 1, &obj);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, obj);
+  }
+  drainJobs(impl);
+  // Release promise callbacks.
+  JS_FreeValue(ctx, fs->resolve);
+  JS_FreeValue(ctx, fs->reject);
+  fs->resolve = JS_UNDEFINED;
+  fs->reject = JS_UNDEFINED;
+  endDeadline(impl, prev);
+  // If a hook was waiting on this fetch, its timeout deadline has already
+  // expired while pending; the continued job execution is bounded by this
+  // call's deadline.
+}
+
+
+JSValue jsSetTimerFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int mode) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.timers) {
+    return throwCodedError(ctx, "capability_denied", "capability 'timers' not granted");
+  }
+  if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
+    return throwCodedError(ctx, "invalid_argument", "callback must be a function");
+  }
+  int64_t delay = argc > 1 ? jsInt(ctx, argv[1], 1000) : 1000;
+  if (delay < 1) delay = 1;
+  auto t = std::make_unique<JsTimerState>();
+  t->id = impl->nextTimerId++;
+  t->dueMs = monotonicMs() + delay;
+  t->intervalMs = mode == 1 ? static_cast<int>(delay) : 0;
+  t->oneShot = mode != 1;
+  t->callback = JS_DupValue(ctx, argv[0]);
+  uint64_t id = t->id;
+  impl->timers.push_back(std::move(t));
+  return JS_NewInt64(ctx, static_cast<int64_t>(id));
+}
+
+JSValue jsClearTimerFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (argc < 1) return JS_UNDEFINED;
+  int64_t id = jsInt(ctx, argv[0], -1);
+  for (auto& t : impl->timers) {
+    if (t->id == static_cast<uint64_t>(id)) {
+      t->cancelled = true;
+      if (!t->running) {
+        JS_FreeValue(ctx, t->callback);
+        t->callback = JS_UNDEFINED;
+      }
+    }
+  }
+  return JS_UNDEFINED;
+}
+
+JSValue jsCronFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.timers) {
+    return throwCodedError(ctx, "capability_denied", "capability 'timers' not granted");
+  }
+  if (argc < 2 || !JS_IsFunction(ctx, argv[1])) {
+    return throwCodedError(ctx, "invalid_argument", "cron(expr, callback) requires a callback");
+  }
+  std::string expr = jsToStd(ctx, argv[0]);
+  int intervalMs = 60 * 1000;
+  if (startsWith(expr, "*/")) {
+    int n = std::atoi(expr.c_str() + 2);
+    if (n < 1) n = 1;
+    intervalMs = n * 60 * 1000;
+  } else if (!expr.empty()) {
+    int n = std::atoi(expr.c_str());
+    if (n > 0) intervalMs = n * 60 * 1000;
+  }
+  auto t = std::make_unique<JsTimerState>();
+  t->id = impl->nextTimerId++;
+  t->dueMs = monotonicMs() + intervalMs;
+  t->intervalMs = intervalMs;
+  t->callback = JS_DupValue(ctx, argv[1]);
+  uint64_t id = t->id;
+  impl->timers.push_back(std::move(t));
+  return JS_NewInt64(ctx, static_cast<int64_t>(id));
+}
+
+JSValue jsRegisterRouteFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->loading) {
+    return throwCodedError(ctx, "lifecycle_error",
+                           "registerRoute can only be called during module load");
+  }
+  if (!impl->services.granted.routeRegister) {
+    return throwCodedError(ctx, "capability_denied", "capability 'route_register' not granted");
+  }
+  if (argc < 3 || !JS_IsFunction(ctx, argv[2])) {
+    return throwCodedError(ctx, "invalid_argument",
+                           "registerRoute(method, path, handler) requires a handler");
+  }
+  std::string method = toUpperLocal(jsToStd(ctx, argv[0]));
+  std::string path = jsToStd(ctx, argv[1]);
+  if (method != "GET" && method != "POST" && method != "PUT" && method != "DELETE" &&
+      method != "PATCH") {
+    return throwCodedError(ctx, "invalid_argument", "unsupported HTTP method");
+  }
+  if (!impl->routeHandlers) impl->routeHandlers = std::make_unique<std::vector<JSValue>>();
+  impl->routeHandlers->push_back(JS_DupValue(ctx, argv[2]));
+  Json::Value entry(Json::objectValue);
+  entry["method"] = method;
+  entry["path"] = path;
+  entry["handler_index"] = static_cast<int>(impl->routeHandlers->size() - 1);
+  if (!impl->lifecycle["routes"].isArray())
+    impl->lifecycle["routes"] = Json::Value(Json::arrayValue);
+  impl->lifecycle["routes"].append(entry);
+  return JS_UNDEFINED;
+}
+
+JSValue jsRegisterFrontendFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->loading) {
+    return throwCodedError(ctx, "lifecycle_error",
+                           "registerFrontend can only be called during module load");
+  }
+  if (!impl->services.granted.frontendAssets) {
+    return throwCodedError(ctx, "capability_denied", "capability 'frontend_assets' not granted");
+  }
+  Json::Value entry = argc > 0 ? jsToJson(ctx, argv[0]) : Json::Value(Json::objectValue);
+  if (!impl->lifecycle["frontends"].isArray())
+    impl->lifecycle["frontends"] = Json::Value(Json::arrayValue);
+  impl->lifecycle["frontends"].append(entry);
+  return JS_UNDEFINED;
+}
+
+JSValue jsDefineProviderFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->loading) {
+    return throwCodedError(ctx, "lifecycle_error",
+                           "defineProvider can only be called during module load");
+  }
+  if (!impl->services.granted.providerRegister && !impl->services.granted.providerCustomProtocol) {
+    return throwCodedError(ctx, "capability_denied", "capability 'provider_register' not granted");
+  }
+  if (argc < 1 || !JS_IsObject(argv[0])) {
+    return throwCodedError(ctx, "invalid_argument", "defineProvider(definition) requires object");
+  }
+  Json::Value def(Json::objectValue);
+  auto copyString = [&](const char* key) {
+    JSValue v = JS_GetPropertyStr(ctx, argv[0], key);
+    if (!JS_IsUndefined(v)) def[key] = jsToStd(ctx, v);
+    JS_FreeValue(ctx, v);
+  };
+  copyString("id");
+  copyString("displayName");
+  copyString("protocol");
+  copyString("endpointTemplate");
+  JSValue custom = JS_GetPropertyStr(ctx, argv[0], "customProtocol");
+  if (JS_IsBool(custom)) def["customProtocol"] = jsBool(ctx, custom);
+  JS_FreeValue(ctx, custom);
+  JSValue models = JS_GetPropertyStr(ctx, argv[0], "models");
+  if (JS_IsArray(models)) def["models"] = jsToJson(ctx, models);
+  JS_FreeValue(ctx, models);
+  if (!impl->providerDefs) impl->providerDefs = std::make_unique<std::vector<JSValue>>();
+  impl->providerDefs->push_back(JS_DupValue(ctx, argv[0]));
+  def["def_index"] = static_cast<int>(impl->providerDefs->size() - 1);
+  if (!impl->lifecycle["providers"].isArray())
+    impl->lifecycle["providers"] = Json::Value(Json::arrayValue);
+  impl->lifecycle["providers"].append(def);
+  return JS_UNDEFINED;
+}
+
+JSValue jsReqKvGet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.requestKv) {
+    return throwCodedError(ctx, "capability_denied", "capability 'request_kv' not granted");
+  }
+  if (!impl->activeState) return JS_NULL;
+  std::string key = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
+  auto& kv = impl->activeState->kv[impl->services.pluginId];
+  auto it = kv.find(key);
+  if (it == kv.end()) return JS_NULL;
+  return JS_NewStringLen(ctx, it->second.data(), it->second.size());
+}
+
+JSValue jsReqKvSet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.requestKv) {
+    return throwCodedError(ctx, "capability_denied", "capability 'request_kv' not granted");
+  }
+  if (!impl->activeState) {
+    return throwCodedError(ctx, "lifecycle_error", "requestKv requires an active request");
+  }
+  std::string key = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
+  std::string value = argc > 1 ? jsToStd(ctx, argv[1]) : std::string();
+  if (key.empty() || key.size() > 128 || value.size() > 64 * 1024) {
+    return throwCodedError(ctx, "invalid_argument", "requestKv key/value too large");
+  }
+  impl->activeState->kv[impl->services.pluginId][key] = value;
+  return JS_UNDEFINED;
+}
+
+JSValue jsReqKvDelete(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.requestKv) {
+    return throwCodedError(ctx, "capability_denied", "capability 'request_kv' not granted");
+  }
+  if (!impl->activeState) return JS_UNDEFINED;
+  std::string key = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
+  impl->activeState->kv[impl->services.pluginId].erase(key);
+  return JS_UNDEFINED;
+}
+
+JSValue jsKvGet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.persistentKv) {
+    return throwCodedError(ctx, "capability_denied", "capability 'persistent_kv' not granted");
+  }
+  if (!impl->services.kv) return JS_NULL;
+  std::string key = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
+  std::string out;
+  auto r = impl->services.kv->get(impl->services.pluginId, key, out);
+  if (r == PluginKvStore::Result::Invalid) {
+    return throwCodedError(ctx, "invalid_argument", "invalid kv key");
+  }
+  if (r != PluginKvStore::Result::Ok) return JS_NULL;
+  return JS_NewStringLen(ctx, out.data(), out.size());
+}
+
+JSValue jsKvSet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.persistentKv) {
+    return throwCodedError(ctx, "capability_denied", "capability 'persistent_kv' not granted");
+  }
+  if (!impl->services.kv) return JS_UNDEFINED;
+  std::string key = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
+  std::string value = argc > 1 ? jsToStd(ctx, argv[1]) : std::string();
+  auto r = impl->services.kv->set(impl->services.pluginId, key, value);
+  if (r == PluginKvStore::Result::TooLarge) {
+    return throwCodedError(ctx, "invalid_argument", "kv value too large");
+  }
+  if (r == PluginKvStore::Result::QuotaExceeded) {
+    return throwCodedError(ctx, "kv_quota_exceeded", "plugin kv quota exceeded");
+  }
+  if (r != PluginKvStore::Result::Ok) {
+    return throwCodedError(ctx, "invalid_argument", "invalid kv key");
+  }
+  return JS_UNDEFINED;
+}
+
+JSValue jsKvDelete(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.persistentKv) {
+    return throwCodedError(ctx, "capability_denied", "capability 'persistent_kv' not granted");
+  }
+  if (!impl->services.kv) return JS_UNDEFINED;
+  std::string key = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
+  impl->services.kv->erase(impl->services.pluginId, key);
+  return JS_UNDEFINED;
+}
+
+JSValue jsKvList(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.persistentKv) {
+    return throwCodedError(ctx, "capability_denied", "capability 'persistent_kv' not granted");
+  }
+  JSValue arr = JS_NewArray(ctx);
+  if (!impl->services.kv) return arr;
+  std::string prefix = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
+  std::vector<std::string> keys;
+  impl->services.kv->list(impl->services.pluginId, prefix, keys);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i),
+                         JS_NewStringLen(ctx, keys[i].data(), keys[i].size()));
+  }
+  return arr;
+}
+
+// Internal helper: returns the ctx snapshot object as JSON.
+Json::Value currentCtxJson(PluginJsRuntime::Impl* impl) {
+  Json::Value ctxJson(Json::objectValue);
+  if (impl->hasExplicitHost && impl->explicitCtxHost.isObject()) {
+    ctxJson = impl->explicitCtxHost;
+  }
+  if (impl->activeState) {
+    const PluginRequestMeta& m = impl->activeMeta;
+    ctxJson["requestId"] = m.requestId;
+    ctxJson["model"] = m.model;
+    ctxJson["protocol"] = m.protocol;
+    ctxJson["stream"] = m.stream;
+    if (!m.sessionId.empty()) ctxJson["sessionId"] = m.sessionId;
+    if (impl->services.granted.userContext && !m.userId.empty()) ctxJson["userId"] = m.userId;
+  }
+  return ctxJson;
+}
+
+JSValue jsCtxSnapshotFn(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  return jsonToJs(ctx, currentCtxJson(impl));
+}
+
+// host.* async calls: magic selects the call.
+JSValue jsHostCall(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->services.granted.userContext && !impl->services.granted.providerContext) {
+    return throwCodedError(ctx, "capability_denied", "capability not granted");
+  }
+  Json::Value args(Json::arrayValue);
+  for (int i = 0; i < argc; ++i) args.append(jsToJson(ctx, argv[i]));
+  Json::Value res = Json::Value(Json::nullValue);
+  if (impl->services.hostCall) res = impl->services.hostCall(magic, args);
+  JSValue v = jsonToJs(ctx, res);
+  JSValue p = makeResolvedPromise(ctx, v);
+  JS_FreeValue(ctx, v);
+  return p;
+}
+
+// Module loader.
+int matrixrouterModuleInit(JSContext* ctx, JSModuleDef* m);
+
+char* moduleNormalize(JSContext* ctx, const char* base, const char* name, void* opaque) {
+  (void)opaque;
+  if (!name) return nullptr;
+  std::string n = name;
+  if (n == "matrixrouter") return js_strdup(ctx, n.c_str());
+  if (n.find(':') != std::string::npos) return nullptr;
+  std::string baseStr = base ? base : "";
+  size_t slash = baseStr.find_last_of('/');
+  std::string dir = slash == std::string::npos ? "" : baseStr.substr(0, slash + 1);
+  std::string combined = dir + n;
+  std::vector<std::string> parts;
+  size_t i = 0;
+  while (i <= combined.size()) {
+    size_t j = combined.find('/', i);
+    if (j == std::string::npos) j = combined.size();
+    std::string seg = combined.substr(i, j - i);
+    if (seg == "" || seg == ".") {
+    } else if (seg == "..") {
+      if (parts.empty()) return nullptr;
+      parts.pop_back();
+    } else {
+      parts.push_back(seg);
+    }
+    i = j + 1;
+  }
+  std::string out;
+  for (size_t k = 0; k < parts.size(); ++k) {
+    if (k) out += "/";
+    out += parts[k];
+  }
+  return js_strdup(ctx, out.c_str());
+}
+
+JSModuleDef* moduleLoader(JSContext* ctx, const char* moduleName, void* opaque,
+                          JSValueConst attributes) {
+  (void)attributes;
+  auto* impl = static_cast<PluginJsRuntime::Impl*>(opaque);
+  if (!impl) return nullptr;
+  std::string name = moduleName ? moduleName : "";
+  std::string rel = name;
+  if (startsWith(rel, "./")) rel = rel.substr(2);
+  if (name == "matrixrouter") {
+    JSModuleDef* m = JS_NewCModule(ctx, "matrixrouter", matrixrouterModuleInit);
+    if (!m) return nullptr;
+    static const char* kExports[] = {"fetch", "kv", "requestKv", "log",
+                                     "metric", "config", "secret", "timer",
+                                     "ctx", "host", "registerRoute",
+                                     "registerFrontend", "defineProvider"};
+    for (const char* exp : kExports) JS_AddModuleExport(ctx, m, exp);
+    return m;
+  }
+  if (rel.find("..") != std::string::npos || rel.empty() || rel[0] == '/') return nullptr;
+  auto it = impl->pkg.files.find(rel);
+  if (it == impl->pkg.files.end()) {
+    it = impl->pkg.files.find(rel + ".js");
+    if (it == impl->pkg.files.end()) {
+      it = impl->pkg.files.find(rel + ".mjs");
+      if (it == impl->pkg.files.end()) return nullptr;
+      rel += ".mjs";
+    } else {
+      rel += ".js";
+    }
+  }
+  const std::string& src = it->second;
+  JSValue func = JS_Eval(ctx, src.c_str(), src.size(), rel.c_str(),
+                         JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+  if (JS_IsException(func)) {
+    JSValue exc = JS_GetException(ctx);
+    if (impl->services.log)
+      impl->services.log(3, "module compile error: " + errorToString(ctx, exc));
+    JS_FreeValue(ctx, exc);
+    return nullptr;
+  }
+  JSModuleDef* m = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(func));
+  JS_FreeValue(ctx, func);
+  return m;
+}
+
+int matrixrouterModuleInit(JSContext* ctx, JSModuleDef* m) {
+  auto set = [&](const char* name, JSValue fn) { JS_SetModuleExport(ctx, m, name, fn); };
+  set("fetch", JS_NewCFunction(ctx, jsFetchFn, "fetch", 2));
+  set("metric", JS_NewCFunction(ctx, jsMetricFn, "metric", 3));
+  set("config", JS_NewCFunction(ctx, jsConfigFn, "config", 1));
+  set("secret", JS_NewCFunction(ctx, jsSecretFn, "secret", 1));
+  set("registerRoute", JS_NewCFunction(ctx, jsRegisterRouteFn, "registerRoute", 3));
+  set("registerFrontend", JS_NewCFunction(ctx, jsRegisterFrontendFn, "registerFrontend", 1));
+  set("defineProvider", JS_NewCFunction(ctx, jsDefineProviderFn, "defineProvider", 1));
+
+  JSValue logObj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, logObj, "debug",
+                    JS_NewCFunctionMagic(ctx, jsLogFn, "debug", 1, JS_CFUNC_generic_magic, 0));
+  JS_SetPropertyStr(ctx, logObj, "info",
+                    JS_NewCFunctionMagic(ctx, jsLogFn, "info", 1, JS_CFUNC_generic_magic, 1));
+  JS_SetPropertyStr(ctx, logObj, "warn",
+                    JS_NewCFunctionMagic(ctx, jsLogFn, "warn", 1, JS_CFUNC_generic_magic, 2));
+  JS_SetPropertyStr(ctx, logObj, "error",
+                    JS_NewCFunctionMagic(ctx, jsLogFn, "error", 1, JS_CFUNC_generic_magic, 3));
+  set("log", logObj);
+
+  JSValue kvObj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, kvObj, "get", JS_NewCFunction(ctx, jsKvGet, "get", 1));
+  JS_SetPropertyStr(ctx, kvObj, "set", JS_NewCFunction(ctx, jsKvSet, "set", 2));
+  JS_SetPropertyStr(ctx, kvObj, "delete", JS_NewCFunction(ctx, jsKvDelete, "delete", 1));
+  JS_SetPropertyStr(ctx, kvObj, "list", JS_NewCFunction(ctx, jsKvList, "list", 1));
+  set("kv", kvObj);
+
+  JSValue rkvObj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, rkvObj, "get", JS_NewCFunction(ctx, jsReqKvGet, "get", 1));
+  JS_SetPropertyStr(ctx, rkvObj, "set", JS_NewCFunction(ctx, jsReqKvSet, "set", 2));
+  JS_SetPropertyStr(ctx, rkvObj, "delete", JS_NewCFunction(ctx, jsReqKvDelete, "delete", 1));
+  set("requestKv", rkvObj);
+
+  JSValue timerObj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, timerObj, "setTimeout",
+                    JS_NewCFunctionMagic(ctx, jsSetTimerFn, "setTimeout", 2,
+                                         JS_CFUNC_generic_magic, 0));
+  JS_SetPropertyStr(ctx, timerObj, "setInterval",
+                    JS_NewCFunctionMagic(ctx, jsSetTimerFn, "setInterval", 2,
+                                         JS_CFUNC_generic_magic, 1));
+  JS_SetPropertyStr(ctx, timerObj, "clear", JS_NewCFunction(ctx, jsClearTimerFn, "clear", 1));
+  JS_SetPropertyStr(ctx, timerObj, "cron", JS_NewCFunction(ctx, jsCronFn, "cron", 2));
+  set("timer", timerObj);
+
+  set("ctx", JS_NewCFunction(ctx, jsCtxSnapshotFn, "ctxSnapshot", 0));
+
+  JSValue hostObj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, hostObj, "getUsageSummary",
+                    JS_NewCFunctionMagic(ctx, jsHostCall, "getUsageSummary", 3,
+                                         JS_CFUNC_generic_magic, 0));
+  JS_SetPropertyStr(ctx, hostObj, "getUser",
+                    JS_NewCFunctionMagic(ctx, jsHostCall, "getUser", 1, JS_CFUNC_generic_magic,
+                                         1));
+  JS_SetPropertyStr(ctx, hostObj, "listProviderAccounts",
+                    JS_NewCFunctionMagic(ctx, jsHostCall, "listProviderAccounts", 0,
+                                         JS_CFUNC_generic_magic, 2));
+  JS_SetPropertyStr(ctx, hostObj, "getProviderAccount",
+                    JS_NewCFunctionMagic(ctx, jsHostCall, "getProviderAccount", 1,
+                                         JS_CFUNC_generic_magic, 3));
+  JS_SetPropertyStr(ctx, hostObj, "reportCheckin",
+                    JS_NewCFunctionMagic(ctx, jsHostCall, "reportCheckin", 3,
+                                         JS_CFUNC_generic_magic, 4));
+  JS_SetPropertyStr(ctx, hostObj, "reportBalance",
+                    JS_NewCFunctionMagic(ctx, jsHostCall, "reportBalance", 3,
+                                         JS_CFUNC_generic_magic, 5));
+  set("host", hostObj);
+  return 0;
+}
+
+bool pumpResumes(PluginJsRuntime::Impl* impl) {
+  std::vector<std::pair<std::shared_ptr<JsFetchState>, Json::Value>> batch;
+  {
+    std::lock_guard<std::mutex> lock(impl->resumeMutex);
+    if (impl->pendingResumes.empty()) return false;
+    batch.swap(impl->pendingResumes);
+  }
+  for (auto& item : batch) resumeFetch(impl, item.first, item.second);
+  return true;
+}
+
+struct PhaseNames {
+  const char* exportName;
+  const char* middlewareName;
+};
+
+PhaseNames phaseNames(ExtensionPhase phase) {
+  switch (phase) {
+    case ExtensionPhase::IngressRequest:
+      return {"onRequest", "ingress"};
+    case ExtensionPhase::ProviderSelected:
+      return {"onProviderSelected", "providerSelected"};
+    case ExtensionPhase::UpstreamRequest:
+      return {"onUpstreamRequest", "upstreamRequest"};
+    case ExtensionPhase::ResponseChunk:
+      return {"onResponseChunk", "responseChunk"};
+    case ExtensionPhase::ResponseComplete:
+      return {"onResponseComplete", "responseComplete"};
+    case ExtensionPhase::Log:
+      return {"onLog", "log"};
+  }
+  return {"onRequest", "ingress"};
+}
+
+JSValue findPhaseFunction(JSContext* ctx, PluginJsRuntime::Impl* impl, const PhaseNames& names) {
+  if (JS_IsUndefined(impl->moduleNs)) return JS_UNDEFINED;
+  JSValue fn = JS_GetPropertyStr(ctx, impl->moduleNs, names.exportName);
+  if (!JS_IsException(fn) && JS_IsFunction(ctx, fn)) return fn;
+  JS_FreeValue(ctx, fn);
+  JSValue def = JS_GetPropertyStr(ctx, impl->moduleNs, "default");
+  if (!JS_IsException(def) && JS_IsObject(def)) {
+    for (const char* group : {"middleware", "hooks"}) {
+      JSValue grp = JS_GetPropertyStr(ctx, def, group);
+      if (!JS_IsException(grp) && JS_IsObject(grp)) {
+        JSValue m = JS_GetPropertyStr(ctx, grp, names.middlewareName);
+        JS_FreeValue(ctx, grp);
+        if (!JS_IsException(m) && JS_IsFunction(ctx, m)) {
+          JS_FreeValue(ctx, def);
+          return m;
+        }
+        JS_FreeValue(ctx, m);
+      } else {
+        JS_FreeValue(ctx, grp);
+      }
+    }
+  }
+  JS_FreeValue(ctx, def);
+  return JS_UNDEFINED;
+}
+
+bool pumpResumes(PluginJsRuntime::Impl* impl);
+
+// Settles an exported function's return value (sync value or promise).
+bool settleCallResult(PluginJsRuntime::Impl* impl, JSValue result, Json::Value& outJson,
+                      std::string& errorCode, std::string& errorMessage) {
+  JSContext* ctx = impl->ctx;
+  if (JS_IsException(result)) {
+    JSValue exc = JS_GetException(ctx);
+    if (impl->timedOut.load()) {
+      errorCode = "plugin_timeout";
+      errorMessage = "plugin script timed out";
+    } else {
+      errorCode = "plugin_error";
+      if (JS_IsObject(exc)) {
+        JSValue codeV = JS_GetPropertyStr(ctx, exc, "code");
+        std::string c = jsToStd(ctx, codeV);
+        JS_FreeValue(ctx, codeV);
+        if (!c.empty()) errorCode = c;
+      }
+      errorMessage = errorToString(ctx, exc);
+    }
+    JS_FreeValue(ctx, exc);
+    return false;
+  }
+  if (JS_IsPromise(result)) {
+    for (int i = 0; i < 2000000; ++i) {
+      JSPromiseStateEnum st = JS_PromiseState(ctx, result);
+      if (st == JS_PROMISE_FULFILLED) {
+        JSValue val = JS_PromiseResult(ctx, result);
+        outJson = jsToJson(ctx, val);
+        JS_FreeValue(ctx, val);
+        JS_FreeValue(ctx, result);
+        return true;
+      }
+      if (st == JS_PROMISE_REJECTED) {
+        JSValue val = JS_PromiseResult(ctx, result);
+        if (impl->timedOut.load()) {
+          errorCode = "plugin_timeout";
+          errorMessage = "plugin script timed out";
+        } else {
+          errorCode = "plugin_error";
+          if (JS_IsObject(val) && !JS_IsNull(val)) {
+            JSValue codeV = JS_GetPropertyStr(ctx, val, "code");
+            std::string c = jsToStd(ctx, codeV);
+            JS_FreeValue(ctx, codeV);
+            if (!c.empty()) errorCode = c;
+          }
+          errorMessage = errorToString(ctx, val);
+        }
+        JS_FreeValue(ctx, val);
+        JS_FreeValue(ctx, result);
+        return false;
+      }
+      JSContext* pctx = nullptr;
+      int r = JS_ExecutePendingJob(impl->rt, &pctx);
+      if (r < 0) {
+        JSValue exc = JS_GetException(pctx ? pctx : ctx);
+        errorCode = impl->timedOut.load() ? "plugin_timeout" : "plugin_error";
+        errorMessage = errorToString(ctx, exc);
+        JS_FreeValue(ctx, exc);
+        JS_FreeValue(ctx, result);
+        return false;
+      }
+      if (impl->timedOut.load()) {
+        errorCode = "plugin_timeout";
+        errorMessage = "plugin script timed out";
+        JS_FreeValue(ctx, result);
+        return false;
+      }
+      if (r == 0) {
+        // Promise is pending on an external event (fetch). Pump any completed
+        // fetches queued by the host fetch thread; otherwise yield briefly.
+        if (!pumpResumes(impl)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        int64_t d = impl->deadlineMs.load();
+        if (d > 0 && monotonicMs() > d) {
+          impl->timedOut.store(true);
+          errorCode = "plugin_timeout";
+          errorMessage = "plugin script timed out";
+          JS_FreeValue(ctx, result);
+          return false;
+        }
+      }
+    }
+    errorCode = "plugin_timeout";
+    errorMessage = "plugin promise did not settle";
+    JS_FreeValue(ctx, result);
+    return false;
+  }
+  outJson = jsToJson(ctx, result);
+  JS_FreeValue(ctx, result);
+  return true;
+}
+
+} // namespace
+
+void JsFetchState::resume(const Json::Value& result) {
+  if (resumeFn) resumeFn(result);
+}
+
+// ---------------------------------------------------------------------------
+// PluginJsRuntime
+// ---------------------------------------------------------------------------
+PluginJsRuntime::PluginJsRuntime(QuickJsHostServices services, const PluginPackage& pkg)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->services = std::move(services);
+  impl_->pkg = pkg;
+  descriptor_.id = pkg.id;
+  descriptor_.displayName =
+      impl_->services.displayName.empty() ? pkg.name : impl_->services.displayName;
+  descriptor_.version = pkg.version;
+  descriptor_.kind = "quickjs";
+  descriptor_.requested = pkg.requestedCapabilities;
+  descriptor_.granted = impl_->services.granted;
+  descriptor_.configSchema = pkg.configSchema;
+  descriptor_.failPolicy = impl_->services.failPolicy;
+  descriptor_.priority = impl_->services.priority;
+
+  impl_->rt = JS_NewRuntime();
+  if (!impl_->rt) return;
+  JS_SetRuntimeOpaque(impl_->rt, impl_.get());
+  if (impl_->services.memoryLimitBytes > 0) {
+    JS_SetMemoryLimit(impl_->rt, impl_->services.memoryLimitBytes);
+  }
+  if (impl_->services.maxStackBytes > 0) {
+    JS_SetMaxStackSize(impl_->rt, impl_->services.maxStackBytes);
+  }
+  JS_SetInterruptHandler(impl_->rt, interruptHandler, impl_.get());
+  JS_SetHostPromiseRejectionTracker(impl_->rt, rejectionTracker, impl_.get());
+  impl_->ctx = JS_NewContext(impl_->rt);
+  if (!impl_->ctx) return;
+  JS_SetModuleLoaderFunc2(impl_->rt, moduleNormalize, moduleLoader, nullptr, impl_.get());
+}
+
+PluginJsRuntime::~PluginJsRuntime() { shutdown(); }
+
+void PluginJsRuntime::setWorkerWakeup(std::function<void()> wakeup) {
+  if (impl_) impl_->wakeup = std::move(wakeup);
+}
+
+void PluginJsRuntime::shutdown() {
+  if (!impl_ || impl_->shuttingDown) return;
+  impl_->shuttingDown = true;
+  if (impl_->ctx) {
+    for (auto& t : impl_->timers) {
+      if (!JS_IsUndefined(t->callback)) JS_FreeValue(impl_->ctx, t->callback);
+      t->callback = JS_UNDEFINED;
+    }
+    impl_->timers.clear();
+    if (impl_->routeHandlers) {
+      for (auto& fn : *impl_->routeHandlers) JS_FreeValue(impl_->ctx, fn);
+      impl_->routeHandlers.reset();
+    }
+    if (impl_->providerDefs) {
+      for (auto& fn : *impl_->providerDefs) JS_FreeValue(impl_->ctx, fn);
+      impl_->providerDefs.reset();
+    }
+    {
+      std::lock_guard<std::mutex> lock(impl_->fetchMutex);
+      for (auto& f : impl_->fetches) {
+        if (!JS_IsUndefined(f->resolve)) JS_FreeValue(impl_->ctx, f->resolve);
+        if (!JS_IsUndefined(f->reject)) JS_FreeValue(impl_->ctx, f->reject);
+        f->resolve = JS_UNDEFINED;
+        f->reject = JS_UNDEFINED;
+      }
+      impl_->fetches.clear();
+    }
+    if (!JS_IsUndefined(impl_->moduleNs)) JS_FreeValue(impl_->ctx, impl_->moduleNs);
+    impl_->moduleNs = JS_UNDEFINED;
+  }
+  if (impl_->ctx && impl_->rt) {
+    for (int i = 0; i < 100; ++i) {
+      JSContext* pctx = nullptr;
+      if (JS_ExecutePendingJob(impl_->rt, &pctx) <= 0) break;
+    }
+  }
+  if (impl_->ctx) {
+    JS_FreeContext(impl_->ctx);
+    impl_->ctx = nullptr;
+  }
+  if (impl_->rt) {
+    JS_FreeRuntime(impl_->rt);
+    impl_->rt = nullptr;
+  }
+  impl_->loaded = false;
+}
+
+bool PluginJsRuntime::load(std::string& errorCode, std::string& errorMessage) {
+  errorCode.clear();
+  errorMessage.clear();
+  lastError_.clear();
+  if (!impl_->ctx || !impl_->rt) {
+    errorCode = "runtime_init_failed";
+    errorMessage = "failed to initialize QuickJS runtime";
+    return false;
+  }
+  JSContext* ctx = impl_->ctx;
+  int64_t prev = beginDeadline(impl_.get(), impl_->services.loadTimeoutMs);
+  impl_->loading = true;
+  auto entryIt = impl_->pkg.files.find(impl_->pkg.entry);
+  if (entryIt == impl_->pkg.files.end()) {
+    impl_->loading = false;
+    endDeadline(impl_.get(), prev);
+    errorCode = "manifest_invalid";
+    errorMessage = "entry file missing";
+    return false;
+  }
+  const std::string& src = entryIt->second;
+  JSValue func = JS_Eval(ctx, src.c_str(), src.size(), impl_->pkg.entry.c_str(),
+                         JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+  if (JS_IsException(func)) {
+    JSValue exc = JS_GetException(ctx);
+    errorMessage = errorToString(ctx, exc);
+    JS_FreeValue(ctx, exc);
+    impl_->loading = false;
+    endDeadline(impl_.get(), prev);
+    errorCode = "syntax_error";
+    return false;
+  }
+  impl_->entryModule = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(func));
+  JSValue evalResult = JS_EvalFunction(ctx, func);
+  if (JS_IsException(evalResult)) {
+    JSValue exc = JS_GetException(ctx);
+    if (impl_->timedOut.load()) {
+      errorCode = "plugin_timeout";
+      errorMessage = "plugin entry timed out during load";
+    } else {
+      errorCode = "load_failed";
+      errorMessage = errorToString(ctx, exc);
+    }
+    JS_FreeValue(ctx, exc);
+    impl_->loading = false;
+    endDeadline(impl_.get(), prev);
+    return false;
+  }
+  JS_FreeValue(ctx, evalResult);
+  bool jobsOk = drainJobs(impl_.get());
+  if (!jobsOk || impl_->timedOut.load()) {
+    impl_->loading = false;
+    endDeadline(impl_.get(), prev);
+    errorCode = "plugin_timeout";
+    errorMessage = "plugin entry timed out during load";
+    return false;
+  }
+  JSValue ns = JS_GetModuleNamespace(ctx, impl_->entryModule);
+  if (JS_IsException(ns)) {
+    JSValue exc = JS_GetException(ctx);
+    errorMessage = errorToString(ctx, exc);
+    JS_FreeValue(ctx, exc);
+    impl_->loading = false;
+    endDeadline(impl_.get(), prev);
+    errorCode = "load_failed";
+    return false;
+  }
+  impl_->moduleNs = ns;
+  impl_->loading = false;
+  impl_->loaded = true;
+  endDeadline(impl_.get(), prev);
+  return true;
+}
+
+bool PluginJsRuntime::hasHook(ExtensionPhase phase) const {
+  if (!impl_ || !impl_->ctx || JS_IsUndefined(impl_->moduleNs)) return false;
+  JSValue fn = findPhaseFunction(impl_->ctx, impl_.get(), phaseNames(phase));
+  bool ok = !JS_IsUndefined(fn) && !JS_IsException(fn) && JS_IsFunction(impl_->ctx, fn);
+  JS_FreeValue(impl_->ctx, fn);
+  return ok;
+}
+
+bool PluginJsRuntime::hasExport(const std::string& name) const {
+  if (!impl_ || !impl_->ctx || JS_IsUndefined(impl_->moduleNs)) return false;
+  JSContext* ctx = impl_->ctx;
+  JSValue fn = JS_GetPropertyStr(ctx, impl_->moduleNs, name.c_str());
+  bool ok = !JS_IsException(fn) && JS_IsFunction(ctx, fn);
+  JS_FreeValue(ctx, fn);
+  if (ok) return true;
+  JSValue def = JS_GetPropertyStr(ctx, impl_->moduleNs, "default");
+  if (!JS_IsException(def) && JS_IsObject(def)) {
+    JSValue m = JS_GetPropertyStr(ctx, def, name.c_str());
+    ok = !JS_IsException(m) && JS_IsFunction(ctx, m);
+    JS_FreeValue(ctx, m);
+  }
+  JS_FreeValue(ctx, def);
+  return ok;
+}
+
+ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
+                                                   const Json::Value& payload,
+                                                   const ExtensionHostContext& hostCtx,
+                                                   PluginRequestState* dsState,
+                                                   const PluginRequestMeta* dsMeta) {
+  ExtensionInvokeResult out;
+  if (!impl_ || !impl_->ctx || !impl_->loaded) return out;
+  JSContext* ctx = impl_->ctx;
+  JSValue fn = findPhaseFunction(ctx, impl_.get(), phaseNames(phase));
+  if (JS_IsUndefined(fn) || JS_IsException(fn)) {
+    out.hookFound = false;
+    return out;
+  }
+  out.hookFound = true;
+  calls_++;
+
+  JSValue arg = jsonToJs(ctx, payload);
+  if (!JS_IsObject(arg)) {
+    JS_FreeValue(ctx, arg);
+    arg = JS_NewObject(ctx);
+  }
+  // Context snapshot attached as `arg.ctx` (for plugins that want it inline).
+  Json::Value ctxJson(Json::objectValue);
+  ctxJson["requestId"] = hostCtx.requestId;
+  ctxJson["attemptNo"] = static_cast<int>(hostCtx.attemptNo);
+  ctxJson["userId"] = (impl_->services.granted.userContext && !hostCtx.userId.empty())
+                          ? Json::Value(hostCtx.userId)
+                          : Json::Value(Json::nullValue);
+  ctxJson["model"] = hostCtx.model;
+  ctxJson["protocol"] = hostCtx.protocol;
+  ctxJson["stream"] = hostCtx.stream;
+  if (!hostCtx.sessionId.empty()) ctxJson["sessionId"] = hostCtx.sessionId;
+  if (impl_->services.granted.providerContext) {
+    Json::Value prov(Json::objectValue);
+    if (!hostCtx.accountId.empty()) prov["accountId"] = hostCtx.accountId;
+    if (!hostCtx.templateId.empty()) prov["templateId"] = hostCtx.templateId;
+    if (!hostCtx.providerProtocol.empty()) prov["protocol"] = hostCtx.providerProtocol;
+    if (!hostCtx.providerModel.empty()) prov["model"] = hostCtx.providerModel;
+    if (!hostCtx.endpoint.empty()) prov["endpoint"] = hostCtx.endpoint;
+    if (!hostCtx.baseUrl.empty()) prov["baseUrl"] = hostCtx.baseUrl;
+    if (!prov.empty()) ctxJson["provider"] = prov;
+  }
+  JS_SetPropertyStr(ctx, arg, "ctx", jsonToJs(ctx, ctxJson));
+
+  // Make the explicit ctx and request state visible to ctx()/requestKv().
+  impl_->explicitCtxHost = ctxJson;
+  impl_->hasExplicitHost = true;
+  impl_->activeState = dsState;
+  if (dsMeta) impl_->activeMeta = *dsMeta;
+  impl_->activeMeta.requestId = hostCtx.requestId;
+  impl_->activeMeta.userId = hostCtx.userId;
+  impl_->activeMeta.model = hostCtx.model;
+  impl_->activeMeta.protocol = hostCtx.protocol;
+  impl_->activeMeta.sessionId = hostCtx.sessionId;
+  impl_->activeMeta.stream = hostCtx.stream;
+
+  int64_t prev = beginDeadline(impl_.get(), impl_->services.jsTimeoutMs);
+  JSValue result = JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg);
+  JS_FreeValue(ctx, arg);
+  JS_FreeValue(ctx, fn);
+  Json::Value outJson;
+  std::string errCode, errMsg;
+  bool ok = settleCallResult(impl_.get(), result, outJson, errCode, errMsg);
+  if (impl_->timedOut.load()) {
+    ok = false;
+    errCode = "plugin_timeout";
+    errMsg = "plugin script timed out";
+  }
+  endDeadline(impl_.get(), prev);
+  impl_->hasExplicitHost = false;
+  impl_->explicitCtxHost = Json::Value(Json::objectValue);
+  impl_->activeState = nullptr;
+  if (!ok) {
+    errors_++;
+    lastError_ = errMsg;
+    out.failed = true;
+    out.failureCode = errCode;
+    out.failureMessage = errMsg;
+    return out;
+  }
+  // Translate decision fields.
+  if (outJson.isObject()) {
+    if (outJson.isMember("abort") && outJson["abort"].isBool() && outJson["abort"].asBool()) {
+      out.decision.abort = true;
+      out.decision.errorCode = outJson.isMember("errorCode") && outJson["errorCode"].isString()
+                                   ? outJson["errorCode"].asString()
+                                   : "request_rejected";
+      out.decision.errorMessage =
+          outJson.isMember("errorMessage") && outJson["errorMessage"].isString()
+              ? outJson["errorMessage"].asString()
+              : "Request rejected by plugin";
+    }
+    if (outJson.isMember("headers") && outJson["headers"].isObject()) {
+      for (const auto& name : outJson["headers"].getMemberNames()) {
+        PluginHeaderOp op;
+        op.name = name;
+        if (outJson["headers"][name].isNull()) {
+          op.remove = true;
+        } else {
+          op.value = outJson["headers"][name].isString()
+                         ? outJson["headers"][name].asString()
+                         : dumpJson(outJson["headers"][name]);
+        }
+        out.decision.headerOps.push_back(std::move(op));
+      }
+    }
+    if (outJson.isMember("selectedIndex") && outJson["selectedIndex"].isNumeric()) {
+      out.decision.selectedCandidate = outJson["selectedIndex"].asUInt();
+    }
+    if (outJson.isMember("drop") && outJson["drop"].isBool()) {
+      ChunkPatch cp;
+      cp.drop = outJson["drop"].asBool();
+      out.decision.chunkPatch = cp;
+    }
+    if (outJson.isMember("delta") && outJson["delta"].isString()) {
+      if (!out.decision.chunkPatch) out.decision.chunkPatch = ChunkPatch();
+      out.decision.chunkPatch->delta = outJson["delta"].asString();
+    }
+    if (outJson.isMember("patch") && outJson["patch"].isObject()) {
+      const Json::Value& p = outJson["patch"];
+      if (p.isMember("headers") && p["headers"].isObject()) {
+        if (!out.decision.upstreamPatch) out.decision.upstreamPatch = UpstreamPatch();
+        for (const auto& name : p["headers"].getMemberNames()) {
+          out.decision.upstreamPatch->headers[name] =
+              p["headers"][name].isString() ? p["headers"][name].asString()
+                                            : dumpJson(p["headers"][name]);
+        }
+      }
+      if (p.isMember("endpoint") && p["endpoint"].isString()) {
+        if (!out.decision.upstreamPatch) out.decision.upstreamPatch = UpstreamPatch();
+        out.decision.upstreamPatch->endpoint = p["endpoint"].asString();
+      }
+      if (p.isMember("body") && p["body"].isString()) {
+        if (!out.decision.upstreamPatch) out.decision.upstreamPatch = UpstreamPatch();
+        out.decision.upstreamPatch->body = p["body"].asString();
+      }
+    }
+    if (outJson.isMember("shortCircuit") && outJson["shortCircuit"].isObject()) {
+      const Json::Value& sc = outJson["shortCircuit"];
+      PluginHttpResponse resp;
+      resp.status = sc.isMember("status") ? sc["status"].asInt() : 200;
+      resp.body = sc.isMember("body") && sc["body"].isString() ? sc["body"].asString() : "";
+      if (sc.isMember("headers") && sc["headers"].isObject()) {
+        for (const auto& name : sc["headers"].getMemberNames()) {
+          resp.headers[name] = sc["headers"][name].isString()
+                                   ? sc["headers"][name].asString()
+                                   : dumpJson(sc["headers"][name]);
+        }
+      }
+      out.decision.shortCircuit = resp;
+    }
+  }
+  return out;
+}
+
+bool PluginJsRuntime::callExport(const std::string& name, const std::vector<Json::Value>& args,
+                                 Json::Value& outJson, std::string& errorCode,
+                                 std::string& errorMessage, int timeoutMs) {
+  errorCode.clear();
+  errorMessage.clear();
+  if (!impl_ || !impl_->ctx || JS_IsUndefined(impl_->moduleNs) || !impl_->loaded) {
+    errorCode = "plugin_not_loaded";
+    errorMessage = "plugin runtime is not loaded";
+    return false;
+  }
+  JSContext* ctx = impl_->ctx;
+  JSValue fn = JS_GetPropertyStr(ctx, impl_->moduleNs, name.c_str());
+  if (JS_IsException(fn) || !JS_IsFunction(ctx, fn)) {
+    JS_FreeValue(ctx, fn);
+    JSValue def = JS_GetPropertyStr(ctx, impl_->moduleNs, "default");
+    if (!JS_IsException(def) && JS_IsObject(def)) {
+      fn = JS_GetPropertyStr(ctx, def, name.c_str());
+      JS_FreeValue(ctx, def);
+    } else {
+      JS_FreeValue(ctx, def);
+      fn = JS_UNDEFINED;
+    }
+    if (JS_IsException(fn) || !JS_IsFunction(ctx, fn)) {
+      JS_FreeValue(ctx, fn);
+      errorCode = "hook_missing";
+      errorMessage = "plugin does not export " + name;
+      return false;
+    }
+  }
+  std::vector<JSValue> argv;
+  argv.reserve(args.size());
+  for (const auto& a : args) argv.push_back(jsonToJs(ctx, a));
+  int64_t prev = beginDeadline(impl_.get(), timeoutMs);
+  JSValue result = JS_Call(ctx, fn, JS_UNDEFINED, static_cast<int>(argv.size()),
+                           argv.empty() ? nullptr : argv.data());
+  for (auto& a : argv) JS_FreeValue(ctx, a);
+  JS_FreeValue(ctx, fn);
+  bool ok = settleCallResult(impl_.get(), result, outJson, errorCode, errorMessage);
+  if (impl_->timedOut.load()) {
+    ok = false;
+    errorCode = "plugin_timeout";
+    errorMessage = "plugin script timed out";
+  }
+  endDeadline(impl_.get(), prev);
+  if (!ok) {
+    errors_++;
+    lastError_ = errorMessage;
+  }
+  return ok;
+}
+
+// Sets the ctx snapshot used by ctx()/host calls during a plugin task.
+void PluginJsRuntime::setTaskContext(const Json::Value& ctxJson) {
+  if (!impl_) return;
+  impl_->explicitCtxHost = ctxJson;
+  impl_->hasExplicitHost = true;
+}
+
+void PluginJsRuntime::resetTaskContext() {
+  if (!impl_) return;
+  impl_->hasExplicitHost = false;
+  impl_->explicitCtxHost = Json::Value(Json::objectValue);
+}
+
+void PluginJsRuntime::updateConfig(const Json::Value& config) {
+  if (!impl_) return;
+  impl_->services.config = config;
+}
+
+void PluginJsRuntime::setTaskSecretValue(const std::string& value) {
+  if (!impl_) return;
+  impl_->taskSecretValue = value;
+}
+
+bool PluginJsRuntime::invokeRoute(int handlerIndex, const Json::Value& requestArg,
+                                  Json::Value& outJson, std::string& errorCode,
+                                  std::string& errorMessage) {
+  errorCode.clear();
+  errorMessage.clear();
+  if (!impl_ || !impl_->ctx || !impl_->routeHandlers || handlerIndex < 0 ||
+      static_cast<size_t>(handlerIndex) >= impl_->routeHandlers->size()) {
+    errorCode = "route_missing";
+    errorMessage = "route handler not found";
+    return false;
+  }
+  JSContext* ctx = impl_->ctx;
+  JSValue fn = JS_DupValue(ctx, (*impl_->routeHandlers)[static_cast<size_t>(handlerIndex)]);
+  JSValue arg = jsonToJs(ctx, requestArg);
+  int64_t prev = beginDeadline(impl_.get(), impl_->services.jsTimeoutMs);
+  JSValue result = JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg);
+  JS_FreeValue(ctx, arg);
+  JS_FreeValue(ctx, fn);
+  bool ok = settleCallResult(impl_.get(), result, outJson, errorCode, errorMessage);
+  if (impl_->timedOut.load()) {
+    ok = false;
+    errorCode = "plugin_timeout";
+    errorMessage = "plugin script timed out";
+  }
+  endDeadline(impl_.get(), prev);
+  if (!ok) {
+    errors_++;
+    lastError_ = errorMessage;
+  }
+  return ok;
+}
+
+bool PluginJsRuntime::invokeProviderDef(int defIndex, const std::string& member,
+                                        const std::vector<Json::Value>& args,
+                                        Json::Value& outJson, std::string& errorCode,
+                                        std::string& errorMessage, int timeoutMs) {
+  errorCode.clear();
+  errorMessage.clear();
+  if (!impl_ || !impl_->ctx || !impl_->providerDefs || defIndex < 0 ||
+      static_cast<size_t>(defIndex) >= impl_->providerDefs->size()) {
+    errorCode = "provider_missing";
+    errorMessage = "provider definition not found";
+    return false;
+  }
+  JSContext* ctx = impl_->ctx;
+  JSValue def = JS_DupValue(ctx, (*impl_->providerDefs)[static_cast<size_t>(defIndex)]);
+  JSValue fn = JS_GetPropertyStr(ctx, def, member.c_str());
+  if (JS_IsException(fn) || !JS_IsFunction(ctx, fn)) {
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, def);
+    errorCode = "provider_missing";
+    errorMessage = "provider definition member missing: " + member;
+    return false;
+  }
+  std::vector<JSValue> argv;
+  argv.reserve(args.size());
+  for (const auto& a : args) argv.push_back(jsonToJs(ctx, a));
+  int64_t prev = beginDeadline(impl_.get(), timeoutMs);
+  JSValue result = JS_Call(ctx, fn, def, static_cast<int>(argv.size()),
+                           argv.empty() ? nullptr : argv.data());
+  for (auto& a : argv) JS_FreeValue(ctx, a);
+  JS_FreeValue(ctx, fn);
+  JS_FreeValue(ctx, def);
+  bool ok = settleCallResult(impl_.get(), result, outJson, errorCode, errorMessage);
+  if (impl_->timedOut.load()) {
+    ok = false;
+    errorCode = "plugin_timeout";
+    errorMessage = "plugin script timed out";
+  }
+  endDeadline(impl_.get(), prev);
+  if (!ok) {
+    errors_++;
+    lastError_ = errorMessage;
+  }
+  return ok;
+}
+
+bool PluginJsRuntime::invokeTimer(uint64_t timerId, std::string& errorMessage) {
+  if (!impl_ || !impl_->ctx) return false;
+  JSContext* ctx = impl_->ctx;
+  JsTimerState* target = nullptr;
+  for (auto& t : impl_->timers) {
+    if (t->id == timerId) {
+      target = t.get();
+      break;
+    }
+  }
+  if (!target || target->cancelled || JS_IsUndefined(target->callback)) return true;
+  if (target->running) {
+    errorMessage = "timer_overlap";
+    return false;
+  }
+  target->running = true;
+  int64_t prev = beginDeadline(impl_.get(), impl_->services.jsTimeoutMs);
+  JSValue result = JS_Call(ctx, target->callback, JS_UNDEFINED, 0, nullptr);
+  Json::Value ignored;
+  std::string errCode, errMsg;
+  bool ok = settleCallResult(impl_.get(), result, ignored, errCode, errMsg);
+  if (impl_->timedOut.load()) {
+    ok = false;
+    errCode = "plugin_timeout";
+    errMsg = "plugin script timed out";
+  }
+  endDeadline(impl_.get(), prev);
+  target->running = false;
+  if (target->oneShot || target->cancelled) {
+    JS_FreeValue(ctx, target->callback);
+    target->callback = JS_UNDEFINED;
+  } else {
+    target->dueMs = monotonicMs() + std::max(1, target->intervalMs);
+  }
+  if (!ok) {
+    errors_++;
+    lastError_ = errMsg;
+    errorMessage = errCode + ": " + errMsg;
+    if (impl_->services.log) {
+      impl_->services.log(2, "timer callback failed: " + sanitizeForLog(errorMessage, 300));
+    }
+    return false;
+  }
+  return true;
+}
+
+std::vector<PluginJsRuntime::DueTimer> PluginJsRuntime::takeDueTimers(int64_t nowMs) {
+  std::vector<DueTimer> due;
+  if (!impl_) return due;
+  for (auto it = impl_->timers.begin(); it != impl_->timers.end();) {
+    JsTimerState& t = **it;
+    if (t.cancelled || JS_IsUndefined(t.callback)) {
+      it = impl_->timers.erase(it);
+      continue;
+    }
+    if (!t.running && t.dueMs <= nowMs) {
+      due.push_back(DueTimer{t.id, t.intervalMs});
+    }
+    ++it;
+  }
+  return due;
+}
+
+Json::Value PluginJsRuntime::lifecycleJson() const { return impl_->lifecycle; }
+
+// ---------------------------------------------------------------------------
+// PluginJsWorker
+// ---------------------------------------------------------------------------
+struct PluginJsWorker::Impl {
+  std::thread thread;
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::deque<std::function<void()>> queue;
+  bool stop = false;
+  bool started = false;
+  std::thread::id threadId{};
+  std::atomic<bool> busy{false};
+  std::atomic<bool> timedOut{false};
+};
+
+PluginJsWorker::PluginJsWorker() : impl_(std::make_unique<Impl>()) {}
+PluginJsWorker::~PluginJsWorker() { stop(); }
+
+void PluginJsWorker::start(const std::string& pluginId) {
+  (void)pluginId;
+  if (impl_->started) return;
+  impl_->started = true;
+  impl_->thread = std::thread([this]() {
+    impl_->threadId = std::this_thread::get_id();
+    for (;;) {
+      std::function<void()> fn;
+      {
+        std::unique_lock<std::mutex> lock(impl_->mutex);
+        impl_->cv.wait(lock, [this]() { return impl_->stop || !impl_->queue.empty(); });
+        if (impl_->stop && impl_->queue.empty()) break;
+        fn = std::move(impl_->queue.front());
+        impl_->queue.pop_front();
+      }
+      impl_->busy.store(true);
+      if (fn) fn();
+      impl_->busy.store(false);
+    }
+  });
+}
+
+void PluginJsWorker::stop() {
+  if (!impl_->started) return;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->stop = true;
+  }
+  impl_->cv.notify_all();
+  if (impl_->thread.joinable()) impl_->thread.join();
+  impl_->started = false;
+}
+
+bool PluginJsWorker::run(const std::function<void()>& fn, int timeoutMs) {
+  if (!impl_->started || std::this_thread::get_id() == impl_->threadId) {
+    fn();
+    return true;
+  }
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  auto err = std::make_shared<int>(0);
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->queue.emplace_back([fn, done]() {
+      try {
+        fn();
+      } catch (...) {
+      }
+      done->store(true);
+    });
+  }
+  impl_->cv.notify_one();
+  int64_t deadline = timeoutMs > 0 ? monotonicMs() + timeoutMs : 0;
+  // Wait for completion. The JS itself has its own interrupt deadline
+  // (js_timeout_ms); the outer timeout is a liveness backstop so we allow a
+  // small grace period beyond the JS timeout before giving up.
+  int64_t waitUntil = deadline > 0 ? deadline + 500 : 0;
+  for (;;) {
+    if (done->load()) return true;
+    if (waitUntil > 0 && monotonicMs() > waitUntil) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+void PluginJsWorker::post(std::function<void()> fn) {
+  if (!impl_->started) {
+    fn();
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->queue.emplace_back(std::move(fn));
+  }
+  impl_->cv.notify_one();
+}
+
+bool PluginJsWorker::isCurrentThread() const {
+  return impl_->started && std::this_thread::get_id() == impl_->threadId;
+}
+
+} // namespace mr

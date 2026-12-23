@@ -1,5 +1,7 @@
 #include "matrixrouter/provider/store.h"
 
+#include <cctype>
+
 #include <sqlite3.h>
 
 #include "matrixrouter/core/util.h"
@@ -109,11 +111,14 @@ QuotaPolicy quotaFromRow(const SqlRow& r) {
   return q;
 }
 
-void validateTemplate(const ProviderTemplate& t) {
+void validateTemplate(const ProviderTemplate& t,
+                      const std::function<bool(const std::string&)>& pluginValidator) {
   if (trim(t.name).empty()) throw ApiError(400, "invalid_argument", "Template name is required");
   Protocol p;
   if (!tryParseProtocolName(t.protocol, p)) {
-    throw ApiError(400, "invalid_protocol", "Unsupported provider protocol");
+    if (!pluginValidator || !pluginValidator(t.protocol)) {
+      throw ApiError(400, "invalid_protocol", "Unsupported provider protocol");
+    }
   }
   validateUrl(t.baseUrl, "base_url");
   if (t.authStyle != "bearer" && t.authStyle != "x-api-key") {
@@ -283,7 +288,7 @@ std::optional<ProviderTemplate> ProviderStore::getTemplate(const std::string& id
 
 ProviderTemplate ProviderStore::createTemplate(ProviderTemplate t) {
   if (t.id == "default") t.id = newId();
-  validateTemplate(t);
+  validateTemplate(t, protocolValidator);
   if (t.id.empty()) t.id = newId();
   t.modelMappingJson = parseJsonOrCheck(t.modelMappingJson, "{}");
   t.capabilitiesJson = parseJsonOrCheck(t.capabilitiesJson, "{}");
@@ -314,7 +319,7 @@ ProviderTemplate ProviderStore::updateTemplate(const std::string& id, ProviderTe
   if (id == "default") {
     throw ApiError(400, "default_template_immutable", "Default provider template cannot be modified");
   }
-  validateTemplate(t);
+  validateTemplate(t, protocolValidator);
   Transaction txn(db_);
   auto existing = getTemplate(id);
   if (!existing) throw ApiError(404, "not_found", "Provider template not found");
