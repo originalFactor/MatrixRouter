@@ -84,6 +84,7 @@ Features:
 - [Ninja](https://ninja-build.org/)
 - [Drogon](https://github.com/drogonframework/drogon)
 - [OpenSSL](https://www.openssl.org/)
+- [Boost.Beast](https://www.boost.org/doc/libs/latest/libs/beast/doc/html/index.html)（上游 HTTP/WebSocket）
 - [SQLite](https://www.sqlite.org/)
 - [JsonCpp](https://github.com/open-source-parsers/jsoncpp)
 - [Vue 3](https://vuejs.org/) + [Vite 6](https://vite.dev/)
@@ -186,7 +187,7 @@ docs/           Spec, plan, decisions, protocol matrix, state machine, transport
 - [`docs/decisions.md`](docs/decisions.md) — frozen design decisions
 - [`docs/protocol-matrix.md`](docs/protocol-matrix.md) — cross-protocol support matrix and rejection rules
 - [`docs/state-machine.md`](docs/state-machine.md) — request/attempt/accounting state machine
-- [`docs/transport.md`](docs/transport.md) — transport spike conclusion (Drogon + custom upstream adapter)
+- [`docs/transport.md`](docs/transport.md) — transport spike conclusion (Drogon ingress + Boost.Beast upstream adapter)
 - [`docs/performance.md`](docs/performance.md) — performance targets and stress method
 - [`docs/deployment.md`](docs/deployment.md) — deployment and operations manual
 

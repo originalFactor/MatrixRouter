@@ -6,6 +6,7 @@
   "dependencies": [
     "drogon",
     "openssl",
-    "sqlite3"
+    "sqlite3",
+    "boost-beast"
   ]
 }

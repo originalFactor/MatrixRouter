@@ -3,8 +3,11 @@
 ## 结论
 
 - 固定 Drogon **1.9.14**（vcpkg baseline `0cd8f102740ded67d1f23db399054666f3b95c90`，Trantor 随包提供）。
+- 上游传输使用 vcpkg 提供的 **Boost.Beast / Boost.Asio 1.92.0**（`vcpkg.json` 依赖 `boost-beast`，CMake 链接 `Boost::beast` / `Boost::asio`，头文件实现）。
 - **入站**（客户端 HTTP/SSE/WebSocket）使用 Drogon：路由、SSE 流式响应（`HttpResponse::newStreamResponse` + 有界队列）、WebSocket 控制器、管理 API 与内嵌静态资源。
-- **出站**（上游 HTTP/HTTPS/WS）使用独立可替换的传输适配层 `backend/src/transport/upstream.cpp`：OpenSSL + 阻塞 socket + 工作线程（`WorkerPool`）+ 有界队列；不使用 Drogon `HttpClient` 的整包回调，也不使用无界队列。
+- **出站**（上游 HTTP/HTTPS/WS）使用独立可替换的传输适配层 `backend/src/transport/upstream.cpp`：**Boost.Beast**（HTTP/1.1 与 WebSocket）+ **Boost.Asio + OpenSSL**（非阻塞 I/O 在工作线程上按 200ms 时间片推进）+ 工作线程（`WorkerPool`）+ 有界队列；不使用 Drogon `HttpClient` 的整包回调，也不使用无界队列。
+- 传输层每次调用在调用线程（`WorkerPool`）上通过 `io_context::run_for` 短时间片驱动异步操作，逻辑 API 保持阻塞语义；单次等待切片到期即返回 `Timeout`，由 `executor` 循环复核客户端存活、空闲超时、TTFT 与总请求 deadline。
+- 取消：`cancel()` 置位取消标志并 `io_context::stop()`；等待循环每个切片检查标志后返回 `Cancelled`，析构时关闭底层 socket。
 
 ## 原因
 
@@ -39,8 +42,8 @@ client HTTP/SSE/WS
 
 ## TLS 与 WebSocket
 
-- 上游 HTTPS 使用 OpenSSL 校验系统 CA 或 `ca_bundle_path`；`insecure_skip_tls_verify=true` 仅用于受控测试环境。
-- 上游 WS 通过 HTTP Upgrade 建立（`ws://`/`wss://`），仅用于 Responses 上游（发送 `response.create` 帧、接收同构 Responses 事件帧）；帧解析复用同一连接读取循环。
+- 上游 HTTPS/WSS 使用 OpenSSL 校验系统 CA 或 `ca_bundle_path`（`asio::ssl::host_name_verification` 进行主机名校验）；`insecure_skip_tls_verify=true` 仅用于受控测试环境。
+- 上游 WS 通过 Boost.Beast `websocket::stream` 握手建立（`ws://` 使用 `beast::tcp_stream`，`wss://` 使用 `asio::ssl::stream<beast::tcp_stream>`），仅用于 Responses 上游（发送 `response.create` 帧、接收同构 Responses 事件帧）；`read_message_max` 受 `maxWebSocketFrameBytes` 约束，粘包/分片与 ping/pong 由 Beast 处理。
 - 客户端 WS 由 Drogon `WebSocketController` 提供官方路径 `/v1/responses`（`GET` + Upgrade）；支持 `response.create`、`stream_id` 多 lane、`sequence_number` 与 `error` 事件，原 `/v1/ws/*` 路径已移除。
 - 模板能力 `websocket` 决定 Responses WS 客户端是否使用上游 WS（否则按 `allow_ws_http_fallback` 回退 HTTP/SSE）；Chat/Anthropic 出口始终使用 HTTP/SSE。
 

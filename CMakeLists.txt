@@ -12,6 +12,8 @@ if(MSVC)
 endif()
 
 find_package(Drogon CONFIG REQUIRED)
+find_package(boost_beast CONFIG REQUIRED)
+find_package(boost_asio CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(JsonCpp CONFIG REQUIRED)
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
@@ -59,6 +61,8 @@ target_include_directories(matrixrouter_core PUBLIC
 
 target_link_libraries(matrixrouter_core PUBLIC
   Drogon::Drogon
+  Boost::beast
+  Boost::asio
   OpenSSL::SSL
   OpenSSL::Crypto
   JsonCpp::JsonCpp

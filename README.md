@@ -88,6 +88,7 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - [Ninja](https://ninja-build.org/)
 - [Drogon](https://github.com/drogonframework/drogon)
 - [OpenSSL](https://www.openssl.org/)
+- [Boost.Beast](https://www.boost.org/doc/libs/latest/libs/beast/doc/html/index.html)（上游 HTTP/WebSocket）
 - [SQLite](https://www.sqlite.org/)
 - [JsonCpp](https://github.com/open-source-parsers/jsoncpp)
 - [Vue 3](https://vuejs.org/) + [Vite 6](https://vite.dev/)
@@ -204,7 +205,7 @@ docs/           规格、计划、决策、协议矩阵、状态机、传输、�
 - [`docs/decisions.md`](docs/decisions.md) — 冻结的设计决策
 - [`docs/protocol-matrix.md`](docs/protocol-matrix.md) — 跨协议支持矩阵与拒绝规则
 - [`docs/state-machine.md`](docs/state-machine.md) — Request/Attempt/计费状态机
-- [`docs/transport.md`](docs/transport.md) — 传输适配验证结论（Drogon + 自定义上游适配）
+- [`docs/transport.md`](docs/transport.md) — 传输适配验证结论（Drogon 入站 + Boost.Beast 上游适配）
 - [`docs/performance.md`](docs/performance.md) — 性能目标与压测方法
 - [`docs/deployment.md`](docs/deployment.md) — 部署与运维手册
 
