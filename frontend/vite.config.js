@@ -16,6 +16,15 @@ export default defineConfig({
     assetsDir: "assets",
     sourcemap: false,
     target: "es2020",
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const path = id.replaceAll("\\", "/");
+          if (path.includes("/node_modules/")) return "vendor";
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     port: 5173,

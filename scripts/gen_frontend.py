@@ -70,8 +70,10 @@ def main() -> int:
     lines.append("}")
     lines.append("} // namespace mr")
     lines.append("")
+    output = "\n".join(lines)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("\n".join(lines), encoding="utf-8")
+    if not out_path.exists() or out_path.read_text(encoding="utf-8") != output:
+        out_path.write_text(output, encoding="utf-8")
     return 0
 
 

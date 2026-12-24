@@ -3907,6 +3907,7 @@ struct PluginJsWorker::Impl : std::enable_shared_from_this<PluginJsWorker::Impl>
     std::shared_ptr<std::atomic<bool>> done;      // fn completed
     std::shared_ptr<std::atomic<bool>> cancelled; // never started (timeout / stop)
     std::shared_ptr<std::atomic<bool>> dropped;   // discarded by stop(): did NOT run
+    std::shared_ptr<std::atomic<bool>> threw;     // fn threw: caller must fail closed
     // 0 = queued, 1 = claimed by the worker (will run), 2 = cancelled by caller.
     // A single CAS makes "start vs cancel" mutually exclusive.
     std::shared_ptr<std::atomic<int>> state;
@@ -3994,10 +3995,12 @@ void PluginJsWorker::start(const std::string& pluginId, std::function<void()> on
         try {
           job.fn();
         } catch (const std::exception& e) {
+          if (job.threw) job.threw->store(true);
           std::string msg = e.what() ? e.what() : "std::exception";
           std::fprintf(stderr, "matrixrouter: plugin worker job exception [%s]: %s\n",
                        shared->pluginId.c_str(), sanitizeForLog(msg, 300).c_str());
         } catch (...) {
+          if (job.threw) job.threw->store(true);
           std::fprintf(stderr, "matrixrouter: plugin worker job exception [%s]: unknown\n",
                        shared->pluginId.c_str());
         }
@@ -4114,6 +4117,7 @@ PluginJsWorker::RunOutcome PluginJsWorker::runOutcome(
   auto done = std::make_shared<std::atomic<bool>>(false);
   auto cancelled = std::make_shared<std::atomic<bool>>(false);
   auto dropped = std::make_shared<std::atomic<bool>>(false);
+  auto threw = std::make_shared<std::atomic<bool>>(false);
   auto state = std::make_shared<std::atomic<int>>(0);
   {
     std::lock_guard<std::mutex> lock(shared->mutex);
@@ -4121,7 +4125,7 @@ PluginJsWorker::RunOutcome PluginJsWorker::runOutcome(
       oc.queued = true;
       return oc;
     }
-    shared->queue.push_back(Impl::Job{fn, done, cancelled, dropped, state, false,
+    shared->queue.push_back(Impl::Job{fn, done, cancelled, dropped, threw, state, false,
                                       std::move(yieldable), std::move(progress)});
   }
   shared->cv.notify_one();
@@ -4138,6 +4142,7 @@ PluginJsWorker::RunOutcome PluginJsWorker::runOutcome(
         return oc;
       }
       oc.completed = true;
+      oc.threw = threw->load();
       return oc;
     }
     if (dropped->load()) {
@@ -4194,7 +4199,7 @@ bool PluginJsWorker::post(std::function<void()> fn) {
   {
     std::lock_guard<std::mutex> lock(shared->mutex);
     if (shared->stop || shared->queue.size() >= Impl::kMaxQueue) return false;
-    shared->queue.push_back(Impl::Job{std::move(fn), nullptr, cancelled, nullptr,
+    shared->queue.push_back(Impl::Job{std::move(fn), nullptr, cancelled, nullptr, nullptr,
                                       std::make_shared<std::atomic<int>>(0), true, nullptr,
                                       nullptr});
   }

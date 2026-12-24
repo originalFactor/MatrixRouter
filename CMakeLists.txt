@@ -19,6 +19,21 @@ find_package(jsoncpp CONFIG REQUIRED)
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
+# Reuse an available compiler cache when one is installed. This keeps the
+# Ninja build incremental and makes clean rebuilds cache-friendly without
+# changing the toolchain. `-DMR_CCACHE=OFF` opts out.
+option(MR_CCACHE "Use ccache or sccache when available" ON)
+if(MR_CCACHE AND NOT MSVC)
+  find_program(MR_CCACHE_PROGRAM ccache)
+  if(NOT MR_CCACHE_PROGRAM)
+    find_program(MR_CCACHE_PROGRAM sccache)
+  endif()
+  if(MR_CCACHE_PROGRAM)
+    set(CMAKE_C_COMPILER_LAUNCHER "${MR_CCACHE_PROGRAM}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${MR_CCACHE_PROGRAM}")
+  endif()
+endif()
+
 # QuickJS (quickjs-ng) embedded as a static library. Prefer the vendored
 # submodule/checkout under third_party/quickjs-ng; fall back to FetchContent
 # when it is missing (network access or a populated source dir required).
@@ -47,24 +62,32 @@ set(GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 set(GENERATED_FRONTEND "${GENERATED_DIR}/frontend_embedded.cpp")
 set(GENERATED_MIGRATIONS "${GENERATED_DIR}/migrations_embedded.cpp")
 file(MAKE_DIRECTORY "${GENERATED_DIR}")
+file(GLOB_RECURSE FRONTEND_ASSET_FILES CONFIGURE_DEPENDS "${FRONTEND_DIST}/*")
+file(GLOB MIGRATION_FILES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/migrations/*.sql")
 
-execute_process(
+add_custom_command(
+  OUTPUT "${GENERATED_FRONTEND}"
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/gen_frontend.py"
           "${FRONTEND_DIST}" "${GENERATED_FRONTEND}"
-  RESULT_VARIABLE GEN_FRONTEND_RESULT
+  DEPENDS
+    "${CMAKE_SOURCE_DIR}/scripts/gen_frontend.py"
+    ${FRONTEND_ASSET_FILES}
+  COMMENT "Generating embedded frontend assets"
 )
-if(NOT GEN_FRONTEND_RESULT EQUAL 0)
-  message(FATAL_ERROR "failed to generate embedded frontend assets")
-endif()
 
-execute_process(
+add_custom_command(
+  OUTPUT "${GENERATED_MIGRATIONS}"
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/gen_migrations.py"
           "${CMAKE_SOURCE_DIR}/migrations" "${GENERATED_MIGRATIONS}"
-  RESULT_VARIABLE GEN_MIGRATIONS_RESULT
+  DEPENDS
+    "${CMAKE_SOURCE_DIR}/scripts/gen_migrations.py"
+    ${MIGRATION_FILES}
+  COMMENT "Generating embedded migrations"
 )
-if(NOT GEN_MIGRATIONS_RESULT EQUAL 0)
-  message(FATAL_ERROR "failed to generate embedded migrations")
-endif()
+
+add_custom_target(generated_assets
+  DEPENDS "${GENERATED_FRONTEND}" "${GENERATED_MIGRATIONS}"
+)
 
 file(GLOB_RECURSE BACKEND_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/backend/src/*.cpp")
 list(FILTER BACKEND_SOURCES EXCLUDE REGEX "/backend/src/main\\.cpp$")
@@ -74,6 +97,7 @@ add_library(matrixrouter_core OBJECT
   ${GENERATED_FRONTEND}
   ${GENERATED_MIGRATIONS}
 )
+add_dependencies(matrixrouter_core generated_assets)
 
 target_include_directories(matrixrouter_core PUBLIC
   "${CMAKE_SOURCE_DIR}/backend/include"

@@ -1366,8 +1366,18 @@ ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, Extensio
     std::lock_guard<std::mutex> lock(resultBox->mtx);
     result = resultBox->value;
   }
-  bool ran = outcome.completed;
-  if (!ran) {
+  bool ran = outcome.completed && !outcome.threw;
+  if (outcome.threw) {
+    // The job threw a C++ exception before writing the result box: the
+    // default result (hookFound=false) must never read as "no hook", or a
+    // policy hook would be silently skipped. Fail closed.
+    out.hookFound = true;
+    out.failed = true;
+    out.failureCode = "plugin_exception";
+    out.failureMessage = "plugin invocation threw a C++ exception";
+    errors.fetch_add(1);
+    noteFailure(out.failureCode, out.failureMessage);
+  } else if (!ran) {
     out.failed = true;
     errors.fetch_add(1);
     if (outcome.queued) {

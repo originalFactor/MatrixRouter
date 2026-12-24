@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from "vue";
+import { computed, defineAsyncComponent, onMounted, ref } from "vue";
 import { Loader2Icon, MenuIcon } from "@lucide/vue";
 import { api } from "./api.js";
 import { t } from "./i18n.js";
@@ -14,33 +14,27 @@ import ConfirmDialog from "./components/ConfirmDialog.vue";
 import SidebarNav from "./components/SidebarNav.vue";
 import LoginView from "./views/LoginView.vue";
 import InviteView from "./views/InviteView.vue";
-import DashboardView from "./views/DashboardView.vue";
-import UsersView from "./views/UsersView.vue";
-import ProvidersView from "./views/ProvidersView.vue";
-import TemplatesView from "./views/TemplatesView.vue";
-import RoutingView from "./views/RoutingView.vue";
-import PricingView from "./views/PricingView.vue";
-import RequestsView from "./views/RequestsView.vue";
-import SessionsView from "./views/SessionsView.vue";
-import PluginsView from "./views/PluginsView.vue";
-import AuditView from "./views/AuditView.vue";
-import AccountView from "./views/AccountView.vue";
-import PluginFrameView from "./views/PluginFrameView.vue";
 
-const VIEWS = {
-  dashboard: DashboardView,
-  users: UsersView,
-  providers: ProvidersView,
-  templates: TemplatesView,
-  routing: RoutingView,
-  pricing: PricingView,
-  requests: RequestsView,
-  sessions: SessionsView,
-  plugins: PluginsView,
-  audit: AuditView,
-  account: AccountView,
-  "plugin-frame": PluginFrameView,
+const asyncView = (loader) => defineAsyncComponent(loader);
+
+const VIEW_LOADERS = {
+  dashboard: () => import("./views/DashboardView.vue"),
+  users: () => import("./views/UsersView.vue"),
+  providers: () => import("./views/ProvidersView.vue"),
+  templates: () => import("./views/TemplatesView.vue"),
+  routing: () => import("./views/RoutingView.vue"),
+  pricing: () => import("./views/PricingView.vue"),
+  requests: () => import("./views/RequestsView.vue"),
+  sessions: () => import("./views/SessionsView.vue"),
+  plugins: () => import("./views/PluginsView.vue"),
+  audit: () => import("./views/AuditView.vue"),
+  account: () => import("./views/AccountView.vue"),
+  "plugin-frame": () => import("./views/PluginFrameView.vue"),
 };
+
+const VIEWS = Object.fromEntries(
+  Object.entries(VIEW_LOADERS).map(([name, loader]) => [name, asyncView(loader)]),
+);
 
 const mobileNavOpen = ref(false);
 const route = computed(() => routeName());
@@ -53,7 +47,7 @@ const effectiveRoute = computed(() => {
   if (route.value === "plugin-frame") return "plugin-frame";
   return VIEWS[route.value] ? route.value : "dashboard";
 });
-const currentView = computed(() => VIEWS[effectiveRoute.value] || DashboardView);
+const currentView = computed(() => VIEWS[effectiveRoute.value] || VIEWS.dashboard);
 const activeLabel = computed(() => {
   if (effectiveRoute.value === "plugin-frame") {
     const p = PLUGIN_NAVS.find((f) => pluginIdFromPath.value === f.plugin_id);
@@ -167,7 +161,14 @@ onMounted(async () => {
       </header>
       <main class="flex-1 overflow-y-auto p-4 md:p-6">
         <div class="mx-auto w-full max-w-[1440px]">
-          <component :is="currentView" :key="effectiveRoute" />
+          <Suspense :key="effectiveRoute">
+            <component :is="currentView" />
+            <template #fallback>
+              <div class="grid min-h-48 place-items-center text-muted-foreground">
+                <Loader2Icon class="size-4 animate-spin" />
+              </div>
+            </template>
+          </Suspense>
         </div>
       </main>
     </div>
