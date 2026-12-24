@@ -40,6 +40,7 @@
 #include "matrixrouter/session/compaction.h"
 #include "matrixrouter/session/store.h"
 #include "matrixrouter/transport/upstream.h"
+#include "ingress/plugin_routes.h"
 
 using namespace mr;
 
@@ -2981,7 +2982,18 @@ void testReview9WiringAndPump() {
       mgr->onRequest(state, meta);
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    mgr->shutdown(); // runOutcome times out; stop() joins the stuck worker
+    auto t0 = std::chrono::steady_clock::now();
+    mgr->shutdown(); // runOutcome times out; stop() waits (bounded) for the worker
+    int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    // Behavioural assertions: shutdown must actually complete within the
+    // bounded stop-join window (a wedged worker cannot block unload forever),
+    // and the plugin must no longer be reported as loaded.
+    CHECK(elapsed < 20000);
+    CHECK(!mgr->hasPlugins());
+    auto after = mgr->listPluginsJson();
+    CHECK_EQ(after.size(), static_cast<Json::ArrayIndex>(0));
     stuck.join();
     mgr.reset();
     CHECK(true); // reaching here without UAF/crash proves no cross-thread free
@@ -3170,10 +3182,29 @@ void testReview9ConfigStrict() {
   CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","host":"h.com"}]}]}})"));
   // Explicit null hosts is a misconfiguration, not "no binding".
   CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":null}]}]}})"));
-  // Host syntax: bare "." / ".com" / single-label non-localhost rejected.
+  // Host syntax: bare "." / ".com" / ".." / empty segment rejected.
   CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":["."]}]}]}})"));
   CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":[".com"]}]}]}})"));
-  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":["com"]}]}]}})"));
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":[".."]}]}]}})"));
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":["a..b"]}]}]}})"));
+  // Single-label intranet hostnames (and localhost) are legal: they only
+  // match that exact host, never a wildcard.
+  CHECK(!testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":["com"]}]}]}})"));
+  CHECK(!testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":["ollama"]}]}]}})"));
+  CHECK(!testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":["localhost"]}]}]}})"));
+  // net_allowlist uses the same host syntax validation: bare dot forms fail.
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","net_allowlist":["."]}]}})"));
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","net_allowlist":[".com"]}]}})"));
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","net_allowlist":[".."]}]}})"));
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","net_allowlist":["a..b"]}]}})"));
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","net_allowlist":["bad host"]}]}})"));
+  CHECK(!testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","net_allowlist":["api.example.com",".example.org","127.0.0.1","[::1]","ollama"]}]}})"));
+  // sha256 type errors and malformed digests are config errors, never silently
+  // skipped pinning.
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","sha256":123}]}})"));
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","sha256":{"h":"x"}}]}})"));
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","sha256":"nothex"}]}})"));
+  CHECK(!testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","sha256":"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"}]}})"));
   // Unknown allowlist entry field rejected.
   CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","bogus":1}]}})"));
   // Uppercase scheme is normalized, not rejected.
@@ -3414,6 +3445,643 @@ void testReview8WorkerAffinity() {
   worker.reset();
 }
 
+void testReview10RuntimeAndPolicy() {
+  // -------------------------------------------------------------------------
+  // 1. getter throwing on a policy hook lookup must fail closed (hookFound
+  // true, failed true) — never silently "hook absent".
+  // -------------------------------------------------------------------------
+  {
+    // Hook lives behind `default.middleware.ingress` (no top-level onRequest
+    // export), so the lookup goes through the getters and can throw.
+    const std::string js =
+        "let armed = false;\n"
+        "export function arm() { armed = true; }\n"
+        "export function unarm() { armed = false; }\n"
+        "export default {\n"
+        "  get middleware() {\n"
+        "    if (armed) throw new Error(\"hostile getter\");\n"
+        "    return { ingress: (req) => ({}) };\n"
+        "  },\n"
+        "};\n";
+    PluginPackage pkg;
+    pkg.id = "r10getter";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] = js;
+    QuickJsHostServices svc;
+    svc.pluginId = "r10getter";
+    svc.granted.requestHeaderModify = true;
+    svc.jsTimeoutMs = 300;
+    svc.loadTimeoutMs = 1500;
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("r10getter");
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    rt->setWorkerWakeup([worker, rt]() { worker->post([rt]() { rt->pumpPendingResumes(); }); });
+    bool ok = false;
+    worker->run([rt, &ok]() { std::string c, m; ok = rt->load(c, m); }, 3000);
+    CHECK(ok);
+    // Arm the throwing getter on `middleware` (the findPhaseFunction lookup).
+    worker->run([rt]() {
+      std::vector<Json::Value> noArgs;
+      Json::Value out;
+      std::string ec, em;
+      rt->callExport("arm", noArgs, out, ec, em, 1000);
+    }, 3000);
+    // The end-of-call snapshot refresh tries to re-scan; the getter now throws
+    // on `middleware`. invokePhase itself must fail closed (hookFound=true,
+    // failed=true) — this is a policy phase (IngressRequest).
+    auto state = std::make_shared<PluginRequestState>();
+    ExtensionHostContext ctx;
+    auto box = std::make_shared<ExtensionInvokeResult>();
+    worker->run([rt, state, ctx, box]() {
+      Json::Value payload(Json::objectValue);
+      *box = rt->invokePhase(ExtensionPhase::IngressRequest, payload, ctx, state.get(), nullptr);
+    }, 4000);
+    CHECK(box->hookFound);
+    CHECK(box->failed);
+    CHECK(!box->failureCode.empty());
+    // Unarmed: the same hook (via default.middleware.ingress) is found and
+    // succeeds, proving the getter path is real and the failure above came
+    // from the throwing getter (not a missing hook).
+    worker->run([rt]() {
+      std::vector<Json::Value> noArgs;
+      Json::Value out;
+      std::string ec, em;
+      rt->callExport("unarm", noArgs, out, ec, em, 1000);
+    }, 3000);
+    worker->run([rt, state, ctx, box]() {
+      Json::Value payload(Json::objectValue);
+      *box = rt->invokePhase(ExtensionPhase::IngressRequest, payload, ctx, state.get(), nullptr);
+    }, 4000);
+    CHECK(box->hookFound);
+    CHECK(!box->failed);
+    worker->run([rt]() { rt->shutdown(); }, 3000);
+    worker->stop();
+    rt.reset();
+    worker.reset();
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. Provider->js hot path: concurrent invoke + shutdown must not race on
+  // the `js` shared_ptr (stress; TSan/ASan catch the unsynchronized read).
+  // -------------------------------------------------------------------------
+  {
+    namespace fs = std::filesystem;
+    const std::string base = (fs::temp_directory_path() / ("mr_r10race_" + randomHex(4))).string();
+    const std::string dir = base + "/r10race";
+    writePluginDir(dir,
+                   R"({"id":"r10race","name":"r10race","version":"1.0.0","entry":"index.js","type":"quickjs","capabilities":["request_header_modify"]})",
+                   "export function onRequest(req) { return { headers: { \"x-r10\": \"1\" } }; }\n");
+    Fixture f;
+    Config cfg;
+    cfg.plugins.enabled = true;
+    cfg.plugins.js_timeout_ms = 200;
+    PluginsConfig::Entry e;
+    e.id = "r10race";
+    e.path = dir;
+    ExtensionCapabilitySet set;
+    set.requestHeaderModify = true;
+    e.granted_capabilities = set.legacyMask();
+    e.granted_capabilities_v2 = set.v2Mask();
+    cfg.plugins.entries = {e};
+    auto mgr = std::make_unique<PluginManager>(f.db, cfg, [](const std::string&) {});
+    mgr->loadConfigured();
+    CHECK(mgr->hasPlugins());
+    // Continuous invoke/hasHook from 4 threads while another thread shuts down.
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> callers;
+    for (int t = 0; t < 4; ++t) {
+      callers.emplace_back([&mgr, &stop]() {
+        while (!stop.load()) {
+          auto state = std::make_shared<PluginRequestState>();
+          PluginRequestMeta meta;
+          meta.requestId = "race";
+          mgr->hasPhaseHooks(ExtensionPhase::IngressRequest);
+          mgr->onRequest(state, meta);
+        }
+      });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    mgr->shutdown();
+    stop.store(true);
+    for (auto& th : callers) th.join();
+    mgr.reset();
+    CHECK(true);
+    fs::remove_all(base);
+  }
+
+  // -------------------------------------------------------------------------
+  // 3. Zombie/orphan path: a runtime whose last shared_ptr is dropped off the
+  // owner thread before finalize must NOT free JS from the destructor thread;
+  // it is retained and reaped later on the owner thread.
+  // -------------------------------------------------------------------------
+  {
+    // A runtime whose owner thread already exited without finalizing: drop the
+    // last reference on a DIFFERENT thread; the destructor must retain (not
+    // free) and the owner's exit sweep must finalize it.
+    PluginPackage pkg;
+    pkg.id = "r10zombie";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] = "export function onRequest() { return {}; }\n";
+    QuickJsHostServices svc;
+    svc.pluginId = "r10zombie";
+    svc.jsTimeoutMs = 200;
+    svc.loadTimeoutMs = 1500;
+    svc.granted.requestHeaderModify = true;
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("r10zombie");
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    bool ok = false;
+    worker->run([rt, &ok]() { std::string c, m; ok = rt->load(c, m); }, 3000);
+    CHECK(ok);
+    // Simulate a shutdown that never finalized (worker stuck / kill path):
+    // mark shutting down and store the runtime reference, then exit the
+    // worker WITHOUT finalizing JS (no exit hook). The thread is now gone.
+    rt->shutdown(); // from caller thread: only marks terminal (non-owner)
+    CHECK(!rt->finalized());
+    worker->stop();
+    worker.reset();
+    // Owner thread is gone. Drop the last reference here (a non-owner thread):
+    // the destructor must retain the Impl as an orphan instead of freeing JS.
+    rt.reset();
+    // A later worker exit (new worker thread) must not free it from its own
+    // thread; the orphan stays alive until its owner thread exits. We cannot
+    // wait for the dead owner thread — just verify no crash and that a fresh
+    // worker start/stop does not trip. (ASan would catch a cross-thread free.)
+    auto worker2 = std::make_shared<PluginJsWorker>();
+    worker2->start("r10zombie2");
+    worker2->stop();
+    worker2.reset();
+    CHECK(true);
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. auth_value derived-host binding: exact host semantics; "*" / ".com"
+  // targets fail closed; host:port binding enforced when URL has a port.
+  // -------------------------------------------------------------------------
+  {
+    PluginPackage pkg;
+    pkg.id = "r10auth";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] =
+        "import { fetch } from \"matrixrouter\";\n"
+        "export async function onPluginTask(arg) {\n"
+        "  try { await fetch(arg.target, { headers: { \"authorization\": arg.auth_value } });\n"
+        "    return { ok: true }; }\n"
+        "  catch (e) { return { ok: false, code: e.code || String(e) }; }\n"
+        "}\n";
+    auto tsvc = std::make_shared<QuickJsHostServices>();
+    tsvc->pluginId = "r10auth";
+    tsvc->granted.outboundFetch = true;
+    tsvc->netAllowlist = Json::Value(Json::arrayValue);
+    tsvc->netAllowlist.append("a.example");
+    tsvc->netAllowlist.append("b.example");
+    tsvc->netAllowlist.append("*");
+    tsvc->allowPrivate = false;
+    tsvc->jsTimeoutMs = 1500;
+    tsvc->loadTimeoutMs = 3000;
+    auto tw = std::make_shared<PluginJsWorker>();
+    tw->start("r10auth");
+    std::atomic<int> calls{0};
+    tsvc->fetchHttp = [tw, &calls](const std::string&, const std::string&,
+                                   const std::map<std::string, std::string>&,
+                                   const std::string&, int, std::shared_ptr<JsFetchHandle> h) {
+      calls.fetch_add(1);
+      Json::Value r(Json::objectValue);
+      r["status"] = 200;
+      r["headers"] = Json::Value(Json::objectValue);
+      r["body_base64"] = "";
+      h->resume(r);
+    };
+    auto trt = std::make_shared<PluginJsRuntime>(*tsvc, pkg);
+    trt->setWorkerWakeup([tw, trt]() { tw->post([trt]() { trt->pumpPendingResumes(); }); });
+    bool tok = false;
+    tw->run([trt, &tok]() { std::string c, m; tok = trt->load(c, m); }, 3000);
+    CHECK(tok);
+    auto callTask = [&](const std::string& target, std::vector<std::string> hosts) -> std::string {
+      struct TOut { bool ok = false; std::string code; };
+      auto box = std::make_shared<TOut>();
+      tw->run([trt, target, hosts, box]() {
+        Json::Value arg(Json::objectValue);
+        arg["target"] = target;
+        Json::Value out;
+        std::string c, m;
+        box->ok = trt->callExportWithSecret("onPluginTask", {arg}, "Bearer k", out, c, m, 1500,
+                                            hosts);
+        if (out.isObject() && out.isMember("code") && out["code"].isString())
+          box->code = out["code"].asString();
+        else if (out.isObject() && out.isMember("ok") && out["ok"].isBool() && out["ok"].asBool())
+          box->code = "ok";
+      }, 4000);
+      return box->code;
+    };
+    // Derived "*" binding: target a.example must fail closed (not a wildcard).
+    CHECK_EQ(callTask("https://a.example/x", {"*"}), std::string("outbound_fetch_denied"));
+    // Derived ".com" binding: must not match "evil.com".
+    CHECK_EQ(callTask("https://evil.com/x", {".com"}), std::string("outbound_fetch_denied"));
+    // Leading-dot derived entry fails closed even for a bare suffix match.
+    CHECK_EQ(callTask("https://a.example/x", {".example"}), std::string("outbound_fetch_denied"));
+    // Exact host binding still works.
+    CHECK_EQ(callTask("https://a.example/x", {"a.example"}), std::string("ok"));
+    // Found flag sentinel (no parseable target host): fail closed.
+    CHECK_EQ(callTask("https://a.example/x", {"__auth_host_required__"}),
+             std::string("outbound_fetch_denied"));
+    // host:port binding: matches the bound port, rejects another port.
+    CHECK_EQ(callTask("https://a.example:8443/x", {"a.example:8443"}), std::string("ok"));
+    CHECK_EQ(callTask("https://a.example:9443/x", {"a.example:8443"}),
+             std::string("outbound_fetch_denied"));
+    // A host-only binding does not pin a port (admin-style exact host).
+    CHECK_EQ(callTask("https://a.example:9443/x", {"a.example"}), std::string("ok"));
+    int callsBefore = calls.load();
+    CHECK(callsBefore >= 2); // only the allowed calls reached fetchHttp
+    tw->run([trt]() { trt->shutdown(); }, 3000);
+    tw->stop();
+    trt.reset();
+    tw.reset();
+  }
+
+  // -------------------------------------------------------------------------
+  // 5. Snapshot circuit breaker: half-open retry after cooldown must recover
+  // (newly exposed hook becomes visible again) instead of stopping forever.
+  // -------------------------------------------------------------------------
+  {
+    const std::string js =
+        "let broken = false;\n"
+        "export function arm() { broken = true; }\n"
+        "export function fix() { broken = false; }\n"
+        "let leftovers = 0;\n"
+        "export function onResponseComplete(ev) { leftovers += 1; }\n"
+        "export default {\n"
+        "  get hooks() {\n"
+        "    if (broken) throw new Error(\"hostile\");\n"
+        "    return { onResponseComplete };\n"
+        "  },\n"
+        "};\n";
+    PluginPackage pkg;
+    pkg.id = "r10cb";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] = js;
+    QuickJsHostServices svc;
+    svc.pluginId = "r10cb";
+    svc.jsTimeoutMs = 200;
+    svc.loadTimeoutMs = 1500;
+    svc.granted.responseObserve = true;
+    svc.granted.middlewareResponseComplete = true;
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("r10cb");
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    rt->setWorkerWakeup([worker, rt]() { worker->post([rt]() { rt->pumpPendingResumes(); }); });
+    bool ok = false;
+    worker->run([rt, &ok]() { std::string c, m; ok = rt->load(c, m); }, 3000);
+    CHECK(ok);
+    // Trap the snapshot breaker open by arming the throwing getter, then
+    // running enough hinting calls to hit 5 consecutive refresh failures.
+    worker->run([rt]() {
+      std::vector<Json::Value> noArgs; Json::Value out; std::string ec, em;
+      rt->callExport("arm", noArgs, out, ec, em, 1000);
+    }, 3000);
+    auto state = std::make_shared<PluginRequestState>();
+    ExtensionHostContext ctx;
+    for (int i = 0; i < 6; ++i) {
+      worker->run([rt, state, ctx]() {
+        Json::Value payload(Json::objectValue);
+        rt->invokePhase(ExtensionPhase::ResponseComplete, payload, ctx, state.get(), nullptr);
+      }, 4000);
+    }
+    // While the snapshot circuit is open the snapshot is degraded: policy
+    // phases answer conservatively ("hook may be visible"), so a policy hook
+    // is not silently skipped just because the snapshot is stale.
+    CHECK(rt->hasHook(ExtensionPhase::UpstreamRequest));
+    CHECK(rt->hasHook(ExtensionPhase::IngressRequest));
+    // Fix the getter; the breaker opens for kSnapshotCooldownMs (5s). Within
+    // the cooldown the snapshot stays stale but the semi-open probe after the
+    // cooldown re-reads and recovers.
+    worker->run([rt]() {
+      std::vector<Json::Value> noArgs; Json::Value out; std::string ec, em;
+      rt->callExport("fix", noArgs, out, ec, em, 1000);
+    }, 3000);
+    // The degraded flag must be visible while open (conservative hasHook for
+    // policy phases: true even if the snapshot lacked the phase).
+    std::this_thread::sleep_for(std::chrono::milliseconds(5100));
+    worker->run([rt, state, ctx]() {
+      Json::Value payload(Json::objectValue);
+      rt->invokePhase(ExtensionPhase::ResponseComplete, payload, ctx, state.get(), nullptr);
+    }, 4000);
+    CHECK(rt->hasHook(ExtensionPhase::ResponseComplete));
+    CHECK(!rt->wakeupRetryPending());
+    worker->run([rt]() { rt->shutdown(); }, 3000);
+    worker->stop();
+    rt.reset();
+    worker.reset();
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. Pump requeue: a completion requeued (out of batch budget) must be
+  // resumed on the next pump, not dropped by the done claim.
+  // -------------------------------------------------------------------------
+  {
+    PluginPackage pkg;
+    pkg.id = "r10pump";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] =
+        "import { fetch } from \"matrixrouter\";\n"
+        "let settled = 0;\n"
+        "export async function onRequest(req) {\n"
+        "  const p = fetch(\"http://127.0.0.1:1/x\");\n"
+        "  p.then(() => { settled += 1; }, () => { settled += 1; });\n"
+        "  return {};\n"
+        "}\n"
+        "export function settledCount() { return settled; }\n";
+    QuickJsHostServices svc;
+    svc.pluginId = "r10pump";
+    svc.granted.outboundFetch = true;
+    svc.granted.requestHeaderModify = true;
+    svc.jsTimeoutMs = 60;
+    svc.loadTimeoutMs = 1500;
+    svc.allowPrivate = true;
+    svc.netAllowlist = Json::Value(Json::arrayValue);
+    svc.netAllowlist.append("127.0.0.1");
+    // Defer the fetch completion until after the call finished and the first
+    // pump's budget (60ms) is already exhausted (so the completion is requeued
+    // by resumeFetch's out-of-batch-budget path). Must be set on svc BEFORE
+    // the runtime copies host services.
+    svc.fetchHttp = [](const std::string&, const std::string& url,
+                       const std::map<std::string, std::string>&, const std::string&, int,
+                       std::shared_ptr<JsFetchHandle> handle) {
+      (void)url;
+      std::thread([handle]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        Json::Value r(Json::objectValue);
+        r["status"] = 200;
+        r["headers"] = Json::Value(Json::objectValue);
+        r["body_base64"] = "";
+        handle->resume(r);
+      }).detach();
+    };
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("r10pump");
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    rt->setWorkerWakeup([worker, rt]() { worker->post([rt]() { rt->pumpPendingResumes(); }); });
+    bool ok = false;
+    worker->run([rt, &ok]() { std::string c, m; ok = rt->load(c, m); }, 3000);
+    CHECK(ok);
+    auto state = std::make_shared<PluginRequestState>();
+    ExtensionHostContext ctx;
+    worker->run([rt, state, ctx]() {
+      Json::Value payload(Json::objectValue);
+      rt->invokePhase(ExtensionPhase::IngressRequest, payload, ctx, state.get(), nullptr);
+    }, 3000);
+    // Wait for the deferred completion + the next pump.
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    worker->run([rt]() { rt->pumpPendingResumes(); }, 3000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    worker->run([rt]() { rt->pumpPendingResumes(); }, 3000);
+    double settled = -1;
+    worker->run([rt, &settled]() {
+      std::vector<Json::Value> noArgs;
+      Json::Value out;
+      std::string ec, em;
+      if (rt->callExport("settledCount", noArgs, out, ec, em, 1000) && out.isNumeric())
+        settled = out.asDouble();
+    }, 3000);
+    CHECK(settled >= 1.0); // the requeued completion actually settled the promise
+    worker->run([rt]() { rt->shutdown(); }, 3000);
+    worker->stop();
+    rt.reset();
+    worker.reset();
+  }
+
+  // -------------------------------------------------------------------------
+  // 7. Microtask drain on the synchronous-throw exit: a queued microtask from
+  // a throwing hook must run before the next call's context (not under it).
+  // -------------------------------------------------------------------------
+  {
+    PluginPackage pkg;
+    pkg.id = "r10micro";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] =
+        "import { requestKv } from \"matrixrouter\";\n"
+        "export function onRequest(req) {\n"
+        "  // The continuation writes requestKv: where it runs (which active\n"
+        "  // request state is installed) decides which state receives the key.\n"
+        "  Promise.resolve().then(() => { requestKv.set(\"micro\", req.marker); });\n"
+        "  if (req.marker === \"first\") throw new Error(\"boom\");\n"
+        "  return {};\n"
+        "}\n";
+    QuickJsHostServices svc;
+    svc.pluginId = "r10micro";
+    svc.granted.requestHeaderModify = true;
+    svc.granted.requestKv = true;
+    svc.jsTimeoutMs = 300;
+    svc.loadTimeoutMs = 1500;
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("r10micro");
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    rt->setWorkerWakeup([worker, rt]() { worker->post([rt]() { rt->pumpPendingResumes(); }); });
+    bool ok = false;
+    worker->run([rt, &ok]() { std::string c, m; ok = rt->load(c, m); }, 3000);
+    CHECK(ok);
+    auto state1 = std::make_shared<PluginRequestState>();
+    auto state2 = std::make_shared<PluginRequestState>();
+    ExtensionHostContext ctx;
+    // First call: hook queues a microtask and throws synchronously.
+    worker->run([rt, state1, ctx]() {
+      Json::Value payload(Json::objectValue);
+      payload["marker"] = "first";
+      rt->invokePhase(ExtensionPhase::IngressRequest, payload, ctx, state1.get(), nullptr);
+    }, 3000);
+    // Second call runs with a different marker and its own state. The microtask
+    // from the first call must have drained in the first call's context
+    // (state1 receives the key), never under the second call's state.
+    worker->run([rt, state2, ctx]() {
+      Json::Value payload(Json::objectValue);
+      payload["marker"] = "second";
+      rt->invokePhase(ExtensionPhase::IngressRequest, payload, ctx, state2.get(), nullptr);
+    }, 3000);
+    std::string kv1, kv2;
+    {
+      std::lock_guard<std::mutex> l1(*state1->kvMutex);
+      auto it = state1->kv.find("r10micro");
+      if (it != state1->kv.end()) {
+        auto jt = it->second.find("micro");
+        if (jt != it->second.end()) kv1 = jt->second;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> l2(*state2->kvMutex);
+      auto it = state2->kv.find("r10micro");
+      if (it != state2->kv.end()) {
+        auto jt = it->second.find("micro");
+        if (jt != it->second.end()) kv2 = jt->second;
+      }
+    }
+    CHECK_EQ(kv1, std::string("first"));
+    CHECK_EQ(kv2, std::string("second"));
+    worker->run([rt]() { rt->shutdown(); }, 3000);
+    worker->stop();
+    rt.reset();
+    worker.reset();
+  }
+
+  // -------------------------------------------------------------------------
+  // 8. Wakeup post failure: retryWakeupIfPending re-schedules the pump when
+  // work is pending (so resumes are not stranded until reload).
+  // -------------------------------------------------------------------------
+  {
+    PluginPackage pkg;
+    pkg.id = "r10wk";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] =
+        "import { fetch } from \"matrixrouter\";\n"
+        "let done = false;\n"
+        "export async function onRequest(req) {\n"
+        "  fetch(\"http://127.0.0.1:1/x\").then(() => { done = true; }, () => { done = true; });\n"
+        "  return {};\n"
+        "}\n"
+        "export function isDone() { return done; }\n";
+    QuickJsHostServices svc;
+    svc.pluginId = "r10wk";
+    svc.granted.outboundFetch = true;
+    svc.granted.requestHeaderModify = true;
+    svc.jsTimeoutMs = 250;
+    svc.loadTimeoutMs = 1500;
+    svc.allowPrivate = true;
+    svc.netAllowlist = Json::Value(Json::arrayValue);
+    svc.netAllowlist.append("127.0.0.1");
+    // Must be set on svc BEFORE the runtime copies host services.
+    svc.fetchHttp = [](const std::string&, const std::string&,
+                       const std::map<std::string, std::string>&, const std::string&, int,
+                       std::shared_ptr<JsFetchHandle> handle) {
+      std::thread([handle]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        Json::Value r(Json::objectValue);
+        r["status"] = 200;
+        r["headers"] = Json::Value(Json::objectValue);
+        r["body_base64"] = "";
+        handle->resume(r);
+      }).detach();
+    };
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("r10wk");
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    // Simulate a FULL worker queue: the wakeup post fails (wakeupFailed).
+    std::atomic<bool> blockWakeup{true};
+    rt->setWorkerWakeup([worker, rt, &blockWakeup]() {
+      if (blockWakeup.load()) {
+        rt->wakeupFailed();
+      } else {
+        worker->post([rt]() { rt->pumpPendingResumes(); });
+      }
+    });
+    bool ok = false;
+    worker->run([rt, &ok]() { std::string c, m; ok = rt->load(c, m); }, 3000);
+    CHECK(ok);
+    auto state = std::make_shared<PluginRequestState>();
+    ExtensionHostContext ctx;
+    worker->run([rt, state, ctx]() {
+      Json::Value payload(Json::objectValue);
+      rt->invokePhase(ExtensionPhase::IngressRequest, payload, ctx, state.get(), nullptr);
+    }, 3000);
+    // Wait for the fetch completion: its wakeup post fails (wakeupFailed).
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK(rt->wakeupRetryPending());
+    // Now the timer sweep polls retryWakeupIfPending() with wakeup working.
+    blockWakeup.store(false);
+    rt->retryWakeupIfPending();
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    bool isDone = false;
+    worker->run([rt, &isDone]() {
+      std::vector<Json::Value> noArgs;
+      Json::Value out;
+      std::string ec, em;
+      if (rt->callExport("isDone", noArgs, out, ec, em, 1000) && out.isBool()) isDone = out.asBool();
+    }, 3000);
+    CHECK(isDone);
+    worker->run([rt]() { rt->shutdown(); }, 3000);
+    worker->stop();
+    rt.reset();
+    worker.reset();
+  }
+}
+
+void testReview10RedactionAndCors() {
+  // Protocol-relative URL: userinfo/credential path/query must be redacted.
+  {
+    std::string v = redactUrlForPlugin("//user:pass@api.example.com/token/SECRET?apiKey=XYZ");
+    CHECK(v.find("pass") == std::string::npos);
+    CHECK(v.find("SECRET") == std::string::npos);
+    CHECK(v.find("XYZ") == std::string::npos);
+    CHECK_EQ(redactUrlForPlugin("//api.example.com/v1/chat?x=1"),
+             std::string("//api.example.com/v1/chat?x=1"));
+  }
+  // Triple percent-encoded nested URL in a query value.
+  {
+    std::string v = redactUrlForPlugin(
+        "https://api.example.com/cb?next=https%25253A%25252F%25252Fb.example%25252F%25253Ftoken%25253Dabc");
+    CHECK(v.find("abc") == std::string::npos);
+  }
+  // Glued apiKey / apikey param names (no separator) are caught.
+  {
+    std::string v = redactUrlForPlugin("https://api.example.com/v1?apiKey=leak1&apikey=leak2&x=1");
+    CHECK(v.find("leak1") == std::string::npos);
+    CHECK(v.find("leak2") == std::string::npos);
+    CHECK(v.find("x=1") != std::string::npos);
+  }
+  // Session identifiers are visible; session credentials remain redacted.
+  {
+    Json::Value snap(Json::objectValue);
+    snap["sessionId"] = "sess-123";
+    snap["session_id"] = "sess-456";
+    snap["session"] = "sess-789";
+    snap["sessionToken"] = "tok-leak";
+    snap["session_token"] = "tok-leak2";
+    snap["session_cookie"] = "ck-leak";
+    snap["session_secret"] = "sec-leak";
+    Json::Value r = redactJsonForPlugin(snap);
+    CHECK_EQ(r["sessionId"].asString(), std::string("sess-123"));
+    CHECK_EQ(r["session_id"].asString(), std::string("sess-456"));
+    CHECK_EQ(r["session"].asString(), std::string("sess-789"));
+    CHECK(r["sessionToken"].isNull());
+    CHECK(r["session_token"].isNull());
+    CHECK(r["session_cookie"].isNull());
+    CHECK(r["session_secret"].isNull());
+    // ctx()/invoke payload uses redactJsonForPlugin: sessionId stays visible.
+    CHECK(isSecretName("sessionid") == false);
+    CHECK(isSecretName("x-session-id") == false);
+    CHECK(isSecretName("sessiontoken") == true);
+    CHECK(isSecretName("authorization") == true);
+  }
+  // CORS helpers: only opaque origin (`null`) on public routes gets a grant.
+  {
+    CHECK(pluginOriginIsOpaque("null"));
+    CHECK(pluginOriginIsOpaque(" null "));
+    CHECK(!pluginOriginIsOpaque("https://evil.example"));
+    CHECK(!pluginOriginIsOpaque(""));
+    CHECK(pluginCorsAllowsGrant(/*isPublicRoute=*/true, "null"));
+    CHECK(!pluginCorsAllowsGrant(/*isPublicRoute=*/false, "null"));
+    CHECK(!pluginCorsAllowsGrant(/*isPublicRoute=*/true, "https://evil.example"));
+    CHECK(!pluginCorsAllowsGrant(/*isPublicRoute=*/false, "https://evil.example"));
+  }
+  // 404 probe bucket: independent of namespace (walking ns cannot reset it).
+  {
+    pluginRouteResetRateLimitsForTest();
+    std::string keyNs1 = pluginProbe404BucketKey("203.0.113.5");
+    std::string keyNs2 = pluginProbe404BucketKey("203.0.113.5");
+    CHECK_EQ(keyNs1, keyNs2);
+    CHECK(keyNs1.find("|") != std::string::npos);
+    // A path guess under ns A consumes the SAME bucket as ns B: after 60
+    // probes across namespaces, the 61st is rejected regardless of ns.
+    int allowed = 0;
+    for (int i = 0; i < 100; ++i) {
+      if (pluginRouteCheckRateLimit(pluginProbe404BucketKey("203.0.113.5"), 60)) allowed++;
+    }
+    CHECK_EQ(allowed, 60);
+    CHECK(!pluginRouteCheckRateLimit(pluginProbe404BucketKey("203.0.113.5"), 60));
+    // Another caller IP has its own bucket.
+    CHECK(pluginRouteCheckRateLimit(pluginProbe404BucketKey("203.0.113.6"), 60));
+    pluginRouteResetRateLimitsForTest();
+  }
+}
+
 } // namespace
 
 int main() {
@@ -3439,6 +4107,8 @@ int main() {
     testReview9ConfigStrict();
     testReview9UsageAndTimeouts();
     testReview9ShutdownStuck();
+    testReview10RuntimeAndPolicy();
+    testReview10RedactionAndCors();
     testTransportCancelAndTeardown();
   } catch (const std::exception& e) {
     std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";

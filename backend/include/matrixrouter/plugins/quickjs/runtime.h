@@ -184,6 +184,10 @@ class PluginJsRuntime : public std::enable_shared_from_this<PluginJsRuntime> {
   // worker-exit hook sees an already-retained runtime at the start of its exit.
   bool reapableOnCurrentThread() const;
   void markReapable();
+  // Milliseconds since this runtime was handed to the zombie registry (0 if
+  // never retained). Used by the sweep to force-reap a zombie that has waited
+  // past the cap on its owner thread.
+  int64_t zombieAgeMs(int64_t nowMs) const;
   // Retains this runtime in the process-level zombie registry until a worker
   // thread (or process exit) frees it. Used when shutdown could not run on
   // the owner in time; avoids freeing QuickJS from a non-owner thread.
@@ -191,6 +195,12 @@ class PluginJsRuntime : public std::enable_shared_from_this<PluginJsRuntime> {
   // Called when a wakeup post failed (worker queue full/stopping): clears the
   // coalescing flag so the next completion/call end retries the pump.
   void wakeupFailed();
+  // Host retry hook for the wakeup-failed case: polled by the timer sweep. If
+  // a wakeup failed and work is still pending, re-arms the coalescing flag and
+  // re-schedules the pump (bounded backoff, never stranded until reload).
+  void retryWakeupIfPending();
+  // True while a wakeup retry is armed (for tests/metrics).
+  bool wakeupRetryPending() const;
 
   uint64_t calls() const { return calls_.load(); }
   uint64_t errors() const { return errors_.load(); }

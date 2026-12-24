@@ -24,7 +24,7 @@ inline std::string redactLowerAscii(const std::string& s) {
 inline bool isCredentialName(const std::string& lowerName) {
   static const char* kWords[] = {
       "auth",       "token",    "secret",    "credential",
-      "session",    "signature", "password",  "passwd",
+      "signature",  "password", "passwd",
       "pwd",        "cookie",   "bearer",    "passcode",  "ticket",
       "code",       "jwt",       "otp",       "csrf",
       "access_key", "api_key",  "private_key", "x-api",   "refresh",
@@ -53,9 +53,46 @@ inline bool isCredentialName(const std::string& lowerName) {
   return false;
 }
 
+// Session identifiers are NOT credentials: a session id is a visible routing
+// / grouping handle that plugins and ctx() need to observe. Only fields that
+// carry session *credential* material ("session token", "session cookie",
+// "session secret", "session_key") are treated as secret. Returns true for
+// names that look session-shaped but are not credentials (so they escape the
+// credential heuristic in isCredentialName above).
+inline bool isSessionIdentifierName(const std::string& lowerName) {
+  if (lowerName == "session" || lowerName == "sessionid" || lowerName == "session_id") return true;
+  if (lowerName.find("session") == std::string::npos) return false;
+  static const char* kSecretSessionWords[] = {"token", "secret", "cookie", "password",
+                                              "passwd", "credential", "key", "auth", "bearer"};
+  for (const char* w : kSecretSessionWords) {
+    if (lowerName.find(w) != std::string::npos) return false;
+  }
+  // Anything else that merely names a session field ("x-session-id",
+  // "conversation_session", "session_name") is an identifier, not material.
+  return true;
+}
+
+// Credential heuristic with session-identifier exclusion. Use this for
+// header/field name checks everywhere a plugin or outbound surface sees names.
+inline bool isSecretName(const std::string& lowerName) {
+  if (isSessionIdentifierName(lowerName)) return false;
+  return isCredentialName(lowerName);
+}
+
+// "apiKey" / "apikey" style glued spellings (no separator between api + key)
+// plus "x-api-key" are common enough that the snake_case word list must also
+// catch the glued lower-case form.
+inline bool isGluedApiKeyName(const std::string& lowerName) {
+  return lowerName.find("apikey") != std::string::npos ||
+         lowerName.find("apisecret") != std::string::npos ||
+         lowerName.find("apitoken") != std::string::npos ||
+         lowerName.find("accesskey") != std::string::npos;
+}
+
 // Name is lower-cased before checking.
 inline bool isCredentialHeaderName(const std::string& name) {
-  return isCredentialName(redactLowerAscii(name));
+  std::string lower = redactLowerAscii(name);
+  return isSecretName(lower);
 }
 
 // Percent-decodes `raw` (bounded to 512 bytes). Used by credential name
@@ -98,27 +135,36 @@ inline bool credentialParamName(const std::string& raw) {
     if (next == dec) break;
     dec = std::move(next);
   }
-  return isCredentialName(redactLowerAscii(dec));
+  std::string lower = redactLowerAscii(dec);
+  return isSecretName(lower) || isGluedApiKeyName(lower);
 }
 
 // Forward declaration (defined below) for nested-URL redaction.
 inline std::string redactUrlForPlugin(const std::string& url);
+
+// True when a value looks like a URL even without an explicit scheme: a
+// protocol-relative URL ("//host/path") counts too, since it resolves to a
+// real URL in a browser/referer context.
+inline bool isNestedUrl(const std::string& v) {
+  if (v.find("://") != std::string::npos) return true;
+  return v.size() >= 3 && v[0] == '/' && v[1] == '/';
+}
 
 // Redact credential-looking parameter values in a query string.
 inline std::string redactQueryStringCredentials(const std::string& query) {
   auto redactOne = [&](const std::string& pair) -> std::string {
     size_t eq = pair.find('=');
     if (eq == std::string::npos) {
-      if (pair.find("://") != std::string::npos) return redactUrlForPlugin(pair);
+      if (isNestedUrl(pair)) return redactUrlForPlugin(pair);
       return pair;
     }
     std::string key = pair.substr(0, eq);
     if (credentialParamName(key)) return key + "=REDACTED";
     std::string val = pair.substr(eq + 1);
-    // Nested URL: plain, percent-encoded, or double-encoded.
+    // Nested URL: plain, percent-encoded, or up to two more decode rounds.
     std::string dec = val;
-    for (int round = 0; round < 3; ++round) {
-      if (redactLowerAscii(dec).find("://") != std::string::npos) {
+    for (int round = 0; round < 4; ++round) {
+      if (isNestedUrl(dec)) {
         return key + "=" + redactUrlForPlugin(dec);
       }
       std::string next = percentDecodeBounded(dec);
@@ -234,9 +280,19 @@ inline std::string redactPathForPlugin(const std::string& path) {
 
 inline std::string redactUrlForPlugin(const std::string& url) {
   std::string out = url;
-  // Strip userinfo (user:pass@host).
+  // Strip userinfo (user:pass@host). Protocol-relative URLs ("//user:pass@h")
+  // have an authority too; without the scheme they must not be left untouched.
   size_t schemeEnd = out.find("://");
   size_t hostStart = schemeEnd == std::string::npos ? 0 : schemeEnd + 3;
+  const bool protocolRelative = schemeEnd == std::string::npos && out.size() >= 2 &&
+                                out[0] == '/' && out[1] == '/';
+  if (hostStart == 0 && !protocolRelative) {
+    // Path without a host: still redact credential segments below, but the
+    // authority/userinfo block does not apply.
+  }
+  if (protocolRelative) {
+    hostStart = 2;
+  }
   {
     size_t authorityEnd = out.find_first_of("/?#", hostStart);
     std::string authority =
@@ -259,14 +315,17 @@ inline std::string redactUrlForPlugin(const std::string& url) {
       out.replace(pathStart, pathEnd - pathStart, redactPathForPlugin(path));
     }
   }
-  // Redact query parameters whose names look credential-bearing.
-  size_t q = out.find('?');
-  if (q != std::string::npos) {
-    size_t frag = out.find('#', q);
-    std::string query =
-        out.substr(q + 1, frag == std::string::npos ? std::string::npos : frag - q - 1);
-    out = out.substr(0, q + 1) + redactQueryStringCredentials(query) +
-          (frag == std::string::npos ? std::string() : out.substr(frag));
+  // Query parameters whose names look credential-bearing (including glued
+  // `apiKey`, percent-encoded, and multibyte-encoded names).
+  {
+    size_t q = out.find('?');
+    if (q != std::string::npos) {
+      size_t frag = out.find('#', q);
+      std::string query =
+          out.substr(q + 1, frag == std::string::npos ? std::string::npos : frag - q - 1);
+      out = out.substr(0, q + 1) + redactQueryStringCredentials(query) +
+            (frag == std::string::npos ? std::string() : out.substr(frag));
+    }
   }
   // Drop any fragment (may carry tokens).
   size_t frag = out.find('#');
@@ -285,7 +344,7 @@ inline Json::Value redactJsonForPlugin(const Json::Value& v, int depth = 0) {
       Json::Value out(Json::objectValue);
       for (const auto& name : v.getMemberNames()) {
         std::string lower = redactLowerAscii(name);
-        if (isCredentialName(lower)) {
+        if (isSecretName(lower) || isGluedApiKeyName(lower)) {
           out[name] = Json::Value(Json::nullValue);
           continue;
         }

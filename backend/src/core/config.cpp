@@ -1,5 +1,6 @@
 #include "matrixrouter/core/config.h"
 
+#include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -9,6 +10,45 @@
 
 namespace mr {
 namespace {
+
+// Shared host/pattern syntax check for `allow[].net_allowlist` and
+// `allow[].secrets[].hosts`. Rejects bare dot forms (".", ".com", "..", empty
+// segments), spaces, slashes, ports, and wildcard characters inside a label.
+// Single-label hostnames (e.g. an intranet/private name such as "ollama" or
+// "gateway", or "localhost") are legal and accepted: they only match that
+// exact host. "*" is accepted only when `allowWildcard` is true; the caller
+// emits a warning for explicit "*".
+inline bool isValidHostPattern(const std::string& hostLower, bool allowWildcard) {
+  if (hostLower.empty()) return false;
+  if (hostLower == "*") return allowWildcard;
+  if (hostLower.size() > 253) return false;
+  std::string body = hostLower;
+  if (body[0] == '.') {
+    // Leading-dot subdomain suffix: must have at least one label after it.
+    body.erase(0, 1);
+    if (body.empty()) return false;
+  }
+  // Reject empty labels ("a..b", trailing "."), and characters that cannot be
+  // part of a hostname.
+  bool lastDot = true;
+  for (size_t i = 0; i < body.size(); ++i) {
+    char c = body[i];
+    if (c == '.') {
+      if (lastDot) return false;
+      lastDot = true;
+      continue;
+    }
+    lastDot = false;
+    bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':' ||
+              c == '[' || c == ']';
+    if (!ok) return false;
+  }
+  if (lastDot) return false;
+  // A leading-dot suffix must be a dotted multi-label domain, not a single
+  // label: ".com" would match every namesake under that TLD and is rejected.
+  if (hostLower[0] == '.' && body.find('.') == std::string::npos) return false;
+  return true;
+}
 
 // Parses granted_capabilities into legacy ABI v1 bits + extended v2 bits.
 void parseCapabilities(const Json::Value& v, uint32_t& legacyMask, uint32_t& v2Mask) {
@@ -179,7 +219,26 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
     e.path = jsonString(item, "path");
     e.id = jsonString(item, "id");
     e.factory_id = jsonString(item, "factory_id", e.factory_id);
-    e.sha256 = toLower(jsonString(item, "sha256"));
+    if (item.isMember("sha256") && !item["sha256"].isNull()) {
+      // sha256 pins the package digest. A wrong JSON type (number, object,
+      // array) must be a config error, not silently skipped pinning.
+      if (!item["sha256"].isString()) {
+        throw ConfigError("plugins.allow sha256 must be a string");
+      }
+      e.sha256 = toLower(trim(item["sha256"].asString()));
+      if (!e.sha256.empty()) {
+        bool hexOk = e.sha256.size() == 64;
+        for (char c : e.sha256) {
+          if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            hexOk = false;
+            break;
+          }
+        }
+        if (!hexOk) {
+          throw ConfigError("plugins.allow sha256 must be 64 hex characters");
+        }
+      }
+    }
     parseCapabilities(item["granted_capabilities"], e.granted_capabilities,
                       e.granted_capabilities_v2);
     if (item.isMember("config")) {
@@ -194,9 +253,26 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
     e.priority = static_cast<int>(jsonInt64(item, "priority", e.priority));
     e.kind = jsonString(item, "kind");
     e.allow_private = jsonBool(item, "allow_private", e.allow_private);
-    if (item["net_allowlist"].isArray()) {
+    if (item.isMember("net_allowlist") && !item["net_allowlist"].isNull()) {
+      if (!item["net_allowlist"].isArray()) {
+        throw ConfigError("plugins.allow net_allowlist must be an array of host patterns");
+      }
       for (const auto& v : item["net_allowlist"]) {
-        if (v.isString() && !v.asString().empty()) e.net_allowlist.push_back(v.asString());
+        if (!v.isString()) {
+          throw ConfigError("plugins.allow net_allowlist entries must be non-empty strings");
+        }
+        std::string host = toLower(trim(v.asString()));
+        if (host.empty() || !isValidHostPattern(host, /*allowWildcard=*/true)) {
+          throw ConfigError("plugins.allow net_allowlist entry is invalid: " + v.asString());
+        }
+        // "*" is a wildcard over every host; accept it explicitly but make
+        // sure the operator sees it in the config validation output.
+        if (host == "*") {
+          std::fprintf(stderr,
+                       "[config] warning: plugins.allow net_allowlist contains '*': "
+                       "plugin can reach any host\n");
+        }
+        e.net_allowlist.push_back(host);
       }
     }
     if (item.isMember("secrets") && !item["secrets"].isNull()) {
@@ -243,22 +319,10 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
                     "plugins.allow secrets hosts entries must be non-empty strings");
               }
               std::string host = toLower(trim(h.asString()));
-              // Host syntax: exact host, leading-dot subdomain suffix, or "*"
-              // (any host). Reject bare dot forms that would silently widen.
-              if (host == "." || host == ".com" || host == ".." || host.find('/') != std::string::npos ||
-                  host.find(' ') != std::string::npos || host.find(':') != std::string::npos) {
-                throw ConfigError("plugins.allow secrets hosts entry is invalid: " + h.asString());
-              }
-              if (host == "*") {
-                // Explicit any-host binding is allowed but documented.
-              } else if (host[0] == '.') {
-                std::string rest = host.substr(1);
-                if (rest.empty() || rest[0] == '.' || rest.find('.') == std::string::npos) {
-                  throw ConfigError("plugins.allow secrets hosts entry is invalid: " + h.asString());
-                }
-              } else if (host.find('.') == std::string::npos && host != "localhost") {
-                // Single-label host is a local/private name; allow only explicit
-                // localhost so "com" cannot become a wildcard-ish binding.
+              // Same host syntax as net_allowlist: exact host (including
+              // single-label intranet names), leading-dot subdomain suffix
+              // with at least one label, or explicit "*".
+              if (!isValidHostPattern(host, /*allowWildcard=*/true)) {
                 throw ConfigError("plugins.allow secrets hosts entry is invalid: " + h.asString());
               }
               spec.hosts.push_back(host);

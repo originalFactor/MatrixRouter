@@ -103,6 +103,7 @@ Features:
 - Python 3 (required at CMake configure time for asset/migration generators)
 - Node.js ≥ 20
 - vcpkg dependencies under `vcpkg_installed/x64-windows`
+- QuickJS runtime sources: the repository pins `third_party/quickjs-ng` as a git submodule (v0.18.0; `.gitmodules` points at the quickjs-ng upstream). Run `git submodule update --init --recursive` after a fresh checkout; if the directory is missing, CMake configure falls back to cloning the same tag through FetchContent (requires network access). See `docs/deployment.md`.
 
 ### Installation
 

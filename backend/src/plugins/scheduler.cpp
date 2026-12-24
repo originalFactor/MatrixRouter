@@ -51,7 +51,7 @@ Json::Value buildTaskPayload(AppState& state, const ProviderAccount& account,
     if (n["headers"].isObject()) {
       Json::Value sh(Json::objectValue);
       for (const auto& name : n["headers"].getMemberNames()) {
-        if (isCredentialName(toLower(name))) continue;
+        if (isSecretName(toLower(name))) continue;
         sh[name] = n["headers"][name];
       }
       snapshot["headers"] = sh;
@@ -64,7 +64,7 @@ Json::Value buildTaskPayload(AppState& state, const ProviderAccount& account,
       } else {
         Json::Value sb(Json::objectValue);
         for (const auto& name : n["body"].getMemberNames()) {
-          if (isCredentialName(toLower(name))) continue;
+          if (isSecretName(toLower(name))) continue;
           const auto& v = n["body"][name];
           if (v.isString()) sb[name] = redactUrlForPlugin(v.asString());
           else sb[name] = v;

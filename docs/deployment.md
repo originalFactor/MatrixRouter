@@ -14,7 +14,7 @@
 
 ## 2. 构建（Windows x64）
 
-前置：Visual Studio Build Tools（含 MSVC 工具链与 Windows SDK）、CMake ≥ 3.21、Ninja、Python 3、Node.js 20+，以及 vcpkg（`VCPKG_ROOT` 或 `C:\vcpkg`，依赖 `drogon`、`openssl`、`sqlite3`）。
+前置：Visual Studio Build Tools（含 MSVC 工具链与 Windows SDK）、CMake ≥ 3.21、Ninja、Python 3、Node.js 20+，以及 vcpkg（`VCPKG_ROOT` 或 `C:\vcpkg`，依赖 `drogon`、`openssl`、`sqlite3`）。QuickJS 运行时使用 `third_party/quickjs-ng`（git submodule，`.gitmodules` 指向 `https://github.com/quickjs-ng/quickjs.git`，固定 v0.18.0）：首次检出先执行 `git submodule update --init --recursive`；若目录不存在，CMake 配置阶段通过 FetchContent 联网克隆同一 tag（构建需要网络，离线构建请提前初始化 submodule 或放置该目录源码）。
 
 ```powershell
 # 校验工具链并安装 vcpkg / npm 依赖

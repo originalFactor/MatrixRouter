@@ -819,9 +819,10 @@ struct JsExtensionProvider : public ExtensionProvider,
   void notifyTimer() {}
 
   bool hasHook(ExtensionPhase phase) const override {
-    if (!js || !loaded.load()) return false;
+    auto rt = jsRuntime();
+    if (!rt || !loaded.load() || stopping.load()) return false;
     if (!capabilityAllowsPhase(descInfo.granted, phase)) return false;
-    return js->hasHook(phase);
+    return rt->hasHook(phase);
   }
 
   ExtensionInvokeResult invoke(ExtensionPhase phase, ExtensionCall& call) override;
@@ -1248,7 +1249,11 @@ struct ValueBox {
 
 ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, ExtensionCall& call) {
   ExtensionInvokeResult out;
-  if (!js || !loaded.load() || stopping.load()) return out;
+  // Copy the runtime shared_ptr under jsMutex (jsRuntime()) before touching
+  // it: shutdown() resets the member from another thread while this hot path
+  // runs, so a bare `js` read would be a data race on shared_ptr.
+  auto rt = jsRuntime();
+  if (!rt || !loaded.load() || stopping.load()) return out;
   int64_t now = monotonicMs();
   if (breaker.isOpen(now)) {
     out.failed = true;
@@ -1260,7 +1265,7 @@ ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, Extensio
     out.hookFound = false;
     return out;
   }
-  if (!js->hasHook(phase)) {
+  if (!rt->hasHook(phase)) {
     out.hookFound = false;
     return out;
   }
@@ -2913,7 +2918,9 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
     std::string ln = toLower(kv.first);
     // Never hand credential-bearing headers to the plugin handler: uses the
     // same shared heuristic as the upstream hook payload / header deny-list.
-    if (isCredentialName(ln)) continue;
+    // Session *identifiers* (session_id / x-session-id) are not credentials and
+    // stay visible; session tokens/cookies/secrets are dropped.
+    if (isSecretName(ln)) continue;
     // A header value may itself carry a credential-bearing URL (e.g.
     // Referer/X-Forwarded-*); redact those too.
     hdrs[kv.first] = redactUrlForPlugin(kv.second);
@@ -3192,16 +3199,34 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   // (the check-in/balance URL and the template base URL): the key cannot be
   // forwarded to any other host in the plugin's net_allowlist.
   std::vector<std::string> authHosts;
+  // True when the URL's authority carries an explicit `:port` (as opposed to
+  // parseHttpUrl filling the scheme default). Used to bind host:port so the
+  // provider key cannot be redirected to another service on the same host.
+  auto hasExplicitPort = [](const std::string& url) {
+    size_t sep = url.find("://");
+    if (sep == std::string::npos) return false;
+    size_t pos = sep + 3;
+    size_t slash = url.find('/', pos);
+    std::string authority = slash == std::string::npos ? url.substr(pos) : url.substr(pos, slash - pos);
+    if (authority.empty()) return false;
+    if (authority.front() == '[') {
+      size_t close = authority.find(']');
+      return close != std::string::npos && close + 1 < authority.size() && authority[close + 1] == ':';
+    }
+    return authority.rfind(':') != std::string::npos;
+  };
   auto addAuthHost = [&](const Json::Value& snapshot) {
     if (!snapshot.isObject()) return;
     for (const char* key : {"url", "template_base_url"}) {
       if (!snapshot.isMember(key) || !snapshot[key].isString()) continue;
       std::string scheme, host, path, err;
       int port = 0;
-      if (parseHttpUrl(snapshot[key].asString(), scheme, host, port, path, err) &&
-          !host.empty()) {
-        if (std::find(authHosts.begin(), authHosts.end(), host) == authHosts.end()) {
-          authHosts.push_back(host);
+      const std::string url = snapshot[key].asString();
+      if (parseHttpUrl(url, scheme, host, port, path, err) && !host.empty()) {
+        std::string bind = host;
+        if (hasExplicitPort(url)) bind = host + ":" + std::to_string(port);
+        if (std::find(authHosts.begin(), authHosts.end(), bind) == authHosts.end()) {
+          authHosts.push_back(bind);
         }
       }
     }
@@ -3210,6 +3235,8 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   // Fail closed: a task whose snapshot exposes no parseable target host must
   // not let the provider key travel anywhere in the plugin allowlist.
   if (authHosts.empty() && !authValue.empty()) {
+    // Sentinel that can never match a real host (the '*' host is rejected by
+    // the binding matcher below, and this name is not a valid host).
     authHosts.push_back("__auth_host_required__");
   }
   // NOTE (review9): the binding set is derived ONLY from destination URLs.
@@ -3319,6 +3346,10 @@ void PluginManager::runDueTimers() {
   int64_t now = monotonicMs();
   for (auto& p : impl_->jsProviders) {
     if (!p->loaded.load() || !p->jsRuntime()) continue;
+    // Wakeup retry: a completion whose wakeup post failed (worker queue full
+    // or momentarily stopping) left pendingResumes stranded; the timer sweep
+    // re-schedules the pump once the worker can accept work again.
+    if (auto rt = p->jsRuntime()) rt->retryWakeupIfPending();
     std::shared_ptr<JsExtensionProvider> prov = p;
     auto dueBox =
         std::make_shared<ValueBox<std::vector<PluginJsRuntime::DueTimer>>>();

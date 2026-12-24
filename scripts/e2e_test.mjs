@@ -829,6 +829,48 @@ async function main() {
       headers: { Authorization: `Bearer ${adminToken}` },
     });
     eq(lastCheckin.status, 200, "plugin route returns 200");
+    // CORS: only the opaque-origin plugin iframe (`Origin: null`) gets a grant,
+    // and only on public routes. A real origin gets no ACAO.
+    const corsNull = await apiFetch(base, "/p-checkin-demo/api/last-checkin", {
+      headers: { Authorization: `Bearer ${adminToken}`, Origin: "null" },
+    });
+    eq(corsNull.status, 200, "public route with opaque origin returns 200");
+    eq(corsNull.headers.get("access-control-allow-origin"), "null", "opaque origin gets CORS grant");
+    eq(corsNull.headers.get("access-control-allow-credentials"), null, "no Allow-Credentials on plugin CORS");
+    const corsEvil = await apiFetch(base, "/p-checkin-demo/api/last-checkin", {
+      headers: { Authorization: `Bearer ${adminToken}`, Origin: "https://evil.example" },
+    });
+    eq(corsEvil.status, 200, "public route with foreign origin returns 200");
+    eq(corsEvil.headers.get("access-control-allow-origin"), null, "foreign origin gets no CORS grant");
+    // Preflight: Drogon auto-answers OPTIONS (200 + Allow/ACAM) before the
+    // handler; it never echoes a foreign origin. The opaque origin is the only
+    // one for which a CORS grant may appear.
+    const preflightNull = await apiFetch(base, "/p-checkin-demo/api/last-checkin", {
+      method: "OPTIONS",
+      headers: { Origin: "null", "Access-Control-Request-Method": "GET" },
+    });
+    ok(preflightNull.status === 200 || preflightNull.status === 204,
+       `preflight for public route returns 200/204 (got ${preflightNull.status})`);
+    const preflightEvil = await apiFetch(base, "/p-checkin-demo/api/last-checkin", {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example", "Access-Control-Request-Method": "GET" },
+    });
+    ok(preflightEvil.status === 200 || preflightEvil.status === 204,
+       `preflight with foreign origin returns 200/204 (got ${preflightEvil.status})`);
+    eq(preflightEvil.headers.get("access-control-allow-origin"), null,
+       "preflight with foreign origin grants no CORS origin");
+    // 404 probes share ONE per-IP bucket across namespaces: walking namespace
+    // names must not yield a fresh budget (the 60-budget bucket is per IP).
+    let probeAllowed = 0;
+    let probeLimited = 0;
+    for (let i = 0; i < 65; i++) {
+      const ns = `zz${i}`; // different namespace each probe
+      const r = await apiFetch(base, `/${ns}/api/probe-${i}`, { method: "GET" });
+      if (r.status === 429) probeLimited++;
+      else if (r.status === 404) probeAllowed++;
+    }
+    eq(probeAllowed, 60, "cross-namespace 404 probes share one 60/min per-IP bucket");
+    ok(probeLimited >= 5, `404 probes turn into 429 after the bucket is exhausted (limited=${probeLimited})`);
     const frontendAnon = await apiFetch(base, "/plugins/checkin-demo/index.html");
     eq(frontendAnon.status, 401, "plugin frontend requires admin auth");
     const frontend = await apiFetch(base, "/plugins/checkin-demo/index.html", {

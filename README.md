@@ -111,6 +111,7 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - Python 3（CMake 配置阶段运行资源/迁移生成脚本时需要）
 - Node.js ≥ 20
 - `vcpkg_installed/x64-windows` 下的 vcpkg 依赖
+- QuickJS 运行时源代码：仓库以 git submodule 固定 `third_party/quickjs-ng`（v0.18.0，`.gitmodules` 指向 quickjs-ng 上游）。首次检出执行 `git submodule update --init --recursive` 拉取；若该目录缺失，CMake 配置阶段会通过 FetchContent 联网克隆同一版本（需要网络访问），详见 `docs/deployment.md`。
 
 <a id="installation"></a>
 
