@@ -84,7 +84,24 @@ Json::Value buildTaskPayload(AppState& state, const ProviderAccount& account,
   if (!startsWith(url, "http://") && !startsWith(url, "https://")) {
     throw ApiError(400, "invalid_url", "plugin task url must be http(s)");
   }
-  return snapshot;
+  // Deep redaction of the whole snapshot: nested header/body values may embed
+  // credential-bearing URLs, and nested objects may carry credential-named
+  // fields that the top-level scan above does not see. Preserve the scheduler
+  // metadata keys (provider_key_id is an opaque id, not a secret) so
+  // runPluginTask can still resolve the provider key after redaction.
+  Json::Value redacted = redactJsonForPlugin(snapshot);
+  if (redacted.isObject()) {
+    // Restore metadata whose name contains a credential word (so the deep
+    // redaction nulled it) but which the plugin needs and which is not secret
+    // (provider_key_id is an opaque key id). url/template_base_url values are
+    // already redacted above and survive because their names are not
+    // credential words.
+    for (const char* key : {"provider_key_id", "auth_style", "task_type", "account_id",
+                            "template_protocol"}) {
+      if (snapshot.isMember(key)) redacted[key] = snapshot[key];
+    }
+  }
+  return redacted;
 }
 
 void applyTaskOutcome(AppState& state, const PluginTask& task, const PluginTaskOutcome& outcome) {

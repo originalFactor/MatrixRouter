@@ -452,7 +452,18 @@ struct PluginJsRuntime::Impl {
   JSModuleDef* entryModule = nullptr;
   JSValue moduleNs = JS_UNDEFINED;
   bool loaded = false;
+  // Terminal state: once shutdown() has been requested (from any thread) the
+  // runtime never loads again and the owning worker thread frees JS on its
+  // way out. Kept as the same field name the code already reads.
   std::atomic<bool> shuttingDown{false};
+  // Set once the owning worker thread has freed JS (shutdown() idempotence).
+  std::atomic<bool> ownerFinalized{false};
+  // True once JS has actually been freed on the owner thread.
+  std::atomic<bool> finalizedFlag{false};
+  // True once this runtime was handed to the zombie registry.
+  std::atomic<bool> zombieRetained{false};
+  // True once a later worker-exit on the same thread may finalize it.
+  std::atomic<bool> reapableFlag{false};
   // Thread that created/owns the JS runtime (the plugin's worker thread).
   std::atomic<std::thread::id> jsThreadId{};
   std::atomic<bool> jsThreadSet{false};
@@ -463,6 +474,15 @@ struct PluginJsRuntime::Impl {
   std::set<std::string> exportNames;
   std::atomic<bool> timedOut{false};
   std::atomic<int64_t> deadlineMs{0};
+  // Shared deadline of a fire-and-forget pump batch (0 = no batch active).
+  std::atomic<int64_t> pumpDeadlineMs{0};
+  // Snapshot refresh bookkeeping (worker thread only).
+  std::atomic<bool> mutatedInCall{false};
+  std::atomic<bool> policyInCall{false};
+  int snapshotFailures = 0;
+  int64_t lastSnapshotMs = 0;
+  int64_t lastSnapshotFailureLogMs = 0;
+  static constexpr int kSnapshotMaxConsecutiveFailures = 5;
   bool loading = false;
   bool inTimer = false;
   std::vector<std::unique_ptr<JsTimerState>> timers;
@@ -563,19 +583,75 @@ struct PluginJsRuntime::Impl {
   std::mutex resumeMutex;
   std::vector<std::pair<std::shared_ptr<JsFetchState>, Json::Value>> pendingResumes;
 
+  // Attempts to wake the worker for a pending resume burst. `wakeup` posts a
+  // pump job; post can fail when the worker queue is full or stopping, in
+  // which case the flag is cleared so a later enqueue/notify retries.
+  void scheduleWakeup() {
+    if (shuttingDown.load()) return;
+    bool trigger = false;
+    {
+      std::lock_guard<std::mutex> lock(resumeMutex);
+      trigger = !pendingResumes.empty() && !wakeupPending.exchange(true);
+    }
+    if (!trigger) return;
+    if (wakeup) {
+      wakeup();
+      return;
+    }
+    // No wakeup installed yet: leave the flag set so the first installed
+    // wakeup picks the backlog up.
+  }
+
   void enqueueResume(std::shared_ptr<JsFetchState> fs, const Json::Value& result) {
     {
       std::lock_guard<std::mutex> lock(resumeMutex);
       pendingResumes.emplace_back(std::move(fs), result);
-      // Coalesce wakeups: at most one pump job is posted per pending burst so
-      // completions cannot flood the worker queue and crowd out policy hooks.
-      if (wakeupPending.exchange(true)) return;
     }
-    if (wakeup) wakeup();
+    scheduleWakeup();
   }
 };
 
-static void snapshotExports(PluginJsRuntime::Impl* impl);
+// Process-level zombie registry: runtimes whose shutdown was requested while
+// the owning worker was stuck in JS. The worker-exit hook moves them here;
+// the next worker exit (or process exit) frees them on whichever worker thread
+// runs the sweep, so a stuck caller never frees QuickJS/Impl from a thread
+// that does not own them.
+std::mutex& zombieMutex() {
+  static std::mutex m;
+  return m;
+}
+std::vector<std::shared_ptr<PluginJsRuntime>>& zombieList() {
+  static std::vector<std::shared_ptr<PluginJsRuntime>> v;
+  return v;
+}
+void addZombie(const std::shared_ptr<PluginJsRuntime>& rt) {
+  if (!rt) return;
+  std::lock_guard<std::mutex> lock(zombieMutex());
+  zombieList().push_back(rt);
+}
+// Sweeps the registry on a worker thread: a zombie is only finalized here
+// (its JS objects were created on its own worker thread; QuickJS does not
+// assert affinity, and every job on that thread has finished).
+void sweepZombiesOwnedByCurrentThread() {
+  std::vector<std::shared_ptr<PluginJsRuntime>> reap;
+  {
+    std::lock_guard<std::mutex> lock(zombieMutex());
+    auto& all = zombieList();
+    std::vector<std::shared_ptr<PluginJsRuntime>> keep;
+    for (auto& z : all) {
+      // Owned by the current thread AND not retained by the hook of this very
+      // exit (those were just pushed and are reaped on a later exit).
+      if (z && z->ownedByCurrentThread() && z->reapableOnCurrentThread()) reap.push_back(z);
+      else keep.push_back(z);
+    }
+    all.swap(keep);
+  }
+  for (auto& rt : reap) {
+    if (rt && !rt->finalized()) rt->shutdown();
+  }
+}
+
+static bool snapshotExports(PluginJsRuntime::Impl* impl);
 
 namespace {
 
@@ -648,23 +724,60 @@ int64_t beginCall(PluginJsRuntime::Impl* impl, int timeoutMs) {
 
 // Marks the end of a top-level JS call started by beginCall(): no call is in
 // progress any more, so fetches owned by that call can be resumed as
-// fire-and-forget continuations. Re-snapshots hook/export membership so
-// hooks added or removed at runtime are visible to callers (the snapshot is
-// read from other threads and never touches JSContext).
+// fire-and-forget continuations. Re-snapshots hook/export membership when the
+// call could have mutated the module namespace (a write happened or the hook
+// returned a policy decision) and the failure budget allows it. A failed or
+// timed-out refresh keeps the previous snapshot (never downgrades to an empty
+// hook set, which would silently fail open).
 void endCall(PluginJsRuntime::Impl* impl) {
   impl->inCall.store(false);
   impl->activeCall.store(0);
-  if (impl && impl->ctx && impl->loaded && !JS_IsUndefined(impl->moduleNs) &&
-      !impl->shuttingDown.load()) {
-    // Snapshot reads JS properties; bound it so a hostile getter cannot hang
-    // the worker here (outside any call deadline).
-    int64_t savedDeadline = impl->deadlineMs.load();
-    bool savedTimedOut = impl->timedOut.load();
-    impl->timedOut.store(false);
-    impl->deadlineMs.store(monotonicMs() + impl->services.jsTimeoutMs);
-    snapshotExports(impl);
-    impl->deadlineMs.store(savedDeadline);
-    impl->timedOut.store(savedTimedOut);
+  if (!impl || !impl->ctx || !impl->loaded || JS_IsUndefined(impl->moduleNs) ||
+      impl->shuttingDown.load()) {
+    return;
+  }
+  bool mutated = impl->mutatedInCall.load();
+  bool policyCall = impl->policyInCall.load();
+  impl->mutatedInCall.store(false);
+  impl->policyInCall.store(false);
+  // Cheap path: no mutation hint and the last refresh was recent -> skip the
+  // JS property enumeration entirely (streaming chunk hooks run per chunk and
+  // must not burn jsTimeout on getters).
+  int64_t now = monotonicMs();
+  bool due = mutated || policyCall || (now - impl->lastSnapshotMs) >= 1000;
+  if (!due) return;
+  if (impl->snapshotFailures >= PluginJsRuntime::Impl::kSnapshotMaxConsecutiveFailures) {
+    // Circuit open: stop refreshing for a while and log once per window.
+    if (now - impl->lastSnapshotFailureLogMs >= 60000) {
+      impl->lastSnapshotFailureLogMs = now;
+      if (impl->services.log) {
+        impl->services.log(2, "hook snapshot refresh circuit open; keeping previous snapshot");
+      }
+    }
+    return;
+  }
+  // Bound the refresh with an independent short deadline (not the call's
+  // budget): a slow getter must not burn the worker for jsTimeout per call.
+  int64_t savedDeadline = impl->deadlineMs.load();
+  bool savedTimedOut = impl->timedOut.load();
+  impl->timedOut.store(false);
+  int refreshBudget = std::max(25, std::min(100, impl->services.jsTimeoutMs / 5));
+  impl->deadlineMs.store(now + refreshBudget);
+  bool ok = snapshotExports(impl);
+  bool timedOut = impl->timedOut.load();
+  impl->deadlineMs.store(savedDeadline);
+  impl->timedOut.store(savedTimedOut);
+  // A failed refresh must not leave timedOut set for the next call.
+  impl->timedOut.store(false);
+  if (ok && !timedOut) {
+    impl->snapshotFailures = 0;
+    impl->lastSnapshotMs = monotonicMs();
+  } else {
+    // Keep the previous snapshot untouched (fail closed: hooks stay visible).
+    impl->snapshotFailures++;
+    if (impl->snapshotFailures == 1 && impl->services.log) {
+      impl->services.log(2, "hook snapshot refresh failed; keeping previous snapshot");
+    }
   }
 }
 
@@ -672,12 +785,7 @@ void endCall(PluginJsRuntime::Impl* impl) {
 // are resumed promptly even when no further call ever arrives.
 void notifyAfterCall(PluginJsRuntime::Impl* impl) {
   if (!impl) return;
-  bool trigger = false;
-  {
-    std::lock_guard<std::mutex> lock(impl->resumeMutex);
-    trigger = !impl->pendingResumes.empty() && !impl->wakeupPending.exchange(true);
-  }
-  if (trigger && impl->wakeup) impl->wakeup();
+  impl->scheduleWakeup();
 }
 
 // RAII for a top-level call: clears the in-call state on every return path
@@ -1268,6 +1376,24 @@ void resumeFetch(PluginJsRuntime::Impl* impl, std::shared_ptr<JsFetchState> fs,
   if (impl->inCall.load() && impl->callTimeoutMs > roundBudget) {
     roundBudget = std::min<int64_t>(impl->callTimeoutMs, 20000);
   }
+  // Inside a fire-and-forget pump batch the batch deadline caps every resume:
+  // a fresh per-resume budget would make the batch cap (8) a multiplier.
+  int64_t pumpDeadline = impl->pumpDeadlineMs.load();
+  if (pumpDeadline > 0) {
+    int64_t remaining = pumpDeadline - monotonicMs();
+    if (remaining <= 0) {
+      // Out of batch budget: put the fetch back for the next pump rather than
+      // running it past the batch deadline. Keep the done claim so a racing
+      // duplicate resume of the same handle cannot enqueue it twice; the
+      // queue holds the only remaining reference to this completion.
+      {
+        std::lock_guard<std::mutex> lock(impl->resumeMutex);
+        impl->pendingResumes.emplace_back(fs, res);
+      }
+      return;
+    }
+    if (remaining < roundBudget) roundBudget = remaining;
+  }
   int64_t prev = beginDeadline(impl, static_cast<int>(roundBudget));
   if (res.isObject() && res.isMember("error")) {
     JSValue e = JS_NewError(ctx);
@@ -1852,6 +1978,10 @@ JSModuleDef* moduleLoader(JSContext* ctx, const char* moduleName, void* opaque,
 }
 
 int matrixrouterModuleInit(JSContext* ctx, JSModuleDef* m) {
+  // Any module-init callback can mutate the module namespace (registerFrontend
+  // etc. are called during module evaluation); flag the call so endCall
+  // refreshes the hook/export snapshot.
+  if (auto* impl = implOf(ctx)) impl->mutatedInCall.store(true);
   auto set = [&](const char* name, JSValue fn) { JS_SetModuleExport(ctx, m, name, fn); };
   set("fetch", JS_NewCFunction(ctx, jsFetchFn, "fetch", 2));
   set("metric", JS_NewCFunction(ctx, jsMetricFn, "metric", 3));
@@ -1940,6 +2070,10 @@ bool pumpResumesFor(PluginJsRuntime::Impl* impl, uint64_t callId) {
   size_t resumedCount = 0;
   bool inCall = impl->inCall.load();
   bool resumed = false;
+  // Time bound for the whole batch: the count cap alone let a burst of slow
+  // continuations run up to 8x the JS budget in one worker job.
+  int64_t batchDeadline = impl->pumpDeadlineMs.load();
+  if (batchDeadline <= 0) batchDeadline = monotonicMs() + impl->services.jsTimeoutMs;
   for (auto& item : batch) {
     bool wanted;
     if (callId != 0) {
@@ -1951,7 +2085,8 @@ bool pumpResumesFor(PluginJsRuntime::Impl* impl, uint64_t callId) {
       // never run under that call's request context.
       wanted = !inCall || item.first->ownerCall != callId;
     }
-    if (wanted && resumedCount < kMaxResumesPerPump) {
+    bool withinBudget = monotonicMs() < batchDeadline && !impl->timedOut.load();
+    if (wanted && resumedCount < kMaxResumesPerPump && withinBudget) {
       resumeFetch(impl, item.first, item.second);
       resumed = true;
       resumedCount++;
@@ -2030,12 +2165,19 @@ void drainLeftoverMicrotasks(PluginJsRuntime::Impl* impl) {
   for (int i = 0; i < 256; ++i) {
     JSContext* pctx = nullptr;
     int r = JS_ExecutePendingJob(impl->rt, &pctx);
-    if (r <= 0) break;
-    impl->progress.fetch_add(1);
+    if (r == 0) break;
     if (r < 0) {
+      // Exception: report it, clear the exception state, keep draining so a
+      // failed job's siblings do not leak into the next request's call.
       JSValue exc = JS_GetException(pctx ? pctx : impl->ctx);
+      if (impl->services.log) {
+        std::string msg = errorToString(impl->ctx, exc);
+        impl->services.log(2, "microtask error: " + sanitizeForLog(msg, 300));
+      }
       JS_FreeValue(impl->ctx, exc);
+      continue;
     }
+    impl->progress.fetch_add(1);
     if (impl->timedOut.load()) break;
   }
 }
@@ -2119,12 +2261,22 @@ bool settleCallResult(PluginJsRuntime::Impl* impl, JSValue result, Json::Value& 
         errorMessage = errorToString(ctx, exc);
         JS_FreeValue(ctx, exc);
         JS_FreeValue(ctx, result);
+        // Drain queued microtasks now, under this call's context, so they do
+        // not run during the next request's settle.
+        drainLeftoverMicrotasks(impl);
+        impl->activeState = savedState;
+        impl->hasExplicitHost = savedHasExplicitHost;
+        impl->explicitCtxHost = savedExplicitHost;
         return false;
       }
       if (impl->timedOut.load()) {
         errorCode = "plugin_timeout";
         errorMessage = "plugin script timed out";
         JS_FreeValue(ctx, result);
+        drainLeftoverMicrotasks(impl);
+        impl->activeState = savedState;
+        impl->hasExplicitHost = savedHasExplicitHost;
+        impl->explicitCtxHost = savedExplicitHost;
         return false;
       }
       if (r == 0) {
@@ -2146,6 +2298,10 @@ bool settleCallResult(PluginJsRuntime::Impl* impl, JSValue result, Json::Value& 
           errorMessage = "plugin script timed out";
           releaseAwaited();
           JS_FreeValue(ctx, result);
+          drainLeftoverMicrotasks(impl);
+          impl->activeState = savedState;
+          impl->hasExplicitHost = savedHasExplicitHost;
+          impl->explicitCtxHost = savedExplicitHost;
           return false;
         }
       }
@@ -2154,6 +2310,10 @@ bool settleCallResult(PluginJsRuntime::Impl* impl, JSValue result, Json::Value& 
     errorMessage = "plugin promise did not settle";
     releaseAwaited();
     JS_FreeValue(ctx, result);
+    drainLeftoverMicrotasks(impl);
+    impl->activeState = savedState;
+    impl->hasExplicitHost = savedHasExplicitHost;
+    impl->explicitCtxHost = savedExplicitHost;
     return false;
   }
   outJson = jsToJson(ctx, result);
@@ -2192,6 +2352,10 @@ PluginJsRuntime::PluginJsRuntime(QuickJsHostServices services, const PluginPacka
 
 void PluginJsRuntime::initJs() {
   if (impl_->rt) return;
+  // The first initJs() on the worker thread pins the owner thread; a runtime
+  // that is already shutting down must never create a fresh JS runtime (no
+  // resurrection after a shutdown that arrived before load()).
+  if (impl_->shuttingDown.load()) return;
   impl_->jsThreadId.store(std::this_thread::get_id());
   impl_->jsThreadSet.store(true);
   JSRuntime* rt = JS_NewRuntime();
@@ -2211,7 +2375,18 @@ void PluginJsRuntime::initJs() {
   JS_SetModuleLoaderFunc2(impl_->rt, moduleNormalize, moduleLoader, nullptr, impl_.get());
 }
 
-PluginJsRuntime::~PluginJsRuntime() { shutdown(); }
+PluginJsRuntime::~PluginJsRuntime() {
+  // If the owner never freed JS and this destructor runs on another thread,
+  // shutdown() only marks terminal (no cross-thread free); QuickJS/Impl are
+  // intentionally leaked rather than racing a live JS thread. In the normal
+  // manager path the worker-exit hook or zombie sweep finalizes first.
+  if (impl_ && impl_->rt && !onJsThread()) {
+    if (impl_->services.log) {
+      impl_->services.log(3, "quickjs runtime destroyed off its owner thread; JS leaked (not freed)");
+    }
+  }
+  shutdown();
+}
 
 void PluginJsRuntime::setWorkerWakeup(std::function<void()> wakeup) {
   if (impl_) impl_->wakeup = std::move(wakeup);
@@ -2227,36 +2402,34 @@ void PluginJsRuntime::pumpPendingResumes() {
   // settleCallResult resumes the ones its own call owns, and anything else
   // stays queued for the next fire-and-forget pump or call.
   if (impl_->awaitingExternal.load()) {
-    bool again = false;
-    {
-      std::lock_guard<std::mutex> lock(impl_->resumeMutex);
-      again = !impl_->pendingResumes.empty() && !impl_->wakeupPending.exchange(true);
-    }
-    if (again && impl_->wakeup) impl_->wakeup();
+    impl_->scheduleWakeup();
     return;
   }
   // Fire-and-forget pump: not a new call (no call id), so it can never
   // steal/claim an await-owned fetch or change the id later fetches get.
-  int64_t prev = beginDeadline(impl_.get(), impl_->services.jsTimeoutMs);
+  // One shared wall-clock budget covers the whole batch (resumeFetch used to
+  // grant a fresh per-resume budget, turning the batch cap into 8x budget).
+  int pumpBudget = impl_->services.jsTimeoutMs;
+  int64_t pumpDeadline = monotonicMs() + pumpBudget;
+  impl_->pumpDeadlineMs.store(pumpDeadline);
+  int64_t prev = beginDeadline(impl_.get(), pumpBudget);
   if (pumpResumes(impl_.get())) {
     for (int i = 0; i < 10000; ++i) {
+      if (monotonicMs() > pumpDeadline || impl_->timedOut.load()) break;
       JSContext* pctx = nullptr;
       int r = JS_ExecutePendingJob(impl_->rt, &pctx);
       if (r <= 0) break;
       impl_->progress.fetch_add(1);
-      if (impl_->timedOut.load()) break;
+      if (r < 0) {
+        JSValue exc = JS_GetException(pctx ? pctx : impl_->ctx);
+        JS_FreeValue(impl_->ctx, exc);
+      }
     }
   }
   endDeadline(impl_.get(), prev);
+  impl_->pumpDeadlineMs.store(0);
   // Anything left over (batch cap, new completions) gets another pump.
-  {
-    bool again = false;
-    {
-      std::lock_guard<std::mutex> lock(impl_->resumeMutex);
-      again = !impl_->pendingResumes.empty() && !impl_->wakeupPending.exchange(true);
-    }
-    if (again && impl_->wakeup) impl_->wakeup();
-  }
+  impl_->scheduleWakeup();
 }
 
 uint64_t PluginJsRuntime::progressHeartbeat() const {
@@ -2268,24 +2441,60 @@ bool PluginJsRuntime::awaitingExternal() const {
 }
 
 bool PluginJsRuntime::onJsThread() const {
+  // Before the owner thread is pinned (load not yet run) no thread owns JS,
+  // so any thread is "on" the (empty) runtime. After pinning, only the owner.
   return !impl_ || !impl_->jsThreadSet.load() ||
          impl_->jsThreadId.load() == std::this_thread::get_id();
 }
 
+bool PluginJsRuntime::finalized() const {
+  return !impl_ || impl_->finalizedFlag.load();
+}
+
+bool PluginJsRuntime::ownedByCurrentThread() const {
+  return impl_ && impl_->jsThreadSet.load() &&
+         impl_->jsThreadId.load() == std::this_thread::get_id();
+}
+
+bool PluginJsRuntime::reapableOnCurrentThread() const {
+  return impl_ && impl_->reapableFlag.load();
+}
+
+void PluginJsRuntime::markReapable() {
+  if (impl_) impl_->reapableFlag.store(true);
+}
+
+void PluginJsRuntime::retainZombie() {
+  if (!impl_ || impl_->finalizedFlag.load()) return;
+  if (impl_->zombieRetained.exchange(true)) return;
+  // Share ownership for the process-level zombie registry. Every runtime is
+  // owned by a shared_ptr (make_shared in the manager, shared_ptr in tests).
+  auto self = weak_from_this().lock();
+  if (self) addZombie(self);
+}
+
+void PluginJsRuntime::wakeupFailed() {
+  if (!impl_) return;
+  impl_->wakeupPending.store(false);
+}
+
 void PluginJsRuntime::shutdown() {
   if (!impl_) return;
-  // QuickJS objects are thread-affine: only the thread that created the
-  // JSRuntime/JSContext (the plugin worker) may free them. If shutdown is
-  // requested from any other thread (e.g. a caller whose worker->run(shutdown)
-  // timed out), leave the runtime alone — the owner call will free it on the
-  // worker thread, or the runtime leaks rather than racing a live JS thread.
+  // Terminal from any thread: mark shuttingDown so load() refuses to create
+  // JS, and free JS only on the owning worker thread. A non-owner call just
+  // marks the request; the worker thread frees on its way out (see
+  // JsExtensionProvider::shutdown / worker-exit hook + zombie registry).
   if (!onJsThread()) {
-    // Not the owning thread: leave freeing to the worker. Do NOT mark
-    // shuttingDown here, otherwise the worker-thread shutdown() would skip
-    // the actual free.
+    // Non-owner thread: mark terminal only. The owning worker frees JS on its
+    // way out (or the zombie sweep does). Never touch QuickJS here.
+    impl_->shuttingDown.store(true);
     return;
   }
-  if (impl_->shuttingDown.exchange(true)) return;
+  // Owner thread: free JS once. `ownerFinalized` makes re-entry idempotent
+  // regardless of whether the terminal flag was already set by another thread.
+  if (impl_->ownerFinalized.exchange(true)) return;
+  impl_->shuttingDown.store(true);
+  impl_->finalizedFlag.store(true);
   if (impl_->ctx) {
     for (auto& t : impl_->timers) {
       if (!JS_IsUndefined(t->callback)) JS_FreeValue(impl_->ctx, t->callback);
@@ -2348,6 +2557,13 @@ bool PluginJsRuntime::load(std::string& errorCode, std::string& errorMessage) {
   errorCode.clear();
   errorMessage.clear();
   setLastError(std::string());
+  if (impl_->shuttingDown.load()) {
+    // Terminal: a shutdown requested before load (even from another thread)
+    // must not resurrect the runtime.
+    errorCode = "runtime_shutdown";
+    errorMessage = "plugin runtime is shutting down";
+    return false;
+  }
   initJs(); // on the worker thread
   if (!impl_->ctx || !impl_->rt) {
     errorCode = "runtime_init_failed";
@@ -2379,6 +2595,8 @@ bool PluginJsRuntime::load(std::string& errorCode, std::string& errorMessage) {
     return false;
   }
   impl_->entryModule = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(func));
+  // Entry evaluation may register exports/hooks (registerFrontend etc.).
+  impl_->mutatedInCall.store(true);
   JSValue evalResult = JS_EvalFunction(ctx, func);
   if (JS_IsException(evalResult)) {
     JSValue exc = JS_GetException(ctx);
@@ -2443,17 +2661,20 @@ bool PluginJsRuntime::load(std::string& errorCode, std::string& errorMessage) {
   }
   impl_->moduleNs = ns;
   impl_->loading = false;
-  snapshotExports(impl_.get());
-  if (impl_->timedOut.load()) {
-    // A getter on a hook/export ran past the load deadline: fail the load
-    // closed rather than loading a plugin with a silently empty hook set.
+  bool snapOk = snapshotExports(impl_.get());
+  if (!snapOk || impl_->timedOut.load()) {
+    // A getter on a hook/export ran past the load deadline or threw: fail the
+    // load closed rather than loading a plugin with a silently empty hook set.
     impl_->loaded = false;
-    errorCode = "plugin_timeout";
-    errorMessage = "plugin script timed out during load";
+    errorCode = impl_->timedOut.load() ? "plugin_timeout" : "load_failed";
+    errorMessage = impl_->timedOut.load() ? "plugin script timed out during load"
+                                          : "plugin hook snapshot failed during load";
     endDeadline(impl_.get(), prev);
     return false;
   }
   impl_->loaded = true;
+  impl_->lastSnapshotMs = monotonicMs();
+  impl_->snapshotFailures = 0;
   endDeadline(impl_.get(), prev);
   return true;
 }
@@ -2473,30 +2694,44 @@ bool PluginJsRuntime::hasExport(const std::string& name) const {
 
 // Scans the module namespace on the worker thread after load() and snapshots
 // which phase hooks / named exports exist. Caller threads then consult the
-// snapshot instead of touching JSContext.
-static void snapshotExports(PluginJsRuntime::Impl* impl) {
+// snapshot instead of touching JSContext. Returns false when the scan could
+// not complete (timeout/exception): callers then keep the previous snapshot
+// rather than publishing a partial (fail-open) one.
+static bool snapshotExports(PluginJsRuntime::Impl* impl) {
   JSContext* ctx = impl->ctx;
-  if (!ctx || JS_IsUndefined(impl->moduleNs)) return;
+  if (!ctx || JS_IsUndefined(impl->moduleNs)) return false;
+  auto aborted = [&]() { return impl->timedOut.load() || impl->shuttingDown.load(); };
   std::set<int> phases;
   for (int i = 0; i <= static_cast<int>(ExtensionPhase::Log); ++i) {
+    if (aborted()) return false;
     ExtensionPhase phase = static_cast<ExtensionPhase>(i);
     JSValue fn = findPhaseFunction(ctx, impl, phaseNames(phase));
-    if (!JS_IsUndefined(fn) && !JS_IsException(fn) && JS_IsFunction(ctx, fn)) phases.insert(i);
+    if (JS_IsException(fn)) {
+      // An exception during lookup (hostile getter) aborts the scan.
+      JSValue exc = JS_GetException(ctx);
+      JS_FreeValue(ctx, exc);
+      return false;
+    }
+    if (!JS_IsUndefined(fn) && JS_IsFunction(ctx, fn)) phases.insert(i);
     JS_FreeValue(ctx, fn);
   }
+  if (aborted()) return false;
   std::set<std::string> names;
   // Also snapshot membership of direct `default` object members so hasExport()
   // agrees with callExport()'s fallback lookup (which reads default[name]).
   {
     JSValue dv = JS_GetPropertyStr(ctx, impl->moduleNs, "default");
-    if (!JS_IsException(dv) && JS_IsObject(dv)) {
+    if (JS_IsException(dv)) return false;
+    if (JS_IsObject(dv)) {
       JSPropertyEnum* dtab = nullptr;
       uint32_t dlen = 0;
       if (JS_GetOwnPropertyNames(ctx, &dtab, &dlen, dv,
                                  JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
         for (uint32_t d = 0; d < dlen; ++d) {
+          if (aborted()) { JS_FreePropertyEnum(ctx, dtab, dlen); JS_FreeValue(ctx, dv); return false; }
           JSValue mv = JS_GetProperty(ctx, dv, dtab[d].atom);
-          bool ok = !JS_IsException(mv) && JS_IsFunction(ctx, mv);
+          if (JS_IsException(mv)) { JS_FreePropertyEnum(ctx, dtab, dlen); JS_FreeValue(ctx, dv); return false; }
+          bool ok = JS_IsFunction(ctx, mv);
           JS_FreeValue(ctx, mv);
           if (ok) {
             const char* k = JS_AtomToCString(ctx, dtab[d].atom);
@@ -2513,33 +2748,40 @@ static void snapshotExports(PluginJsRuntime::Impl* impl) {
   if (JS_GetOwnPropertyNames(ctx, &tab, &len, impl->moduleNs,
                              JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
     for (uint32_t i = 0; i < len; ++i) {
+      if (aborted()) { JS_FreePropertyEnum(ctx, tab, len); return false; }
       const char* key = JS_AtomToCString(ctx, tab[i].atom);
       if (!key) continue;
       std::string name(key);
       JS_FreeCString(ctx, key);
       JSValue v = JS_GetProperty(ctx, impl->moduleNs, tab[i].atom);
-      bool isFn = !JS_IsException(v) && JS_IsFunction(ctx, v);
+      if (JS_IsException(v)) { JS_FreePropertyEnum(ctx, tab, len); return false; }
+      bool isFn = JS_IsFunction(ctx, v);
       JS_FreeValue(ctx, v);
       if (!isFn) continue;
       names.insert(name);
       // Expose default-object members as "<group>.<member>" (middleware/hooks).
       if (name == "default") {
         JSValue def = JS_GetProperty(ctx, impl->moduleNs, tab[i].atom);
-        if (!JS_IsException(def) && JS_IsObject(def)) {
+        if (JS_IsException(def)) { JS_FreePropertyEnum(ctx, tab, len); return false; }
+        if (JS_IsObject(def)) {
           for (const char* group : {"middleware", "hooks"}) {
+            if (aborted()) { JS_FreeValue(ctx, def); JS_FreePropertyEnum(ctx, tab, len); return false; }
             JSValue grp = JS_GetPropertyStr(ctx, def, group);
-            if (!JS_IsException(grp) && JS_IsObject(grp)) {
+            if (JS_IsException(grp)) { JS_FreeValue(ctx, def); JS_FreePropertyEnum(ctx, tab, len); return false; }
+            if (JS_IsObject(grp)) {
               JSPropertyEnum* gtab = nullptr;
               uint32_t glen = 0;
               if (JS_GetOwnPropertyNames(ctx, &gtab, &glen, grp,
                                          JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
                 for (uint32_t g = 0; g < glen; ++g) {
+                  if (aborted()) { JS_FreePropertyEnum(ctx, gtab, glen); JS_FreeValue(ctx, grp); JS_FreeValue(ctx, def); JS_FreePropertyEnum(ctx, tab, len); return false; }
                   const char* gk = JS_AtomToCString(ctx, gtab[g].atom);
                   if (!gk) continue;
                   std::string member(gk);
                   JS_FreeCString(ctx, gk);
                   JSValue mv = JS_GetProperty(ctx, grp, gtab[g].atom);
-                  bool ok = !JS_IsException(mv) && JS_IsFunction(ctx, mv);
+                  if (JS_IsException(mv)) { JS_FreePropertyEnum(ctx, gtab, glen); JS_FreeValue(ctx, grp); JS_FreeValue(ctx, def); JS_FreePropertyEnum(ctx, tab, len); return false; }
+                  bool ok = JS_IsFunction(ctx, mv);
                   JS_FreeValue(ctx, mv);
                   if (ok) names.insert(std::string(group) + "." + member);
                 }
@@ -2553,12 +2795,16 @@ static void snapshotExports(PluginJsRuntime::Impl* impl) {
       }
     }
     JS_FreePropertyEnum(ctx, tab, len);
+  } else {
+    return false;
   }
+  if (aborted()) return false;
   {
     std::unique_lock<std::shared_mutex> lock(impl->hookMutex);
     impl->hookPhases = std::move(phases);
     impl->exportNames = std::move(names);
   }
+  return true;
 }
 
 bool isHeaderFieldNameLocal(const std::string& name) {
@@ -2583,18 +2829,50 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
   JSContext* ctx = impl_->ctx;
   // The deadline must cover the property lookups too: a getter on `default`
   // can run arbitrary script.
+  bool isPolicyPhase = phase == ExtensionPhase::IngressRequest ||
+                       phase == ExtensionPhase::ProviderSelected ||
+                       phase == ExtensionPhase::UpstreamRequest ||
+                       phase == ExtensionPhase::ResponseChunk ||
+                       phase == ExtensionPhase::ResponseComplete;
+  if (isPolicyPhase) impl_->policyInCall.store(true);
   int64_t prev = beginCall(impl_.get(), impl_->services.jsTimeoutMs);
   CallScope callScope(impl_.get());
   JSValue fn = findPhaseFunction(ctx, impl_.get(), phaseNames(phase));
-  if (JS_IsUndefined(fn) || JS_IsException(fn)) {
+  if (JS_IsException(fn)) {
+    // A throwing getter on the namespace/default must not silently look like
+    // "hook absent" (which would fail open). Fail the call closed; the
+    // previous snapshot stays in place for other callers.
+    JSValue exc = JS_GetException(ctx);
+    std::string msg = errorToString(ctx, exc);
+    JS_FreeValue(ctx, exc);
+    endDeadline(impl_.get(), prev);
+    out.hookFound = true;
+    out.failed = true;
+    out.failureCode = impl_->timedOut.load() ? "plugin_timeout" : "plugin_error";
+    out.failureMessage = msg.empty() ? "hook lookup failed" : msg;
+    return out;
+  }
+  if (JS_IsUndefined(fn)) {
+    endDeadline(impl_.get(), prev);
+    out.hookFound = false;
+    return out;
+  }
+  if (!JS_IsFunction(ctx, fn)) {
+    JS_FreeValue(ctx, fn);
     endDeadline(impl_.get(), prev);
     out.hookFound = false;
     return out;
   }
   out.hookFound = true;
   calls_++;
+  // Policy phase: a hook may have been removed/added at runtime; mark so the
+  // end-of-call refresh re-snapshots (bounded + failure-budgeted).
+  impl_->mutatedInCall.store(true);
 
-  JSValue arg = jsonToJs(ctx, payload);
+  // Deep redact the payload: nested credential-named fields (e.g. a body
+  // object with `token`/`api_key`) must not reach plugin JS.
+  Json::Value redactedPayload = redactJsonForPlugin(payload);
+  JSValue arg = jsonToJs(ctx, redactedPayload);
   if (!JS_IsObject(arg)) {
     JS_FreeValue(ctx, arg);
     arg = JS_NewObject(ctx);
@@ -2620,6 +2898,7 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
     if (!hostCtx.baseUrl.empty()) prov["baseUrl"] = redactUrlForPlugin(hostCtx.baseUrl);
     if (!prov.empty()) ctxJson["provider"] = prov;
   }
+  ctxJson = redactJsonForPlugin(ctxJson);
   JS_SetPropertyStr(ctx, arg, "ctx", jsonToJs(ctx, ctxJson));
 
   // Make the explicit ctx and request state visible to ctx()/requestKv().
@@ -2811,9 +3090,9 @@ bool PluginJsRuntime::callExportWithSecret(const std::string& name,
                                            const std::vector<Json::Value>& args,
                                            const std::string& authSecret, Json::Value& outJson,
                                            std::string& errorCode, std::string& errorMessage,
-                                           int timeoutMs,
-                                           std::vector<std::string> authSecretHosts,
+                                           int timeoutMs, std::vector<std::string> authSecretHosts,
                                            std::vector<std::string> authSecretSchemes) {
+  if (impl_) impl_->policyInCall.store(true);
   errorCode.clear();
   errorMessage.clear();
   if (!impl_ || !impl_->ctx || JS_IsUndefined(impl_->moduleNs) || !impl_->loaded) {
@@ -2899,6 +3178,7 @@ void PluginJsRuntime::clearSecretTokens() {
 bool PluginJsRuntime::invokeRoute(int handlerIndex, const Json::Value& requestArg,
                                   Json::Value& outJson, std::string& errorCode,
                                   std::string& errorMessage) {
+  if (impl_) impl_->policyInCall.store(true);
   errorCode.clear();
   errorMessage.clear();
   if (!impl_ || !impl_->ctx || !impl_->routeHandlers || handlerIndex < 0 ||
@@ -2930,9 +3210,10 @@ bool PluginJsRuntime::invokeRoute(int handlerIndex, const Json::Value& requestAr
 }
 
 bool PluginJsRuntime::invokeProviderDef(int defIndex, const std::string& member,
-                                        const std::vector<Json::Value>& args,
-                                        Json::Value& outJson, std::string& errorCode,
-                                        std::string& errorMessage, int timeoutMs) {
+                                        const std::vector<Json::Value>& args, Json::Value& outJson,
+                                        std::string& errorCode, std::string& errorMessage,
+                                        int timeoutMs) {
+  if (impl_) impl_->policyInCall.store(true);
   errorCode.clear();
   errorMessage.clear();
   if (!impl_ || !impl_->ctx || !impl_->providerDefs || defIndex < 0 ||
@@ -3087,15 +3368,17 @@ struct PluginJsWorker::Impl : std::enable_shared_from_this<PluginJsWorker::Impl>
   std::atomic<bool> timedOut{false};
   std::atomic<bool> awaitingExternal{false};
   std::mutex threadIdMutex;
+  std::function<void()> onWorkerExit;
 };
 
 PluginJsWorker::PluginJsWorker() : impl_(std::make_shared<Impl>()) {}
 PluginJsWorker::~PluginJsWorker() { stop(); }
 
-void PluginJsWorker::start(const std::string& pluginId) {
+void PluginJsWorker::start(const std::string& pluginId, std::function<void()> onWorkerExit) {
   (void)pluginId;
   if (impl_->started) return;
   impl_->started = true;
+  impl_->onWorkerExit = std::move(onWorkerExit);
   // The thread owns a reference to the shared Impl (not `this`), so a worker
   // object going away cannot leave the thread touching freed memory.
   auto shared = impl_->weak_from_this().lock();
@@ -3141,10 +3424,36 @@ void PluginJsWorker::start(const std::string& pluginId) {
       if (job.done) job.done->store(true);
     }
     // Nothing queued runs after stop; jobs were marked cancelled/dropped.
+    // Destroy the dropped jobs here (on the worker thread, lock released) so
+    // releasing a job's captured shared_ptrs never destroys a JS runtime or
+    // its Impl on the stopping caller's thread.
     std::deque<Impl::Job> dropped;
     {
       std::lock_guard<std::mutex> lock(shared->mutex);
       dropped.swap(shared->queue);
+    }
+    dropped.clear();
+    // Reap zombies owned by THIS thread from an EARLIER exit (this thread has
+    // provably left its JS loop, so it is safe to finalize them here). This
+    // runs BEFORE the exit hook so a zombie retained by the hook just below
+    // is never reaped in the same pass (its owner loop is this thread and it
+    // may still be referenced by a stuck job); it is reaped at the start of
+    // the next worker-exit that reuses this thread, or at process exit.
+    {
+      std::lock_guard<std::mutex> lock(zombieMutex());
+      for (auto& z : zombieList()) {
+        if (z && z->ownedByCurrentThread()) z->markReapable();
+      }
+    }
+    sweepZombiesOwnedByCurrentThread();
+    // Worker-exit hook (JS finalize / zombie retention): runs on the worker
+    // thread after the in-flight job finished, so QuickJS is freed by a thread
+    // that no longer races it.
+    if (shared->onWorkerExit) {
+      try {
+        shared->onWorkerExit();
+      } catch (...) {
+      }
     }
   });
 }
@@ -3152,6 +3461,7 @@ void PluginJsWorker::start(const std::string& pluginId) {
 void PluginJsWorker::stop() {
   auto shared = impl_;
   if (!shared || !shared->started) return;
+  std::deque<Impl::Job> dropped;
   {
     std::lock_guard<std::mutex> lock(shared->mutex);
     shared->stop = true;
@@ -3167,9 +3477,16 @@ void PluginJsWorker::stop() {
       if (job.cancelled) job.cancelled->store(true);
       if (job.dropped) job.dropped->store(true);
     }
-    shared->queue.clear();
+    // Move the jobs out; they are destroyed after the lock is released so a
+    // captured shared_ptr (e.g. a PluginJsRuntime) never runs its destructor
+    // while the mutex is held. If the worker is stuck in JS, the lambda's
+    // shared_ptr is the last reference: the runtime's destructor is now safe
+    // because shutdown() from a non-owner thread only marks the terminal
+    // state and never frees JS (see PluginJsRuntime::shutdown).
+    dropped.swap(shared->queue);
   }
   shared->cv.notify_all();
+  dropped.clear();
   if (shared->thread.joinable()) shared->thread.join();
   shared->started = false;
 }
@@ -3266,18 +3583,24 @@ bool PluginJsWorker::run(const std::function<void()>& fn, int timeoutMs,
   return runOutcome(fn, timeoutMs, std::move(yieldable), std::move(progress)).completed;
 }
 
-void PluginJsWorker::post(std::function<void()> fn) {
+bool PluginJsWorker::post(std::function<void()> fn) {
   auto shared = impl_;
-  if (!shared->started) return;
+  if (!shared || !shared->started) return false;
   auto cancelled = std::make_shared<std::atomic<bool>>(false);
   {
     std::lock_guard<std::mutex> lock(shared->mutex);
-    if (shared->stop || shared->queue.size() >= Impl::kMaxQueue) return;
+    if (shared->stop || shared->queue.size() >= Impl::kMaxQueue) return false;
     shared->queue.push_back(Impl::Job{std::move(fn), nullptr, cancelled, nullptr,
                                       std::make_shared<std::atomic<int>>(0), true, nullptr,
                                       nullptr});
   }
   shared->cv.notify_one();
+  return true;
+}
+
+bool PluginJsWorker::isThread(std::thread::id thread) const {
+  std::lock_guard<std::mutex> lock(impl_->threadIdMutex);
+  return impl_->started && thread == impl_->threadId;
 }
 
 bool PluginJsWorker::isCurrentThread() const {

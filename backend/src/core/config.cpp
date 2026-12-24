@@ -214,9 +214,27 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
           if (!v.isMember("name") || !v["name"].isString() || v["name"].asString().empty()) {
             throw ConfigError("plugins.allow secrets object requires a non-empty name");
           }
+          // Unknown secret-spec fields are rejected: a typo like `host` used
+          // to drop the binding silently and widen to the net_allowlist.
+          {
+            static const char* kSecretKeys[] = {"name", "hosts", "scheme", "schemes"};
+            for (const auto& name : v.getMemberNames()) {
+              bool known = false;
+              for (const char* k : kSecretKeys) {
+                if (name == k) {
+                  known = true;
+                  break;
+                }
+              }
+              if (!known) {
+                throw ConfigError("plugins.allow secrets unknown field: " + name);
+              }
+            }
+          }
           spec.name = v["name"].asString();
-          if (v.isMember("hosts") && !v["hosts"].isNull()) {
-            if (!v["hosts"].isArray() || v["hosts"].empty()) {
+          if (v.isMember("hosts")) {
+            // Explicit null is a misconfiguration, not "no binding": reject.
+            if (v["hosts"].isNull() || !v["hosts"].isArray() || v["hosts"].empty()) {
               throw ConfigError("plugins.allow secrets hosts must be a non-empty array of hosts");
             }
             for (const auto& h : v["hosts"]) {
@@ -224,27 +242,52 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
                 throw ConfigError(
                     "plugins.allow secrets hosts entries must be non-empty strings");
               }
-              spec.hosts.push_back(h.asString());
+              std::string host = toLower(trim(h.asString()));
+              // Host syntax: exact host, leading-dot subdomain suffix, or "*"
+              // (any host). Reject bare dot forms that would silently widen.
+              if (host == "." || host == ".com" || host == ".." || host.find('/') != std::string::npos ||
+                  host.find(' ') != std::string::npos || host.find(':') != std::string::npos) {
+                throw ConfigError("plugins.allow secrets hosts entry is invalid: " + h.asString());
+              }
+              if (host == "*") {
+                // Explicit any-host binding is allowed but documented.
+              } else if (host[0] == '.') {
+                std::string rest = host.substr(1);
+                if (rest.empty() || rest[0] == '.' || rest.find('.') == std::string::npos) {
+                  throw ConfigError("plugins.allow secrets hosts entry is invalid: " + h.asString());
+                }
+              } else if (host.find('.') == std::string::npos && host != "localhost") {
+                // Single-label host is a local/private name; allow only explicit
+                // localhost so "com" cannot become a wildcard-ish binding.
+                throw ConfigError("plugins.allow secrets hosts entry is invalid: " + h.asString());
+              }
+              spec.hosts.push_back(host);
             }
           }
-          if (v.isMember("scheme") && !v["scheme"].isNull()) {
-            if (!v["scheme"].isString() ||
-                (v["scheme"].asString() != "http" && v["scheme"].asString() != "https")) {
+          if (v.isMember("scheme")) {
+            if (v["scheme"].isNull() || !v["scheme"].isString()) {
               throw ConfigError("plugins.allow secrets scheme must be http or https");
             }
-            spec.schemes.push_back(toLower(v["scheme"].asString()));
+            std::string sc = toLower(trim(v["scheme"].asString()));
+            if (sc != "http" && sc != "https") {
+              throw ConfigError("plugins.allow secrets scheme must be http or https");
+            }
+            spec.schemes.push_back(sc);
           }
-          if (v.isMember("schemes") && !v["schemes"].isNull()) {
-            if (!v["schemes"].isArray() || v["schemes"].empty()) {
+          if (v.isMember("schemes")) {
+            if (v["schemes"].isNull() || !v["schemes"].isArray() || v["schemes"].empty()) {
               throw ConfigError(
                   "plugins.allow secrets schemes must be a non-empty array of http/https");
             }
             for (const auto& sc : v["schemes"]) {
-              if (!sc.isString() ||
-                  (sc.asString() != "http" && sc.asString() != "https")) {
+              if (!sc.isString()) {
                 throw ConfigError("plugins.allow secrets schemes entries must be http or https");
               }
-              spec.schemes.push_back(toLower(sc.asString()));
+              std::string s = toLower(trim(sc.asString()));
+              if (s != "http" && s != "https") {
+                throw ConfigError("plugins.allow secrets schemes entries must be http or https");
+              }
+              spec.schemes.push_back(s);
             }
           }
         } else {
@@ -257,6 +300,27 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
         }
         e.secrets.push_back(spec.name);
         e.secret_specs.push_back(std::move(spec));
+      }
+    }
+    // Strict allowlist entry: an unknown key (e.g. a typo like `host` instead
+    // of `hosts` inside a secret spec) is a configuration error, not a silent
+    // widening to the plugin net_allowlist.
+    {
+      static const char* kAllowedKeys[] = {
+          "id", "path", "factory_id", "sha256", "granted_capabilities", "config",
+          "fail_policy", "priority", "kind", "net_allowlist", "allow_private",
+          "secrets", "secret_env_prefix"};
+      for (const auto& name : item.getMemberNames()) {
+        bool known = false;
+        for (const char* k : kAllowedKeys) {
+          if (name == k) {
+            known = true;
+            break;
+          }
+        }
+        if (!known) {
+          throw ConfigError("plugins.allow unknown field: " + name);
+        }
       }
     }
     e.secret_env_prefix = jsonString(item, "secret_env_prefix");

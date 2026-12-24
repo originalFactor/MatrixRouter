@@ -81,7 +81,7 @@ struct QuickJsHostServices {
 
 // Single QuickJS plugin instance. JSRuntime is single-threaded: every method
 // must be called from the PluginJsWorker thread that owns it.
-class PluginJsRuntime {
+class PluginJsRuntime : public std::enable_shared_from_this<PluginJsRuntime> {
  public:
   PluginJsRuntime(QuickJsHostServices services, const PluginPackage& pkg);
   ~PluginJsRuntime();
@@ -166,10 +166,31 @@ class PluginJsRuntime {
   // True while a call is blocked awaiting an external event (pending fetch).
   bool awaitingExternal() const;
   // Frees the JS runtime. Safe to call from the worker thread; when called
-  // from another thread it only marks shutdown as requested (JS is freed by
-  // the owner thread, or leaked rather than freed concurrently).
+  // from another thread it only requests shutdown (the worker thread frees
+  // JS). Once shutdown() has been requested (from any thread) the runtime is
+  // terminal: load() is refused and the worker loop frees JS on its way out.
+  // Any thread may call shutdown(): the implementation retains the runtime
+  // in a process-level zombie registry until the owning worker thread runs
+  // its final release; nothing is freed from a non-owner thread.
   void shutdown();
   bool onJsThread() const;
+  // True once the owning thread has freed JS (shutdown ran on its owner).
+  bool finalized() const;
+  // True when the current thread is this runtime's pinned JS owner thread.
+  // The zombie reaper only finalizes runtimes owned by the exiting worker.
+  bool ownedByCurrentThread() const;
+  // True when this zombie was retained before the current worker-exit pass
+  // (i.e. its owner loop has already exited on this thread). Set when a
+  // worker-exit hook sees an already-retained runtime at the start of its exit.
+  bool reapableOnCurrentThread() const;
+  void markReapable();
+  // Retains this runtime in the process-level zombie registry until a worker
+  // thread (or process exit) frees it. Used when shutdown could not run on
+  // the owner in time; avoids freeing QuickJS from a non-owner thread.
+  void retainZombie();
+  // Called when a wakeup post failed (worker queue full/stopping): clears the
+  // coalescing flag so the next completion/call end retries the pump.
+  void wakeupFailed();
 
   uint64_t calls() const { return calls_.load(); }
   uint64_t errors() const { return errors_.load(); }
@@ -207,7 +228,11 @@ class PluginJsWorker {
   PluginJsWorker(const PluginJsWorker&) = delete;
   PluginJsWorker& operator=(const PluginJsWorker&) = delete;
 
-  void start(const std::string& pluginId);
+  // start() takes the plugin id and an optional worker-exit hook invoked on
+  // the worker thread just before it exits (after stop() was requested and
+  // the in-flight job finished). The hook must not throw.
+  void start(const std::string& pluginId,
+             std::function<void()> onWorkerExit = nullptr);
   void stop();
 
   // Runs fn on the worker thread and waits up to timeoutMs. Returns false on
@@ -228,7 +253,11 @@ class PluginJsWorker {
                         std::function<uint64_t()> progress = nullptr);
 
   // Posts an asynchronous job (does not wait). Used for timer callbacks.
-  void post(std::function<void()> fn);
+  // Returns false when the job was NOT enqueued (stopped or queue full) so
+  // coalescing callers can clear their pending flag and retry.
+  bool post(std::function<void()> fn);
+  // True when `thread` is this worker's thread (false when not started).
+  bool isThread(std::thread::id thread) const;
 
   bool isCurrentThread() const;
 

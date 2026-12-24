@@ -222,15 +222,25 @@ void registerPluginRoutes() {
             break;
           }
           if (!pre) {
+            // Preflight probes of unknown routes share the per-caller 404
+            // probe budget with actual requests.
+            std::string probeIp = peerIp(req);
+            if (probeIp.empty()) probeIp = "anonymous";
+            if (!checkRateLimit("__probe404__|" + ns + "|" + probeIp, 60)) {
+              sendErr(429, "rate_limited", "Too many requests", true);
+              return;
+            }
             sendErr(404, "not_found", "Not found", true);
             return;
           }
-          // Preflight is rate limited with the same public bucket as the
-          // actual call (per caller IP): OPTIONS cannot be used as an
-          // unthrottled route probe.
+          // Preflight is rate limited with the SAME bucket key as the actual
+          // public call. Browsers send preflight without credentials, so the
+          // key must match the unauthenticated actual-call bucket: per peer IP
+          // (no "OPTIONS" segment) so preflight + follow-up share one budget
+          // instead of getting 2x.
           std::string caller = peerIp(req);
           if (caller.empty()) caller = "anonymous";
-          std::string rateKey = pre->pluginId + "|" + fullPath + "|OPTIONS|" + caller;
+          std::string rateKey = pre->pluginId + "|" + fullPath + "|" + caller;
           if (!checkRateLimit(rateKey, pre->rateLimitPerMinute)) {
             sendErr(429, "rate_limited", "Too many requests", true);
             return;
@@ -270,6 +280,14 @@ void registerPluginRoutes() {
           }
         }
         if (!match) {
+          // 404 probes are rate limited per caller IP: an unmatched route must
+          // not be an unthrottled oracle to enumerate plugin paths.
+          std::string probeIp = peerIp(req);
+          if (probeIp.empty()) probeIp = "anonymous";
+          if (!checkRateLimit("__probe404__|" + ns + "|" + probeIp, 60)) {
+            sendErr(429, "rate_limited", "Too many requests", opaqueOrigin);
+            return;
+          }
           sendErr(404, "not_found", "Not found", opaqueOrigin);
           return;
         }

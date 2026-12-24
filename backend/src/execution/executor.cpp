@@ -37,6 +37,26 @@ struct MergedUsage {
   int64_t providerCostMicros = 0;
 };
 
+// Each cache counter is clamped to 100M individually, but the sum could reach
+// 200M (200M cache-read + cache-write billed tokens). Cap the combined cache
+// total to the same single-counter ceiling so the provider-reported usage
+// cannot exceed one counter's limit across both cache fields.
+constexpr int64_t kCombinedCacheCounterMax = 100000000LL;
+
+void capCombinedCachePair(int64_t& cacheRead, int64_t& cacheWrite) {
+  int64_t totalCache = cacheRead + cacheWrite;
+  if (totalCache <= kCombinedCacheCounterMax) return;
+  int64_t excess = totalCache - kCombinedCacheCounterMax;
+  int64_t fromWrite = std::min<int64_t>(cacheWrite, excess);
+  cacheWrite -= fromWrite;
+  excess -= fromWrite;
+  if (excess > 0) cacheRead = std::max<int64_t>(0, cacheRead - excess);
+}
+
+void capCombinedCacheTokens(UsageTokens& tokens) {
+  capCombinedCachePair(tokens.cacheReadTokens, tokens.cacheWriteTokens);
+}
+
 MergedUsage computeMergedUsage(const Usage& provider, int64_t estPrompt, int64_t estCompletion,
                                const PriceVersion& price) {
   MergedUsage m;
@@ -75,6 +95,7 @@ MergedUsage computeMergedUsage(const Usage& provider, int64_t estPrompt, int64_t
   m.tokens.cacheReadTokens = provider.hasCacheRead ? provider.cacheReadTokens : 0;
   m.tokens.cacheWriteTokens = provider.hasCacheWrite ? provider.cacheWriteTokens : 0;
   m.tokens.reasoningTokens = provider.hasReasoning ? provider.reasoningTokens : 0;
+  capCombinedCacheTokens(m.tokens);
   m.userCost = computeUserCost(m.tokens, price);
   m.providerCost = computeProviderCost(m.tokens, price);
   m.userCostMicros = m.userCost.totalMicros;
@@ -412,6 +433,9 @@ Usage backfillUsageForBilling(const Usage& provider, int64_t estPrompt,
   if (!out.hasCompletion || (out.hasCompletion && out.completionTokens == 0 && ec > 0)) {
     out.completionTokens = ec;
   }
+  // Combined cache fields share the single-counter ceiling: the billed cache
+  // total is at most 100M across cache-read + cache-write.
+  capCombinedCachePair(out.cacheReadTokens, out.cacheWriteTokens);
   return out;
 }
 

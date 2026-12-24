@@ -97,30 +97,6 @@ bool isAllowedHeaderModification(const std::string& lname) {
   return !isForbiddenHeaderModification(lname);
 }
 
-// Redacts credential-looking query parameters from a raw query string before
-// it is handed to a plugin route handler.
-std::string redactQueryCredentials(const std::string& query) {
-  if (query.empty()) return query;
-  std::string out;
-  size_t pos = 0;
-  bool first = true;
-  while (pos <= query.size()) {
-    size_t amp = query.find('&', pos);
-    std::string pair = query.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
-    if (!first) out += "&";
-    first = false;
-    size_t eq = pair.find('=');
-    if (eq != std::string::npos && credentialParamName(pair.substr(0, eq))) {
-      out += pair.substr(0, eq + 1) + "REDACTED";
-    } else {
-      out += pair;
-    }
-    if (amp == std::string::npos) break;
-    pos = amp + 1;
-  }
-  return out;
-}
-
 bool isHeaderFieldName(const std::string& name) {
   if (name.empty() || name.size() > 128) return false;
   for (unsigned char c : name) {
@@ -672,7 +648,19 @@ struct NativeExtensionProvider : public ExtensionProvider {
 struct JsExtensionProvider : public ExtensionProvider,
                              public std::enable_shared_from_this<JsExtensionProvider> {
   PluginPackage pkg;
+  // `js` is guarded by jsMutex: the manager/worker threads read it while
+  // shutdown() resets it on another thread. Access only via jsRuntime() /
+  // setJsRuntime().
+  mutable std::mutex jsMutex;
   std::shared_ptr<PluginJsRuntime> js;
+  std::shared_ptr<PluginJsRuntime> jsRuntime() const {
+    std::lock_guard<std::mutex> lock(jsMutex);
+    return js;
+  }
+  void setJsRuntime(std::shared_ptr<PluginJsRuntime> r) {
+    std::lock_guard<std::mutex> lock(jsMutex);
+    js = std::move(r);
+  }
   std::unique_ptr<PluginJsWorker> worker;
   std::unique_ptr<QuickJsHostServices> services;
   std::atomic<bool> loaded{false};
@@ -1351,15 +1339,16 @@ ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, Extensio
   int timeoutMs = services ? services->jsTimeoutMs : 500;
   auto outcome = worker->runOutcome(
       [self, phase, payload, hostCtx, reqStateOwner, meta, resultBox]() {
-        if (!self->js) return;
-        ExtensionInvokeResult r = self->js->invokePhase(
+        auto rt = self->jsRuntime();
+        if (!rt) return;
+        ExtensionInvokeResult r = rt->invokePhase(
             phase, payload, hostCtx, reqStateOwner.get(), &meta);
         std::lock_guard<std::mutex> lock(resultBox->mtx);
         resultBox->value = std::move(r);
       },
       timeoutMs,
-      [self]() { return self->js && self->js->awaitingExternal(); },
-      [self]() { return self->js ? self->js->progressHeartbeat() : 0; });
+      [self]() { auto rt = self->jsRuntime(); return rt && rt->awaitingExternal(); },
+      [self]() { auto rt = self->jsRuntime(); return rt ? rt->progressHeartbeat() : 0; });
   ExtensionInvokeResult result;
   {
     std::lock_guard<std::mutex> lock(resultBox->mtx);
@@ -1406,19 +1395,28 @@ ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, Extensio
 void JsExtensionProvider::shutdown() {
   if (stopping.exchange(true)) return;
   stopFetchThread();
-  if (js) {
-    auto jsPtr = js;
+  auto jsPtr = jsRuntime();
+  if (jsPtr) {
+    // Mark terminal immediately (from any thread): load() refuses from now
+    // on, so a shutdown racing a load can never resurrect the runtime. The
+    // actual JS free runs on the owning worker thread: either the job below
+    // runs it, or the worker-exit hook does when the worker finishes (or is
+    // stopped while stuck in JS).
+    jsPtr->shutdown();
     if (worker) {
-      // Free the JSRuntime/JSContext on the worker thread that owns them.
-      // If the worker does not respond in time it is stuck in JS: shutdown()
-      // refuses to free from this thread (no cross-thread race); the lambda
-      // still holds a reference, so the runtime stays alive until the worker
-      // drains (or leaks on process exit).
-      worker->runOutcome([jsPtr]() { jsPtr->shutdown(); }, 2000);
+      auto workerPtr = worker.get();
+      // Run the owner-thread finalize when the worker is responsive. On
+      // timeout the worker is stuck in JS: stop() below discards the queued
+      // job; the lambda's shared_ptr release must NOT free JS/Impl from this
+      // thread, and it cannot: the runtime's destructor calls shutdown(),
+      // which is a no-op from a non-owner thread after the terminal mark.
+      workerPtr->runOutcome([jsPtr]() { jsPtr->shutdown(); }, 2000);
     }
-    // Dropping our reference is safe: when the worker has not run the shutdown
-    // lambda yet the lambda owns a reference; if it has, JS is already freed.
-    js.reset();
+    // Drop our reference. If the worker is still stuck in JS the runtime is
+    // retained by the worker-exit hook's zombie registry (or by the in-flight
+    // job's own capture) until a worker thread frees it.
+    setJsRuntime(nullptr);
+    if (!jsPtr->finalized()) jsPtr->retainZombie();
   }
   if (worker) worker->stop();
   if (services) services->fetchHttp = nullptr;
@@ -1432,7 +1430,7 @@ Json::Value JsExtensionProvider::runtimeJson() const {
   j["slow_calls"] = 0;
   j["active_calls"] = static_cast<Json::UInt64>(0);
   j["circuit"] = breaker.toJson(monotonicMs());
-  if (js) j["last_error"] = js->lastError();
+  if (auto rt = jsRuntime()) j["last_error"] = rt->lastError();
   return j;
 }
 
@@ -2031,7 +2029,6 @@ struct PluginManager::Impl {
     }
     svc.secrets = secretStore.get();
 
-    provider->worker->start(pkg.id);
     std::weak_ptr<JsExtensionProvider> provWeak = provider;
     svc.fetchHttp = [provWeak](const std::string& method, const std::string& url,
                                const std::map<std::string, std::string>& headers,
@@ -2055,16 +2052,34 @@ struct PluginManager::Impl {
     svc.notifyTimer = []() {};
     provider->services = std::move(services);
 
-    provider->js =
-        std::make_shared<PluginJsRuntime>(*provider->services, pkg);
+    auto runtime = std::make_shared<PluginJsRuntime>(*provider->services, pkg);
+    provider->setJsRuntime(runtime);
     provider->startFetchThread();
-    provider->js->setWorkerWakeup([provWeak]() {
+    runtime->setWorkerWakeup([provWeak]() {
       // Resume completed fetches on the plugin's own worker thread (JS is only
-      // ever executed there). Never blocks the caller.
+      // ever executed there). Never blocks the caller. A failed post (queue
+      // full / stopping) clears the runtime's wakeupPending flag so the next
+      // completion or call end retries the pump.
       if (auto prov = provWeak.lock()) {
-        prov->worker->post([prov]() {
-          if (prov->js) prov->js->pumpPendingResumes();
-        });
+        auto rt = prov->jsRuntime();
+        if (!rt) return;
+        if (!prov->worker->post([rt]() { rt->pumpPendingResumes(); })) {
+          rt->wakeupFailed();
+        }
+      }
+    });
+    // Worker-exit hook: runs on the worker thread after its in-flight job
+    // finished. shutdown() finalizes JS only when this is the owning thread
+    // (it is, unless shutdown already ran elsewhere). A runtime still not
+    // finalized is retained in the zombie registry for a later sweep.
+    std::weak_ptr<JsExtensionProvider> exitWeak = provider;
+    provider->worker->start(pkg.id, [exitWeak]() {
+      auto prov = exitWeak.lock();
+      if (!prov) return;
+      auto rt = prov->jsRuntime();
+      if (rt) {
+        rt->shutdown();
+        if (!rt->finalized()) rt->retainZombie();
       }
     });
 
@@ -2077,7 +2092,8 @@ struct PluginManager::Impl {
     provider->worker->run(
         [provider, loadBox]() {
           LoadBox lb;
-          if (provider->js) lb.ok = provider->js->load(lb.code, lb.msg);
+          auto rt = provider->jsRuntime();
+          if (rt) lb.ok = rt->load(lb.code, lb.msg);
           std::lock_guard<std::mutex> lock(loadBox->mtx);
           loadBox->value = std::move(lb);
         },
@@ -2095,7 +2111,7 @@ struct PluginManager::Impl {
       provider->shutdown();
       return nullptr;
     }
-    provider->lifecycle = provider->js->lifecycleJson();
+    if (auto rt = provider->jsRuntime()) provider->lifecycle = rt->lifecycleJson();
     // A manifest-declared frontend is honored when the module did not call
     // registerFrontend() itself (manifest-only frontends).
     if (pkg.frontend.isObject() && !pkg.frontend.empty() &&
@@ -2838,7 +2854,8 @@ bool PluginManager::updatePluginConfig(const std::string& pluginId, const Json::
     std::shared_ptr<JsExtensionProvider> prov = p;
     prov->worker->run([prov, config]() {
       if (prov->services) prov->services->config = config;
-      if (prov->js) prov->js->updateConfig(config);
+      auto rt = prov->jsRuntime();
+      if (rt) rt->updateConfig(config);
     }, impl_->cfg.plugins.js_timeout_ms * 4);
     impl_->auditPlugin("plugin_config_updated", pluginId, "{}");
     return true;
@@ -2888,14 +2905,18 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
   Json::Value reqArg(Json::objectValue);
   reqArg["method"] = request.method;
   reqArg["path"] = request.path;
-  reqArg["query"] = redactQueryCredentials(request.query);
+  // Shared redaction (redact.h): nested/encoded URLs, semicolons and
+  // credential-bearing parameter names all go through one implementation.
+  reqArg["query"] = redactQueryStringCredentials(request.query);
   Json::Value hdrs(Json::objectValue);
   for (const auto& kv : request.headers) {
     std::string ln = toLower(kv.first);
     // Never hand credential-bearing headers to the plugin handler: uses the
     // same shared heuristic as the upstream hook payload / header deny-list.
     if (isCredentialName(ln)) continue;
-    hdrs[kv.first] = kv.second;
+    // A header value may itself carry a credential-bearing URL (e.g.
+    // Referer/X-Forwarded-*); redact those too.
+    hdrs[kv.first] = redactUrlForPlugin(kv.second);
   }
   reqArg["headers"] = hdrs;
   reqArg["body"] = request.body;
@@ -2916,9 +2937,10 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
   int routeTimeout = impl_->cfg.plugins.js_timeout_ms;
   bool ran = prov->worker->run(
       [prov, handlerIndex, reqArg, box]() {
-        if (!prov->js) return;
+        auto rt = prov->jsRuntime();
+        if (!rt) return;
         RouteBox rb;
-        rb.ok = prov->js->invokeRoute(handlerIndex, reqArg, rb.out, rb.errCode, rb.errMsg);
+        rb.ok = rt->invokeRoute(handlerIndex, reqArg, rb.out, rb.errCode, rb.errMsg);
         std::lock_guard<std::mutex> lock(box->mtx);
         box->value = std::move(rb);
       },
@@ -3095,10 +3117,11 @@ bool PluginManager::invokeProviderDefFn(const std::string& pluginId, int defInde
     std::shared_ptr<JsExtensionProvider> prov = p;
     bool ran = prov->worker->run(
         [prov, defIndex, member, args, box, timeout]() {
-          if (!prov->js) return;
+          auto rt = prov->jsRuntime();
+          if (!rt) return;
           DefBox db;
-          db.ok = prov->js->invokeProviderDef(defIndex, member, args, db.out, db.errorCode,
-                                              db.errorMessage, timeout);
+          db.ok = rt->invokeProviderDef(defIndex, member, args, db.out, db.errorCode,
+                                        db.errorMessage, timeout);
           std::lock_guard<std::mutex> lock(box->mtx);
           box->value = std::move(db);
         },
@@ -3189,20 +3212,10 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   if (authHosts.empty() && !authValue.empty()) {
     authHosts.push_back("__auth_host_required__");
   }
-  if (ctx.requestSnapshot.isObject() && ctx.requestSnapshot.isMember("headers") &&
-      ctx.requestSnapshot["headers"].isObject()) {
-    const auto& hs = ctx.requestSnapshot["headers"];
-    for (const auto& n : hs.getMemberNames()) {
-      if (!toLower(n).empty() && hs[n].isString()) {
-        std::string l = toLower(n);
-        if (l == "host") {
-          if (std::find(authHosts.begin(), authHosts.end(), hs[n].asString()) == authHosts.end()) {
-            authHosts.push_back(hs[n].asString());
-          }
-        }
-      }
-    }
-  }
+  // NOTE (review9): the binding set is derived ONLY from destination URLs.
+  // A `Host` header in the account snapshot is a virtual-host request header,
+  // not a destination grant: trusting it let a low-privilege snapshot author
+  // add `Host: evil.com` / `Host: *` and bypass the binding. Do not append it.
   struct TaskBox {
     bool ok = false;
     Json::Value out;
@@ -3215,20 +3228,21 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   bool ran = prov->worker->run(
       [prov, authValue, taskArg, taskType, timeoutMs, box, authHosts]() {
         Json::Value arg = taskArg;
-        if (!prov->js) return;
+        auto rt = prov->jsRuntime();
+        if (!rt) return;
         TaskBox tb;
-        if (prov->js->hasExport("onPluginTask")) {
-          tb.ok = prov->js->callExportWithSecret("onPluginTask", {arg}, authValue, tb.out,
-                                                 tb.errCode, tb.errMsg, timeoutMs, authHosts);
-        } else if (prov->js->hasExport(taskType)) {
-          tb.ok = prov->js->callExportWithSecret(taskType, {arg, prov->lifecycleJson()},
-                                                 authValue, tb.out, tb.errCode, tb.errMsg,
-                                                 timeoutMs, authHosts);
+        if (rt->hasExport("onPluginTask")) {
+          tb.ok = rt->callExportWithSecret("onPluginTask", {arg}, authValue, tb.out,
+                                           tb.errCode, tb.errMsg, timeoutMs, authHosts);
+        } else if (rt->hasExport(taskType)) {
+          tb.ok = rt->callExportWithSecret(taskType, {arg, prov->lifecycleJson()},
+                                           authValue, tb.out, tb.errCode, tb.errMsg,
+                                           timeoutMs, authHosts);
         } else {
           tb.errCode = "plugin_task_unavailable";
           tb.errMsg = "plugin does not export onPluginTask or checkin/balance";
         }
-        prov->js->clearSecretTokens();
+        rt->clearSecretTokens();
         std::lock_guard<std::mutex> lock(box->mtx);
         box->value = std::move(tb);
       },
@@ -3275,8 +3289,9 @@ std::string PluginManager::taskPluginId(const std::string& taskType) const {
   std::string found;
   int count = 0;
   for (auto& p : impl_->jsProviders) {
-    if (!p->loaded.load() || !p->js) continue;
-    if (p->js->hasExport("onPluginTask") || p->js->hasExport(taskType)) {
+    auto rt = p->jsRuntime();
+    if (!p->loaded.load() || !rt) continue;
+    if (rt->hasExport("onPluginTask") || rt->hasExport(taskType)) {
       found = p->descInfo.id;
       ++count;
     }
@@ -3288,9 +3303,10 @@ bool PluginManager::hasTaskHandler(const std::string& taskType) const {
   (void)taskType;
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
   for (auto& p : impl_->jsProviders) {
-    if (!p->loaded.load() || !p->js) continue;
-    if (p->js->hasExport("onPluginTask") || p->js->hasExport("checkin") ||
-        p->js->hasExport("balance")) {
+    auto rt = p->jsRuntime();
+    if (!p->loaded.load() || !rt) continue;
+    if (rt->hasExport("onPluginTask") || rt->hasExport("checkin") ||
+        rt->hasExport("balance")) {
       return true;
     }
   }
@@ -3302,13 +3318,14 @@ void PluginManager::runDueTimers() {
   if (impl_->stopping.load()) return;
   int64_t now = monotonicMs();
   for (auto& p : impl_->jsProviders) {
-    if (!p->loaded.load() || !p->js) continue;
+    if (!p->loaded.load() || !p->jsRuntime()) continue;
     std::shared_ptr<JsExtensionProvider> prov = p;
     auto dueBox =
         std::make_shared<ValueBox<std::vector<PluginJsRuntime::DueTimer>>>();
     prov->worker->run([prov, now, dueBox]() {
-      if (!prov->js) return;
-      auto timers = prov->js->takeDueTimers(now);
+      auto rt = prov->jsRuntime();
+      if (!rt) return;
+      auto timers = rt->takeDueTimers(now);
       std::lock_guard<std::mutex> lock(dueBox->mtx);
       dueBox->value = std::move(timers);
     }, 50);
@@ -3321,9 +3338,10 @@ void PluginManager::runDueTimers() {
     for (const auto& t : due) {
       auto errBox = std::make_shared<ValueBox<std::string>>();
       prov->worker->run([prov, t, errBox]() {
-        if (!prov->js) return;
+        auto rt = prov->jsRuntime();
+        if (!rt) return;
         std::string err;
-        prov->js->invokeTimer(t.id, err);
+        rt->invokeTimer(t.id, err);
         std::lock_guard<std::mutex> lock(errBox->mtx);
         errBox->value = err;
       }, timerTimeout);

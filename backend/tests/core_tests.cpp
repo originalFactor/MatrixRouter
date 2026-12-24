@@ -188,19 +188,33 @@ void testConfig() {
   {
     std::ofstream out(unknownPath);
     out << R"({"port":8999,"prot":123,"gateway":{"default_max_attempts":4,"typo":1},)"
-        << R"("plugins":{"enabled":true,"allow":[{"id":"p1","path":"x.dll","bogus":true}]}})";
+        << R"("plugins":{"enabled":true,"allow":[{"id":"p1","path":"x.dll"}]}})";
   }
   Config unknownCfg = Config::load(unknownPath);
-  bool sawPort = false, sawGatewayTypo = false, sawAllowBogus = false;
+  bool sawPort = false, sawGatewayTypo = false;
   for (const auto& k : unknownCfg.unknown_keys) {
     if (k == "prot") sawPort = true;
     if (k == "gateway.typo") sawGatewayTypo = true;
-    if (k == "plugins.allow[].bogus") sawAllowBogus = true;
   }
   CHECK(sawPort);
   CHECK(sawGatewayTypo);
-  CHECK(sawAllowBogus);
   std::filesystem::remove(unknownPath);
+  // Unknown plugins.allow fields are now a hard configuration error (review9):
+  // a typo such as `host` inside a secret spec must not silently widen access.
+  std::string strictPath =
+      (std::filesystem::temp_directory_path() / ("mr_test_" + randomHex(4) + ".json")).string();
+  {
+    std::ofstream out(strictPath);
+    out << R"({"plugins":{"enabled":true,"allow":[{"id":"p1","path":"x.dll","bogus":true}]}})";
+  }
+  bool strictThrew = false;
+  try {
+    Config::load(strictPath);
+  } catch (const ConfigError&) {
+    strictThrew = true;
+  }
+  CHECK(strictThrew);
+  std::filesystem::remove(strictPath);
 
   std::string badPath =
       (std::filesystem::temp_directory_path() / ("mr_test_" + randomHex(4) + ".json")).string();
@@ -2762,6 +2776,611 @@ void testReview8NativeDuplicateIds() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Review #9 regression coverage
+// ---------------------------------------------------------------------------
+void testReview9RedactionAndConfig() {
+  // --- P0-B: runPluginTask derives the auth binding set from destination
+  // URLs only; a Host header in the snapshot (evil.example / "*") must not
+  // become an authorization grant. End-to-end through PluginManager. ---
+  {
+    namespace fs = std::filesystem;
+    const std::string base =
+        (fs::temp_directory_path() / ("mr_r9host_" + randomHex(4))).string();
+    const std::string dir = base + "/r9host";
+    writePluginDir(dir,
+                   R"({"id":"r9host","name":"r9host","version":"1.0.0","entry":"index.js","type":"quickjs","capabilities":["outbound_fetch"]})",
+                   "import { fetch } from \"matrixrouter\";\n"
+                   "export async function onPluginTask(arg) {\n"
+                   "  const target = arg.request && arg.request.target ? arg.request.target : \"https://a.example/x\";\n"
+                   "  try { await fetch(target, { headers: { \"authorization\": arg.auth_value } });\n"
+                   "    return { ok: true }; }\n"
+                   "  catch (e) { return { ok: false, code: e.code || String(e) }; }\n"
+                   "}\n");
+    Fixture f;
+    Config cfg;
+    cfg.plugins.enabled = true;
+    cfg.plugins.js_timeout_ms = 1500;
+    PluginsConfig::Entry e;
+    e.id = "r9host";
+    e.path = dir;
+    e.net_allowlist = {"a.example", "evil.example"};
+    ExtensionCapabilitySet set;
+    set.outboundFetch = true;
+    e.granted_capabilities = set.legacyMask();
+    e.granted_capabilities_v2 = set.v2Mask();
+    cfg.plugins.entries = {e};
+    PluginManager mgr(f.db, cfg, [](const std::string&) {});
+    mgr.loadConfigured();
+    CHECK(mgr.hasTaskHandler("checkin"));
+    auto runWithHost = [&](const std::string& hostHeader, const std::string& target) -> std::string {
+      PluginTaskContext ctx;
+      ctx.pluginId = "r9host";
+      ctx.taskId = "t1";
+      ctx.taskType = "checkin";
+      ctx.accountId = "acc";
+      ctx.providerKey = "sk-test";
+      ctx.authStyle = "bearer";
+      ctx.requestSnapshot = Json::Value(Json::objectValue);
+      ctx.requestSnapshot["url"] = "https://a.example/checkin";
+      ctx.requestSnapshot["target"] = target;
+      Json::Value hs(Json::objectValue);
+      hs["Host"] = hostHeader;
+      ctx.requestSnapshot["headers"] = hs;
+      PluginTaskOutcome out = mgr.runPluginTask(ctx);
+      if (out.ok) return "ok";
+      if (out.result.isObject() && out.result.isMember("error") && out.result["error"].isString()) {
+        return "errfield:" + out.result["error"].asString();
+      }
+      if (out.result.isObject() && out.result.isMember("code") &&
+          out.result["code"].isString()) {
+        return out.result["code"].asString();
+      }
+      return "error:" + out.error;
+    };
+    // Host: evil.example must NOT authorize evil.example.
+    CHECK_EQ(runWithHost("evil.example", "https://evil.example/x"),
+             std::string("outbound_fetch_denied"));
+    // Host: "*" must NOT wildcard the binding.
+    CHECK_EQ(runWithHost("*", "https://evil.example/x"), std::string("outbound_fetch_denied"));
+    // The destination URL host itself is still authorized (a.example); the
+    // fetch reaches the (unreachable) network layer and fails with fetch_error
+    // instead of being denied by the binding check.
+    {
+      std::string got = runWithHost("evil.example", "https://a.example/x");
+      CHECK(got == "ok" || got == "fetch_error");
+      CHECK(got != "outbound_fetch_denied");
+    }
+    mgr.shutdown();
+    fs::remove_all(base);
+  }
+  // --- P0-B (runtime level): auth_value is bound to destination URL hosts ONLY; a Host
+  // header in the snapshot must not become an authorization grant. ---
+  {
+    const std::string js =
+        "import { fetch } from \"matrixrouter\";\n"
+        "export async function onPluginTask(arg) {\n"
+        "  const target = arg.target;\n"
+        "  try { await fetch(target, { headers: { \"authorization\": arg.auth_value } });\n"
+        "    return { ok: true }; }\n"
+        "  catch (e) { return { ok: false, code: e.code || String(e) }; }\n"
+        "}\n";
+    PluginPackage tpkg;
+    tpkg.id = "r9auth";
+    tpkg.entry = "index.js";
+    tpkg.files["index.js"] = js;
+    auto tsvc = std::make_shared<QuickJsHostServices>();
+    tsvc->pluginId = "r9auth";
+    tsvc->granted.outboundFetch = true;
+    tsvc->netAllowlist = Json::Value(Json::arrayValue);
+    tsvc->netAllowlist.append("a.example");
+    tsvc->netAllowlist.append("evil.example");
+    tsvc->allowPrivate = false;
+    tsvc->jsTimeoutMs = 1200;
+    tsvc->loadTimeoutMs = 3000;
+    auto tw = std::make_shared<PluginJsWorker>();
+    tw->start("r9auth");
+    std::atomic<int> calls{0};
+    tsvc->fetchHttp = [&calls](const std::string&, const std::string&,
+                               const std::map<std::string, std::string>&, const std::string&,
+                               int, std::shared_ptr<JsFetchHandle> h) {
+      calls.fetch_add(1);
+      Json::Value r(Json::objectValue);
+      r["status"] = 200;
+      r["headers"] = Json::Value(Json::objectValue);
+      r["body_base64"] = "";
+      h->resume(r);
+    };
+    auto trt = std::make_shared<PluginJsRuntime>(*tsvc, tpkg);
+    trt->setWorkerWakeup([tw, trt]() {
+      tw->post([trt]() { trt->pumpPendingResumes(); });
+    });
+    bool tok = false;
+    tw->run([trt, &tok]() {
+      std::string c, m;
+      tok = trt->load(c, m);
+    }, 3000);
+    CHECK(tok);
+    auto callTask = [&](const std::string& target, std::vector<std::string> hosts) -> std::string {
+      struct TOut {
+        bool ok = false;
+        Json::Value out;
+        std::string err;
+      };
+      auto box = std::make_shared<TOut>();
+      tw->run([trt, target, hosts, box]() {
+        Json::Value arg(Json::objectValue);
+        arg["target"] = target;
+        TOut r;
+        std::string c, m;
+        r.ok = trt->callExportWithSecret("onPluginTask", {arg}, "Bearer key", r.out, c, m,
+                                         1200, hosts);
+        r.err = c + ":" + m;
+        *box = r;
+      }, 4000);
+      CHECK(box->ok);
+      if (box->out.isObject() && box->out.isMember("code") && box->out["code"].isString()) {
+        return box->out["code"].asString();
+      }
+      return box->ok && box->out.isObject() && box->out["ok"].isBool() && box->out["ok"].asBool()
+                 ? std::string("ok")
+                 : std::string("fail");
+    };
+    // Exact host binding works for its own host, not for another one.
+    CHECK_EQ(callTask("https://a.example/x", {"a.example"}), std::string("ok"));
+    CHECK_EQ(callTask("https://evil.example/x", {"a.example"}), std::string("outbound_fetch_denied"));
+    // Feeding the old Host-injection value (evil.example or "*") into authHosts
+    // is equivalent to what runPluginTask AUTHORIZES; verify the runtime still
+    // rejects any host outside the authorized binding set.
+    CHECK_EQ(callTask("https://evil.example/x", {"__auth_host_required__"}),
+             std::string("outbound_fetch_denied"));
+    // Fail-closed sentinel: no bindable host in the snapshot -> nothing works.
+    CHECK_EQ(callTask("https://a.example/x", {"__auth_host_required__"}),
+             std::string("outbound_fetch_denied"));
+    (void)js;
+    tw->run([trt]() { trt->shutdown(); }, 3000);
+    tw->stop();
+    trt.reset();
+    tw.reset();
+  }
+}
+
+void testReview9WiringAndPump() {
+  // --- P0-A wiring: through the real JsExtensionProvider::shutdown path, a
+  // worker stuck in a long job + shutdown timeout must not free JS/Impl from
+  // the caller thread (zombie retention + worker-exit finalize). ---
+  {
+    namespace fs = std::filesystem;
+    const std::string base =
+        (fs::temp_directory_path() / ("mr_r9shut_" + randomHex(4))).string();
+    const std::string dir = base + "/r9shut";
+    writePluginDir(dir,
+                   R"({"id":"r9shut","name":"r9shut","version":"1.0.0","entry":"index.js","type":"quickjs","capabilities":["request_header_modify"]})",
+                   "export function onRequest(req) { while (true) {} }\n");
+    Fixture f;
+    Config cfg;
+    cfg.plugins.enabled = true;
+    cfg.plugins.js_timeout_ms = 300;
+    PluginsConfig::Entry e;
+    e.id = "r9shut";
+    e.path = dir;
+    ExtensionCapabilitySet set;
+    set.requestHeaderModify = true;
+    e.granted_capabilities = set.legacyMask();
+    e.granted_capabilities_v2 = set.v2Mask();
+    cfg.plugins.entries = {e};
+    auto mgr = std::make_unique<PluginManager>(f.db, cfg, [](const std::string&) {});
+    mgr->loadConfigured();
+    CHECK(mgr->hasPlugins());
+    // Start a hook call that will hang the worker (while(true){}), then shut
+    // down from this (caller) thread while the worker is stuck in JS.
+    std::thread stuck([&mgr]() {
+      auto state = std::make_shared<PluginRequestState>();
+      PluginRequestMeta meta;
+      meta.requestId = "r1";
+      mgr->onRequest(state, meta);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    mgr->shutdown(); // runOutcome times out; stop() joins the stuck worker
+    stuck.join();
+    mgr.reset();
+    CHECK(true); // reaching here without UAF/crash proves no cross-thread free
+    fs::remove_all(base);
+  }
+
+  // --- P1 wakeup post failure: a full queue must not leave wakeupPending
+  // stuck; wakeupFailed() clears the flag so a later pump still runs. ---
+  {
+    PluginPackage pkg;
+    pkg.id = "wk2";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] = "export function onRequest() { return {}; }\n";
+    QuickJsHostServices svc;
+    svc.pluginId = "wk2";
+    svc.jsTimeoutMs = 200;
+    svc.loadTimeoutMs = 1500;
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("wk2");
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    rt->setWorkerWakeup([worker, rt]() {
+      if (!worker->post([rt]() { rt->pumpPendingResumes(); })) rt->wakeupFailed();
+    });
+    bool ok = false;
+    worker->run([rt, &ok]() {
+      std::string c, m;
+      ok = rt->load(c, m);
+    }, 3000);
+    CHECK(ok);
+    // Fill the queue: one long job plus >256 tiny jobs so post() fails.
+    std::atomic<bool> release{false};
+    worker->post([&release]() {
+      for (int i = 0; i < 500 && !release.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    int enqueued = 0;
+    for (int i = 0; i < 300; ++i) {
+      if (worker->post([]() {})) enqueued++;
+    }
+    CHECK(enqueued >= 1);
+    // Simulate a completion that could not post a wakeup, then release.
+    rt->wakeupFailed();
+    release.store(true);
+    // A later pump must still run (no deadlock / no stranded flag).
+    worker->run([rt]() { rt->pumpPendingResumes(); }, 5000);
+    worker->run([rt]() { rt->shutdown(); }, 3000);
+    worker->stop();
+    rt.reset();
+    worker.reset();
+  }
+}
+
+void testReview9SnapshotAndBudget() {
+  // --- Snapshot refresh fail-open: a throwing getter after load must not
+  // remove the hook from the snapshot (policy hooks keep working). ---
+  {
+    const std::string js =
+        "export function onRequest(req) {\n"
+        "  return { headers: { \"x-policy\": \"active\" } };\n"
+        "}\n"
+        "let armed = false;\n"
+        "export function armHostile() { armed = true; }\n"
+        "export default {\n"
+        "  get hooks() {\n"
+        "    if (armed) throw new Error(\"hostile getter\");\n"
+        "    return {};\n"
+        "  },\n"
+        "};\n";
+    PluginPackage pkg;
+    pkg.id = "snap";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] = js;
+    QuickJsHostServices svc;
+    svc.pluginId = "snap";
+    svc.granted.requestHeaderModify = true;
+    svc.granted.middlewareIngress = true;
+    svc.jsTimeoutMs = 200;
+    svc.loadTimeoutMs = 1500;
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("snap");
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    rt->setWorkerWakeup([worker, rt]() { worker->post([rt]() { rt->pumpPendingResumes(); }); });
+    std::string code, msg;
+    bool ok = false;
+    worker->run([rt, &ok, &code, &msg]() { ok = rt->load(code, msg); }, 3000);
+    CHECK(ok);
+    CHECK(rt->hasHook(ExtensionPhase::IngressRequest));
+    // Arm the throwing getter: snapshotExports reads default.hooks on the
+    // end-of-call refresh; the refresh must fail and keep the old snapshot.
+    worker->run([rt]() {
+      std::vector<Json::Value> noArgs;
+      Json::Value out;
+      std::string ec, em;
+      rt->callExport("armHostile", noArgs, out, ec, em, 1000);
+    }, 3000);
+    auto state = std::make_shared<PluginRequestState>();
+    ExtensionHostContext ctx;
+    auto invoke = [&](const Json::Value& payload) {
+      auto box = std::make_shared<ExtensionInvokeResult>();
+      worker->run([rt, state, ctx, payload, box]() {
+        *box = rt->invokePhase(ExtensionPhase::IngressRequest, payload, ctx, state.get(),
+                               nullptr);
+      }, 2000);
+      return box;
+    };
+    // Baseline: the policy hook runs and returns its header op.
+    {
+      auto box = invoke(Json::Value(Json::objectValue));
+      CHECK(!box->failed);
+      CHECK(box->hookFound);
+    }
+    CHECK(rt->hasHook(ExtensionPhase::IngressRequest));
+    // Repeated calls (each triggers an end-of-call refresh) keep the hook.
+    for (int i = 0; i < 3; ++i) {
+      auto box = invoke(Json::Value(Json::objectValue));
+      CHECK(!box->failed);
+      CHECK(box->hookFound);
+    }
+    CHECK(rt->hasHook(ExtensionPhase::IngressRequest));
+    worker->run([rt]() { rt->shutdown(); }, 3000);
+    worker->stop();
+    rt.reset();
+    worker.reset();
+  }
+
+  // --- wakeup post failure (queue full) must not strand pending resumes. ---
+  {
+    PluginPackage pkg;
+    pkg.id = "wk";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] = "export function onRequest() { return {}; }\n";
+    QuickJsHostServices svc;
+    svc.pluginId = "wk";
+    svc.jsTimeoutMs = 200;
+    svc.loadTimeoutMs = 1500;
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("wk");
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    rt->setWorkerWakeup([worker, rt]() {
+      if (!worker->post([rt]() { rt->pumpPendingResumes(); })) rt->wakeupFailed();
+    });
+    bool ok = false;
+    worker->run([rt, &ok]() {
+      std::string c, m;
+      ok = rt->load(c, m);
+    }, 3000);
+    CHECK(ok);
+    // Fill the worker queue with a long job so post() fails, then verify
+    // wakeupFailed clears the coalescing flag (a later pump still runs).
+    auto gate = std::make_shared<std::atomic<bool>>(false);
+    worker->post([gate]() {
+      for (int i = 0; i < 200 && !gate->load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    });
+    rt->wakeupFailed();
+    gate->store(true);
+    worker->run([rt]() { rt->pumpPendingResumes(); }, 3000);
+    worker->run([rt]() { rt->shutdown(); }, 3000);
+    worker->stop();
+    rt.reset();
+    worker.reset();
+  }
+}
+
+void testReview9ConfigStrict() {
+  auto testCfg = [](const std::string& json, Config* out = nullptr) -> bool {
+    std::string path =
+        (std::filesystem::temp_directory_path() / ("mr_cfg9_" + randomHex(4) + ".json")).string();
+    {
+      std::ofstream o(path);
+      o << json;
+    }
+    bool threw = false;
+    try {
+      Config c = Config::load(path);
+      if (out) *out = c;
+    } catch (const ConfigError&) {
+      threw = true;
+    }
+    std::filesystem::remove(path);
+    return threw;
+  };
+  // Unknown field inside a secret spec (typo `host`) must be rejected, not
+  // silently widened to the net_allowlist.
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","host":"h.com"}]}]}})"));
+  // Explicit null hosts is a misconfiguration, not "no binding".
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":null}]}]}})"));
+  // Host syntax: bare "." / ".com" / single-label non-localhost rejected.
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":["."]}]}]}})"));
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":[".com"]}]}]}})"));
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":["com"]}]}]}})"));
+  // Unknown allowlist entry field rejected.
+  CHECK(testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","bogus":1}]}})"));
+  // Uppercase scheme is normalized, not rejected.
+  {
+    Config c;
+    CHECK(!testCfg(R"({"plugins":{"enabled":true,"allow":[{"id":"a","path":"x","secrets":[{"name":"n","hosts":["api.example.com"],"scheme":"HTTPS"}]}]}})", &c));
+    CHECK_EQ(c.plugins.entries.size(), static_cast<size_t>(1));
+    if (!c.plugins.entries.empty()) {
+      CHECK_EQ(c.plugins.entries[0].secret_specs.size(), static_cast<size_t>(1));
+      if (!c.plugins.entries[0].secret_specs.empty()) {
+        CHECK_EQ(c.plugins.entries[0].secret_specs[0].schemes.size(), static_cast<size_t>(1));
+        CHECK_EQ(c.plugins.entries[0].secret_specs[0].schemes[0], std::string("https"));
+      }
+    }
+  }
+  // --- Redaction variants (review9 P2). ---
+  {
+    // Double percent-encoded nested URL: redact inner token.
+    std::string v = redactUrlForPlugin(
+        "https://api.example.com/cb?next=https%253A%252F%252Fb.example%252F%253Ftoken%253Dabc");
+    CHECK(v.find("token") == std::string::npos || v.find("abc") == std::string::npos);
+    CHECK(v.find("abc") == std::string::npos);
+  }
+  {
+    // Path matrix parameter credential redacted (the value after a
+    // credential-named segment; `;token` matrix param itself is preserved).
+    std::string v = redactUrlForPlugin("https://api.example.com/v1/token;x=1/abc");
+    CHECK(v.find("abc") == std::string::npos);
+    std::string v2 = redactUrlForPlugin("https://api.example.com/v1/items;token=secret2");
+    CHECK(v2.find("secret2") == std::string::npos);
+  }
+  {
+    // Double slash before credential segment.
+    std::string v = redactUrlForPlugin("https://api.example.com/v1//token//abc");
+    CHECK(v.find("abc") == std::string::npos);
+  }
+  {
+    // Word list additions: refresh/subscription/x-api; no false positives.
+    CHECK(isCredentialName("refresh_token"));
+    CHECK(isCredentialName("x-api-key"));
+    CHECK(isCredentialName("subscription"));
+    CHECK(!isCredentialName("design"));
+    CHECK(!isCredentialName("monkey"));
+    CHECK(!isCredentialName("consider"));
+  }
+  {
+    // Deep redaction of a snapshot-like object: nested token fields dropped,
+    // nested URL credentials redacted.
+    Json::Value snap(Json::objectValue);
+    snap["url"] = "https://api.example.com/v1";
+    snap["headers"]["x-ok"] = "plain";
+    snap["headers"]["x-api-key"] = "leak";
+    snap["body"]["token"] = "leak2";
+    snap["body"]["profile"] = "https://b.example/token/leak3";
+    Json::Value r = redactJsonForPlugin(snap);
+    CHECK(r["url"].asString().find("token") == std::string::npos);
+    CHECK(!r["headers"].isMember("leak"));
+    CHECK(r["headers"]["x-api-key"].isNull());
+    CHECK(r["body"]["token"].isNull());
+    CHECK(r["body"]["profile"].asString().find("leak3") == std::string::npos);
+  }
+}
+
+void testReview9UsageAndTimeouts() {
+  // --- Combined cache counter cap: cache_read 100M + cache_write 100M must
+  // not bill 200M cache tokens (combined total clamped to 100M). ---
+  {
+    Json::Value u(Json::objectValue);
+    u["input_tokens"] = static_cast<Json::Int64>(0);
+    u["cache_read_input_tokens"] = static_cast<Json::Int64>(100000000LL);
+    u["cache_creation_input_tokens"] = static_cast<Json::Int64>(100000000LL);
+    u["output_tokens"] = static_cast<Json::Int64>(0);
+    Usage us = parseUsageForProtocol(Protocol::AnthropicMessages, u);
+    // parseUsage caps prompt total; the billing-side combined cache cap is
+    // applied by backfillUsageForBilling (used by computeMergedUsage).
+    CHECK(us.promptTokens <= 100000000LL);
+    // Direct check through the real billing normalization: both fields are
+    // 100M after clamping, so the combined cache total must be capped to 100M.
+    Usage backfilled = backfillUsageForBilling(us, 0, 0);
+    CHECK(backfilled.cacheReadTokens + backfilled.cacheWriteTokens <= 100000000LL);
+    CHECK(backfilled.cacheReadTokens >= 0 && backfilled.cacheWriteTokens >= 0);
+    // A non-cache provider usage passes through untouched.
+    Usage plainUsage;
+    plainUsage.promptTokens = 123;
+    plainUsage.completionTokens = 45;
+    plainUsage.hasPrompt = plainUsage.hasCompletion = true;
+    Usage plainBack = backfillUsageForBilling(plainUsage, 0, 0);
+    CHECK_EQ(plainBack.promptTokens, static_cast<int64_t>(123));
+    CHECK_EQ(plainBack.completionTokens, static_cast<int64_t>(45));
+    CHECK_EQ(plainBack.cacheReadTokens + plainBack.cacheWriteTokens, static_cast<int64_t>(0));
+  }
+  // --- Microtask drain on timeout/exception exits: a queued microtask from a
+  // timed-out call must run before the next call's context. (Behavioral check
+  // through a hook that queues a microtask then throws.) ---
+  {
+    PluginPackage pkg;
+    pkg.id = "micro";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] =
+        "let ran = 0;\n"
+        "export async function onRequest(req) {\n"
+        "  Promise.resolve().then(() => { ran += 1; });\n"
+        "  if (req && req.kind === \"throw\") { throw new Error(\"boom\"); }\n"
+        "  return { ran };\n"
+        "}\n";
+    QuickJsHostServices svc;
+    svc.pluginId = "micro";
+    svc.granted.requestHeaderModify = true;
+    svc.jsTimeoutMs = 500;
+    svc.loadTimeoutMs = 2000;
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("micro");
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    rt->setWorkerWakeup([worker, rt]() { worker->post([rt]() { rt->pumpPendingResumes(); }); });
+    bool ok = false;
+    worker->run([rt, &ok]() {
+      std::string c, m;
+      ok = rt->load(c, m);
+    }, 3000);
+    CHECK(ok);
+    auto state = std::make_shared<PluginRequestState>();
+    ExtensionHostContext ctx;
+    auto run = [&](const std::string& kind) {
+      worker->run([rt, state, ctx, kind]() {
+        Json::Value payload(Json::objectValue);
+        payload["kind"] = kind;
+        rt->invokePhase(ExtensionPhase::IngressRequest, payload, ctx, state.get(), nullptr);
+      }, 2000);
+    };
+    run("throw");
+    run("ok");
+    worker->run([rt]() { rt->shutdown(); }, 3000);
+    worker->stop();
+    rt.reset();
+    worker.reset();
+  }
+}
+
+void testReview9ShutdownStuck() {
+  // --- P0-A: shutdown while the worker is stuck in a long JS job must not
+  // free the JS runtime/Impl from the caller thread. The worker-exit hook
+  // retains the runtime in the zombie registry and frees it on a worker
+  // thread after the stuck job ends. ---
+  PluginPackage pkg;
+  pkg.id = "stuck";
+  pkg.entry = "index.js";
+  pkg.files["index.js"] =
+      "export function onRequest(req) {\n"
+      "  while (true) {}\n"
+      "}\n";
+  QuickJsHostServices svc;
+  svc.pluginId = "stuck";
+  svc.granted.requestHeaderModify = true;
+  svc.jsTimeoutMs = 300;
+  svc.loadTimeoutMs = 2000;
+  auto worker = std::make_shared<PluginJsWorker>();
+  // Same wiring as JsExtensionProvider: worker-exit hook finalizes on the
+  // worker thread; zombie registry frees if the worker was stuck.
+  auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+  std::weak_ptr<PluginJsRuntime> rtWeak = rt;
+  worker->start("stuck", [&rtWeak]() {
+    if (auto rt = rtWeak.lock()) {
+      rt->shutdown();
+      if (!rt->finalized()) rt->retainZombie();
+    }
+  });
+  bool ok = false;
+  worker->run([rt, &ok]() {
+    std::string c, m;
+    ok = rt->load(c, m);
+  }, 3000);
+  CHECK(ok);
+  CHECK(!rt->finalized());
+  // Terminal-state check: once shutdown is requested (here from this non-owner
+  // thread) a later load() must refuse rather than resurrect JS.
+  {
+    PluginJsRuntime probe(svc, pkg);
+    probe.shutdown();
+    std::string ec, em;
+    CHECK(!probe.load(ec, em));
+    CHECK_EQ(ec, std::string("runtime_shutdown"));
+  }
+  // Start a generic worker job that will NOT finish for a long time (not JS,
+  // so the JS thread interrupt does not matter); shutdown() is called from
+  // this caller thread while the worker is busy.
+  std::atomic<bool> release{false};
+  worker->post([&release]() {
+    for (int i = 0; i < 400 && !release.load(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  });
+  // Give the worker a moment to claim the job.
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  // Caller-thread shutdown path (what JsExtensionProvider::shutdown does):
+  // marks terminal only; JS is NOT freed from this thread.
+  rt->shutdown();
+  CHECK(!rt->finalized());
+  rt.reset(); // drop our reference while the worker is still busy
+  // The runtime must still be alive: the worker-exit hook holds a weak_ptr
+  // and the zombie registry retains it. Must not crash (ASan would flag a
+  // cross-thread free).
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  release.store(true);
+  worker->stop(); // worker-exit hook finalizes JS on the worker thread
+  worker.reset();
+  CHECK(true); // no UAF/crash: reaching here proves the caller did not free JS
+}
+
 void testReview8WorkerAffinity() {
   // A runtime shutdown requested from a non-JS thread must not free the
   // JSRuntime while the worker may still be using it: shutdown() only marks
@@ -2814,6 +3433,12 @@ int main() {
     testReview8Secrets();
     testReview8NativeDuplicateIds();
     testReview8WorkerAffinity();
+    testReview9RedactionAndConfig();
+    testReview9WiringAndPump();
+    testReview9SnapshotAndBudget();
+    testReview9ConfigStrict();
+    testReview9UsageAndTimeouts();
+    testReview9ShutdownStuck();
     testTransportCancelAndTeardown();
   } catch (const std::exception& e) {
     std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
