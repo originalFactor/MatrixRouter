@@ -286,7 +286,6 @@ onMounted(load);
                   <TableHead class="text-right">{{ t("account.prompt") }}</TableHead>
                   <TableHead class="text-right">{{ t("account.completion") }}</TableHead>
                   <TableHead class="text-right">{{ t("account.total") }}</TableHead>
-                  <TableHead class="text-right">{{ t("account.providerCost") }}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -297,11 +296,8 @@ onMounted(load);
                   <TableCell class="text-right tabular-nums">{{ fmtNumber(u.prompt_tokens) }}</TableCell>
                   <TableCell class="text-right tabular-nums">{{ fmtNumber(u.completion_tokens) }}</TableCell>
                   <TableCell class="text-right tabular-nums">{{ fmtNumber(u.total_tokens) }}</TableCell>
-                  <TableCell class="text-right tabular-nums">
-                    {{ fmtMicros(u.provider_cost_micros, u.currency) }}
-                  </TableCell>
                 </TableRow>
-                <TableEmpty v-if="!usage.length" :colspan="7">{{ t("account.noUsage") }}</TableEmpty>
+                <TableEmpty v-if="!usage.length" :colspan="6">{{ t("account.noUsage") }}</TableEmpty>
               </TableBody>
             </Table>
           </TabsContent>

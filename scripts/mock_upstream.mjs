@@ -93,6 +93,25 @@ export function createMockUpstream(options = {}) {
       }
       return sendJson(res, 200, { data: { balance: 12.5 }, currency: "CNY" });
     }
+    if (url.pathname === "/catalog" && req.method === "GET") {
+      // Minimal pi.dev-shaped catalog for sync-catalog tests: provider ->
+      // {modelId: {cost:{input,output,cacheRead,cacheWrite}}}, USD per million.
+      return sendJson(res, 200, {
+        "amazon-bedrock": {
+          "us.anthropic.claude-sync-model": {
+            cost: { input: 2, output: 8, cacheRead: 0.2, cacheWrite: 2.5 },
+          },
+        },
+        openrouter: {
+          "anthropic/claude-sync-model": {
+            cost: { input: 2.5, output: 9, cacheRead: 0.25, cacheWrite: 3 },
+          },
+          "~vendor/sync-latest": {
+            cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+          },
+        },
+      });
+    }
 
     const model = body && typeof body.model === "string" ? body.model : "";
     if (model.startsWith("fail-")) {

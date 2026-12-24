@@ -15,7 +15,7 @@ import { createMockUpstream } from "./mock_upstream.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const E2E_DIR = path.join(ROOT, "build", "e2e");
-const BINARY = path.join(ROOT, "build", process.platform === "win32" ? "matrixrouter.exe" : "matrixrouter");
+const BINARY = process.env.MR_E2E_BINARY || path.join(ROOT, "build", process.platform === "win32" ? "matrixrouter.exe" : "matrixrouter");
 const ADMIN_PASSWORD = "E2eAdminPass!";
 
 let assertionCount = 0;
@@ -188,7 +188,7 @@ async function setupProvider(base, adminToken, mockBase) {
     stream: true,
     tools: true,
     vision: true,
-    models: ["chat-model", "slow-chat-model", "fail-model"],
+    models: ["chat-model", "chat-model-mini", "cron-only-model", "always-on-model", "slow-chat-model", "fail-model"],
   });
   await adminReq(base, adminToken, "POST", `/api/provider-accounts/${chat.acct.id}/keys`, {
     name: "k1",
@@ -463,12 +463,140 @@ async function main() {
 
     await adminReq(base, adminToken, "POST", "/api/price-versions", {
       model_pattern: "*",
-      currency: "USD",
       input_per_million_micros: 1000000,
       output_per_million_micros: 2000000,
-      provider_input_per_million_micros: 500000,
-      provider_output_per_million_micros: 1000000,
     });
+
+    // Pricing semantics: longest model match, cron-gated windows, rejected removed fields.
+    const pricingUser = await createUserWithKey(base, adminToken, "pricing-user", 5_000_000);
+    const pricingAuth = { Authorization: `Bearer ${pricingUser.apiKey}` };
+    const pMini = await adminReq(base, adminToken, "POST", "/api/price-versions", {
+      model_pattern: "*chat-model-mini*",
+      input_per_million_micros: 100000,
+      output_per_million_micros: 100000,
+    });
+    const pBroad = await adminReq(base, adminToken, "POST", "/api/price-versions", {
+      model_pattern: "*chat-model*",
+      input_per_million_micros: 500000,
+      output_per_million_micros: 500000,
+    });
+    // Both patterns are more specific than "*"; "chat-model-mini" must hit pMini.
+    const miniReq = await apiFetch(base, "/v1/chat/completions", {
+      method: "POST",
+      headers: pricingAuth,
+      body: { model: "chat-model-mini", messages: [{ role: "user", content: "hi" }] },
+    });
+    eq(miniReq.status, 200, `longest-match chat request (${miniReq.text})`);
+    const miniDetail = await adminReq(base, adminToken, "GET", `/api/requests/${miniReq.headers.get("x-matrixrouter-request-id")}`);
+    eq(miniDetail.usage.price_version_id, pMini.id, "longest match binds mini price version");
+    eq(miniDetail.billing.amount_micros, 2, "mini price bills 10*0.1 + 5*0.1 micros (ceil -> 1+1)");
+    ok(!("provider_cost_micros" in (miniDetail.usage || {})), "usage payload has no provider_cost_micros");
+    ok(!("provider_cost_micros" in (miniDetail.billing || {})), "billing payload has no provider_cost_micros");
+
+    // Remove the catch-all "*" so cron gating is observable: a cron-gated price
+    // must not fall back to another pattern at evaluation time.
+    const allPrices = await adminReq(base, adminToken, "GET", "/api/price-versions");
+    const catchAll = allPrices.price_versions.find((p) => p.model_pattern === "*");
+    await adminReq(base, adminToken, "DELETE", `/api/price-versions/${catchAll.id}`);
+    // Cron-gated price: not active now (Jan 1 only), so the model is unpriced.
+    const pCron = await adminReq(base, adminToken, "POST", "/api/price-versions", {
+      model_pattern: "cron-only-model",
+      effective_crons: ["0 0 1 1 *"],
+      input_per_million_micros: 1000000,
+      output_per_million_micros: 1000000,
+    });
+    const cronReq = await apiFetch(base, "/v1/chat/completions", {
+      method: "POST",
+      headers: pricingAuth,
+      body: { model: "cron-only-model", messages: [{ role: "user", content: "hi" }] },
+    });
+    eq(cronReq.status, 400, "cron-gated inactive model rejected");
+    eq(cronReq.json?.error?.code, "price_not_configured", "cron-gated inactive model code");
+    // Always-on cron ("* * * * *") is active now.
+    const pAlways = await adminReq(base, adminToken, "POST", "/api/price-versions", {
+      model_pattern: "always-on-model",
+      effective_crons: ["* * * * *"],
+      input_per_million_micros: 1000000,
+      output_per_million_micros: 1000000,
+    });
+    const alwaysReq = await apiFetch(base, "/v1/chat/completions", {
+      method: "POST",
+      headers: pricingAuth,
+      body: { model: "always-on-model", messages: [{ role: "user", content: "hi" }] },
+    });
+    eq(alwaysReq.status, 200, `always-on cron model active (${alwaysReq.text})`);
+    const alwaysDetail = await adminReq(base, adminToken, "GET", `/api/requests/${alwaysReq.headers.get("x-matrixrouter-request-id")}`);
+    eq(alwaysDetail.usage.price_version_id, pAlways.id, "always-on cron binds its price version");
+    await adminReq(base, adminToken, "POST", "/api/price-versions", {
+      model_pattern: "*",
+      input_per_million_micros: 1000000,
+      output_per_million_micros: 2000000,
+    });
+
+    const pBadCron = await apiFetch(base, "/api/price-versions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { model_pattern: "bad-cron", effective_crons: ["not a cron"] },
+    });
+    eq(pBadCron.status, 400, "invalid effective cron rejected");
+    const pRemoved = await apiFetch(base, "/api/price-versions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { model_pattern: "x", provider: "p1", input_per_million_micros: 1 },
+    });
+    eq(pRemoved.status, 400, "removed provider field rejected");
+    const priceList = await adminReq(base, adminToken, "GET", "/api/price-versions");
+    eq(priceList.limit, 20, "price list defaults to 20 per page");
+    eq(priceList.offset, 0, "price list defaults to offset 0");
+    eq(typeof priceList.total, "number", "price list exposes total");
+    ok(priceList.total >= priceList.price_versions.length, "price list total covers page");
+    const pricePage = await adminReq(base, adminToken, "GET", "/api/price-versions?limit=1&offset=1");
+    eq(pricePage.limit, 1, "price list honors limit");
+    eq(pricePage.offset, 1, "price list honors offset");
+    eq(pricePage.price_versions.length, 1, "price page returns requested slice");
+    const listedMini = priceList.price_versions.find((p) => p.id === pMini.id);
+    ok(listedMini && Array.isArray(listedMini.effective_crons), "price list exposes effective_crons");
+    ok(!("provider" in listedMini) && !("currency" in listedMini), "price list omits provider/currency");
+    const listedCron = priceList.price_versions.find((p) => p.id === pCron.id);
+    eq(listedCron.effective_crons.length, 1, "effective cron persisted");
+    // Prices referenced by history cannot be deleted; park them on an unused
+    // pattern so they do not interfere with the rest of the suite.
+    for (const id of [pMini.id, pBroad.id, pCron.id, pAlways.id]) {
+      await adminReq(base, adminToken, "PATCH", `/api/price-versions/${id}`, {
+        model_pattern: `parked-${id}`,
+        effective_crons: [],
+      });
+    }
+
+    // Catalog sync: provider-qualified ids are normalized + deduplicated.
+    const sync1 = await adminReq(base, adminToken, "POST", "/api/price-versions/sync-catalog", {
+      url: `${mockBase}/catalog`,
+    });
+    eq(sync1.ok, true, "catalog sync ok");
+    eq(sync1.created, 2, `catalog sync creates two deduped models (${JSON.stringify(sync1)})`);
+    const syncedList = await adminReq(base, adminToken, "GET", "/api/price-versions");
+    const syncedModel = syncedList.price_versions.find((p) => p.model_pattern === "claude-sync-model");
+    ok(syncedModel, "synced model uses normalized name (no bedrock/openrouter prefix)");
+    eq(syncedModel.input_per_million_micros, 2000000, "bedrock row wins duplicate (2 USD/M)");
+    eq(syncedModel.output_per_million_micros, 8000000, "bedrock output price (8 USD/M)");
+    ok(!syncedList.price_versions.some((p) => p.model_pattern.includes("anthropic.") ||
+      p.model_pattern.includes("/")), "no provider-qualified patterns created");
+    const syncedLatest = syncedList.price_versions.find((p) => p.model_pattern === "sync-latest");
+    ok(syncedLatest, "openrouter '~vendor/sync-latest' normalizes to sync-latest");
+    eq(syncedLatest.input_per_million_micros, 1000000, "sync-latest input price (1 USD/M)");
+    const sync2 = await adminReq(base, adminToken, "POST", "/api/price-versions/sync-catalog", {
+      url: `${mockBase}/catalog`,
+    });
+    eq(sync2.created, 0, "second sync creates nothing");
+    eq(sync2.unchanged, 2, "second sync reports both unchanged");
+    eq(sync2.updated, 0, "second sync updates nothing");
+    const badSync = await apiFetch(base, "/api/price-versions/sync-catalog", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { url: `${mockBase}/missing-catalog-path` },
+    });
+    eq(badSync.status, 502, "bad catalog URL returns 502");
+    eq(badSync.json?.error?.code, "catalog_fetch_failed", "bad catalog URL error code");
 
     const bob = await createUserWithKey(base, adminToken, "bob", 10_000_000);
     const bobAuth = { Authorization: `Bearer ${bob.apiKey}` };
@@ -989,7 +1117,6 @@ async function main() {
     await setupProvider(gw2.base, adminToken2, mockBase);
     await adminReq(gw2.base, adminToken2, "POST", "/api/price-versions", {
       model_pattern: "*",
-      currency: "USD",
       input_per_million_micros: 1000000,
       output_per_million_micros: 2000000,
     });

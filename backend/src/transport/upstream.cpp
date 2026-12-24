@@ -21,6 +21,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <wincrypt.h>
 #else
 #include <arpa/inet.h>
 #endif
@@ -33,6 +34,7 @@
 #include <boost/beast/websocket.hpp>
 
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #include "matrixrouter/core/util.h"
 
@@ -217,6 +219,37 @@ struct PendingOp {
   void finish(error_code e, std::size_t) { finish(e); }
 };
 
+#if defined(_WIN32)
+// Loads the Windows system root and intermediate CA stores into the SSL
+// context's X509 trust store. OpenSSL's set_default_verify_paths() does not
+// consult the Windows certificate store, so HTTPS to public CAs fails on
+// Windows unless a ca_bundle_path is configured. Adding the system roots here
+// makes default TLS verification work out of the box.
+void loadWindowsSystemRoots(SSL_CTX* ctx) {
+  if (!ctx) return;
+  X509_STORE* store = SSL_CTX_get_cert_store(ctx);
+  if (!store) return;
+  const wchar_t* storeNames[] = {L"ROOT", L"CA"};
+  std::vector<unsigned char> der; // reused to avoid per-cert heap churn
+  for (const wchar_t* name : storeNames) {
+    HCERTSTORE h = CertOpenSystemStoreW(0, name);
+    if (!h) continue;
+    PCCERT_CONTEXT cert = nullptr;
+    while ((cert = CertEnumCertificatesInStore(h, cert)) != nullptr) {
+      // CertEnumCertificatesInStore hands back a pointer valid until the next
+      // call, so copy before creating the X509.
+      const unsigned char* p = cert->pbCertEncoded;
+      der.assign(p, p + cert->cbCertEncoded);
+      const unsigned char* q = der.data();
+      X509* x = d2i_X509(nullptr, &q, static_cast<long>(der.size()));
+      if (x) X509_STORE_add_cert(store, x); // safe to call on duplicates
+      if (x) X509_free(x);
+    }
+    CertCloseStore(h, 0);
+  }
+}
+#endif
+
 struct UpstreamConnection::Impl {
   TransportOptions options;
   std::atomic<bool> cancelled{false};
@@ -259,6 +292,11 @@ struct UpstreamConnection::Impl {
           sslCtx.load_verify_file(options.caBundlePath);
         } else {
           sslCtx.set_default_verify_paths();
+#if defined(_WIN32)
+          // set_default_verify_paths() can find no CA file on Windows; layer in
+          // the OS trust store so default HTTPS verification works.
+          loadWindowsSystemRoots(sslCtx.native_handle());
+#endif
         }
       } catch (const std::exception& e) {
         tlsInitError = e.what();

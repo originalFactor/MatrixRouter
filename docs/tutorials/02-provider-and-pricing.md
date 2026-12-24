@@ -71,18 +71,16 @@ curl -s $BASE/api/provider-accounts/$ACC_ID/keys -H "$AUTH" -H 'Content-Type: ap
 ```bash
 curl -s $BASE/api/price-versions -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "model_pattern": "gpt-4o*",
-  "provider": "",
-  "currency": "USD",
+  "effective_crons": ["0 0 * * *"],
   "input_per_million_micros": 2000000,
-  "output_per_million_micros": 8000000,
-  "provider_input_per_million_micros": 1500000,
-  "provider_output_per_million_micros": 6000000
+  "output_per_million_micros": 8000000
 }'
 ```
 
-- `model_pattern` 支持精确名或 `*` 通配；`provider` 留空表示任意供应商。
+- `model_pattern` 支持精确名或 `*` 通配；请求模型取最长匹配（如同时存在 `*gpt-4o-mini*` 与 `*gpt-4*`，`gpt-4o-mini` 命中前者）。
+- `effective_crons` 为 5 段 UTC CRON 表达式数组，准入分钟任一命中即生效；留空表示长期有效。
+- 货币固定为 USD；已移除供应商匹配、生效/失效时间与供应商成本字段。
 - 请求开始时绑定命中的价格版本；没有生效价格时请求被 400 `price_not_configured` 拒绝。
-- 客户价用于用户扣费（`billing_records`），`provider_*` 用于上游成本统计（`usage_records.provider_cost_micros`）。
 
 ## 5. 验证
 

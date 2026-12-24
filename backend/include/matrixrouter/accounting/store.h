@@ -8,6 +8,7 @@
 
 #include <json/json.h>
 
+#include "matrixrouter/accounting/catalog.h"
 #include "matrixrouter/accounting/pricing.h"
 #include "matrixrouter/persistence/db.h"
 
@@ -50,7 +51,6 @@ struct UsageRecord {
   int64_t reasoningTokens = 0;
   int64_t totalTokens = 0;
   std::string priceVersionId;
-  int64_t providerCostMicros = 0;
   std::string currency = "USD";
   std::string createdAt;
 };
@@ -75,7 +75,6 @@ struct SettlementInput {
   std::string currency = "USD";
   UsageTokens usage;
   int64_t actualMicros = 0;
-  int64_t providerCostMicros = 0;
   std::string usageSource = "gateway_estimate";
   std::string providerUsageJson; // empty => NULL
   std::string gatewayEstimateJson;
@@ -105,7 +104,6 @@ struct StatsBucket {
   int64_t completionTokens = 0;
   int64_t totalTokens = 0;
   int64_t revenueMicros = 0;
-  int64_t providerCostMicros = 0;
 };
 
 class AccountingStore {
@@ -139,15 +137,24 @@ class AccountingStore {
   std::optional<BillingRecord> findBillingByRequest(const std::string& requestId);
 
   std::vector<PriceVersion> listPriceVersions();
+  // Paged list ordered by created_at DESC (with stable id tiebreaker).
+  // `totalOut` receives the full row count when non-null.
+  std::vector<PriceVersion> listPriceVersionsPaged(int limit, int offset, int* totalOut = nullptr);
   std::optional<PriceVersion> getPriceVersion(const std::string& id);
+  // Longest literal match among active prices (effective crons allow none, or
+  // at least one matching the admission minute), bound for the whole request.
   std::optional<PriceVersion> findActivePrice(const std::string& model,
-                                              const std::string& providerName,
                                               const std::string& atIso);
-  std::optional<PriceVersion> findActivePriceAnyProvider(const std::string& model,
-                                                          const std::string& atIso);
   PriceVersion createPriceVersion(const PriceVersion& p);
   PriceVersion updatePriceVersion(const std::string& id, const PriceVersion& p);
   void deletePriceVersion(const std::string& id);
+
+  // Upsert a catalog model as a price version keyed by its exact model pattern.
+  // Creates a new version when no price with the same model_pattern exists;
+  // otherwise updates the existing version's rates in place (keeping its
+  // id/config_version/effective crons) when any rate changed. Returns the
+  // resulting version; `created`/`changed` report which path was taken.
+  PriceVersion upsertCatalogPrice(const CatalogModel& model, bool& created, bool& changed);
 
   int recoverPendingRequests();
 

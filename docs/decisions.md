@@ -30,6 +30,14 @@
 | 18 | Middleware 顺序、超时与背压 | 钩子阶段顺序：`IngressRequest`（鉴权后、路由前）→ `ProviderSelected` → `UpstreamRequest`（encode + header 组装后、`openHttp` 前）→ `ResponseChunk`（每个 delta 事件，同步调用，WorkerPool 线程阻塞 ≤ `plugins.js_timeout_ms`）→ `ResponseComplete`（`finalize` 结算后，只读观察）→ `Log`。插件按 `priority`（默认 100）+ 注册序排序，原生与 JS 混合排序。策略阶段（Ingress/ProviderSelected/UpstreamRequest/ResponseChunk，以及声明 `middleware_response_chunk` 的插件）fail-closed；观察阶段（ResponseComplete/Log）按插件 `fail_policy`（默认 `fail_open`）。超时/连续错误（`error_budget`/`error_budget_window_seconds`）触发熔断（`circuit_breaker_seconds`），熔断期间跳过该插件并按 fail policy 处理，可 `POST /api/plugins/{id}/reset-circuit` 重置。流式 chunk 不改动 `BoundedStreamQueue` 背压：逐事件调用、禁止无限聚合，patch 仅能改当前 `delta` 文本或 `drop=true`（`drop` 为显式扩展，默认不发）；返回 `abort` 走既有 `pluginAborted` 路径。 |
 | 19 | 自定义 Provider 语义 | 阶段 4 起插件可通过 `defineProvider` 声明供应商类型：模式 A（`provider_register`）复用内置三协议，插件提供 `endpointTemplate`/`transform`/`models`/`checkin`/`balance`；模式 B（`provider_custom_protocol`）提供 `buildRequest(irRequest, ctx)` 与 `parseResponseStream(response, ctx)` 生成/解析 IR 事件流。传输（`UpstreamConnection`，超时/取消/重试）、`IRStreamAccumulator` 与 `finalize` 计费仍由宿主负责；插件事件 `sequence` 必须单调递增，违者 fail 该 attempt；取消信号通过 `ctx.signal` 传递并关闭连接；流式中途错误发 `ResponseFailed`，重试仅发生在未提交前。原生侧通过 `GW_EXT_PROVIDER_HOOKS_ID` 扩展表（`gw_provider_hooks`）提供等价能力；`ProviderTemplate.protocol` 接受插件注册的协议 id。 |
 
+| 20 | 计费定价简化（2026-12-24） | 价格版本改为：模型匹配取最长字面量（如记录 `gpt-4o-mini` 与 `gpt-4`，`*gpt-4o-mini*` 解析到前者、`*gpt-4*` 解析到后者）；移除供应商匹配、货币字段（固定 USD）、生效/失效时间改为 5 段 UTC CRON 表达式数组 `effective_crons`（准入分钟任一命中即生效，空数组长期有效）；移除供应商成本（`provider_*` 费率及 `usage_records.provider_cost_micros` 统计），只保留用户扣费。迁移 `0005_price_cron_pricing.sql` 重建 `price_versions`。 |
+
+| 21 | 价格目录同步（2026-12-24） | 新增 `POST /api/price-versions/sync-catalog`：从 `accounting.catalog_url`（默认 `https://pi.dev/api/models`）拉取目录（provider → model → cost，USD/百万 token），归一化模型 ID（去 bedrock `*.`/区域/厂商前缀、openrouter `*/`/`vendor/`/`~` 前缀），按归一化模型名去重并 upsert `price_versions`（精确 `model_pattern`；费率变化才更新并递增 `config_version`）。目录来源在 worker 线程阻塞抓取，结束后经事件循环回复；结果写审计 `price_catalog_synced`。 |
+
+| 22 | Windows TLS 系统证书（2026-12-24） | Windows 下 OpenSSL `set_default_verify_paths()` 不读取系统证书库，导致未配置 `ca_bundle_path` 时公开 CA 的 HTTPS（含目录同步）握手失败。修复：`TransportOptions` 未指定 `ca_bundle_path` 时，用 Win32 CryptoAPI 枚举 `ROOT`/`CA` 系统证书库并把证书加入 SSL 上下文信任库（`X509_STORE_add_cert`），与 POSIX 默认路径行为对齐。 |
+
+| 23 | 价格分页与十进制显示（2026-12-24） | `GET /api/price-versions` 增加 `limit`（默认 20，最大 500）/`offset` 分页并返回 `total`；后台价格表使用通用 `DataPagination` 组件（每页 20）。价格单价在 UI 中以普通十进制 USD/百万 token 显示和录入（`fmtUsdRateFromMicros`/`parseUsdRateToMicros`），存储与 API 仍为整数微单位（1 USD = 1e6 micros），不改变计费语义。 |
+
 
 ## 额外实现约定
 

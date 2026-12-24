@@ -30,7 +30,7 @@
 | GET | `/api/me/wallet` | 钱包余额（`available_micros`、`reserved_micros`） |
 | GET | `/api/me/ledger` | 钱包分录（只追加账本，支持 `limit`/`offset`） |
 | GET | `/api/me/billing` | 个人扣费记录 |
-| GET | `/api/me/usage` | 个人用量记录（含 `usage_source`、`provider_cost_micros`） |
+| GET | `/api/me/usage` | 个人用量记录（含 `usage_source`、`price_version_id`） |
 | GET/POST | `/api/me/api-keys` | 列出/创建网关 API key；创建 Body `{label}`，明文仅响应返回一次 |
 | DELETE | `/api/me/api-keys/{key_id}` | 吊销 API key |
 | GET | `/api/me/requests` | 个人请求记录 |
@@ -112,14 +112,19 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 |---|---|---|
 | GET/POST | `/api/price-versions` | 列表/创建价格版本 |
 | GET/PATCH/DELETE | `/api/price-versions/{id}` | 查看/更新/删除 |
+| POST | `/api/price-versions/sync-catalog` | 从 pi.dev 价格目录同步（拉取、去重、upsert） |
 
-创建 Body：`{model_pattern, provider?, currency?, effective_from?, effective_to?, input_per_million_micros?, output_per_million_micros?, cache_read_per_million_micros?, cache_write_per_million_micros?, provider_input_per_million_micros?, provider_output_per_million_micros?, provider_cache_read_per_million_micros?, provider_cache_write_per_million_micros?}`。
+创建 Body：`{model_pattern, effective_crons?, input_per_million_micros?, output_per_million_micros?, cache_read_per_million_micros?, cache_write_per_million_micros?}`。
 
-- `model_pattern`：精确模型名或 `*` 通配。
-- `provider`：可选，空表示任意供应商；限定时仅匹配该供应商。
-- `effective_from`/`effective_to`：生效区间（UTC ISO-8601），缺省 `effective_from` 为当前时间。
+`GET /api/price-versions` 支持 `limit`（默认 20，最大 500）与 `offset`（默认 0），返回 `{price_versions, total, limit, offset}`；按 `created_at` 倒序。管理后台价格表按默认每页 20 条分页，单价以普通小数 USD/百万 token 展示与录入。
+
+- `model_pattern`：精确模型名或 `*` 通配；请求模型取最长匹配。
+- `effective_crons`：5 段 UTC CRON 表达式数组；准入分钟至少命中一条即生效，缺省/空数组表示长期有效；非法表达式返回 400 `invalid_argument`。
+- 货币固定为 USD；`provider`、`currency`、`effective_from`、`effective_to`、`provider_*` 字段已移除，传入会返回 400。
 - 请求开始时绑定命中的价格版本；未配置有效价格时请求被 400 `price_not_configured` 拒绝。
-- 费用按同一 price version 的客户价（用户扣费）与供应商价（`provider_*`，上游成本）分别计算。计量与结算规则见 `docs/features/billing.md`。
+- 费用按绑定的价格版本单价计算（仅用户扣费，无供应商成本）。计量与结算规则见 `docs/features/billing.md`。
+
+**目录同步**：`POST /api/price-versions/sync-catalog`，Body 可为 `{}` 或 `{"url": "..."}`（缺省取 `accounting.catalog_url`，默认 `https://pi.dev/api/models`）。流程：拉取目录 JSON（provider → `{model_id: {cost:{input,output,cacheRead,cacheWrite}}}`，单位为 USD/百万 token）→ 归一化模型 ID（去掉 bedrock 的 `*.`、区域/厂商前缀如 `us.anthropic.`，去掉 openrouter 的 `*/`、`vendor/`、`~` 前缀）→ 按归一化后的模型名去重（重复价格以排序后首个 provider 为准，其余计入 `duplicates`）→ 按 `model_pattern` 精确匹配 upsert 价格版本（已存在且费率变化则原地更新并递增 `config_version`）。返回 `{ok, source, total_models, created, updated, unchanged, skipped, changes[]}`；抓取/解析失败返回 502 `catalog_fetch_failed`/`catalog_invalid`。该接口在 worker 线程执行阻塞 HTTP，结束后经 Drogon loop 回复。
 
 ## 7. 请求、审计与统计
 
@@ -133,7 +138,7 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | GET | `/api/stats/summary` | 24 小时汇总（见下） |
 | GET | `/api/stats/timeseries` | 24 小时 15 分钟分桶时序 |
 
-`stats/summary` 字段：`requests_total`、`requests_succeeded`、`requests_failed`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`user_revenue_micros`、`provider_cost_micros`、`error_count`。
+`stats/summary` 字段：`requests_total`、`requests_succeeded`、`requests_failed`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`user_revenue_micros`、`error_count`。已移除 `provider_cost_micros`。
 `stats/timeseries` 按 15 分钟（96 桶）聚合上列指标，时间戳 UTC；前端每 30 秒轮询。
 
 ## 8. 会话与插件任务运维

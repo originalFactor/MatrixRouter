@@ -382,4 +382,121 @@ int64_t parseRetryAfterSeconds(const std::string& value, int64_t maxSeconds) {
   }
 }
 
+namespace {
+
+bool parseCronField(const std::string& field, int lo, int hi, std::vector<int>& out) {
+  if (field.empty()) return false;
+  size_t pos = 0;
+  while (pos <= field.size()) {
+    size_t comma = field.find(',', pos);
+    if (comma == std::string::npos) comma = field.size();
+    std::string part = field.substr(pos, comma - pos);
+    pos = comma + 1;
+    if (part.empty()) return false;
+    int step = 1;
+    std::string base = part;
+    size_t slash = part.find('/');
+    if (slash != std::string::npos) {
+      base = part.substr(0, slash);
+      std::string stepStr = part.substr(slash + 1);
+      if (stepStr.empty() || stepStr.size() > 6) return false;
+      int sv = 0;
+      for (char c : stepStr) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+        sv = sv * 10 + (c - '0');
+      }
+      step = sv;
+      if (step <= 0) return false;
+    }
+    auto parseInt = [](const std::string& str, int& outVal) -> bool {
+      if (str.empty() || str.size() > 6) return false;
+      int v = 0;
+      for (char c : str) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+        v = v * 10 + (c - '0');
+      }
+      outVal = v;
+      return true;
+    };
+    int a = lo, b = hi;
+    if (base != "*") {
+      size_t dash = base.find('-');
+      if (dash == std::string::npos) {
+        if (!parseInt(base, a)) return false;
+        b = a;
+      } else {
+        if (!parseInt(base.substr(0, dash), a)) return false;
+        if (!parseInt(base.substr(dash + 1), b)) return false;
+        if (base.find('-', dash + 1) != std::string::npos) return false;
+      }
+    }
+    if (a < lo || b > hi || a > b) return false;
+    for (int v = a; v <= b; v += step) out.push_back(v);
+  }
+  return !out.empty();
+}
+
+
+
+} // namespace
+
+namespace cron {
+
+bool parseCron(const std::string& expr, CronSpec& spec) {
+  std::vector<std::string> fields;
+  size_t pos = 0;
+  while (pos < expr.size()) {
+    while (pos < expr.size() && std::isspace(static_cast<unsigned char>(expr[pos]))) ++pos;
+    if (pos >= expr.size()) break;
+    size_t end = pos;
+    while (end < expr.size() && !std::isspace(static_cast<unsigned char>(expr[end]))) ++end;
+    fields.push_back(expr.substr(pos, end - pos));
+    pos = end;
+  }
+  if (fields.size() != 5) return false;
+  std::vector<int> vals;
+  if (!parseCronField(fields[0], 0, 59, vals)) return false;
+  for (int v : vals) spec.mins[v] = true;
+  vals.clear();
+  if (!parseCronField(fields[1], 0, 23, vals)) return false;
+  for (int v : vals) spec.hours[v] = true;
+  vals.clear();
+  spec.domRestricted = fields[2] != "*" && fields[2] != "*/1";
+  if (!parseCronField(fields[2], 1, 31, vals)) return false;
+  for (int v : vals) spec.dom[v] = true;
+  vals.clear();
+  if (!parseCronField(fields[3], 1, 12, vals)) return false;
+  for (int v : vals) spec.month[v] = true;
+  vals.clear();
+  spec.dowRestricted = fields[4] != "*" && fields[4] != "*/1";
+  if (!parseCronField(fields[4], 0, 7, vals)) return false;
+  for (int v : vals) spec.dow[v % 7] = true; // 7 == Sunday
+  return true;
+}
+
+bool cronMatches(const CronSpec& spec, int64_t epochMs) {
+  std::time_t secs = static_cast<std::time_t>(epochMs / 1000);
+  std::tm tmv{};
+#if defined(_WIN32)
+  gmtime_s(&tmv, &secs);
+#else
+  gmtime_r(&secs, &tmv);
+#endif
+  int mo = tmv.tm_mon + 1;
+  if (mo < 1 || mo > 12 || !spec.month[mo]) return false;
+  if (tmv.tm_hour < 0 || tmv.tm_hour > 23 || !spec.hours[tmv.tm_hour]) return false;
+  if (tmv.tm_min < 0 || tmv.tm_min > 59 || !spec.mins[tmv.tm_min]) return false;
+  int day = tmv.tm_mday;
+  int wday = tmv.tm_wday;
+  if (day < 1 || day > 31 || wday < 0 || wday > 6) return false;
+  bool domOk = spec.dom[day];
+  bool dowOk = spec.dow[wday];
+  if (spec.domRestricted && spec.dowRestricted) return domOk || dowOk;
+  if (spec.domRestricted) return domOk;
+  if (spec.dowRestricted) return dowOk;
+  return true;
+}
+
+} // namespace cron
+
 } // namespace mr

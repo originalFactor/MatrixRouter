@@ -42,6 +42,8 @@ struct SessionConfig {
 
 struct AccountingConfig {
   std::string default_currency = "USD";
+  // Price catalog source for POST /api/price-versions/sync-catalog.
+  std::string catalog_url = "https://pi.dev/api/models";
 };
 
 struct AdminConfig {

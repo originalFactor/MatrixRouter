@@ -86,19 +86,19 @@ flowchart TB
 - `quota_policies`: 并发、请求数、token、余额或周期限制；首发余额为预付模型。
 - `wallet_accounts`: 用户余额、币种/计价单位与状态。
 - `wallet_ledger`: 不可变分录，记录预留、扣款、释放、调整、幂等键和关联请求；余额变更必须事务化。
-- `price_versions`: 生效区间、模型/供应商费率、输入/输出/缓存 token 费率及计价单位。
+- `price_versions`: 模型匹配模式、生效 CRON 列表、输入/输出/缓存 token 费率（货币固定 USD）。
 - `sessions`: 用户归属、协议/模型元数据、状态、创建/更新时间、过期时间。
 - `session_messages`: 会话消息/事件内容、顺序、来源和敏感数据策略；默认会话保留 1 天。
 - `request_records`: 用户、credential、模型、协议、状态、时间、trace ID 和终态原因。
 - `request_attempts`: 每次上游尝试、账户/key 引用、attempt 序号、状态、HTTP 状态和错误类别。
-- `usage_records`: 供应商 usage、网关估算 usage、来源标记、价格版本和供应商成本快照。
-- `billing_records`: 用户实际扣费、价格版本、币种/单位、退款/调整关联；与 provider cost 分离。
+- `usage_records`: 供应商 usage、网关估算 usage、来源标记和价格版本快照。
+- `billing_records`: 用户实际扣费、价格版本、退款/调整关联。
 - `audit_events`: 管理员、动作、对象、配置版本和时间；不能包含原始密钥或完整敏感 prompt。
 
 ### 4.2 账务不变量
 
 1. 每次预留/扣费/释放都带幂等键并通过事务处理。
-2. 供应商成本、供应商返回的 usage、网关估算 usage、用户账单必须有独立来源字段，不混为一个值。
+2. 供应商返回的 usage、网关估算 usage、用户账单必须有独立来源字段，不混为一个值。
 3. 费用按请求发生时的 `price_version` 计算；后续费率变更不回写历史账单。
 4. 失败或取消请求也按实际已产生 usage 的计费政策结算；未用预留释放。
 5. 会话过期删除只作用于会话数据，不级联删除 usage、billing 或 audit。

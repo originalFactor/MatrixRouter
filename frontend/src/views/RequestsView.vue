@@ -291,8 +291,6 @@ onMounted(load);
                   })
                 }}
               </dd>
-              <dt class="text-muted-foreground">{{ t("requests.providerCost") }}</dt>
-              <dd>{{ fmtMicros(detail.usage.provider_cost_micros) }}</dd>
               <dt class="text-muted-foreground">{{ t("requests.priceVersion") }}</dt>
               <dd class="font-mono text-xs break-all">{{ detail.usage.price_version_id || "-" }}</dd>
             </dl>

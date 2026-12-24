@@ -14,7 +14,9 @@
 
 #include "app/app_state.h"
 #include "ingress/http_helpers.h"
+#include "matrixrouter/accounting/catalog.h"
 #include "matrixrouter/accounting/store.h"
+#include "matrixrouter/transport/upstream.h"
 #include "matrixrouter/audit/store.h"
 #include "matrixrouter/core/crypto.h"
 #include "matrixrouter/core/util.h"
@@ -68,6 +70,41 @@ bool reqBool(const Json::Value& b, const char* key, bool def) {
 
 bool hasField(const Json::Value& b, const char* key) {
   return b.isObject() && b.isMember(key) && !b[key].isNull();
+}
+
+std::vector<std::string> reqCronList(const Json::Value& b, const char* key) {
+  std::vector<std::string> out;
+  if (!b.isObject() || !b.isMember(key) || b[key].isNull()) return out;
+  const Json::Value& v = b[key];
+  if (v.isArray()) {
+    for (const auto& item : v) {
+      if (!item.isString()) {
+        throw ApiError(400, "invalid_argument", std::string(key) + " must be an array of cron strings");
+      }
+      out.push_back(item.asString());
+    }
+    return out;
+  }
+  if (v.isString()) {
+    // Allow a single expression or newline/comma separated list for convenience.
+    std::string raw = v.asString();
+    size_t pos = 0;
+    while (pos <= raw.size()) {
+      size_t next = raw.find_first_of(",;\n", pos);
+      if (next == std::string::npos) next = raw.size();
+      std::string part = trim(raw.substr(pos, next - pos));
+      if (!part.empty()) out.push_back(part);
+      pos = next + 1;
+    }
+    return out;
+  }
+  throw ApiError(400, "invalid_argument", std::string(key) + " must be an array of cron strings");
+}
+
+Json::Value cronListJson(const std::vector<std::string>& crons) {
+  Json::Value arr(Json::arrayValue);
+  for (const auto& c : crons) arr.append(c);
+  return arr;
 }
 
 std::string jsonFieldToStr(const Json::Value& b, const char* key, const std::string& existing,
@@ -188,8 +225,7 @@ Json::Value usageJson(const UsageRecord& u) {
   j["total_tokens"] = static_cast<Json::Int64>(u.totalTokens);
   j["price_version_id"] = u.priceVersionId.empty() ? Json::Value(Json::nullValue)
                                                    : Json::Value(u.priceVersionId);
-  j["provider_cost_micros"] = static_cast<Json::Int64>(u.providerCostMicros);
-  j["currency"] = u.currency;
+  j["currency"] = "USD";
   j["provider_usage"] = Json::Value(Json::nullValue);
   Json::Value pu;
   if (!u.providerUsageJson.empty() && tryParseJson(u.providerUsageJson, pu)) {
@@ -1510,28 +1546,23 @@ void registerAdminRoutingPricingRoutes() {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
         if (!actor) return;
+        int limit = std::max(1, std::min(500, queryInt(req, "limit", 20)));
+        int offset = std::max(0, queryInt(req, "offset", 0));
+        int total = 0;
         Json::Value arr(Json::arrayValue);
-        for (const auto& p : appState().accounting->listPriceVersions()) {
+        for (const auto& p : appState().accounting->listPriceVersionsPaged(limit, offset, &total)) {
           Json::Value j(Json::objectValue);
           j["id"] = p.id;
           j["model_pattern"] = p.modelPattern;
-          j["provider"] = p.provider.empty() ? Json::Value(Json::nullValue) : Json::Value(p.provider);
-          j["currency"] = p.currency;
-          j["effective_from"] = p.effectiveFrom;
-          j["effective_to"] = p.effectiveTo.empty() ? Json::Value(Json::nullValue)
-                                                    : Json::Value(p.effectiveTo);
+          Json::Value crons(Json::arrayValue);
+          for (const auto& c : p.effectiveCrons) crons.append(c);
+          j["effective_crons"] = crons;
           j["input_per_million_micros"] = static_cast<Json::Int64>(p.inputPerMillionMicros);
           j["output_per_million_micros"] = static_cast<Json::Int64>(p.outputPerMillionMicros);
           j["cache_read_per_million_micros"] =
               static_cast<Json::Int64>(p.cacheReadPerMillionMicros);
           j["cache_write_per_million_micros"] =
               static_cast<Json::Int64>(p.cacheWritePerMillionMicros);
-          j["provider_input_per_million_micros"] =
-              static_cast<Json::Int64>(p.providerInputPerMillionMicros);
-          j["provider_output_per_million_micros"] =
-              static_cast<Json::Int64>(p.providerOutputPerMillionMicros);
-          j["provider_cache_read_per_million_micros"] =
-              static_cast<Json::Int64>(p.providerCacheReadPerMillionMicros);
           j["config_version"] = p.configVersion;
           j["created_at"] = p.createdAt;
           j["updated_at"] = p.updatedAt;
@@ -1539,6 +1570,9 @@ void registerAdminRoutingPricingRoutes() {
         }
         Json::Value out(Json::objectValue);
         out["price_versions"] = arr;
+        out["total"] = total;
+        out["limit"] = limit;
+        out["offset"] = offset;
         reply(jsonResponse(200, out));
       },
       {drogon::Get});
@@ -1552,30 +1586,32 @@ void registerAdminRoutingPricingRoutes() {
         try {
           AppState& state = appState();
           Json::Value body = bodyJson(req);
+          for (const char* removed : {"provider", "currency", "effective_from", "effective_to",
+                                      "provider_input_per_million_micros",
+                                      "provider_output_per_million_micros",
+                                      "provider_cache_read_per_million_micros"}) {
+            if (hasField(body, removed)) {
+              throw ApiError(400, "invalid_argument",
+                             std::string(removed) + " is no longer supported");
+            }
+          }
           PriceVersion p;
           p.modelPattern = reqRequiredStr(body, "model_pattern");
-          p.provider = reqStr(body, "provider");
-          p.currency = reqStr(body, "currency", state.cfg.accounting.default_currency);
-          p.effectiveFrom = reqStr(body, "effective_from", nowIso());
-          p.effectiveTo = reqStr(body, "effective_to");
+          p.effectiveCrons = reqCronList(body, "effective_crons");
           p.inputPerMillionMicros = reqInt(body, "input_per_million_micros", 0);
           p.outputPerMillionMicros = reqInt(body, "output_per_million_micros", 0);
           p.cacheReadPerMillionMicros = reqInt(body, "cache_read_per_million_micros", 0);
           p.cacheWritePerMillionMicros = reqInt(body, "cache_write_per_million_micros", 0);
-          p.providerInputPerMillionMicros = reqInt(body, "provider_input_per_million_micros", 0);
-          p.providerOutputPerMillionMicros = reqInt(body, "provider_output_per_million_micros", 0);
-          p.providerCacheReadPerMillionMicros =
-              reqInt(body, "provider_cache_read_per_million_micros", 0);
           p = state.accounting->createPriceVersion(p);
           Json::Value snapshot(Json::objectValue);
           snapshot["id"] = p.id;
           snapshot["model_pattern"] = p.modelPattern;
-          snapshot["provider"] = p.provider;
-          snapshot["currency"] = p.currency;
+          snapshot["effective_crons"] = cronListJson(p.effectiveCrons);
           snapshot["input_per_million_micros"] =
               static_cast<Json::Int64>(p.inputPerMillionMicros);
           snapshot["output_per_million_micros"] =
               static_cast<Json::Int64>(p.outputPerMillionMicros);
+          snapshot["config_version"] = p.configVersion;
           recordConfigChange(state, actor->id, "price_version_created", "price_version", p.id,
                              p.configVersion, snapshot);
           reply(jsonResponse(201, snapshot));
@@ -1599,12 +1635,20 @@ void registerAdminRoutingPricingRoutes() {
           auto existing = state.accounting->getPriceVersion(id);
           if (!existing) throw ApiError(404, "not_found", "Price version not found");
           Json::Value body = bodyJson(req);
+          for (const char* removed : {"provider", "currency", "effective_from", "effective_to",
+                                      "provider_input_per_million_micros",
+                                      "provider_output_per_million_micros",
+                                      "provider_cache_read_per_million_micros"}) {
+            if (hasField(body, removed)) {
+              throw ApiError(400, "invalid_argument",
+                             std::string(removed) + " is no longer supported");
+            }
+          }
           PriceVersion p = *existing;
           if (hasField(body, "model_pattern")) p.modelPattern = reqStr(body, "model_pattern");
-          if (hasField(body, "provider")) p.provider = reqStr(body, "provider");
-          if (hasField(body, "currency")) p.currency = reqStr(body, "currency");
-          if (hasField(body, "effective_from")) p.effectiveFrom = reqStr(body, "effective_from");
-          if (hasField(body, "effective_to")) p.effectiveTo = reqStr(body, "effective_to");
+          if (hasField(body, "effective_crons")) {
+            p.effectiveCrons = reqCronList(body, "effective_crons");
+          }
           if (hasField(body, "input_per_million_micros")) {
             p.inputPerMillionMicros = reqInt(body, "input_per_million_micros", p.inputPerMillionMicros);
           }
@@ -1619,24 +1663,11 @@ void registerAdminRoutingPricingRoutes() {
             p.cacheWritePerMillionMicros =
                 reqInt(body, "cache_write_per_million_micros", p.cacheWritePerMillionMicros);
           }
-          if (hasField(body, "provider_input_per_million_micros")) {
-            p.providerInputPerMillionMicros =
-                reqInt(body, "provider_input_per_million_micros", p.providerInputPerMillionMicros);
-          }
-          if (hasField(body, "provider_output_per_million_micros")) {
-            p.providerOutputPerMillionMicros =
-                reqInt(body, "provider_output_per_million_micros", p.providerOutputPerMillionMicros);
-          }
-          if (hasField(body, "provider_cache_read_per_million_micros")) {
-            p.providerCacheReadPerMillionMicros = reqInt(
-                body, "provider_cache_read_per_million_micros", p.providerCacheReadPerMillionMicros);
-          }
           p = state.accounting->updatePriceVersion(id, p);
           Json::Value snapshot(Json::objectValue);
           snapshot["id"] = p.id;
           snapshot["model_pattern"] = p.modelPattern;
-          snapshot["provider"] = p.provider;
-          snapshot["currency"] = p.currency;
+          snapshot["effective_crons"] = cronListJson(p.effectiveCrons);
           snapshot["input_per_million_micros"] =
               static_cast<Json::Int64>(p.inputPerMillionMicros);
           snapshot["output_per_million_micros"] =
@@ -1673,6 +1704,150 @@ void registerAdminRoutingPricingRoutes() {
         }
       },
       {drogon::Delete});
+
+  // POST /api/price-versions/sync-catalog
+  // Fetches the configured pi.dev price catalog, normalizes provider-qualified
+  // model ids (e.g. "us.anthropic.claude-x", "vendor/model", "*/model",
+  // "*.model"), deduplicates them by bare model name and upserts one price
+  // version per model. Runs on the worker pool because it performs blocking
+  // outbound HTTP.
+  drogon::app().registerHandler(
+      "/api/price-versions/sync-catalog",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        Json::Value body;
+        try {
+          body = bodyJson(req);
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+          return;
+        }
+        std::string urlOverride = reqStr(body, "url");
+        AppState& state = appState();
+        std::string catalogUrl =
+            urlOverride.empty() ? state.cfg.accounting.catalog_url : urlOverride;
+        if (trim(catalogUrl).empty()) {
+          reply(errorResponse(400, "invalid_argument", "catalog_url is empty"));
+          return;
+        }
+        std::string actorId = actor->id;
+        auto loop = drogon::app().getLoop();
+        auto sharedReply = std::make_shared<HttpCallback>(std::move(reply));
+        bool submitted = state.pool->submit([loop, sharedReply, actorId, catalogUrl]() {
+          Json::Value out(Json::objectValue);
+          int status = 200;
+          std::string errorCode;
+          std::string errorMessage;
+          try {
+            AppState& st = appState();
+            TransportOptions topts;
+            topts.connectTimeoutMs = st.cfg.gateway.connect_timeout_ms;
+            topts.idleTimeoutMs = st.cfg.gateway.idle_timeout_ms;
+            topts.caBundlePath = st.cfg.ca_bundle_path.value_or("");
+            topts.insecureSkipTlsVerify = st.cfg.insecure_skip_tls_verify;
+            UpstreamConnection conn(topts);
+            UpstreamRequest ureq;
+            ureq.method = "GET";
+            ureq.url = catalogUrl;
+            ureq.headers["Accept"] = "application/json";
+            std::string errCat, errMsg;
+            bool sentAny = false;
+            constexpr int kFetchTimeoutMs = 30000;
+            if (!conn.openHttp(ureq, errCat, errMsg, sentAny, kFetchTimeoutMs)) {
+              status = 502;
+              errorCode = "catalog_fetch_failed";
+              errorMessage = "catalog fetch failed: " + errCat + " " + errMsg;
+            } else {
+              int httpStatus = conn.statusCode();
+              std::string bodyText;
+              std::string readErr;
+              ReadResult rr =
+                  conn.readAll(bodyText, 32 * 1024 * 1024, kFetchTimeoutMs, readErr);
+              if (rr == ReadResult::Error || rr == ReadResult::Timeout) {
+                status = 502;
+                errorCode = "catalog_fetch_failed";
+                errorMessage = "catalog read failed: " + readErr;
+              } else if (httpStatus < 200 || httpStatus >= 300) {
+                status = 502;
+                errorCode = "catalog_fetch_failed";
+                errorMessage = "catalog returned HTTP " + std::to_string(httpStatus);
+              } else {
+                Json::Value catalog;
+                if (!tryParseJson(bodyText, catalog) || !catalog.isObject()) {
+                  status = 502;
+                  errorCode = "catalog_invalid";
+                  errorMessage = "catalog payload is not a JSON object";
+                } else {
+                  int skipped = 0;
+                  std::vector<CatalogModel> models = parsePiCatalog(catalog, &skipped);
+                  int created = 0, updated = 0, unchanged = 0;
+                  Json::Value changes(Json::arrayValue);
+                  for (const auto& m : models) {
+                    bool wasCreated = false, wasChanged = false;
+                    PriceVersion pv = st.accounting->upsertCatalogPrice(m, wasCreated, wasChanged);
+                    if (wasCreated) {
+                      created++;
+                    } else if (wasChanged) {
+                      updated++;
+                    } else {
+                      unchanged++;
+                    }
+                    if (wasCreated || wasChanged) {
+                      Json::Value c(Json::objectValue);
+                      c["model"] = m.modelName;
+                      c["action"] = wasCreated ? "created" : "updated";
+                      c["input_per_million_micros"] =
+                          static_cast<Json::Int64>(pv.inputPerMillionMicros);
+                      c["output_per_million_micros"] =
+                          static_cast<Json::Int64>(pv.outputPerMillionMicros);
+                      c["cache_read_per_million_micros"] =
+                          static_cast<Json::Int64>(pv.cacheReadPerMillionMicros);
+                      c["cache_write_per_million_micros"] =
+                          static_cast<Json::Int64>(pv.cacheWritePerMillionMicros);
+                      changes.append(c);
+                    }
+                  }
+                  out["ok"] = true;
+                  out["source"] = catalogUrl;
+                  out["total_models"] = static_cast<int>(models.size());
+                  out["created"] = created;
+                  out["updated"] = updated;
+                  out["unchanged"] = unchanged;
+                  out["skipped"] = skipped;
+                  out["changes"] = changes;
+                  st.audit->record("admin", actorId, "price_catalog_synced", "price_version", "",
+                                   dumpJson(out));
+                }
+              }
+            }
+          } catch (const std::exception& e) {
+            status = 500;
+            errorCode = "internal_error";
+            errorMessage = "Internal error";
+            (void)e;
+          }
+          Json::Value finalBody;
+          int finalStatus = status;
+          if (status != 200) {
+            finalBody = Json::Value(Json::objectValue);
+            Json::Value err(Json::objectValue);
+            err["code"] = errorCode;
+            err["message"] = errorMessage;
+            finalBody["error"] = err;
+          } else {
+            finalBody = out;
+          }
+          loop->queueInLoop([sharedReply, finalStatus, finalBody]() {
+            (*sharedReply)(jsonResponse(finalStatus, finalBody));
+          });
+        });
+        if (!submitted) {
+          reply(errorResponse(503, "busy", "Worker pool is shutting down"));
+        }
+      },
+      {drogon::Post});
 }
 
 void registerAdminInspectionRoutes() {
@@ -1728,8 +1903,6 @@ void registerAdminInspectionRoutes() {
           u["reasoning_tokens"] = static_cast<Json::Int64>(rowInt(*usageRow, "reasoning_tokens"));
           u["total_tokens"] = static_cast<Json::Int64>(rowInt(*usageRow, "total_tokens"));
           u["price_version_id"] = rowText(*usageRow, "price_version_id");
-          u["provider_cost_micros"] =
-              static_cast<Json::Int64>(rowInt(*usageRow, "provider_cost_micros"));
           u["provider_usage"] = parseJsonColumn(rowText(*usageRow, "provider_usage_json"));
           u["gateway_estimate"] = parseJsonColumn(rowText(*usageRow, "gateway_estimate_json"));
           out["usage"] = u;
@@ -1770,7 +1943,6 @@ void registerAdminInspectionRoutes() {
             u.reasoningTokens = rowInt(r, "reasoning_tokens");
             u.totalTokens = rowInt(r, "total_tokens");
             u.priceVersionId = rowText(r, "price_version_id");
-            u.providerCostMicros = rowInt(r, "provider_cost_micros");
             u.currency = rowText(r, "currency", "USD");
             u.providerUsageJson = rowText(r, "provider_usage_json");
             u.gatewayEstimateJson = rowText(r, "gateway_estimate_json");
@@ -1963,7 +2135,6 @@ void registerAdminInspectionRoutes() {
           j["completion_tokens"] = static_cast<Json::Int64>(b.completionTokens);
           j["total_tokens"] = static_cast<Json::Int64>(b.totalTokens);
           j["revenue_micros"] = static_cast<Json::Int64>(b.revenueMicros);
-          j["provider_cost_micros"] = static_cast<Json::Int64>(b.providerCostMicros);
           arr.append(j);
         }
         out["buckets"] = arr;

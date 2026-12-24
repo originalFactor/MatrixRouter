@@ -55,6 +55,26 @@ export function fmtMicros(micros, currency = "USD") {
   return `${sign}${trimmed} ${currency}`;
 }
 
+// Prices are stored as integer micros per 1M tokens (1 USD = 1,000,000 micros).
+// Display them as a plain decimal USD amount per 1M tokens.
+export function fmtUsdRateFromMicros(micros) {
+  if (micros === null || micros === undefined) return "-";
+  const n = Number(micros);
+  if (!Number.isFinite(n)) return "-";
+  const usd = n / 1_000_000;
+  // Up to 6 decimals without trailing zeros; enough for per-token rates.
+  const fixed = Math.abs(usd).toFixed(6);
+  const trimmed = fixed.replace(/0+$/, "").replace(/\.$/, "");
+  return `${usd < 0 ? "-" : ""}${trimmed === "" ? "0" : trimmed}`;
+}
+
+// Parse a plain decimal USD amount per 1M tokens into integer micros.
+export function parseUsdRateToMicros(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.round(n * 1_000_000);
+}
+
 export function fmtTime(iso) {
   if (!iso) return "-";
   const d = new Date(iso);

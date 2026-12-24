@@ -32,9 +32,7 @@ struct MergedUsage {
   std::string providerUsageJson;
   std::string gatewayEstimateJson = "{}";
   CostBreakdown userCost;
-  CostBreakdown providerCost;
   int64_t userCostMicros = 0;
-  int64_t providerCostMicros = 0;
 };
 
 // Each cache counter is clamped to 100M individually, but the sum could reach
@@ -97,9 +95,7 @@ MergedUsage computeMergedUsage(const Usage& provider, int64_t estPrompt, int64_t
   m.tokens.reasoningTokens = provider.hasReasoning ? provider.reasoningTokens : 0;
   capCombinedCacheTokens(m.tokens);
   m.userCost = computeUserCost(m.tokens, price);
-  m.providerCost = computeProviderCost(m.tokens, price);
   m.userCostMicros = m.userCost.totalMicros;
-  m.providerCostMicros = m.providerCost.totalMicros;
   return m;
 }
 
@@ -378,7 +374,7 @@ Json::Value buildBillingMetadata(const std::string& requestId, const std::string
   md["request_id"] = requestId;
   md["model"] = model;
   md["price_version_id"] = price.id;
-  md["currency"] = price.currency;
+  md["currency"] = "USD";
   md["upstream_protocol"] = protocolName(upstreamProtocol);
   md["usage_source"] = mu.usageSource;
   md["finish_reason"] = finishReason;
@@ -389,12 +385,11 @@ Json::Value buildBillingMetadata(const std::string& requestId, const std::string
       static_cast<Json::Int64>(price.cacheReadPerMillionMicros);
   rates["cache_write_per_million_micros"] =
       static_cast<Json::Int64>(price.cacheWritePerMillionMicros);
-  rates["provider_input_per_million_micros"] =
-      static_cast<Json::Int64>(price.providerInputPerMillionMicros);
-  rates["provider_output_per_million_micros"] =
-      static_cast<Json::Int64>(price.providerOutputPerMillionMicros);
-  rates["provider_cache_read_per_million_micros"] =
-      static_cast<Json::Int64>(price.providerCacheReadPerMillionMicros);
+  rates["effective_crons"] = [&]() {
+    Json::Value arr(Json::arrayValue);
+    for (const auto& c : price.effectiveCrons) arr.append(c);
+    return arr;
+  }();
   md["rates"] = rates;
   Json::Value tokens(Json::objectValue);
   tokens["prompt_tokens"] = static_cast<Json::Int64>(mu.tokens.promptTokens);
@@ -411,11 +406,6 @@ Json::Value buildBillingMetadata(const std::string& requestId, const std::string
   uc["cache_write_micros"] = static_cast<Json::Int64>(mu.userCost.cacheWriteMicros);
   uc["total_micros"] = static_cast<Json::Int64>(mu.userCostMicros);
   md["user_cost"] = uc;
-  Json::Value pc(Json::objectValue);
-  pc["input_micros"] = static_cast<Json::Int64>(mu.providerCost.inputMicros);
-  pc["output_micros"] = static_cast<Json::Int64>(mu.providerCost.outputMicros);
-  pc["total_micros"] = static_cast<Json::Int64>(mu.providerCostMicros);
-  md["provider_cost"] = pc;
   return md;
 }
 
@@ -848,8 +838,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
   // 4. Price version bound for the lifetime of this request.
   AccountingStore accounting(db_);
   std::string now = nowIso();
-  auto priceOpt = accounting.findActivePrice(nreq.model, "", now);
-  if (!priceOpt) priceOpt = accounting.findActivePriceAnyProvider(nreq.model, now);
+  auto priceOpt = accounting.findActivePrice(nreq.model, now);
   if (!priceOpt) {
     sendHttpError(400, "price_not_configured",
                   "No active price version configured for model " + nreq.model);
@@ -932,7 +921,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
     in.requestId = requestId;
     in.userId = auth.userId;
     in.priceVersionId = price.id;
-    in.currency = price.currency;
+    in.currency = "USD";
     in.gatewayEstimateJson =
         in.gatewayEstimateJson.empty() ? "{\"prompt_tokens\":0,\"completion_tokens\":0}"
                                        : in.gatewayEstimateJson;
@@ -1809,7 +1798,6 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           si.usage.cacheWriteTokens = mu.tokens.cacheWriteTokens;
           si.usage.reasoningTokens = mu.tokens.reasoningTokens;
           si.actualMicros = mu.userCostMicros;
-          si.providerCostMicros = mu.providerCostMicros;
           si.usageSource = mu.usageSource;
           si.providerUsageJson = mu.providerUsageJson;
           si.gatewayEstimateJson = mu.gatewayEstimateJson;
@@ -2164,7 +2152,6 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         si.usage.cacheWriteTokens = lastMerged.tokens.cacheWriteTokens;
         si.usage.reasoningTokens = lastMerged.tokens.reasoningTokens;
         si.actualMicros = lastMerged.userCostMicros;
-        si.providerCostMicros = lastMerged.providerCostMicros;
         si.usageSource = lastMerged.usageSource;
         si.providerUsageJson = lastMerged.providerUsageJson;
         si.gatewayEstimateJson = lastMerged.gatewayEstimateJson;
@@ -2222,9 +2209,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           summary["billing"] = [&]() {
             Json::Value b(Json::objectValue);
             b["amount_micros"] = static_cast<Json::Int64>(lastMerged.userCostMicros);
-            b["provider_cost_micros"] =
-                static_cast<Json::Int64>(lastMerged.providerCostMicros);
-            b["currency"] = price.currency;
+            b["currency"] = "USD";
             return b;
           }();
           plugins_.invokePhase(ExtensionPhase::ResponseComplete, pstate, pmeta, completeCtx,
@@ -2311,7 +2296,6 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       si.usage.cacheWriteTokens = mu.tokens.cacheWriteTokens;
       si.usage.reasoningTokens = mu.tokens.reasoningTokens;
       si.actualMicros = mu.userCostMicros;
-      si.providerCostMicros = mu.providerCostMicros;
       si.usageSource = mu.usageSource;
       si.providerUsageJson = mu.providerUsageJson;
       si.gatewayEstimateJson = mu.gatewayEstimateJson;

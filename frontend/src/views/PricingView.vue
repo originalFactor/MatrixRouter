@@ -1,6 +1,7 @@
 <script setup>
-import { onMounted, reactive, ref } from "vue";
-import { api, fmtTime } from "../api.js";
+import { computed, onMounted, reactive, ref } from "vue";
+import { RefreshCwIcon } from "@lucide/vue";
+import { api, fmtUsdRateFromMicros, parseUsdRateToMicros } from "../api.js";
 import { t } from "../i18n.js";
 import { toast } from "../store.js";
 import { confirmDialog } from "../lib/confirm.js";
@@ -15,6 +16,8 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import DataPagination from "@/components/ui/pagination/DataPagination.vue";
 import {
   Table,
   TableBody,
@@ -25,46 +28,69 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
+const PAGE_SIZE = 20;
+
 const versions = ref([]);
+const total = ref(0);
+const page = ref(1);
+const loading = ref(false);
 const busy = ref(false);
+const syncing = ref(false);
 
 const FIELDS = [
-  { key: "input_per_million_micros", labelKey: "pricing.field.inputPerMillion" },
-  { key: "output_per_million_micros", labelKey: "pricing.field.outputPerMillion" },
-  { key: "cache_read_per_million_micros", labelKey: "pricing.field.cacheReadPerMillion" },
-  { key: "cache_write_per_million_micros", labelKey: "pricing.field.cacheWritePerMillion" },
-  { key: "provider_input_per_million_micros", labelKey: "pricing.field.providerInputPerMillion" },
-  { key: "provider_output_per_million_micros", labelKey: "pricing.field.providerOutputPerMillion" },
-  { key: "provider_cache_read_per_million_micros", labelKey: "pricing.field.providerCacheReadPerMillion" },
+  { key: "input_usd", labelKey: "pricing.field.inputPerMillion" },
+  { key: "output_usd", labelKey: "pricing.field.outputPerMillion" },
+  { key: "cache_read_usd", labelKey: "pricing.field.cacheReadPerMillion" },
+  { key: "cache_write_usd", labelKey: "pricing.field.cacheWritePerMillion" },
 ];
+
+function parseCronText(text) {
+  return String(text || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
 
 function emptyForm() {
   return {
     id: "",
     model_pattern: "",
-    provider: "",
-    currency: "USD",
-    effective_from: "",
-    effective_to: "",
-    input_per_million_micros: 0,
-    output_per_million_micros: 0,
-    cache_read_per_million_micros: 0,
-    cache_write_per_million_micros: 0,
-    provider_input_per_million_micros: 0,
-    provider_output_per_million_micros: 0,
-    provider_cache_read_per_million_micros: 0,
+    crons_text: "",
+    input_usd: "0",
+    output_usd: "0",
+    cache_read_usd: "0",
+    cache_write_usd: "0",
   };
 }
 
 const form = reactive(emptyForm());
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)));
 
 async function load() {
+  loading.value = true;
   try {
-    const res = await api("/api/price-versions");
+    const params = new URLSearchParams({
+      limit: String(PAGE_SIZE),
+      offset: String((page.value - 1) * PAGE_SIZE),
+    });
+    const res = await api(`/api/price-versions?${params.toString()}`);
     versions.value = res.price_versions || [];
+    total.value = Number.isFinite(res.total) ? res.total : versions.value.length;
+    // If a delete/sync shrank the list, clamp back to a valid page.
+    if (total.value > 0 && page.value > totalPages.value) {
+      page.value = totalPages.value;
+      await load();
+    }
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    loading.value = false;
   }
+}
+
+function setPage(p) {
+  page.value = p;
+  load();
 }
 
 function reset() {
@@ -74,8 +100,11 @@ function reset() {
 function edit(p) {
   Object.assign(form, emptyForm(), {
     ...p,
-    provider: p.provider || "",
-    effective_to: p.effective_to || "",
+    crons_text: (p.effective_crons || []).join("\n"),
+    input_usd: fmtUsdRateFromMicros(p.input_per_million_micros),
+    output_usd: fmtUsdRateFromMicros(p.output_per_million_micros),
+    cache_read_usd: fmtUsdRateFromMicros(p.cache_read_per_million_micros),
+    cache_write_usd: fmtUsdRateFromMicros(p.cache_write_per_million_micros),
   });
 }
 
@@ -84,12 +113,12 @@ async function save() {
   try {
     const body = {
       model_pattern: form.model_pattern.trim(),
-      provider: form.provider.trim(),
-      currency: form.currency.trim() || "USD",
-      effective_from: form.effective_from ? new Date(form.effective_from).toISOString() : new Date().toISOString(),
-      effective_to: form.effective_to ? new Date(form.effective_to).toISOString() : "",
+      effective_crons: parseCronText(form.crons_text),
+      input_per_million_micros: parseUsdRateToMicros(form.input_usd),
+      output_per_million_micros: parseUsdRateToMicros(form.output_usd),
+      cache_read_per_million_micros: parseUsdRateToMicros(form.cache_read_usd),
+      cache_write_per_million_micros: parseUsdRateToMicros(form.cache_write_usd),
     };
-    for (const f of FIELDS) body[f.key] = Math.round(Number(form[f.key]) || 0);
     if (!body.model_pattern) throw new Error(t("pricing.modelPatternRequired"));
     if (form.id) {
       await api(`/api/price-versions/${form.id}`, { method: "PATCH", body });
@@ -123,6 +152,26 @@ async function remove(p) {
   }
 }
 
+async function syncCatalog() {
+  syncing.value = true;
+  try {
+    const res = await api("/api/price-versions/sync-catalog", { method: "POST", body: {} });
+    toast(
+      t("pricing.syncResult", {
+        created: res.created ?? 0,
+        updated: res.updated ?? 0,
+        unchanged: res.unchanged ?? 0,
+      }),
+      "success",
+    );
+    await load();
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    syncing.value = false;
+  }
+}
+
 onMounted(load);
 </script>
 
@@ -133,7 +182,13 @@ onMounted(load);
         <CardTitle>{{ t("pricing.title") }}</CardTitle>
         <CardDescription>{{ t("pricing.subtitle") }}</CardDescription>
         <CardAction>
-          <Button variant="outline" size="sm" @click="reset">{{ t("pricing.new") }}</Button>
+          <div class="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" :disabled="syncing" @click="syncCatalog">
+              <RefreshCwIcon :class="{ 'animate-spin': syncing }" />
+              {{ t("pricing.syncCatalog") }}
+            </Button>
+            <Button variant="outline" size="sm" @click="reset">{{ t("pricing.new") }}</Button>
+          </div>
         </CardAction>
       </CardHeader>
       <CardContent>
@@ -142,30 +197,27 @@ onMounted(load);
             <TableHeader>
               <TableRow>
                 <TableHead>{{ t("pricing.modelPattern") }}</TableHead>
-                <TableHead>{{ t("pricing.provider") }}</TableHead>
                 <TableHead class="text-right">{{ t("pricing.input") }}</TableHead>
                 <TableHead class="text-right">{{ t("pricing.output") }}</TableHead>
                 <TableHead class="text-right">{{ t("pricing.cacheRead") }}</TableHead>
                 <TableHead class="text-right">{{ t("pricing.cacheWrite") }}</TableHead>
-                <TableHead class="text-right">{{ t("pricing.provInput") }}</TableHead>
-                <TableHead class="text-right">{{ t("pricing.provOutput") }}</TableHead>
-                <TableHead>{{ t("pricing.effectiveFrom") }}</TableHead>
-                <TableHead>{{ t("pricing.effectiveTo") }}</TableHead>
+                <TableHead>{{ t("pricing.effectiveCron") }}</TableHead>
                 <TableHead class="text-right"></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               <TableRow v-for="p in versions" :key="p.id" :class="form.id === p.id ? 'bg-muted/70' : ''">
                 <TableCell class="font-mono text-xs font-medium">{{ p.model_pattern }}</TableCell>
-                <TableCell>{{ p.provider || "*" }}</TableCell>
-                <TableCell class="text-right tabular-nums">{{ p.input_per_million_micros }}</TableCell>
-                <TableCell class="text-right tabular-nums">{{ p.output_per_million_micros }}</TableCell>
-                <TableCell class="text-right tabular-nums">{{ p.cache_read_per_million_micros }}</TableCell>
-                <TableCell class="text-right tabular-nums">{{ p.cache_write_per_million_micros }}</TableCell>
-                <TableCell class="text-right tabular-nums">{{ p.provider_input_per_million_micros }}</TableCell>
-                <TableCell class="text-right tabular-nums">{{ p.provider_output_per_million_micros }}</TableCell>
-                <TableCell>{{ fmtTime(p.effective_from) }}</TableCell>
-                <TableCell>{{ p.effective_to ? fmtTime(p.effective_to) : t("pricing.open") }}</TableCell>
+                <TableCell class="text-right tabular-nums">{{ fmtUsdRateFromMicros(p.input_per_million_micros) }}</TableCell>
+                <TableCell class="text-right tabular-nums">{{ fmtUsdRateFromMicros(p.output_per_million_micros) }}</TableCell>
+                <TableCell class="text-right tabular-nums">{{ fmtUsdRateFromMicros(p.cache_read_per_million_micros) }}</TableCell>
+                <TableCell class="text-right tabular-nums">{{ fmtUsdRateFromMicros(p.cache_write_per_million_micros) }}</TableCell>
+                <TableCell class="font-mono text-xs">
+                  <div v-if="p.effective_crons && p.effective_crons.length" class="grid gap-0.5">
+                    <span v-for="(c, idx) in p.effective_crons" :key="idx">{{ c }}</span>
+                  </div>
+                  <span v-else class="text-muted-foreground">{{ t("pricing.alwaysActive") }}</span>
+                </TableCell>
                 <TableCell class="text-right">
                   <div class="flex justify-end gap-2">
                     <Button variant="outline" size="sm" @click="edit(p)">{{ t("common.edit") }}</Button>
@@ -175,10 +227,17 @@ onMounted(load);
                   </div>
                 </TableCell>
               </TableRow>
-              <TableEmpty v-if="!versions.length" :colspan="11">{{ t("pricing.empty") }}</TableEmpty>
+              <TableEmpty v-if="!versions.length && !loading" :colspan="7">{{ t("pricing.empty") }}</TableEmpty>
             </TableBody>
           </Table>
         </div>
+        <DataPagination
+          v-if="total > 0"
+          :page="page"
+          :page-size="PAGE_SIZE"
+          :total="total"
+          @update:page="setPage"
+        />
       </CardContent>
     </Card>
 
@@ -188,7 +247,7 @@ onMounted(load);
       </CardHeader>
       <CardContent>
         <form class="grid gap-4" @submit.prevent="save">
-          <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
+          <div class="grid gap-3 md:grid-cols-2">
             <div class="grid gap-2">
               <Label for="price-pattern">{{ t("pricing.modelPatternLabel") }}</Label>
               <Input
@@ -199,27 +258,16 @@ onMounted(load);
               />
             </div>
             <div class="grid gap-2">
-              <Label for="price-provider">{{ t("pricing.providerLabel") }}</Label>
-              <Input
-                id="price-provider"
-                v-model="form.provider"
-                :placeholder="t('pricing.providerPlaceholder')"
+              <Label for="price-crons">{{ t("pricing.effectiveCronLabel") }}</Label>
+              <Textarea
+                id="price-crons"
+                v-model="form.crons_text"
+                rows="3"
+                :placeholder="t('pricing.effectiveCronPlaceholder')"
               />
             </div>
-            <div class="grid gap-2">
-              <Label for="price-currency">{{ t("pricing.currency") }}</Label>
-              <Input id="price-currency" v-model="form.currency" placeholder="USD" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="price-from">{{ t("pricing.effectiveFrom") }}</Label>
-              <Input id="price-from" v-model="form.effective_from" type="datetime-local" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="price-to">{{ t("pricing.effectiveToOptional") }}</Label>
-              <Input id="price-to" v-model="form.effective_to" type="datetime-local" />
-            </div>
           </div>
-          <div class="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-7">
+          <div class="grid grid-cols-2 gap-3 md:grid-cols-4">
             <div v-for="f in FIELDS" :key="f.key" class="grid gap-2">
               <Label :for="`price-${f.key}`">{{ t(f.labelKey) }}</Label>
               <Input
@@ -227,7 +275,7 @@ onMounted(load);
                 v-model="form[f.key]"
                 type="number"
                 min="0"
-                step="1"
+                step="0.000001"
               />
             </div>
           </div>

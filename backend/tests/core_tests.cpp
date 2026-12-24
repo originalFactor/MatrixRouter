@@ -16,6 +16,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 
+#include "matrixrouter/accounting/catalog.h"
 #include "matrixrouter/accounting/pricing.h"
 #include "matrixrouter/accounting/store.h"
 #include "matrixrouter/audit/store.h"
@@ -248,9 +249,6 @@ void testPricing() {
   price.outputPerMillionMicros = 2000000;
   price.cacheReadPerMillionMicros = 2000000;
   price.cacheWritePerMillionMicros = 3000000;
-  price.providerInputPerMillionMicros = 500000;
-  price.providerOutputPerMillionMicros = 1000000;
-  price.providerCacheReadPerMillionMicros = 500000;
 
   UsageTokens usage;
   usage.promptTokens = 10;
@@ -271,12 +269,6 @@ void testPricing() {
   CHECK_EQ(cc.cacheWriteMicros, static_cast<int64_t>(30));
   CHECK_EQ(cc.totalMicros, static_cast<int64_t>(160));
 
-  UsageTokens prov;
-  prov.promptTokens = 100;
-  prov.completionTokens = 10;
-  CostBreakdown pc = computeProviderCost(prov, price);
-  CHECK_EQ(pc.inputMicros, static_cast<int64_t>(50));
-  CHECK_EQ(pc.outputMicros, static_cast<int64_t>(10));
   CHECK_EQ(estimateReserveMicros(price, 100, 4096, 0), static_cast<int64_t>(100 + 8192));
   CHECK_EQ(estimateReserveMicros(price, 100, 4096, 500), static_cast<int64_t>(100 + 8192 + 500));
 
@@ -284,6 +276,81 @@ void testPricing() {
   CHECK(globMatch("gpt-*", "gpt-4o-mini"));
   CHECK(!globMatch("claude-*", "gpt-4o-mini"));
   CHECK_EQ(estimateTokensForText("12345678"), static_cast<int64_t>(2));
+
+  // Longest-match: gpt-4o-mini beats gpt-4 for *gpt-4o-mini* vs *gpt-4*.
+  std::vector<std::string> patterns = {"*gpt-4*", "*gpt-4o-mini*", "*"};
+  CHECK(*longestPatternMatch(patterns, "gpt-4o-mini") == "*gpt-4o-mini*");
+  CHECK(*longestPatternMatch(patterns, "gpt-4-turbo") == "*gpt-4*");
+  CHECK(*longestPatternMatch(patterns, "claude-opus") == "*");
+  CHECK(longestPatternMatch(std::vector<std::string>{"claude-*"}, "gpt-4") == nullptr);
+
+  // Cron parsing and UTC minute matching.
+  cron::CronSpec spec;
+  CHECK(cron::parseCron("0 0 * * *", spec));
+  CHECK(cron::cronMatches(spec, 1704067200000LL));          // 2024-01-01T00:00:00Z
+  CHECK(!cron::cronMatches(spec, 1704067260000LL));         // 2024-01-01T00:01:00Z
+  cron::CronSpec spec2;
+  CHECK(cron::parseCron("*/15 9-17 * * 1-5", spec2));
+  CHECK(cron::cronMatches(spec2, 1704099600000LL));         // 2024-01-01T09:00Z (Monday)
+  CHECK(cron::cronMatches(spec2, 1704114000000LL));         // 2024-01-01T13:00Z (Monday, hour in range)
+  CHECK(!cron::cronMatches(spec2, 1704096900000LL));        // 2024-01-01T08:15Z (hour out of range)
+  CHECK(!cron::cronMatches(spec2, 1704114420000LL));        // 2024-01-01T13:07Z (minute not */15)
+  CHECK(!cron::parseCron("bad expr", spec));
+  CHECK(!cron::parseCron("60 * * * *", spec));
+
+  // pi.dev catalog normalization: wildcard/region/vendor prefixes stripped.
+  CHECK_EQ(normalizeCatalogModelId("*/gpt-4o"), std::string("gpt-4o"));
+  CHECK_EQ(normalizeCatalogModelId("*.claude-sonnet-4-6"), std::string("claude-sonnet-4-6"));
+  CHECK_EQ(normalizeCatalogModelId("anthropic.claude-sonnet-4-6"), std::string("claude-sonnet-4-6"));
+  CHECK_EQ(normalizeCatalogModelId("us.anthropic.claude-sonnet-4-6-v1:0"),
+           std::string("claude-sonnet-4-6-v1:0"));
+  CHECK_EQ(normalizeCatalogModelId("openai/gpt-4o-mini"), std::string("gpt-4o-mini"));
+  CHECK_EQ(normalizeCatalogModelId("~anthropic/claude-latest"), std::string("claude-latest"));
+  CHECK_EQ(catalogUsdToMicros(2.5), static_cast<int64_t>(2500000));
+  CHECK_EQ(catalogUsdToMicros(0.000001), static_cast<int64_t>(1));
+  CHECK_EQ(catalogUsdToMicros(-1.0), static_cast<int64_t>(0));
+
+  // Deduplication: bedrock/openrouter prefixes collapse to one entry; when
+  // prices disagree the first row (sorted order) wins and duplicates counts up.
+  Json::Value catalog(Json::objectValue);
+  Json::Value openrouter(Json::objectValue);
+  Json::Value orEntry(Json::objectValue);
+  Json::Value orCost(Json::objectValue);
+  orCost["input"] = 8;
+  orCost["output"] = 40;
+  orEntry["cost"] = orCost;
+  openrouter["anthropic/claude-fable-5"] = orEntry;
+  Json::Value orEntry2(Json::objectValue);
+  Json::Value orCost2(Json::objectValue);
+  orCost2["input"] = 9;
+  orCost2["output"] = 41;
+  orEntry2["cost"] = orCost2;
+  openrouter["~anthropic/claude-fable-latest"] = orEntry2;
+  catalog["openrouter"] = openrouter;
+  Json::Value bedrock(Json::objectValue);
+  Json::Value bEntry(Json::objectValue);
+  Json::Value bCost(Json::objectValue);
+  bCost["input"] = 8.5;
+  bCost["output"] = 40.5;
+  bEntry["cost"] = bCost;
+  bedrock["us.anthropic.claude-fable-5"] = bEntry;
+  Json::Value bad(Json::objectValue);
+  Json::Value badEntry(Json::objectValue);
+  badEntry["name"] = "no cost";
+  bedrock["missing-cost"] = badEntry;
+  catalog["amazon-bedrock"] = bedrock;
+  int skipped = 0;
+  std::vector<CatalogModel> models = parsePiCatalog(catalog, &skipped);
+  CHECK_EQ(models.size(), static_cast<size_t>(2));
+  CHECK_EQ(skipped, 1);
+  CHECK_EQ(models[0].modelName, std::string("claude-fable-5"));
+  // Provider iteration is sorted: amazon-bedrock precedes openrouter, so the
+  // bedrock row is seen first and wins; openrouter's row folds into it.
+  CHECK_EQ(models[0].inputPerMillionMicros, static_cast<int64_t>(8500000));
+  CHECK_EQ(models[0].outputPerMillionMicros, static_cast<int64_t>(40500000));
+  CHECK_EQ(models[0].duplicates, 1);
+  CHECK_EQ(models[1].modelName, std::string("claude-fable-latest"));
+  CHECK_EQ(models[1].inputPerMillionMicros, static_cast<int64_t>(9000000));
 }
 
 void testDatabaseAndMigrations() {
@@ -927,15 +994,67 @@ void testStoresAndRouter() {
 
   PriceVersion price;
   price.modelPattern = "m1";
-  price.currency = "USD";
-  price.effectiveFrom = isoAfterSeconds(-60);
   price.inputPerMillionMicros = 1000000;
   price.outputPerMillionMicros = 2000000;
-  price.providerInputPerMillionMicros = 500000;
-  price.providerOutputPerMillionMicros = 1000000;
   PriceVersion storedPrice = accounting.createPriceVersion(price);
-  CHECK(accounting.findActivePrice("m1", "", nowIso()).has_value());
-  CHECK(!accounting.findActivePrice("other", "", nowIso()).has_value());
+  CHECK(accounting.findActivePrice("m1", nowIso()).has_value());
+  CHECK(!accounting.findActivePrice("other", nowIso()).has_value());
+  CHECK_EQ(storedPrice.effectiveCrons.size(), static_cast<size_t>(0));
+
+  // Effective crons are validated and bound for the admission minute; empty list stays active.
+  PriceVersion futurePrice;
+  futurePrice.modelPattern = "cron-model";
+  futurePrice.effectiveCrons = {"0 0 1 1 *"};
+  futurePrice.inputPerMillionMicros = 1000000;
+  PriceVersion storedCronPrice = accounting.createPriceVersion(futurePrice);
+  CHECK_EQ(storedCronPrice.effectiveCrons.size(), static_cast<size_t>(1));
+  auto loadedCron = accounting.getPriceVersion(storedCronPrice.id);
+  CHECK(loadedCron.has_value());
+  CHECK_EQ(loadedCron->effectiveCrons.size(), static_cast<size_t>(1));
+  CHECK_EQ(loadedCron->effectiveCrons[0], std::string("0 0 1 1 *"));
+  CHECK(!accounting.findActivePrice("cron-model", "2024-07-01T12:00:00.000Z").has_value());
+  CHECK(accounting.findActivePrice("cron-model", "2024-01-01T00:00:30.000Z").has_value());
+  PriceVersion badCron;
+  badCron.modelPattern = "bad";
+  badCron.effectiveCrons = {"not a cron"};
+  CHECK_API_ERROR(accounting.createPriceVersion(badCron), "invalid_argument");
+
+  // Catalog upsert: create once, then report unchanged, then bump on rate change.
+  CatalogModel catModel;
+  catModel.modelName = "gpt-catalog-model";
+  catModel.inputPerMillionMicros = 2500000;
+  catModel.outputPerMillionMicros = 10000000;
+  bool createdFlag = false, changedFlag = false;
+  PriceVersion up1 = accounting.upsertCatalogPrice(catModel, createdFlag, changedFlag);
+  CHECK(createdFlag);
+  CHECK(!changedFlag);
+  CHECK_EQ(up1.modelPattern, std::string("gpt-catalog-model"));
+  CHECK_EQ(up1.inputPerMillionMicros, static_cast<int64_t>(2500000));
+  bool createdFlag2 = false, changedFlag2 = false;
+  PriceVersion up2 = accounting.upsertCatalogPrice(catModel, createdFlag2, changedFlag2);
+  CHECK(!createdFlag2);
+  CHECK(!changedFlag2);
+  CHECK_EQ(up2.id, up1.id);
+  CHECK_EQ(up2.configVersion, up1.configVersion);
+  CatalogModel catModel2 = catModel;
+  catModel2.outputPerMillionMicros = 12000000;
+  bool createdFlag3 = false, changedFlag3 = false;
+  PriceVersion up3 = accounting.upsertCatalogPrice(catModel2, createdFlag3, changedFlag3);
+  CHECK(!createdFlag3);
+  CHECK(changedFlag3);
+  CHECK_EQ(up3.id, up1.id);
+  CHECK_EQ(up3.configVersion, up1.configVersion + 1);
+  CHECK_EQ(up3.outputPerMillionMicros, static_cast<int64_t>(12000000));
+  CHECK_EQ(accounting.listPriceVersions().size(), static_cast<size_t>(3));
+  int pagedTotal = 0;
+  auto page1 = accounting.listPriceVersionsPaged(2, 0, &pagedTotal);
+  CHECK_EQ(pagedTotal, 3);
+  CHECK_EQ(page1.size(), static_cast<size_t>(2));
+  auto page2 = accounting.listPriceVersionsPaged(2, 2, &pagedTotal);
+  CHECK_EQ(pagedTotal, 3);
+  CHECK_EQ(page2.size(), static_cast<size_t>(1));
+  auto page3 = accounting.listPriceVersionsPaged(2, 4, &pagedTotal);
+  CHECK_EQ(page3.size(), static_cast<size_t>(0));
 
   std::string reqId = rr.id;
   {
@@ -953,7 +1072,6 @@ void testStoresAndRouter() {
   si.usage.promptTokens = 10;
   si.usage.completionTokens = 5;
   si.actualMicros = 20;
-  si.providerCostMicros = 10;
   si.usageSource = "provider";
   si.requestStatus = "succeeded";
   si.finishReason = "stop";

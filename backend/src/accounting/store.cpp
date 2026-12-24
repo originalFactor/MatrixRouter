@@ -25,21 +25,34 @@ LedgerEntry ledgerFromRow(const SqlRow& r) {
   return e;
 }
 
+std::vector<std::string> parseCronList(const std::string& json) {
+  std::vector<std::string> out;
+  Json::Value v;
+  if (!tryParseJson(json, v) || !v.isArray()) return out;
+  for (const auto& item : v) {
+    if (item.isString()) {
+      std::string s = trim(item.asString());
+      if (!s.empty()) out.push_back(s);
+    }
+  }
+  return out;
+}
+
+std::string dumpCronList(const std::vector<std::string>& crons) {
+  Json::Value arr(Json::arrayValue);
+  for (const auto& c : crons) arr.append(c);
+  return dumpJson(arr);
+}
+
 PriceVersion priceFromRow(const SqlRow& r) {
   PriceVersion p;
   p.id = rowText(r, "id");
   p.modelPattern = rowText(r, "model_pattern");
-  p.provider = rowText(r, "provider");
-  p.currency = rowText(r, "currency", "USD");
-  p.effectiveFrom = rowText(r, "effective_from");
-  p.effectiveTo = rowText(r, "effective_to");
+  p.effectiveCrons = parseCronList(rowText(r, "effective_crons_json", "[]"));
   p.inputPerMillionMicros = rowInt(r, "input_per_million_micros");
   p.outputPerMillionMicros = rowInt(r, "output_per_million_micros");
   p.cacheReadPerMillionMicros = rowInt(r, "cache_read_per_million_micros");
   p.cacheWritePerMillionMicros = rowInt(r, "cache_write_per_million_micros");
-  p.providerInputPerMillionMicros = rowInt(r, "provider_input_per_million_micros");
-  p.providerOutputPerMillionMicros = rowInt(r, "provider_output_per_million_micros");
-  p.providerCacheReadPerMillionMicros = rowInt(r, "provider_cache_read_per_million_micros");
   p.configVersion = static_cast<int>(rowInt(r, "config_version", 1));
   p.createdAt = rowText(r, "created_at");
   p.updatedAt = rowText(r, "updated_at");
@@ -78,17 +91,20 @@ UsageRecord usageFromRow(const SqlRow& r) {
   u.reasoningTokens = rowInt(r, "reasoning_tokens");
   u.totalTokens = rowInt(r, "total_tokens");
   u.priceVersionId = rowText(r, "price_version_id");
-  u.providerCostMicros = rowInt(r, "provider_cost_micros");
   u.currency = rowText(r, "currency", "USD");
   u.createdAt = rowText(r, "created_at");
   return u;
 }
 
-int64_t parseMinuteUtcMs(const std::string& minute) {
-  // minute is YYYY-MM-DDTHH:MM
-  int year = 0, mon = 0, day = 0, hour = 0, min = 0;
-  if (std::sscanf(minute.c_str(), "%4d-%2d-%2dT%2d:%2d", &year, &mon, &day, &hour, &min) != 5) {
-    return 0;
+int64_t parseMinuteUtcMs(const std::string& ts) {
+  // ts is YYYY-MM-DDTHH:MM[:SS][.sss][Z]
+  int year = 0, mon = 0, day = 0, hour = 0, min = 0, sec = 0;
+  if (std::sscanf(ts.c_str(), "%4d-%2d-%2dT%2d:%2d:%2d", &year, &mon, &day, &hour, &min,
+                  &sec) != 6) {
+    if (std::sscanf(ts.c_str(), "%4d-%2d-%2dT%2d:%2d", &year, &mon, &day, &hour, &min) != 5) {
+      return 0;
+    }
+    sec = 0;
   }
   std::tm tm{};
   tm.tm_year = year - 1900;
@@ -96,13 +112,27 @@ int64_t parseMinuteUtcMs(const std::string& minute) {
   tm.tm_mday = day;
   tm.tm_hour = hour;
   tm.tm_min = min;
-  tm.tm_sec = 0;
+  tm.tm_sec = sec;
 #if defined(_WIN32)
   time_t t = _mkgmtime(&tm);
 #else
   time_t t = timegm(&tm);
 #endif
   return static_cast<int64_t>(t) * 1000;
+}
+
+void normalizeCronList(std::vector<std::string> in, std::vector<std::string>& out) {
+  // Callers may pass the same vector as input and output (out aliases in).
+  out.clear();
+  for (const auto& raw : in) {
+    std::string c = trim(raw);
+    if (c.empty()) continue;
+    cron::CronSpec spec;
+    if (!cron::parseCron(c, spec)) {
+      throw ApiError(400, "invalid_argument", "Invalid effective cron expression: " + c, {c});
+    }
+    if (std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
+  }
 }
 
 } // namespace
@@ -262,7 +292,7 @@ void AccountingStore::settle(const SettlementInput& input,
       "INSERT INTO usage_records(id, request_id, attempt_id, provider_account_id, provider_key_id, "
       "provider_usage_json, gateway_estimate_json, usage_source, prompt_tokens, completion_tokens, "
       "cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens, price_version_id, "
-      "provider_cost_micros, currency, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      "currency, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       {SqlValue::text(newId()), SqlValue::text(input.requestId),
        input.attemptId.empty() ? SqlValue::null() : SqlValue::text(input.attemptId),
        input.providerAccountId.empty() ? SqlValue::null()
@@ -278,8 +308,7 @@ void AccountingStore::settle(const SettlementInput& input,
        SqlValue::integer(input.usage.reasoningTokens),
        SqlValue::integer(input.usage.totalTokens()),
        input.priceVersionId.empty() ? SqlValue::null() : SqlValue::text(input.priceVersionId),
-       SqlValue::integer(input.providerCostMicros), SqlValue::text(currency),
-       SqlValue::text(now)});
+       SqlValue::text(currency), SqlValue::text(now)});
 
   db_.execute(
       "INSERT INTO billing_records(id, request_id, user_id, price_version_id, amount_micros, "
@@ -373,6 +402,21 @@ std::vector<PriceVersion> AccountingStore::listPriceVersions() {
   return out;
 }
 
+std::vector<PriceVersion> AccountingStore::listPriceVersionsPaged(int limit, int offset,
+                                                                  int* totalOut) {
+  if (totalOut) {
+    auto cnt = db_.queryOne("SELECT COUNT(*) AS c FROM price_versions");
+    *totalOut = cnt ? static_cast<int>(rowInt(*cnt, "c")) : 0;
+  }
+  auto rows = db_.query(
+      "SELECT * FROM price_versions ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?",
+      {SqlValue::integer(std::max(0, limit)), SqlValue::integer(std::max(0, offset))});
+  std::vector<PriceVersion> out;
+  out.reserve(rows.size());
+  for (const auto& r : rows) out.push_back(priceFromRow(r));
+  return out;
+}
+
 std::optional<PriceVersion> AccountingStore::getPriceVersion(const std::string& id) {
   auto row = db_.queryOne("SELECT * FROM price_versions WHERE id = ?", {SqlValue::text(id)});
   if (!row) return std::nullopt;
@@ -380,63 +424,50 @@ std::optional<PriceVersion> AccountingStore::getPriceVersion(const std::string& 
 }
 
 std::optional<PriceVersion> AccountingStore::findActivePrice(const std::string& model,
-                                                             const std::string& providerName,
                                                              const std::string& atIso) {
-  auto rows = db_.query(
-      "SELECT * FROM price_versions WHERE effective_from <= ? AND "
-      "(effective_to IS NULL OR effective_to = '' OR effective_to > ?)",
-      {SqlValue::text(atIso), SqlValue::text(atIso)});
-  std::optional<PriceVersion> best;
-  int bestScore = -1;
+  int64_t epochMs = parseMinuteUtcMs(atIso.empty() ? nowIso() : atIso);
+  if (epochMs == 0) {
+    epochMs = nowMs();
+  }
+  auto rows = db_.query("SELECT * FROM price_versions");
+  std::vector<PriceVersion> matching;
+  std::vector<std::string> patterns;
   for (const auto& r : rows) {
     PriceVersion p = priceFromRow(r);
     if (!globMatch(p.modelPattern, model)) continue;
-    if (!p.provider.empty() && p.provider != providerName) continue;
-    int score = 0;
-    if (!p.provider.empty()) score += 4;
-    score += (p.modelPattern.find('*') == std::string::npos) ? 2 : 1;
-    if (!best || score > bestScore ||
-        (score == bestScore && p.effectiveFrom > best->effectiveFrom)) {
-      best = p;
-      bestScore = score;
+    if (!p.effectiveCrons.empty()) {
+      bool active = false;
+      for (const auto& expr : p.effectiveCrons) {
+        cron::CronSpec spec;
+        if (cron::parseCron(expr, spec) && cron::cronMatches(spec, epochMs)) {
+          active = true;
+          break;
+        }
+      }
+      if (!active) continue;
     }
+    patterns.push_back(p.modelPattern);
+    matching.push_back(std::move(p));
   }
-  return best;
-}
-
-std::optional<PriceVersion> AccountingStore::findActivePriceAnyProvider(
-    const std::string& model, const std::string& atIso) {
-  auto rows = db_.query(
-      "SELECT * FROM price_versions WHERE effective_from <= ? AND "
-      "(effective_to IS NULL OR effective_to = '' OR effective_to > ?)",
-      {SqlValue::text(atIso), SqlValue::text(atIso)});
-  std::optional<PriceVersion> best;
-  int bestScore = -1;
-  for (const auto& r : rows) {
-    PriceVersion p = priceFromRow(r);
-    if (!globMatch(p.modelPattern, model)) continue;
-    int score = (p.modelPattern.find('*') == std::string::npos) ? 2 : 1;
-    if (p.provider.empty()) score += 1;
-    if (!best || score > bestScore ||
-        (score == bestScore && p.effectiveFrom > best->effectiveFrom)) {
-      best = p;
-      bestScore = score;
-    }
+  if (matching.empty()) return std::nullopt;
+  const std::string* bestPattern = longestPatternMatch(patterns, model);
+  if (!bestPattern) return std::nullopt;
+  for (auto& p : matching) {
+    if (p.modelPattern == *bestPattern) return p;
   }
-  return best;
+  return std::nullopt;
 }
 
 PriceVersion AccountingStore::createPriceVersion(const PriceVersion& p) {
   Transaction txn(db_);
   PriceVersion out = p;
   if (out.id.empty()) out.id = newId();
-  if (out.currency.empty()) out.currency = "USD";
-  if (out.effectiveFrom.empty()) out.effectiveFrom = nowIso();
-  if (out.modelPattern.empty()) throw ApiError(400, "invalid_argument", "model_pattern is required");
+  if (trim(out.modelPattern).empty()) {
+    throw ApiError(400, "invalid_argument", "model_pattern is required");
+  }
+  normalizeCronList(out.effectiveCrons, out.effectiveCrons);
   if (out.inputPerMillionMicros < 0 || out.outputPerMillionMicros < 0 ||
-      out.cacheReadPerMillionMicros < 0 || out.cacheWritePerMillionMicros < 0 ||
-      out.providerInputPerMillionMicros < 0 || out.providerOutputPerMillionMicros < 0 ||
-      out.providerCacheReadPerMillionMicros < 0) {
+      out.cacheReadPerMillionMicros < 0 || out.cacheWritePerMillionMicros < 0) {
     throw ApiError(400, "invalid_argument", "price rates must be non-negative");
   }
   std::string now = nowIso();
@@ -444,23 +475,16 @@ PriceVersion AccountingStore::createPriceVersion(const PriceVersion& p) {
   out.createdAt = now;
   out.updatedAt = now;
   db_.execute(
-      "INSERT INTO price_versions(id, model_pattern, provider, currency, effective_from, "
-      "effective_to, input_per_million_micros, output_per_million_micros, "
-      "cache_read_per_million_micros, cache_write_per_million_micros, "
-      "provider_input_per_million_micros, provider_output_per_million_micros, "
-      "provider_cache_read_per_million_micros, config_version, created_at, updated_at) "
-      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      "INSERT INTO price_versions(id, model_pattern, effective_crons_json, "
+      "input_per_million_micros, output_per_million_micros, cache_read_per_million_micros, "
+      "cache_write_per_million_micros, config_version, created_at, updated_at) "
+      "VALUES(?,?,?,?,?,?,?,?,?,?)",
       {SqlValue::text(out.id), SqlValue::text(out.modelPattern),
-       out.provider.empty() ? SqlValue::null() : SqlValue::text(out.provider),
-       SqlValue::text(out.currency), SqlValue::text(out.effectiveFrom),
-       out.effectiveTo.empty() ? SqlValue::null() : SqlValue::text(out.effectiveTo),
+       SqlValue::text(dumpCronList(out.effectiveCrons)),
        SqlValue::integer(out.inputPerMillionMicros),
        SqlValue::integer(out.outputPerMillionMicros),
        SqlValue::integer(out.cacheReadPerMillionMicros),
        SqlValue::integer(out.cacheWritePerMillionMicros),
-       SqlValue::integer(out.providerInputPerMillionMicros),
-       SqlValue::integer(out.providerOutputPerMillionMicros),
-       SqlValue::integer(out.providerCacheReadPerMillionMicros),
        SqlValue::integer(out.configVersion), SqlValue::text(out.createdAt),
        SqlValue::text(out.updatedAt)});
   txn.commit();
@@ -476,27 +500,98 @@ PriceVersion AccountingStore::updatePriceVersion(const std::string& id, const Pr
   out.configVersion = existing->configVersion + 1;
   out.createdAt = existing->createdAt;
   out.updatedAt = nowIso();
-  if (out.currency.empty()) out.currency = existing->currency;
-  if (out.effectiveFrom.empty()) out.effectiveFrom = existing->effectiveFrom;
+  if (trim(out.modelPattern).empty()) {
+    throw ApiError(400, "invalid_argument", "model_pattern is required");
+  }
+  normalizeCronList(out.effectiveCrons, out.effectiveCrons);
+  if (out.inputPerMillionMicros < 0 || out.outputPerMillionMicros < 0 ||
+      out.cacheReadPerMillionMicros < 0 || out.cacheWritePerMillionMicros < 0) {
+    throw ApiError(400, "invalid_argument", "price rates must be non-negative");
+  }
   db_.execute(
-      "UPDATE price_versions SET model_pattern=?, provider=?, currency=?, effective_from=?, "
-      "effective_to=?, input_per_million_micros=?, output_per_million_micros=?, "
+      "UPDATE price_versions SET model_pattern=?, effective_crons_json=?, "
+      "input_per_million_micros=?, output_per_million_micros=?, "
       "cache_read_per_million_micros=?, cache_write_per_million_micros=?, "
-      "provider_input_per_million_micros=?, provider_output_per_million_micros=?, "
-      "provider_cache_read_per_million_micros=?, config_version=?, updated_at=? WHERE id=?",
-      {SqlValue::text(out.modelPattern),
-       out.provider.empty() ? SqlValue::null() : SqlValue::text(out.provider),
-       SqlValue::text(out.currency), SqlValue::text(out.effectiveFrom),
-       out.effectiveTo.empty() ? SqlValue::null() : SqlValue::text(out.effectiveTo),
+      "config_version=?, updated_at=? WHERE id=?",
+      {SqlValue::text(out.modelPattern), SqlValue::text(dumpCronList(out.effectiveCrons)),
        SqlValue::integer(out.inputPerMillionMicros),
        SqlValue::integer(out.outputPerMillionMicros),
        SqlValue::integer(out.cacheReadPerMillionMicros),
        SqlValue::integer(out.cacheWritePerMillionMicros),
-       SqlValue::integer(out.providerInputPerMillionMicros),
-       SqlValue::integer(out.providerOutputPerMillionMicros),
-       SqlValue::integer(out.providerCacheReadPerMillionMicros),
        SqlValue::integer(out.configVersion), SqlValue::text(out.updatedAt), SqlValue::text(id)});
   txn.commit();
+  return out;
+}
+
+PriceVersion AccountingStore::upsertCatalogPrice(const CatalogModel& model, bool& created,
+                                                  bool& changed) {
+  created = false;
+  changed = false;
+  Transaction txn(db_);
+  if (trim(model.modelName).empty()) {
+    throw ApiError(400, "invalid_argument", "model_pattern is required");
+  }
+  // Exact-pattern lookup (like-for-like with the catalog model name).
+  auto row = db_.queryOne("SELECT * FROM price_versions WHERE model_pattern = ? LIMIT 1",
+                          {SqlValue::text(model.modelName)});
+  if (!row) {
+    PriceVersion out;
+    out.modelPattern = model.modelName;
+    out.inputPerMillionMicros = std::max<int64_t>(0, model.inputPerMillionMicros);
+    out.outputPerMillionMicros = std::max<int64_t>(0, model.outputPerMillionMicros);
+    out.cacheReadPerMillionMicros = std::max<int64_t>(0, model.cacheReadPerMillionMicros);
+    out.cacheWritePerMillionMicros = std::max<int64_t>(0, model.cacheWritePerMillionMicros);
+    out.id = newId();
+    std::string now = nowIso();
+    out.configVersion = 1;
+    out.createdAt = now;
+    out.updatedAt = now;
+    db_.execute(
+        "INSERT INTO price_versions(id, model_pattern, effective_crons_json, "
+        "input_per_million_micros, output_per_million_micros, cache_read_per_million_micros, "
+        "cache_write_per_million_micros, config_version, created_at, updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        {SqlValue::text(out.id), SqlValue::text(out.modelPattern), SqlValue::text("[]"),
+         SqlValue::integer(out.inputPerMillionMicros),
+         SqlValue::integer(out.outputPerMillionMicros),
+         SqlValue::integer(out.cacheReadPerMillionMicros),
+         SqlValue::integer(out.cacheWritePerMillionMicros),
+         SqlValue::integer(out.configVersion), SqlValue::text(out.createdAt),
+         SqlValue::text(out.updatedAt)});
+    txn.commit();
+    created = true;
+    return out;
+  }
+  PriceVersion existing = priceFromRow(*row);
+  // Only bump config_version/updated_at when a rate actually moved.
+  bool ratesChanged =
+      existing.inputPerMillionMicros != std::max<int64_t>(0, model.inputPerMillionMicros) ||
+      existing.outputPerMillionMicros != std::max<int64_t>(0, model.outputPerMillionMicros) ||
+      existing.cacheReadPerMillionMicros != std::max<int64_t>(0, model.cacheReadPerMillionMicros) ||
+      existing.cacheWritePerMillionMicros != std::max<int64_t>(0, model.cacheWritePerMillionMicros);
+  if (!ratesChanged) {
+    txn.commit();
+    return existing;
+  }
+  PriceVersion out = existing;
+  out.inputPerMillionMicros = std::max<int64_t>(0, model.inputPerMillionMicros);
+  out.outputPerMillionMicros = std::max<int64_t>(0, model.outputPerMillionMicros);
+  out.cacheReadPerMillionMicros = std::max<int64_t>(0, model.cacheReadPerMillionMicros);
+  out.cacheWritePerMillionMicros = std::max<int64_t>(0, model.cacheWritePerMillionMicros);
+  out.configVersion += 1;
+  out.updatedAt = nowIso();
+  db_.execute(
+      "UPDATE price_versions SET input_per_million_micros=?, output_per_million_micros=?, "
+      "cache_read_per_million_micros=?, cache_write_per_million_micros=?, config_version=?, "
+      "updated_at=? WHERE id=?",
+      {SqlValue::integer(out.inputPerMillionMicros),
+       SqlValue::integer(out.outputPerMillionMicros),
+       SqlValue::integer(out.cacheReadPerMillionMicros),
+       SqlValue::integer(out.cacheWritePerMillionMicros),
+       SqlValue::integer(out.configVersion), SqlValue::text(out.updatedAt),
+       SqlValue::text(out.id)});
+  txn.commit();
+  changed = true;
   return out;
 }
 
@@ -588,7 +683,7 @@ std::vector<StatsBucket> AccountingStore::queryTimeseries(int64_t fromMs, int64_
 
   auto usageRows = db_.query(
       "SELECT substr(created_at,1,16) AS minute, SUM(prompt_tokens) AS p, "
-      "SUM(completion_tokens) AS c, SUM(total_tokens) AS t, SUM(provider_cost_micros) AS pc "
+      "SUM(completion_tokens) AS c, SUM(total_tokens) AS t "
       "FROM usage_records WHERE created_at >= ? AND created_at < ? GROUP BY minute",
       {SqlValue::text(fromIso), SqlValue::text(toIso)});
   for (const auto& r : usageRows) {
@@ -597,7 +692,6 @@ std::vector<StatsBucket> AccountingStore::queryTimeseries(int64_t fromMs, int64_
     b->promptTokens += rowInt(r, "p");
     b->completionTokens += rowInt(r, "c");
     b->totalTokens += rowInt(r, "t");
-    b->providerCostMicros += rowInt(r, "pc");
   }
 
   auto billingRows = db_.query(
@@ -640,13 +734,12 @@ Json::Value AccountingStore::querySummary(int64_t fromMs, int64_t toMs) {
 
   auto usageRow = db_.queryOne(
       "SELECT COALESCE(SUM(prompt_tokens),0) AS p, COALESCE(SUM(completion_tokens),0) AS c, "
-      "COALESCE(SUM(total_tokens),0) AS t, COALESCE(SUM(provider_cost_micros),0) AS pc "
+      "COALESCE(SUM(total_tokens),0) AS t "
       "FROM usage_records WHERE created_at >= ? AND created_at < ?",
       {SqlValue::text(fromIso), SqlValue::text(toIso)});
   out["prompt_tokens"] = usageRow ? rowInt(*usageRow, "p") : 0;
   out["completion_tokens"] = usageRow ? rowInt(*usageRow, "c") : 0;
   out["total_tokens"] = usageRow ? rowInt(*usageRow, "t") : 0;
-  out["provider_cost_micros"] = usageRow ? rowInt(*usageRow, "pc") : 0;
 
   auto billingRow = db_.queryOne(
       "SELECT COALESCE(SUM(amount_micros),0) AS revenue FROM billing_records "

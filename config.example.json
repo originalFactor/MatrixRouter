@@ -40,7 +40,8 @@
     "summary_snippet_chars": 400
   },
   "accounting": {
-    "default_currency": "USD"
+    "default_currency": "USD",
+    "catalog_url": "https://pi.dev/api/models"
   },
   "admin": {
     "session_ttl_minutes": 720,

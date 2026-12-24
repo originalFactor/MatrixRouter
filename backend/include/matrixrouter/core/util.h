@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -76,5 +77,24 @@ std::string protocolErrorBody(const std::string& protocol, int status, const std
                               const std::string& code, const std::string& type = "");
 
 int64_t parseRetryAfterSeconds(const std::string& value, int64_t maxSeconds);
+
+namespace cron {
+// 5-field UTC cron (min hour dom month dow). Supports '*', lists, ranges and
+// '/step'; dow accepts 0-7 (0 and 7 are Sunday). dom/dow follow the standard
+// OR rule when both fields are restricted.
+struct CronSpec {
+  std::array<bool, 60> mins{};
+  std::array<bool, 24> hours{};
+  std::array<bool, 32> dom{};
+  std::array<bool, 13> month{};
+  std::array<bool, 7> dow{};
+  bool domRestricted = false;
+  bool dowRestricted = false;
+};
+
+bool parseCron(const std::string& expr, CronSpec& spec);
+// True when the UTC minute containing `epochMs` matches the spec.
+bool cronMatches(const CronSpec& spec, int64_t epochMs);
+} // namespace cron
 
 } // namespace mr

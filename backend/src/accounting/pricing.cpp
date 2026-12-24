@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -62,12 +63,6 @@ CostBreakdown computeUserCost(const UsageTokens& usage, const PriceVersion& pric
                      price.cacheReadPerMillionMicros, price.cacheWritePerMillionMicros);
 }
 
-CostBreakdown computeProviderCost(const UsageTokens& usage, const PriceVersion& price) {
-  return computeCost(usage, price.providerInputPerMillionMicros,
-                     price.providerOutputPerMillionMicros,
-                     price.providerCacheReadPerMillionMicros, 0);
-}
-
 int64_t estimateTokensForText(const std::string& text) {
   if (text.empty()) return 0;
   return static_cast<int64_t>((text.size() + 3) / 4);
@@ -103,6 +98,24 @@ bool globMatch(const std::string& pattern, const std::string& value) {
   }
   while (p < pattern.size() && pattern[p] == '*') p++;
   return p == pattern.size();
+}
+
+const std::string* longestPatternMatch(const std::vector<std::string>& patterns,
+                                       const std::string& value) {
+  const std::string* best = nullptr;
+  size_t bestLen = 0;
+  for (const auto& pattern : patterns) {
+    if (!globMatch(pattern, value)) continue;
+    size_t literal = 0;
+    for (char c : pattern) {
+      if (c != '*') ++literal;
+    }
+    if (!best || literal > bestLen) {
+      best = &pattern;
+      bestLen = literal;
+    }
+  }
+  return best;
 }
 
 } // namespace mr

@@ -66,19 +66,12 @@ const tokenSeries = computed(() => [
 
 const moneySeries = computed(() => [
   { name: t("dashboard.series.revenueMicros"), color: "#2563eb", values: buckets.value.map((b) => b.revenue_micros) },
-  { name: t("dashboard.series.providerCostMicros"), color: "#d97706", values: buckets.value.map((b) => b.provider_cost_micros) },
 ]);
 
 const successRate = computed(() => {
   const s = summary.value;
   if (!s || !s.requests) return "-";
   return `${((Number(s.succeeded) / Number(s.requests)) * 100).toFixed(1)}%`;
-});
-
-const marginMicros = computed(() => {
-  const s = summary.value;
-  if (!s) return 0;
-  return Number(s.revenue_micros || 0) - Number(s.provider_cost_micros || 0);
 });
 
 const chartLoading = computed(() => loading.value && !buckets.value.length);
@@ -180,11 +173,6 @@ onUnmounted(() => {
         :value="fmtMicros(summary?.revenue_micros)"
         :hint="t('dashboard.settledBilling')"
       />
-      <StatCard
-        :label="t('dashboard.providerCost')"
-        :value="fmtMicros(summary?.provider_cost_micros)"
-        :hint="t('dashboard.margin', { margin: fmtMicros(marginMicros) })"
-      />
     </div>
 
     <div class="grid gap-6 lg:grid-cols-2">
@@ -235,7 +223,7 @@ onUnmounted(() => {
 
     <Card>
       <CardHeader>
-        <CardTitle>{{ t("dashboard.revenueVsCost") }}</CardTitle>
+        <CardTitle>{{ t("dashboard.revenueOverTime") }}</CardTitle>
         <CardDescription>{{ t("dashboard.microsNote") }}</CardDescription>
       </CardHeader>
       <CardContent class="grid gap-3">

@@ -32,7 +32,7 @@ stateDiagram-v2
 ## 2. 请求执行顺序
 
 1. 校验网关 API key（hash 查找、active、用户 active）、请求体大小、JSON、协议与模型；按协议解析为统一请求（不支持的字段在此拒绝）。
-2. 生成 `request_id`、`trace_id`；解析价格版本（请求开始时绑定 `price_version_id`，后续费率变更不影响该请求）；估算预留额；检查用户并发配额与全局并发上限；在单个事务内：扣减可用余额（reserve 分录）、写 `request_records(status=reserved)`。
+2. 生成 `request_id`、`trace_id`；解析价格版本（按模型最长匹配并校验生效 CRON，请求开始时绑定 `price_version_id`，后续费率变更不影响该请求）；估算预留额；检查用户并发配额与全局并发上限；在单个事务内：扣减可用余额（reserve 分录）、写 `request_records(status=reserved)`。
 3. 同步 `on_request` 插件 hooks（在 worker 线程执行，不在 Drogon event loop）；鉴权/策略类插件失败 fail-closed。插件可通过 `GW_CAP_REQUEST_HEADER_MODIFY` 追加/删除上游请求头，宿主拒绝修改 `authorization`、`x-api-key`、`host`、`content-length`、`cookie`。
 4. 生成候选：按用户路由策略（作用域最具体优先）→ 能力/模型过滤 → 账户优先级 → 同优先级按权重随机 → key 池（active、未冷却；同 key 权重随机）。候选只含账户/模板/key ID，不含明文 key。
 5. 同步 `on_upstream_select`（仅 `GW_CAP_CANDIDATE_SELECT` 可修改选择；索引必须 `< candidate_count`，否则按插件错误处理）。宿主验证插件不能扩大候选集或绕过策略。
@@ -42,8 +42,8 @@ stateDiagram-v2
    - 流式：开始向客户端交付响应（提交边界），增量解码事件 → 归一化事件 → 客户端协议事件 → 有界队列；队列满时暂停读取上游（背压）。
 8. 终态：`ExecutionFinalizer` 在互斥保护下只执行一次结算事务：
    - 释放预留（`release` +reserve）并按实际费用扣款（`charge` -actual，允许余额为负）；
-   - 写 `usage_records`（供应商 usage JSON、网关估算 JSON、`usage_source`、绑定的 `price_version_id`、`provider_cost_micros`）；
-   - 写 `billing_records`（用户扣费，独立于供应商成本）；
+   - 写 `usage_records`（供应商 usage JSON、网关估算 JSON、`usage_source`、绑定的 `price_version_id`）；
+   - 写 `billing_records`（用户扣费）；
    - 成功时在同一事务提交会话状态（追加消息/压缩结果）；
    - 更新 `request_records` 终态、释放并发槽位。
 

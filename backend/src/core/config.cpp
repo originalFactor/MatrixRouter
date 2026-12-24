@@ -463,6 +463,8 @@ Config Config::load(const std::string& path) {
   loadSession(root["session"], cfg.session);
   cfg.accounting.default_currency =
       jsonString(root["accounting"], "default_currency", cfg.accounting.default_currency);
+  cfg.accounting.catalog_url =
+      jsonString(root["accounting"], "catalog_url", cfg.accounting.catalog_url);
   loadAdmin(root["admin"], cfg.admin);
   loadPlugins(root["plugins"], cfg.plugins);
   loadRetention(root["retention"], cfg.retention);
@@ -488,7 +490,8 @@ Config Config::load(const std::string& path) {
                   {"enabled", "ttl_hours", "cleanup_interval_seconds",
                    "compaction_threshold_tokens", "keep_recent_tokens", "summary_snippet_chars"},
                   "session.", cfg.unknown_keys);
-  warnUnknownKeys(root["accounting"], {"default_currency"}, "accounting.", cfg.unknown_keys);
+  warnUnknownKeys(root["accounting"], {"default_currency", "catalog_url"}, "accounting.",
+                  cfg.unknown_keys);
   warnUnknownKeys(root["admin"],
                   {"session_ttl_minutes", "invite_ttl_hours", "bootstrap_username",
                    "bootstrap_password_env", "login_rate_limit_per_minute",
@@ -619,6 +622,7 @@ Json::Value Config::toJson() const {
   root["session"] = sess;
 
   root["accounting"]["default_currency"] = accounting.default_currency;
+  root["accounting"]["catalog_url"] = accounting.catalog_url;
   root["admin"]["session_ttl_minutes"] = admin.session_ttl_minutes;
   root["admin"]["invite_ttl_hours"] = admin.invite_ttl_hours;
   root["admin"]["bootstrap_username"] = admin.bootstrap_username;

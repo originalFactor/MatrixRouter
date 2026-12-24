@@ -2,23 +2,21 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace mr {
 
 struct PriceVersion {
   std::string id;
   std::string modelPattern;
-  std::string provider; // empty = any provider
-  std::string currency = "USD";
-  std::string effectiveFrom;
-  std::string effectiveTo;
+  // 5-field UTC cron expressions (min hour dom month dow). A request matches
+  // only when at least one expression matches its admission minute; an empty
+  // list means always active.
+  std::vector<std::string> effectiveCrons;
   int64_t inputPerMillionMicros = 0;
   int64_t outputPerMillionMicros = 0;
   int64_t cacheReadPerMillionMicros = 0;
   int64_t cacheWritePerMillionMicros = 0;
-  int64_t providerInputPerMillionMicros = 0;
-  int64_t providerOutputPerMillionMicros = 0;
-  int64_t providerCacheReadPerMillionMicros = 0;
   int configVersion = 1;
   std::string createdAt;
   std::string updatedAt;
@@ -44,10 +42,8 @@ struct CostBreakdown {
 // ceil(tokens * ratePerMillionMicros / 1_000_000) with overflow safety.
 int64_t microsForTokens(int64_t tokens, int64_t ratePerMillionMicros);
 
-// User charge (sell rates). cacheRead/cacheWrite are subsets of promptTokens.
+// User charge. cacheRead/cacheWrite are subsets of promptTokens.
 CostBreakdown computeUserCost(const UsageTokens& usage, const PriceVersion& price);
-// Provider cost (buy rates); separate from user billing.
-CostBreakdown computeProviderCost(const UsageTokens& usage, const PriceVersion& price);
 
 int64_t estimateTokensForText(const std::string& text); // ceil(utf8_bytes / 4)
 int64_t estimateReserveMicros(const PriceVersion& price, int64_t promptTokensEstimate,
@@ -55,5 +51,10 @@ int64_t estimateReserveMicros(const PriceVersion& price, int64_t promptTokensEst
 
 // Glob match supporting '*' wildcards only.
 bool globMatch(const std::string& pattern, const std::string& value);
+
+// Longest-match selection: among patterns matching `value`, the pattern with
+// the most literal (non-'*') characters wins. Returns nullptr when none match.
+const std::string* longestPatternMatch(const std::vector<std::string>& patterns,
+                                       const std::string& value);
 
 } // namespace mr
