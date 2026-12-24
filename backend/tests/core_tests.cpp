@@ -4497,7 +4497,13 @@ void testReview11LifecycleAndRedaction() {
     s2.join();
     std::atomic<int> ran{0};
     CHECK(w->post([]() { throw std::runtime_error("job boom"); }));
+    // A throwing synchronous job must surface as threw (not plain completed),
+    // so callers fail closed instead of reading an unwritten result box.
+    auto boom = w->runOutcome([]() { throw std::runtime_error("sync boom"); }, 2000);
+    CHECK(boom.completed);
+    CHECK(boom.threw);
     auto oc = w->runOutcome([&ran]() { ran.fetch_add(1); }, 2000);
+    CHECK(!oc.threw);
     CHECK(oc.completed);
     CHECK_EQ(ran.load(), 1);
     std::thread stop1([w]() { w->stop(); });

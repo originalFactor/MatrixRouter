@@ -264,6 +264,7 @@ class PluginJsWorker {
     bool completed = false; // fn finished (it may still have failed internally)
     bool queued = false;    // never started (queue full / worker stopping)
     bool timedOut = false;  // started but exceeded the wait deadline
+    bool threw = false;     // fn threw a C++ exception (result box unwritten)
   };
   bool run(const std::function<void()>& fn, int timeoutMs,
            std::function<bool()> yieldable = nullptr,
