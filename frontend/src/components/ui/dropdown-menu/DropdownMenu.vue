@@ -1,10 +1,10 @@
-<script setup>
+<script setup lang="ts">
 import { DropdownMenuRoot, useForwardPropsEmits } from "reka-ui";
 
 const props = defineProps({
   defaultOpen: { type: Boolean, required: false },
   open: { type: Boolean, required: false },
-  dir: { type: String, required: false },
+  dir: { type: null, required: false },
   modal: { type: Boolean, required: false },
   unmountOnHide: { type: Boolean, required: false },
 });

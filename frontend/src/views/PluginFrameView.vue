@@ -1,6 +1,6 @@
-<script setup>
+<script setup lang="ts">
 import { computed } from "vue";
-import { pluginIdFromPath, PLUGIN_NAVS } from "../store.js";
+import { pluginIdFromPath, PLUGIN_NAVS } from "../store";
 
 const pluginId = computed(() => pluginIdFromPath());
 const entry = computed(() => `/plugins/${encodeURIComponent(pluginId.value)}/index.html`);

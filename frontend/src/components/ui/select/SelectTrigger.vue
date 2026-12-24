@@ -1,4 +1,4 @@
-<script setup>
+<script setup lang="ts">
 import { ChevronDownIcon } from "@lucide/vue";
 import { reactiveOmit } from "@vueuse/core";
 import { cn } from "cn";
@@ -8,7 +8,7 @@ const props = defineProps({
   disabled: { type: Boolean, required: false },
   reference: { type: null, required: false },
   asChild: { type: Boolean, required: false },
-  as: { type: [String, Object, Function], required: false },
+  as: { type: null, required: false },
   class: {
     type: [Boolean, null, String, Object, Array],
     required: false,

@@ -1,9 +1,11 @@
-<script setup>
+<script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { CircleAlertIcon, RefreshCwIcon } from "@lucide/vue";
-import { api, fmtClock, fmtMicros, fmtNumber } from "../api.js";
-import { t } from "../i18n.js";
-import { toast } from "../store.js";
+import { api, fmtClock, fmtMicros, fmtNumber } from "../api";
+import type { StatsBucket, StatsSummary } from "../types/api";
+import type { ChartSeries } from "../components/LineChart.vue";
+import { t } from "../i18n";
+import { toast } from "../store";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -19,14 +21,14 @@ import StatCard from "../components/StatCard.vue";
 import LineChart from "../components/LineChart.vue";
 
 const rangeHours = ref(24);
-const summary = ref(null);
-const buckets = ref([]);
+const summary = ref<StatsSummary | null>(null);
+const buckets = ref<StatsBucket[]>([]);
 const loading = ref(false);
-const lastUpdated = ref(null);
+const lastUpdated = ref<Date | null>(null);
 const error = ref("");
-let timer = null;
+let timer: number | null = null;
 
-const rangeOptions = [
+const rangeOptions: Array<{ hours: number; labelKey: string }> = [
   { hours: 24, labelKey: "dashboard.range24" },
   { hours: 6, labelKey: "dashboard.range6" },
   { hours: 1, labelKey: "dashboard.range1" },
@@ -52,19 +54,19 @@ const lastUpdatedText = computed(() =>
 
 const labels = computed(() => buckets.value.map((b) => fmtClock(new Date(b.start).getTime())));
 
-const requestSeries = computed(() => [
+const requestSeries = computed<ChartSeries[]>(() => [
   { name: t("dashboard.series.succeeded"), color: "#2563eb", values: buckets.value.map((b) => b.succeeded) },
   { name: t("dashboard.series.failed"), color: "#dc2626", values: buckets.value.map((b) => b.failed) },
   { name: t("dashboard.series.cancelled"), color: "#d97706", values: buckets.value.map((b) => b.cancelled) },
   { name: t("dashboard.series.partial"), color: "#16a34a", values: buckets.value.map((b) => b.partial) },
 ]);
 
-const tokenSeries = computed(() => [
+const tokenSeries = computed<ChartSeries[]>(() => [
   { name: t("dashboard.series.promptTokens"), color: "#2563eb", values: buckets.value.map((b) => b.prompt_tokens) },
   { name: t("dashboard.series.completionTokens"), color: "#16a34a", values: buckets.value.map((b) => b.completion_tokens) },
 ]);
 
-const moneySeries = computed(() => [
+const moneySeries = computed<ChartSeries[]>(() => [
   { name: t("dashboard.series.revenueMicros"), color: "#2563eb", values: buckets.value.map((b) => b.revenue_micros) },
 ]);
 
@@ -81,13 +83,15 @@ async function load() {
   error.value = "";
   try {
     const [sum, ts] = await Promise.all([
-      api(`/api/stats/summary?range_hours=${rangeHours.value}`),
-      api(`/api/stats/timeseries?range_hours=${rangeHours.value}&bucket_minutes=${bucketMinutes.value}`),
+      api<StatsSummary>(`/api/stats/summary?range_hours=${rangeHours.value}`),
+      api<{ buckets?: StatsBucket[] }>(
+        `/api/stats/timeseries?range_hours=${rangeHours.value}&bucket_minutes=${bucketMinutes.value}`,
+      ),
     ]);
     summary.value = sum;
     buckets.value = ts.buckets || [];
     lastUpdated.value = new Date();
-  } catch (e) {
+  } catch (e: any) {
     error.value = e.message || t("dashboard.loadError");
     toast(error.value, "error");
   } finally {
@@ -95,7 +99,7 @@ async function load() {
   }
 }
 
-function selectRange(hours) {
+function selectRange(hours: number): void {
   rangeHours.value = hours;
   load();
 }

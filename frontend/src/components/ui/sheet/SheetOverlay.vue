@@ -1,4 +1,4 @@
-<script setup>
+<script setup lang="ts">
 import { reactiveOmit } from "@vueuse/core";
 import { cn } from "cn";
 import { DialogOverlay } from "reka-ui";
@@ -6,7 +6,7 @@ import { DialogOverlay } from "reka-ui";
 const props = defineProps({
   forceMount: { type: Boolean, required: false },
   asChild: { type: Boolean, required: false },
-  as: { type: [String, Object, Function], required: false },
+  as: { type: null, required: false },
   class: {
     type: [Boolean, null, String, Object, Array],
     required: false,

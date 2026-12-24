@@ -1,4 +1,4 @@
-<script setup>
+<script setup lang="ts">
 import { XIcon } from "@lucide/vue";
 import { reactiveOmit } from "@vueuse/core";
 import { cn } from "cn";
@@ -16,7 +16,7 @@ const props = defineProps({
   forceMount: { type: Boolean, required: false },
   disableOutsidePointerEvents: { type: Boolean, required: false },
   asChild: { type: Boolean, required: false },
-  as: { type: [String, Object, Function], required: false },
+  as: { type: null, required: false },
   class: {
     type: [Boolean, null, String, Object, Array],
     required: false,
@@ -53,7 +53,8 @@ const forwarded = useForwardPropsEmits(delegatedProps, emits);
         @pointer-down-outside="
           (event) => {
             const originalEvent = event.detail.originalEvent;
-            const target = originalEvent.target;
+            const target = originalEvent.target as HTMLElement | null;
+            if (!target) return;
             if (
               originalEvent.offsetX > target.clientWidth ||
               originalEvent.offsetY > target.clientHeight

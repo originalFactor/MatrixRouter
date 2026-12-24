@@ -1,7 +1,12 @@
-import { localeTag, t } from "./i18n.js";
+import { localeTag, t } from "./i18n";
+
+export type StatusTone = "success" | "warning" | "destructive" | "neutral";
 
 export class ApiError extends Error {
-  constructor(message, status, code) {
+  status: number;
+  code: string;
+
+  constructor(message: string, status: number, code: string) {
     super(message);
     this.name = "ApiError";
     this.status = status;
@@ -9,10 +14,15 @@ export class ApiError extends Error {
   }
 }
 
-export async function api(path, { method = "GET", body } = {}) {
-  const headers = {};
+export interface ApiOptions {
+  method?: string;
+  body?: unknown;
+}
+
+export async function api<T = unknown>(path: string, { method = "GET", body }: ApiOptions = {}): Promise<T> {
+  const headers: Record<string, string> = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  let res;
+  let res: Response;
   try {
     res = await fetch(path, {
       method,
@@ -24,7 +34,7 @@ export async function api(path, { method = "GET", body } = {}) {
     throw new ApiError(t("api.networkError"), 0, "network_error");
   }
   const text = await res.text();
-  let data = null;
+  let data: unknown = null;
   if (text) {
     try {
       data = JSON.parse(text);
@@ -33,19 +43,19 @@ export async function api(path, { method = "GET", body } = {}) {
     }
   }
   if (!res.ok) {
-    const err = data?.error || {};
+    const err = ((data as { error?: { message?: string; code?: string } } | null)?.error) || {};
     throw new ApiError(err.message || t("api.requestFailed", { status: res.status }), res.status, err.code || "");
   }
-  return data;
+  return data as T;
 }
 
-export function fmtNumber(n) {
+export function fmtNumber(n: unknown): string {
   if (n === null || n === undefined || Number.isNaN(Number(n))) return "-";
   return Number(n).toLocaleString(localeTag());
 }
 
 // Micros are 1e-6 currency units. Show up to 4 decimals for readable billing.
-export function fmtMicros(micros, currency = "USD") {
+export function fmtMicros(micros: unknown, currency = "USD"): string {
   if (micros === null || micros === undefined) return "-";
   const value = Number(micros) / 1_000_000;
   const sign = value < 0 ? "-" : "";
@@ -57,7 +67,7 @@ export function fmtMicros(micros, currency = "USD") {
 
 // Prices are stored as integer micros per 1M tokens (1 USD = 1,000,000 micros).
 // Display them as a plain decimal USD amount per 1M tokens.
-export function fmtUsdRateFromMicros(micros) {
+export function fmtUsdRateFromMicros(micros: unknown): string {
   if (micros === null || micros === undefined) return "-";
   const n = Number(micros);
   if (!Number.isFinite(n)) return "-";
@@ -69,35 +79,35 @@ export function fmtUsdRateFromMicros(micros) {
 }
 
 // Parse a plain decimal USD amount per 1M tokens into integer micros.
-export function parseUsdRateToMicros(value) {
+export function parseUsdRateToMicros(value: unknown): number {
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return 0;
   return Math.round(n * 1_000_000);
 }
 
-export function fmtTime(iso) {
+export function fmtTime(iso: string | null | undefined): string {
   if (!iso) return "-";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString(localeTag());
 }
 
-export function fmtClock(ms) {
+export function fmtClock(ms: number): string {
   const d = new Date(ms);
   return d.toLocaleTimeString(localeTag(), { hour: "2-digit", minute: "2-digit" });
 }
 
-export function parseJsonField(value, fallback = {}) {
+export function parseJsonField(value: unknown, fallback: unknown = {}): unknown {
   if (value === null || value === undefined) return fallback;
   if (typeof value === "object") return value;
   try {
-    return JSON.parse(value);
+    return JSON.parse(String(value));
   } catch {
     return value;
   }
 }
 
-export function parseJsonText(text, fallback = {}) {
+export function parseJsonText(text: string, fallback: unknown = {}): unknown {
   if (!text || !text.trim()) return fallback;
   try {
     return JSON.parse(text);
@@ -106,7 +116,7 @@ export function parseJsonText(text, fallback = {}) {
   }
 }
 
-export function protocolLabel(protocol) {
+export function protocolLabel(protocol: string | null | undefined): string {
   switch (protocol) {
     case "openai_chat":
     case "openai_responses":
@@ -117,10 +127,12 @@ export function protocolLabel(protocol) {
   }
 }
 
-export function statusTone(status) {
-  if (["active", "succeeded", "completed", "ok", "loaded"].includes(status)) return "success";
-  if (["invited", "pending", "partial", "leased", "in_progress"].includes(status)) return "warning";
-  if (["failed", "disabled", "revoked", "cancelled", "error", "invalid", "frozen", "closed"].includes(status)) {
+export function statusTone(status: string | null | undefined): StatusTone {
+  if (["active", "succeeded", "completed", "ok", "loaded"].includes(status || "")) return "success";
+  if (["invited", "pending", "partial", "leased", "in_progress"].includes(status || "")) return "warning";
+  if (
+    ["failed", "disabled", "revoked", "cancelled", "error", "invalid", "frozen", "closed"].includes(status || "")
+  ) {
     return "destructive";
   }
   return "neutral";

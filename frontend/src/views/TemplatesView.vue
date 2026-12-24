@@ -1,10 +1,11 @@
-<script setup>
+<script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
-import { api, parseJsonText, protocolLabel } from "../api.js";
-import { enumLabel, t } from "../i18n.js";
-import { toast } from "../store.js";
-import { confirmDialog } from "../lib/confirm.js";
+import { api, parseJsonText, protocolLabel } from "../api";
+import type { ProviderTemplate } from "../types/api";
+import { enumLabel, t } from "../i18n";
+import { toast } from "../store";
+import { confirmDialog } from "../lib/confirm";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -35,10 +36,19 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import StatusBadge from "../components/StatusBadge.vue";
 
-const templates = ref([]);
+const templates = ref<ProviderTemplate[]>([]);
 const busy = ref(false);
 
-const tplForm = reactive({
+const tplForm = reactive<{
+  id: string;
+  name: string;
+  protocol: string;
+  base_url: string;
+  auth_style: string;
+  model_mapping: string;
+  capabilities: string;
+  nonsecret_headers: string;
+}>({
   id: "",
   name: "",
   protocol: "openai_chat",
@@ -49,16 +59,16 @@ const tplForm = reactive({
   nonsecret_headers: "{}",
 });
 
-async function load() {
+async function load(): Promise<void> {
   try {
-    const res = await api("/api/provider-templates");
+    const res = await api<{ templates?: ProviderTemplate[] }>("/api/provider-templates");
     templates.value = res.templates || [];
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-function resetTemplateForm() {
+function resetTemplateForm(): void {
   Object.assign(tplForm, {
     id: "",
     name: "",
@@ -71,7 +81,7 @@ function resetTemplateForm() {
   });
 }
 
-function editTemplate(tpl) {
+function editTemplate(tpl: ProviderTemplate): void {
   Object.assign(tplForm, {
     id: tpl.id,
     name: tpl.name,
@@ -84,7 +94,7 @@ function editTemplate(tpl) {
   });
 }
 
-async function saveTemplate() {
+async function saveTemplate(): Promise<void> {
   busy.value = true;
   try {
     const body = {
@@ -106,14 +116,14 @@ async function saveTemplate() {
     }
     resetTemplateForm();
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     busy.value = false;
   }
 }
 
-async function deleteTemplate(tpl) {
+async function deleteTemplate(tpl: ProviderTemplate): Promise<void> {
   const ok = await confirmDialog({
     title: t("providers.templateDeleteConfirm", { name: tpl.name }),
     confirmText: t("common.delete"),
@@ -124,7 +134,7 @@ async function deleteTemplate(tpl) {
     toast(t("providers.templateDeleted"), "success");
     if (tplForm.id === tpl.id) resetTemplateForm();
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }

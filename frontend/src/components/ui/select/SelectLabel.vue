@@ -1,11 +1,11 @@
-<script setup>
+<script setup lang="ts">
 import { cn } from "cn";
 import { SelectLabel } from "reka-ui";
 
 const props = defineProps({
   for: { type: String, required: false },
   asChild: { type: Boolean, required: false },
-  as: { type: [String, Object, Function], required: false },
+  as: { type: null, required: false },
   class: {
     type: [Boolean, null, String, Object, Array],
     required: false,

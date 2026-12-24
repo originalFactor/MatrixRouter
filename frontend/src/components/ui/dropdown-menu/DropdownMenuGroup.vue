@@ -1,9 +1,9 @@
-<script setup>
+<script setup lang="ts">
 import { DropdownMenuGroup } from "reka-ui";
 
 const props = defineProps({
   asChild: { type: Boolean, required: false },
-  as: { type: [String, Object, Function], required: false },
+  as: { type: null, required: false },
 });
 </script>
 

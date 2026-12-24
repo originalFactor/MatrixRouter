@@ -1,4 +1,4 @@
-<script setup>
+<script setup lang="ts">
 import { reactiveOmit } from "@vueuse/core";
 import { cn } from "cn";
 import { SwitchRoot, SwitchThumb, useForwardPropsEmits } from "reka-ui";
@@ -12,7 +12,7 @@ const props = defineProps({
   trueValue: { type: Boolean, required: false },
   falseValue: { type: Boolean, required: false },
   asChild: { type: Boolean, required: false },
-  as: { type: [String, Object, Function], required: false },
+  as: { type: null, required: false },
   name: { type: String, required: false },
   required: { type: Boolean, required: false },
   class: {

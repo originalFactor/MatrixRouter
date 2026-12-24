@@ -1,10 +1,11 @@
-<script setup>
+<script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
-import { api, fmtMicros, fmtTime, parseJsonText, protocolLabel } from "../api.js";
-import { enumLabel, t } from "../i18n.js";
-import { toast } from "../store.js";
-import { confirmDialog } from "../lib/confirm.js";
+import { api, fmtMicros, fmtTime, parseJsonText, protocolLabel } from "../api";
+import type { ProviderAccount, ProviderTemplate } from "../types/api";
+import { enumLabel, t } from "../i18n";
+import { toast } from "../store";
+import { confirmDialog } from "../lib/confirm";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -35,13 +36,24 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import StatusBadge from "../components/StatusBadge.vue";
 
-const templates = ref([]);
-const accounts = ref([]);
+const templates = ref<ProviderTemplate[]>([]);
+const accounts = ref<ProviderAccount[]>([]);
 const selectedId = ref("");
-const detail = ref(null);
+const detail = ref<ProviderAccount | null>(null);
 const busy = ref(false);
 
-const accountForm = reactive({
+interface AccountForm {
+  id: string;
+  template_id: string;
+  name: string;
+  endpoint: string;
+  priority: number;
+  weight: number;
+  status: string;
+  nonsecret_config: string;
+}
+
+const accountForm = reactive<AccountForm>({
   id: "",
   template_id: "",
   name: "",
@@ -54,11 +66,11 @@ const accountForm = reactive({
 
 const keyForm = reactive({ name: "default", secret: "", weight: 1 });
 
-async function load() {
+async function load(): Promise<void> {
   try {
     const [tplRes, acctRes] = await Promise.all([
-      api("/api/provider-templates"),
-      api("/api/provider-accounts"),
+      api<{ templates?: ProviderTemplate[] }>("/api/provider-templates"),
+      api<{ accounts?: ProviderAccount[] }>("/api/provider-accounts"),
     ]);
     templates.value = (tplRes.templates || []).filter((tpl) => tpl.id !== "default");
     accounts.value = acctRes.accounts || [];
@@ -66,21 +78,21 @@ async function load() {
       accountForm.template_id = templates.value[0]?.id || "";
     }
     if (selectedId.value) await loadDetail();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-async function loadDetail() {
+async function loadDetail(): Promise<void> {
   if (!selectedId.value) return;
   try {
-    detail.value = await api(`/api/provider-accounts/${selectedId.value}`);
-  } catch (e) {
+    detail.value = await api<ProviderAccount>(`/api/provider-accounts/${selectedId.value}`);
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-async function selectAccount(id) {
+async function selectAccount(id: string): Promise<void> {
   selectedId.value = id;
   await loadDetail();
   const a = detail.value;
@@ -95,7 +107,7 @@ async function selectAccount(id) {
   accountForm.nonsecret_config = JSON.stringify(a.nonsecret_config || {}, null, 2);
 }
 
-function resetAccountForm() {
+function resetAccountForm(): void {
   Object.assign(accountForm, {
     id: "",
     template_id: templates.value[0]?.id || "",
@@ -108,7 +120,7 @@ function resetAccountForm() {
   });
 }
 
-async function saveAccount() {
+async function saveAccount(): Promise<void> {
   busy.value = true;
   try {
     const body = {
@@ -121,25 +133,25 @@ async function saveAccount() {
       nonsecret_config: parseJsonText(accountForm.nonsecret_config, {}),
     };
     if (!body.template_id || !body.name) throw new Error(t("providers.templateAndNameRequired"));
-    let res;
+    let res: { id: string };
     if (accountForm.id) {
-      res = await api(`/api/provider-accounts/${accountForm.id}`, { method: "PATCH", body });
+      res = await api<{ id: string }>(`/api/provider-accounts/${accountForm.id}`, { method: "PATCH", body });
       toast(t("providers.accountUpdated"), "success");
     } else {
-      res = await api("/api/provider-accounts", { method: "POST", body });
+      res = await api<{ id: string }>("/api/provider-accounts", { method: "POST", body });
       toast(t("providers.accountCreated"), "success");
       selectedId.value = res.id;
     }
     await load();
     await loadDetail();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     busy.value = false;
   }
 }
 
-async function deleteAccount(a) {
+async function deleteAccount(a: ProviderAccount): Promise<void> {
   const ok = await confirmDialog({
     title: t("providers.accountDeleteConfirm", { name: a.name }),
     confirmText: t("common.delete"),
@@ -154,43 +166,43 @@ async function deleteAccount(a) {
       resetAccountForm();
     }
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-async function addKey() {
+async function addKey(): Promise<void> {
   if (!selectedId.value || !keyForm.secret.trim()) {
     toast(t("providers.secretRequired"), "error");
     return;
   }
   busy.value = true;
   try {
-    const res = await api(`/api/provider-accounts/${selectedId.value}/keys`, {
+    const res = await api<{ prefix: string }>(`/api/provider-accounts/${selectedId.value}/keys`, {
       method: "POST",
       body: { name: keyForm.name || "default", secret: keyForm.secret.trim(), weight: Number(keyForm.weight) },
     });
     keyForm.secret = "";
     toast(t("providers.keyAdded", { prefix: res.prefix }), "success");
     await loadDetail();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     busy.value = false;
   }
 }
 
-async function setKeyStatus(k, status) {
+async function setKeyStatus(k: { id: string }, status: string): Promise<void> {
   try {
     await api(`/api/provider-keys/${k.id}`, { method: "PATCH", body: { status } });
     toast(t("providers.keyStatusChanged", { status: enumLabel("status", status) }), "success");
     await loadDetail();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-async function deleteKey(k) {
+async function deleteKey(k: { id: string; name: string; prefix: string }): Promise<void> {
   const ok = await confirmDialog({
     title: t("providers.keyDeleteConfirm", { name: k.name, prefix: k.prefix }),
     confirmText: t("common.delete"),
@@ -200,15 +212,15 @@ async function deleteKey(k) {
     await api(`/api/provider-keys/${k.id}`, { method: "DELETE" });
     toast(t("providers.keyDeleted"), "success");
     await loadDetail();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-async function enqueueTask(type) {
+async function enqueueTask(type: string): Promise<void> {
   if (!selectedId.value) return;
   try {
-    const res = await api(`/api/provider-accounts/${selectedId.value}/tasks`, {
+    const res = await api<{ task_id: string }>(`/api/provider-accounts/${selectedId.value}/tasks`, {
       method: "POST",
       body: { type },
     });
@@ -219,7 +231,7 @@ async function enqueueTask(type) {
       }),
       "success",
     );
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }

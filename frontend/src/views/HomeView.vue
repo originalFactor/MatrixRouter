@@ -1,13 +1,14 @@
-<script setup>
+<script setup lang="ts">
 import { computed } from "vue";
 import { ArrowRightIcon, BoxesIcon, GlobeIcon, ShieldCheckIcon, WalletIcon } from "@lucide/vue";
-import { t } from "../i18n.js";
-import { isAdmin, navigate, store } from "../store.js";
+import { t } from "../i18n";
+import { isAdmin, navigate, store } from "../store";
 import { Button } from "@/components/ui/button";
+import type { Component } from "vue";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import LanguageSwitcher from "../components/LanguageSwitcher.vue";
 
-const features = computed(() => [
+const features = computed<Array<{ icon: Component; title: string; body: string }>>(() => [
   {
     icon: GlobeIcon,
     title: t("home.feature.protocols.title"),

@@ -1,0 +1,287 @@
+export type JsonObject = Record<string, unknown>;
+
+export interface Wallet {
+  balance_micros: number | null;
+  currency: string;
+}
+
+export interface ApiKey {
+  id: string;
+  label: string;
+  prefix: string;
+  status: string;
+  created_at: string;
+  last_used_at?: string | null;
+}
+
+export interface LedgerEntry {
+  id: string;
+  created_at: string;
+  type: string;
+  amount_micros: number;
+  balance_after_micros: number;
+  currency: string;
+  request_id?: string | null;
+  idempotency_key: string;
+  metadata?: unknown;
+}
+
+export interface BillingRecord {
+  id: string;
+  created_at: string;
+  request_id: string;
+  amount_micros: number;
+  currency: string;
+  status: string;
+  metadata?: unknown;
+  price_version_id?: string | null;
+}
+
+export interface UsageRecord {
+  id: string;
+  created_at: string;
+  request_id: string;
+  usage_source: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number;
+  price_version_id?: string | null;
+}
+
+export interface RequestRecord {
+  id: string;
+  created_at: string;
+  user_id: string;
+  credential_id?: string;
+  session_id?: string | null;
+  model: string;
+  protocol: string;
+  upstream_protocol?: string | null;
+  status: string;
+  client_status_code?: number | null;
+  finish_reason?: string | null;
+  committed?: boolean;
+  is_stream?: boolean;
+  trace_id?: string;
+  route_policy_id?: string | null;
+  price_version_id?: string | null;
+  provider_template_id?: string | null;
+  provider_account_id?: string | null;
+  provider_key_id?: string | null;
+  error_category?: string | null;
+  error_message?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface AttemptRecord {
+  id: string;
+  attempt_no: number;
+  status: string;
+  provider_account_id?: string | null;
+  provider_key_id?: string | null;
+  model: string;
+  upstream_protocol?: string | null;
+  http_status?: number | null;
+  error_category?: string | null;
+  error_message?: string | null;
+  committed?: boolean;
+  started_at?: string | null;
+}
+
+export interface RequestDetail {
+  request: RequestRecord;
+  attempts?: AttemptRecord[];
+  usage?: UsageRecord | null;
+  billing?: BillingRecord | null;
+}
+
+export interface SessionRecord {
+  id: string;
+  user_id: string;
+  username?: string | null;
+  protocol: string;
+  model: string;
+  title?: string | null;
+  status: string;
+  updated_at: string;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface SessionMessage {
+  id: string;
+  seq: number;
+  role: string;
+  source: string;
+  active: boolean;
+  content: unknown;
+  created_at: string;
+}
+
+export interface SessionDetail {
+  session: SessionRecord;
+  messages?: SessionMessage[];
+}
+
+export interface ProviderTemplate {
+  id: string;
+  name: string;
+  protocol: string;
+  base_url: string;
+  auth_style?: string;
+  model_mapping?: JsonObject;
+  capabilities?: JsonObject;
+  nonsecret_headers?: JsonObject;
+  config_version?: number;
+}
+
+export interface ProviderKey {
+  id: string;
+  name: string;
+  prefix: string;
+  status: string;
+  weight: number;
+  consecutive_failures: number;
+  cooldown_until?: string | null;
+  last_used_at?: string | null;
+  last_error?: string | null;
+}
+
+export interface ProviderAccount {
+  id: string;
+  template_id: string;
+  template_name?: string;
+  name: string;
+  endpoint?: string | null;
+  priority: number;
+  weight: number;
+  status: string;
+  balance_micros?: number | null;
+  balance_currency?: string;
+  last_checkin_at?: string | null;
+  nonsecret_config?: JsonObject;
+  template?: ProviderTemplate | null;
+  keys?: ProviderKey[];
+}
+
+export interface RoutingPolicy {
+  id: string;
+  name: string;
+  scope: string;
+  user_id?: string | null;
+  model_pattern?: string;
+  strategy: string;
+  max_attempts: number;
+  config?: JsonObject;
+  enabled: boolean;
+  updated_at: string;
+}
+
+export interface PriceVersion {
+  id: string;
+  model_pattern: string;
+  effective_crons?: string[];
+  input_per_million_micros: number;
+  output_per_million_micros: number;
+  cache_read_per_million_micros: number;
+  cache_write_per_million_micros: number;
+}
+
+export interface AuditEvent {
+  id: string;
+  created_at: string;
+  actor_type: string;
+  actor_id?: string | null;
+  action: string;
+  object_type: string;
+  object_id: string;
+  config_version?: number | null;
+  detail?: unknown;
+}
+
+export interface ConfigVersion {
+  id: string;
+  config_version: number;
+  created_at: string;
+  actor_id: string;
+  note?: string | null;
+  snapshot?: unknown;
+}
+
+export interface PluginInfo {
+  id: string;
+  display_name?: string;
+  version: string;
+  path: string;
+  kind: string;
+  status: string;
+  fail_policy: string;
+  hooks_registered?: string[];
+  requested_capabilities?: string[];
+  granted_capabilities?: string[];
+  circuit?: { open?: boolean; reason?: string } | null;
+  hook_calls: number;
+  hook_errors: number;
+  slow_calls: number;
+}
+
+export interface PluginTask {
+  id: string;
+  task_type: string;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  last_error?: string | null;
+  scheduled_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface StatsSummary {
+  requests: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  partial: number;
+  total_tokens: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  revenue_micros: number;
+}
+
+export interface StatsBucket {
+  start: string;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  partial: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  revenue_micros: number;
+}
+
+export interface UserDetail {
+  user: UserDetailUser;
+  wallet?: Wallet | null;
+  api_keys?: ApiKey[];
+  quota?: QuotaPolicy | null;
+}
+
+export interface UserDetailUser {
+  [key: string]: unknown;
+  id: string;
+  username: string;
+  role: string;
+  status: string;
+  invite_expires_at?: string | null;
+  created_at: string;
+  wallet?: Wallet | null;
+}
+
+export interface QuotaPolicy {
+  max_concurrent: number;
+  max_requests_per_minute: number;
+}

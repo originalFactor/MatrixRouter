@@ -1,9 +1,10 @@
-<script setup>
+<script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 import { ChevronDownIcon, RefreshCwIcon } from "@lucide/vue";
-import { api, fmtMicros, fmtNumber, fmtTime, protocolLabel } from "../api.js";
-import { enumLabel, t, yesNo } from "../i18n.js";
-import { toast } from "../store.js";
+import { api, fmtMicros, fmtNumber, fmtTime, protocolLabel } from "../api";
+import type { RequestDetail, RequestRecord } from "../types/api";
+import { enumLabel, t, yesNo } from "../i18n";
+import { toast } from "../store";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -39,32 +40,32 @@ import {
 import CodeBlock from "../components/CodeBlock.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 
-const requests = ref([]);
+const requests = ref<RequestRecord[]>([]);
 const filters = reactive({ status: "all", user_id: "", limit: 100 });
-const selected = ref(null);
-const detail = ref(null);
+const selected = ref<string | null>(null);
+const detail = ref<RequestDetail | null>(null);
 const loading = ref(false);
 
-async function load() {
+async function load(): Promise<void> {
   loading.value = true;
   try {
     const params = new URLSearchParams({ limit: String(filters.limit) });
     if (filters.status && filters.status !== "all") params.set("status", filters.status);
     if (filters.user_id.trim()) params.set("user_id", filters.user_id.trim());
-    const res = await api(`/api/requests?${params.toString()}`);
+    const res = await api<{ requests?: RequestRecord[] }>(`/api/requests?${params.toString()}`);
     requests.value = res.requests || [];
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     loading.value = false;
   }
 }
 
-async function open(id) {
+async function open(id: string): Promise<void> {
   selected.value = id;
   try {
-    detail.value = await api(`/api/requests/${id}`);
-  } catch (e) {
+    detail.value = await api<RequestDetail>(`/api/requests/${id}`);
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }

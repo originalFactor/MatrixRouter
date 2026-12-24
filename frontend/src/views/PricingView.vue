@@ -1,10 +1,11 @@
-<script setup>
+<script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
-import { api, fmtUsdRateFromMicros, parseUsdRateToMicros } from "../api.js";
-import { t } from "../i18n.js";
-import { toast } from "../store.js";
-import { confirmDialog } from "../lib/confirm.js";
+import { api, fmtUsdRateFromMicros, parseUsdRateToMicros } from "../api";
+import type { PriceVersion } from "../types/api";
+import { t } from "../i18n";
+import { toast } from "../store";
+import { confirmDialog } from "../lib/confirm";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -30,28 +31,40 @@ import {
 
 const PAGE_SIZE = 20;
 
-const versions = ref([]);
+const versions = ref<PriceVersion[]>([]);
 const total = ref(0);
 const page = ref(1);
 const loading = ref(false);
 const busy = ref(false);
 const syncing = ref(false);
 
-const FIELDS = [
+const FIELDS: Array<{ key: PriceFormField; labelKey: string }> = [
   { key: "input_usd", labelKey: "pricing.field.inputPerMillion" },
   { key: "output_usd", labelKey: "pricing.field.outputPerMillion" },
   { key: "cache_read_usd", labelKey: "pricing.field.cacheReadPerMillion" },
   { key: "cache_write_usd", labelKey: "pricing.field.cacheWritePerMillion" },
 ];
 
-function parseCronText(text) {
+type PriceFormField = "input_usd" | "output_usd" | "cache_read_usd" | "cache_write_usd";
+
+interface PriceForm {
+  id: string;
+  model_pattern: string;
+  crons_text: string;
+  input_usd: string;
+  output_usd: string;
+  cache_read_usd: string;
+  cache_write_usd: string;
+}
+
+function parseCronText(text: string): string[] {
   return String(text || "")
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
 }
 
-function emptyForm() {
+function emptyForm(): PriceForm {
   return {
     id: "",
     model_pattern: "",
@@ -66,38 +79,40 @@ function emptyForm() {
 const form = reactive(emptyForm());
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)));
 
-async function load() {
+async function load(): Promise<void> {
   loading.value = true;
   try {
     const params = new URLSearchParams({
       limit: String(PAGE_SIZE),
       offset: String((page.value - 1) * PAGE_SIZE),
     });
-    const res = await api(`/api/price-versions?${params.toString()}`);
+    const res = await api<{ price_versions?: PriceVersion[]; total?: number }>(
+      `/api/price-versions?${params.toString()}`,
+    );
     versions.value = res.price_versions || [];
-    total.value = Number.isFinite(res.total) ? res.total : versions.value.length;
+    total.value = Number.isFinite(res.total) ? Number(res.total) : versions.value.length;
     // If a delete/sync shrank the list, clamp back to a valid page.
     if (total.value > 0 && page.value > totalPages.value) {
       page.value = totalPages.value;
       await load();
     }
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     loading.value = false;
   }
 }
 
-function setPage(p) {
+function setPage(p: number): void {
   page.value = p;
   load();
 }
 
-function reset() {
+function reset(): void {
   Object.assign(form, emptyForm());
 }
 
-function edit(p) {
+function edit(p: PriceVersion): void {
   Object.assign(form, emptyForm(), {
     ...p,
     crons_text: (p.effective_crons || []).join("\n"),
@@ -108,7 +123,7 @@ function edit(p) {
   });
 }
 
-async function save() {
+async function save(): Promise<void> {
   busy.value = true;
   try {
     const body = {
@@ -129,14 +144,14 @@ async function save() {
     }
     reset();
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     busy.value = false;
   }
 }
 
-async function remove(p) {
+async function remove(p: PriceVersion): Promise<void> {
   const ok = await confirmDialog({
     title: t("pricing.deleteConfirm", { pattern: p.model_pattern }),
     confirmText: t("common.delete"),
@@ -147,15 +162,18 @@ async function remove(p) {
     toast(t("pricing.deleted"), "success");
     if (form.id === p.id) reset();
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-async function syncCatalog() {
+async function syncCatalog(): Promise<void> {
   syncing.value = true;
   try {
-    const res = await api("/api/price-versions/sync-catalog", { method: "POST", body: {} });
+    const res = await api<{ created?: number; updated?: number; unchanged?: number }>(
+      "/api/price-versions/sync-catalog",
+      { method: "POST", body: {} },
+    );
     toast(
       t("pricing.syncResult", {
         created: res.created ?? 0,
@@ -165,7 +183,7 @@ async function syncCatalog() {
       "success",
     );
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     syncing.value = false;

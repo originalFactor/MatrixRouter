@@ -1,9 +1,10 @@
-<script setup>
+<script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
-import { api, fmtTime } from "../api.js";
-import { enumLabel, t } from "../i18n.js";
-import { toast } from "../store.js";
+import { api, fmtTime } from "../api";
+import type { AuditEvent, ConfigVersion } from "../types/api";
+import { enumLabel, t } from "../i18n";
+import { toast } from "../store";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -26,29 +27,29 @@ import {
 } from "@/components/ui/table";
 import CodeBlock from "../components/CodeBlock.vue";
 
-const events = ref([]);
+const events = ref<AuditEvent[]>([]);
 const filters = reactive({ action: "", limit: 200 });
 const loading = ref(false);
 
 const versionQuery = reactive({ entity_type: "", entity_id: "" });
-const versions = ref([]);
+const versions = ref<ConfigVersion[]>([]);
 const versionLoading = ref(false);
 
-async function loadAudit() {
+async function loadAudit(): Promise<void> {
   loading.value = true;
   try {
     const params = new URLSearchParams({ limit: String(filters.limit) });
     if (filters.action.trim()) params.set("action", filters.action.trim());
-    const res = await api(`/api/audit?${params.toString()}`);
+    const res = await api<{ events?: AuditEvent[] }>(`/api/audit?${params.toString()}`);
     events.value = res.events || [];
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     loading.value = false;
   }
 }
 
-async function loadVersions() {
+async function loadVersions(): Promise<void> {
   if (!versionQuery.entity_type.trim() || !versionQuery.entity_id.trim()) {
     toast(t("audit.entityRequired"), "error");
     return;
@@ -59,10 +60,10 @@ async function loadVersions() {
       entity_type: versionQuery.entity_type.trim(),
       entity_id: versionQuery.entity_id.trim(),
     });
-    const res = await api(`/api/config-versions?${params.toString()}`);
+    const res = await api<{ versions?: ConfigVersion[] }>(`/api/config-versions?${params.toString()}`);
     versions.value = res.versions || [];
     if (!versions.value.length) toast(t("audit.noVersionsFound"), "info");
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     versionLoading.value = false;

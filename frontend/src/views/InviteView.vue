@@ -1,9 +1,9 @@
-<script setup>
+<script setup lang="ts">
 import { reactive, ref } from "vue";
 import { CircleAlertIcon, Loader2Icon } from "@lucide/vue";
-import { api } from "../api.js";
-import { t } from "../i18n.js";
-import { navigate, store, toast } from "../store.js";
+import { api } from "../api";
+import { t } from "../i18n";
+import { navigate, store, toast } from "../store";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -17,7 +17,7 @@ const error = ref("");
 const busy = ref(false);
 const done = ref(false);
 
-async function submit() {
+async function submit(): Promise<void> {
   error.value = "";
   if (!token) {
     error.value = t("invite.missingToken");
@@ -40,7 +40,7 @@ async function submit() {
     done.value = true;
     toast(t("invite.successToast"), "success");
     window.setTimeout(() => navigate("/login"), 900);
-  } catch (e) {
+  } catch (e: any) {
     error.value = e.message || t("invite.failed");
   } finally {
     busy.value = false;

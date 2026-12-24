@@ -1,14 +1,34 @@
-<script setup>
+<script setup lang="ts">
 import { computed } from "vue";
-import { t } from "../i18n.js";
 
-const props = defineProps({
-  labels: { type: Array, default: () => [] },
-  series: { type: Array, default: () => [] },
-  height: { type: Number, default: 210 },
-  formatValue: { type: Function, default: (v) => String(v) },
-  formatAxis: { type: Function, default: (v) => String(v) },
-});
+export interface ChartSeries {
+  name: string;
+  color?: string;
+  values?: Array<number | string>;
+}
+
+interface RenderedSeries extends ChartSeries {
+  points: string;
+  dots: Array<{ cx: number; cy: number; value: number | string; label: string }>;
+}
+import { t } from "../i18n";
+
+const props = withDefaults(
+  defineProps<{
+    labels?: string[];
+    series?: ChartSeries[];
+    height?: number;
+    formatValue?: (v: number | string) => string;
+    formatAxis?: (v: number) => string;
+  }>(),
+  {
+    labels: () => [],
+    series: () => [],
+    height: 210,
+    formatValue: (v: number | string) => String(v),
+    formatAxis: (v: number) => String(v),
+  },
+);
 
 const W = 680;
 const padL = 58;
@@ -45,18 +65,18 @@ const ticks = computed(() => {
 
 const count = computed(() => props.labels.length);
 
-function xAt(i) {
+function xAt(i: number): number {
   const n = count.value;
   if (n <= 1) return padL + plotW / 2;
   return padL + (i / (n - 1)) * plotW;
 }
 
-function yAt(v) {
+function yAt(v: number | string): number {
   const n = Number(v) || 0;
   return padT + plotH.value - (n / maxValue.value) * plotH.value;
 }
 
-const rendered = computed(() =>
+const rendered = computed<RenderedSeries[]>(() =>
   props.series.map((s) => {
     const values = s.values || [];
     const points = values.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(" ");

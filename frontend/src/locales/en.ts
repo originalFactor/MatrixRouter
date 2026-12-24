@@ -1,4 +1,4 @@
-export default {
+const messages: Record<string, string> = {
   // App shell
   "app.title": "MatrixRouter Admin",
   "app.loading": "Loading…",
@@ -552,3 +552,5 @@ export default {
   "chart.noData": "No data in the selected range.",
   "chart.noActivity": "No activity recorded yet",
 };
+
+export default messages;

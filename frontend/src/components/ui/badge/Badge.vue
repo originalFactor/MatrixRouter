@@ -1,12 +1,12 @@
-<script setup>
+<script setup lang="ts">
 import { reactiveOmit } from "@vueuse/core";
 import { cn } from "cn";
 import { Primitive } from "reka-ui";
-import { badgeVariants } from ".";
+import { badgeVariants } from "./index";
 
 const props = defineProps({
   asChild: { type: Boolean, required: false },
-  as: { type: [String, Object, Function], required: false },
+  as: { type: null, required: false },
   variant: { type: null, required: false },
   class: {
     type: [Boolean, null, String, Object, Array],

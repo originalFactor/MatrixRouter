@@ -1,9 +1,7 @@
-<script setup>
+<script setup lang="ts">
 import { cn } from "@/lib/utils";
 
-const props = defineProps({
-  class: { type: null, default: "" },
-});
+const props = defineProps<{ class?: string }>();
 </script>
 
 <template>

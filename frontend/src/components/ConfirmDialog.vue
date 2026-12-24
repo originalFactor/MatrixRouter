@@ -1,4 +1,4 @@
-<script setup>
+<script setup lang="ts">
 import {
   AlertDialog,
   AlertDialogContent,
@@ -8,10 +8,10 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { confirmState, settleConfirm } from "@/lib/confirm.js";
-import { t } from "@/i18n.js";
+import { confirmState, settleConfirm } from "@/lib/confirm";
+import { t } from "@/i18n";
 
-function onOpenChange(open) {
+function onOpenChange(open: boolean): void {
   if (!open) settleConfirm(false);
 }
 </script>

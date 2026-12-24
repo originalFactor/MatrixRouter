@@ -1,6 +1,6 @@
-<script setup>
+<script setup lang="ts">
 import { cn } from "cn";
-import { alertVariants } from ".";
+import { alertVariants } from "./index";
 
 const props = defineProps({
   class: {

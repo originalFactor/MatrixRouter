@@ -1,7 +1,7 @@
-<script setup>
+<script setup lang="ts">
 import { cn } from "cn";
 import { Primitive } from "reka-ui";
-import { buttonVariants } from ".";
+import { buttonVariants } from "./index";
 
 const props = defineProps({
   variant: { type: null, required: false },
@@ -12,7 +12,7 @@ const props = defineProps({
     skipCheck: true,
   },
   asChild: { type: Boolean, required: false },
-  as: { type: [String, Object, Function], required: false, default: "button" },
+  as: { type: null, required: false, default: "button" },
 });
 </script>
 
@@ -21,7 +21,7 @@ const props = defineProps({
     data-slot="button"
     :data-variant="variant"
     :data-size="size"
-    :as="as"
+    :as="as as never"
     :as-child="asChild"
     :class="cn(buttonVariants({ variant, size }), props.class)"
   >

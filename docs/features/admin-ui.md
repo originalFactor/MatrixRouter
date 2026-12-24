@@ -4,7 +4,7 @@
 
 ## 1. 页面与路由
 
-通过 `store.js` 的 pathname 路由（无 Vue Router/Pinia）、`App.vue` 的 `VIEWS` 与 `NAV_ITEMS` 管理；新增路由须同步 `backend/src/control/static_routes.cpp` 的 `spaPaths`。
+通过 `store.ts` 的 pathname 路由（无 Vue Router/Pinia）、`App.vue` 的 `VIEWS` 与 `NAV_ITEMS` 管理；新增路由须同步 `backend/src/control/static_routes.cpp` 的 `spaPaths`。
 
 | 路径 | 页面 | 功能 |
 |---|---|---|
@@ -24,11 +24,11 @@
 | `/audit` | 审计与统计 | 24 小时汇总图表（96 个 15 分钟桶，每 30 秒轮询）、审计日志、配置版本 |
 | `/playground` | Playground | 在线试调 `/v1/*` 接口 |
 
-侧边栏菜单分为「用户」（仪表盘、我的账户）与「管理」（用户与钱包、供应商与密钥、模板、路由策略、计费定价、请求记录、会话、插件、审计与配置）两个部分；实际菜单以运行时构建为准（`frontend/src/store.js` 的 `NAV_ITEMS`、`NAV_GROUPS` 与 `App.vue` 的 `VIEWS`）。
+侧边栏菜单分为「用户」（仪表盘、我的账户）与「管理」（用户与钱包、供应商与密钥、模板、路由策略、计费定价、请求记录、会话、插件、审计与配置）两个部分；实际菜单以运行时构建为准（`frontend/src/store.ts` 的 `NAV_ITEMS`、`NAV_GROUPS` 与 `App.vue` 的 `VIEWS`）。
 
 ## 2. 数据与刷新
 
-- 所有请求通过 `frontend/src/api.js` 的 `api()`（同源 credentials、JSON、`ApiError`）。
+- 所有请求通过 `frontend/src/api.ts` 的 `api()`（同源 credentials、JSON、`ApiError`）。
 - 统计图表数据来自 `GET /api/stats/summary` 与 `/stats/timeseries`，时间戳 UTC，UI 按浏览器本地时区展示；前端每 30 秒轮询。
 - 视图在 `onUnmounted` 中清理定时器。
 
@@ -41,7 +41,7 @@
 ## 4. 约定
 
 - Vue 3 SFC + `<script setup>` Composition API，纯 ESM JavaScript，无 TypeScript、无 ESLint/Prettier/tsconfig。
-- 共享状态是 `frontend/src/store.js` 的模块级 `reactive(...)`。
+- 共享状态是 `frontend/src/store.ts` 的模块级 `reactive(...)`。
 - 无 `VITE_*` 环境变量。
 
 ## 5. 验证

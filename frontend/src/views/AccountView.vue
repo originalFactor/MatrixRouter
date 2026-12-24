@@ -1,10 +1,11 @@
-<script setup>
+<script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
-import { api, fmtMicros, fmtNumber, fmtTime, protocolLabel } from "../api.js";
-import { enumLabel, t } from "../i18n.js";
-import { toast } from "../store.js";
-import { confirmDialog } from "../lib/confirm.js";
+import { api, fmtMicros, fmtNumber, fmtTime, protocolLabel } from "../api";
+import type { ApiKey, BillingRecord, LedgerEntry, RequestRecord, SessionRecord, UsageRecord, UserDetail } from "../types/api";
+import { enumLabel, t } from "../i18n";
+import { toast } from "../store";
+import { confirmDialog } from "../lib/confirm";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -25,13 +26,13 @@ import SecretBox from "../components/SecretBox.vue";
 import StatCard from "../components/StatCard.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 
-const me = ref(null);
-const keys = ref([]);
-const ledger = ref([]);
-const billing = ref([]);
-const usage = ref([]);
-const requests = ref([]);
-const sessions = ref([]);
+const me = ref<UserDetail | null>(null);
+const keys = ref<ApiKey[]>([]);
+const ledger = ref<LedgerEntry[]>([]);
+const billing = ref<BillingRecord[]>([]);
+const usage = ref<UsageRecord[]>([]);
+const requests = ref<RequestRecord[]>([]);
+const sessions = ref<SessionRecord[]>([]);
 const tab = ref("keys");
 const keyLabel = ref("default");
 const secretResult = ref("");
@@ -40,13 +41,13 @@ const busy = ref(false);
 async function load() {
   try {
     const [m, k, l, b, u, r, s] = await Promise.all([
-      api("/api/me"),
-      api("/api/me/api-keys"),
-      api("/api/me/ledger?limit=100"),
-      api("/api/me/billing?limit=100"),
-      api("/api/me/usage?limit=100"),
-      api("/api/me/requests?limit=50"),
-      api("/api/me/sessions?limit=50"),
+      api<UserDetail>("/api/me"),
+      api<{ keys?: ApiKey[] }>("/api/me/api-keys"),
+      api<{ entries?: LedgerEntry[] }>("/api/me/ledger?limit=100"),
+      api<{ records?: BillingRecord[] }>("/api/me/billing?limit=100"),
+      api<{ records?: UsageRecord[] }>("/api/me/usage?limit=100"),
+      api<{ requests?: RequestRecord[] }>("/api/me/requests?limit=50"),
+      api<{ sessions?: SessionRecord[] }>("/api/me/sessions?limit=50"),
     ]);
     me.value = m;
     keys.value = k.keys || [];
@@ -55,29 +56,29 @@ async function load() {
     usage.value = u.records || [];
     requests.value = r.requests || [];
     sessions.value = s.sessions || [];
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-async function createKey() {
+async function createKey(): Promise<void> {
   busy.value = true;
   try {
-    const res = await api("/api/me/api-keys", {
+    const res = await api<{ key: string }>("/api/me/api-keys", {
       method: "POST",
       body: { label: keyLabel.value || "default" },
     });
     secretResult.value = res.key;
     toast(t("account.keyCreated"), "success");
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     busy.value = false;
   }
 }
 
-async function revokeKey(k) {
+async function revokeKey(k: ApiKey): Promise<void> {
   const ok = await confirmDialog({
     title: t("account.revokeConfirm"),
     confirmText: t("account.revoke"),
@@ -87,12 +88,12 @@ async function revokeKey(k) {
     await api(`/api/me/api-keys/${k.id}`, { method: "DELETE" });
     toast(t("account.keyRevoked"), "success");
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-async function deleteSession(s) {
+async function deleteSession(s: SessionRecord): Promise<void> {
   const ok = await confirmDialog({
     title: t("account.deleteSessionConfirm"),
     confirmText: t("common.delete"),
@@ -102,7 +103,7 @@ async function deleteSession(s) {
     await api(`/api/me/sessions/${s.id}`, { method: "DELETE" });
     toast(t("account.sessionDeleted"), "success");
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }

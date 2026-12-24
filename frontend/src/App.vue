@@ -1,10 +1,11 @@
-<script setup>
-import { computed, defineAsyncComponent, onMounted, ref } from "vue";
+<script setup lang="ts">
+import { computed, defineAsyncComponent, onMounted, ref, type Component } from "vue";
 import { Loader2Icon, MenuIcon } from "@lucide/vue";
-import { api } from "./api.js";
-import { t } from "./i18n.js";
-import { NAV_ITEMS, PLUGIN_NAVS, isAdmin, navigate, pluginIdFromPath, routeName, store } from "./store.js";
-import { theme } from "./lib/theme.js";
+import { api } from "./api";
+import type { PluginNav, User } from "./store";
+import { t } from "./i18n";
+import { NAV_ITEMS, PLUGIN_NAVS, isAdmin, navigate, pluginIdFromPath, routeName, store } from "./store";
+import { theme } from "./lib/theme";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -16,9 +17,9 @@ import LoginView from "./views/LoginView.vue";
 import InviteView from "./views/InviteView.vue";
 import HomeView from "./views/HomeView.vue";
 
-const asyncView = (loader) => defineAsyncComponent(loader);
+const asyncView = (loader: () => Promise<Component>) => defineAsyncComponent(loader);
 
-const VIEW_LOADERS = {
+const VIEW_LOADERS: Record<string, () => Promise<Component>> = {
   dashboard: () => import("./views/DashboardView.vue"),
   users: () => import("./views/UsersView.vue"),
   providers: () => import("./views/ProvidersView.vue"),
@@ -43,7 +44,7 @@ const admin = computed(() => isAdmin());
 const showInvite = computed(() => route.value === "invite");
 const showHome = computed(() => !store.user && route.value === "home");
 const showLogin = computed(() => !store.user && !showInvite.value && !showHome.value);
-const routeAllowed = (name) =>
+const routeAllowed = (name: string): boolean =>
   Boolean(VIEWS[name]) && (NAV_ITEMS.find((i) => i.name === name)?.admin ? admin.value : true);
 const effectiveRoute = computed(() => {
   if (!store.user) return "dashboard";
@@ -54,24 +55,24 @@ const effectiveRoute = computed(() => {
 const currentView = computed(() => VIEWS[effectiveRoute.value] || VIEWS.dashboard);
 const activeLabel = computed(() => {
   if (effectiveRoute.value === "plugin-frame") {
-    const p = PLUGIN_NAVS.find((f) => pluginIdFromPath.value === f.plugin_id);
+    const p = PLUGIN_NAVS.find((f) => pluginIdFromPath() === f.plugin_id);
     return p?.navLabel || "Plugin";
   }
   const item = NAV_ITEMS.find((i) => i.name === effectiveRoute.value);
   return item ? t(item.labelKey) : t("nav.dashboard");
 });
 
-function go(item) {
+function go(item: { name: string; path?: string }): void {
   if (item.path) navigate(item.path);
   else navigate(item.name === "dashboard" ? "/dashboard" : `/${item.name}`);
 }
 
-function onMobileNavigate(item) {
+function onMobileNavigate(item: { name: string; path?: string }): void {
   mobileNavOpen.value = false;
   go(item);
 }
 
-function onLoggedIn(user) {
+function onLoggedIn(user: User): void {
   store.user = user;
   navigate(isAdmin() ? "/dashboard" : "/account");
 }
@@ -93,7 +94,7 @@ async function loadPluginFrontends() {
     return;
   }
   try {
-    const res = await api("/api/plugin-frontends");
+    const res = await api<{ frontends?: PluginNav[] }>("/api/plugin-frontends");
     PLUGIN_NAVS.splice(0, PLUGIN_NAVS.length, ...(res.frontends || []));
   } catch {
     PLUGIN_NAVS.splice(0, PLUGIN_NAVS.length);
@@ -102,7 +103,7 @@ async function loadPluginFrontends() {
 
 onMounted(async () => {
   try {
-    const res = await api("/api/auth/me");
+    const res = await api<{ user: User }>("/api/auth/me");
     store.user = res.user;
   } catch {
     store.user = null;
@@ -161,7 +162,7 @@ onMounted(async () => {
         </div>
         <div class="flex items-center gap-1.5">
           <span class="hidden text-xs text-muted-foreground sm:inline">{{ t("app.signedInAs") }}</span>
-          <span class="hidden text-sm font-medium sm:inline">{{ store.user.username }}</span>
+          <span class="hidden text-sm font-medium sm:inline">{{ store.user?.username }}</span>
           <Separator orientation="vertical" class="mx-1 hidden h-5 sm:block" />
           <LanguageSwitcher />
         </div>

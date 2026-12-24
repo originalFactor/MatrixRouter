@@ -1,8 +1,9 @@
-<script setup>
+<script setup lang="ts">
 import { reactive, ref } from "vue";
 import { CircleAlertIcon, Loader2Icon } from "@lucide/vue";
-import { api } from "../api.js";
-import { t } from "../i18n.js";
+import { api } from "../api";
+import type { User } from "../store";
+import { t } from "../i18n";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -10,21 +11,21 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import LanguageSwitcher from "../components/LanguageSwitcher.vue";
 
-const emit = defineEmits(["logged-in"]);
+const emit = defineEmits<{ "logged-in": [user: User] }>();
 const form = reactive({ username: "", password: "" });
 const error = ref("");
 const busy = ref(false);
 
-async function submit() {
+async function submit(): Promise<void> {
   error.value = "";
   busy.value = true;
   try {
-    const res = await api("/api/auth/login", {
+    const res = await api<{ user: User }>("/api/auth/login", {
       method: "POST",
       body: { username: form.username.trim(), password: form.password },
     });
     emit("logged-in", res.user);
-  } catch (e) {
+  } catch (e: any) {
     error.value = e.message || t("login.failed");
   } finally {
     busy.value = false;

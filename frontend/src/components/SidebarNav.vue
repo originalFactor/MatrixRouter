@@ -1,4 +1,4 @@
-<script setup>
+<script setup lang="ts">
 import { computed } from "vue";
 import {
   LayoutDashboardIcon,
@@ -17,15 +17,15 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { enumLabel, t } from "@/i18n.js";
-import { NAV_GROUPS, NAV_ITEMS, PLUGIN_NAVS, isAdmin, store } from "@/store.js";
+import type { Component } from "vue";
+import type { NavItem, PluginNav } from "@/store";
+import { enumLabel, t } from "@/i18n";
+import { NAV_GROUPS, NAV_ITEMS, PLUGIN_NAVS, isAdmin, store } from "@/store";
 
-defineProps({
-  active: { type: String, default: "" },
-});
-defineEmits(["navigate", "logout"]);
+defineProps<{ active?: string }>();
+defineEmits<{ navigate: [item: NavItem]; logout: [] }>();
 
-const NAV_ICONS = {
+const NAV_ICONS: Record<string, Component> = {
   LayoutDashboard: LayoutDashboardIcon,
   Users: UsersIcon,
   Server: ServerIcon,
@@ -46,12 +46,13 @@ const visibleGroups = computed(() =>
   })).filter((group) => group.items.length),
 );
 
-const pluginItems = computed(() =>
-  PLUGIN_NAVS.filter((item) => isAdmin()).map((item) => ({
+const pluginItems = computed<NavItem[]>(() =>
+  PLUGIN_NAVS.filter(() => isAdmin()).map((item: PluginNav) => ({
     name: `plugin:${item.plugin_id}`,
     labelKey: "",
     label: item.navLabel,
     icon: item.icon || "Puzzle",
+    group: "plugins",
     admin: true,
     path: `/plugin/${item.plugin_id}`,
   })),

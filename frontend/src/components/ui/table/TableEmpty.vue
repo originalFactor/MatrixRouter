@@ -1,4 +1,4 @@
-<script setup>
+<script setup lang="ts">
 import { reactiveOmit } from "@vueuse/core";
 import { cn } from "cn";
 import TableCell from "./TableCell.vue";

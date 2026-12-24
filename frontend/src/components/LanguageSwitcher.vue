@@ -1,4 +1,4 @@
-<script setup>
+<script setup lang="ts">
 import { LanguagesIcon } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import {
@@ -9,9 +9,9 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { LOCALE_OPTIONS, locale, setLocale, t } from "../i18n.js";
+import { LOCALE_OPTIONS, locale, setLocale, t } from "../i18n";
 
-function currentLabel() {
+function currentLabel(): string {
   return LOCALE_OPTIONS.find((opt) => opt.value === locale.value)?.label || "";
 }
 </script>

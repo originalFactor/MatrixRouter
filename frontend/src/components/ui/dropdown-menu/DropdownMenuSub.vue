@@ -1,4 +1,4 @@
-<script setup>
+<script setup lang="ts">
 import { DropdownMenuSub, useForwardPropsEmits } from "reka-ui";
 
 const props = defineProps({

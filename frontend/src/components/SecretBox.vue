@@ -1,17 +1,25 @@
-<script setup>
+<script setup lang="ts">
 import { CopyIcon } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
-import { t } from "@/i18n.js";
-import { toast } from "@/store.js";
+import { t } from "@/i18n";
+import { toast } from "@/store";
 
-const props = defineProps({
-  title: { type: String, default: "" },
-  value: { type: String, default: "" },
-  copiedKey: { type: String, default: "account.copied" },
-  clipboardKey: { type: String, default: "account.clipboardUnavailable" },
-});
+const props = withDefaults(
+  defineProps<{
+    title?: string;
+    value?: string;
+    copiedKey?: string;
+    clipboardKey?: string;
+  }>(),
+  {
+    title: "",
+    value: "",
+    copiedKey: "account.copied",
+    clipboardKey: "account.clipboardUnavailable",
+  },
+);
 
-async function copy() {
+async function copy(): Promise<void> {
   try {
     await navigator.clipboard.writeText(props.value);
     toast(t(props.copiedKey), "success");

@@ -1,11 +1,11 @@
-<script setup>
+<script setup lang="ts">
 import { reactiveOmit } from "@vueuse/core";
 import { cn } from "cn";
 import { DialogTitle, useForwardProps } from "reka-ui";
 
 const props = defineProps({
   asChild: { type: Boolean, required: false },
-  as: { type: [String, Object, Function], required: false },
+  as: { type: null, required: false },
   class: {
     type: [Boolean, null, String, Object, Array],
     required: false,

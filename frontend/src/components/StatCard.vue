@@ -1,13 +1,8 @@
-<script setup>
+<script setup lang="ts">
 import { cn } from "@/lib/utils";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
-defineProps({
-  label: { type: String, default: "" },
-  value: { type: [String, Number], default: "" },
-  hint: { type: String, default: "" },
-  valueClass: { type: String, default: "" },
-});
+defineProps<{ label?: string; value?: string | number; hint?: string; valueClass?: string }>();
 </script>
 
 <template>

@@ -1,4 +1,4 @@
-<script setup>
+<script setup lang="ts">
 import { cn } from "cn";
 import { DialogClose } from "reka-ui";
 import { Button } from '@/components/ui/button';

@@ -1,24 +1,25 @@
 import { ref } from "vue";
 
-import en from "./locales/en.js";
-import zhCN from "./locales/zh-CN.js";
+import en from "./locales/en";
+import zhCN from "./locales/zh-CN";
+import type { I18nMessages, I18nParams, LocaleOption } from "./types/i18n";
 
 const STORAGE_KEY = "matrixrouter.locale";
-const messages = { en, "zh-CN": zhCN };
+const messages: Record<string, I18nMessages> = { en, "zh-CN": zhCN };
 
-export const LOCALE_OPTIONS = [
+export const LOCALE_OPTIONS: LocaleOption[] = [
   { value: "en", label: "English" },
   { value: "zh-CN", label: "简体中文" },
 ];
 
-function normalizeLocale(value) {
+function normalizeLocale(value: unknown): string {
   const lower = String(value || "").toLowerCase();
   if (lower.startsWith("zh")) return "zh-CN";
   if (lower.startsWith("en")) return "en";
   return "";
 }
 
-function detectLocale() {
+function detectLocale(): string {
   if (typeof window !== "undefined") {
     try {
       const stored = normalizeLocale(window.localStorage.getItem(STORAGE_KEY));
@@ -37,47 +38,47 @@ function detectLocale() {
   return "en";
 }
 
-export const locale = ref(detectLocale());
+export const locale = ref<string>(detectLocale());
 
-function lookup(key) {
+function lookup(key: string): string | undefined {
   const table = messages[locale.value] || messages.en;
   return table[key] ?? messages.en[key];
 }
 
-export function t(key, params = null) {
+export function t(key: string, params: I18nParams | null = null): string {
   const text = lookup(key);
   if (text === undefined) return key;
   if (!params) return text;
-  return String(text).replace(/\{(\w+)\}/g, (match, name) =>
+  return String(text).replace(/\{(\w+)\}/g, (match, name: string) =>
     Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match,
   );
 }
 
-export function hasMessage(key) {
+export function hasMessage(key: string): boolean {
   return lookup(key) !== undefined;
 }
 
-export function enumLabel(prefix, value) {
+export function enumLabel(prefix: string, value: unknown): string {
   if (value === null || value === undefined || value === "") return "-";
   const key = `${prefix}.${String(value)}`;
   return hasMessage(key) ? t(key) : String(value);
 }
 
-export function yesNo(value) {
+export function yesNo(value: unknown): string {
   return value ? t("common.yes") : t("common.no");
 }
 
-export function localeTag() {
+export function localeTag(): string {
   return locale.value === "zh-CN" ? "zh-CN" : "en-US";
 }
 
-function applyDocumentLocale() {
+function applyDocumentLocale(): void {
   if (typeof document === "undefined") return;
   document.documentElement.lang = locale.value;
   document.title = t("app.title");
 }
 
-export function setLocale(next) {
+export function setLocale(next: string): void {
   const normalized = normalizeLocale(next);
   if (!normalized) return;
   locale.value = normalized;

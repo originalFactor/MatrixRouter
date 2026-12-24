@@ -1,4 +1,4 @@
-export default {
+const messages: Record<string, string> = {
   // App shell
   "app.title": "MatrixRouter 管理后台",
   "app.loading": "加载中…",
@@ -551,3 +551,5 @@ export default {
   "chart.noData": "所选时间范围内暂无数据。",
   "chart.noActivity": "暂无活动记录",
 };
+
+export default messages;

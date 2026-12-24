@@ -1,9 +1,10 @@
-<script setup>
+<script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
-import { api, fmtTime } from "../api.js";
-import { enumLabel, t } from "../i18n.js";
-import { toast } from "../store.js";
+import { api, fmtTime } from "../api";
+import type { PluginInfo, PluginTask } from "../types/api";
+import { enumLabel, t } from "../i18n";
+import { toast } from "../store";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -25,28 +26,28 @@ import {
 import CodeBlock from "../components/CodeBlock.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 
-const plugins = ref([]);
-const tasks = ref([]);
+const plugins = ref<PluginInfo[]>([]);
+const tasks = ref<PluginTask[]>([]);
 const loading = ref(false);
-let timer = null;
+let timer: ReturnType<typeof setInterval> | null = null;
 
-async function load() {
+async function load(): Promise<void> {
   loading.value = true;
   try {
     const [res, taskRes] = await Promise.all([
-      api("/api/plugins"),
-      api("/api/plugin-tasks?limit=100"),
+      api<{ plugins?: PluginInfo[] }>("/api/plugins"),
+      api<{ tasks?: PluginTask[] }>("/api/plugin-tasks?limit=100"),
     ]);
     plugins.value = res.plugins || [];
     tasks.value = taskRes.tasks || [];
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     loading.value = false;
   }
 }
 
-async function action(p, kind) {
+async function action(p: PluginInfo, kind: "reload" | "unload" | "reset-circuit"): Promise<void> {
   try {
     await api(`/api/plugins/${encodeURIComponent(p.id)}/${kind}`, { method: "POST" });
     const key =
@@ -57,19 +58,19 @@ async function action(p, kind) {
           : "plugins.circuitReset";
     toast(t(key), "success");
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-async function cancelTask(task) {
+async function cancelTask(task: PluginTask): Promise<void> {
   try {
     await api(`/api/plugin-tasks/${encodeURIComponent(task.id)}/cancel`, {
       method: "POST",
     });
     toast(t("plugins.taskCancelled"), "success");
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }

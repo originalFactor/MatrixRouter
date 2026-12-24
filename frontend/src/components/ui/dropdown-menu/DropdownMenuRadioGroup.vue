@@ -1,10 +1,10 @@
-<script setup>
+<script setup lang="ts">
 import { DropdownMenuRadioGroup, useForwardPropsEmits } from "reka-ui";
 
 const props = defineProps({
   modelValue: { type: null, required: false },
   asChild: { type: Boolean, required: false },
-  as: { type: [String, Object, Function], required: false },
+  as: { type: null, required: false },
 });
 const emits = defineEmits(["update:modelValue"]);
 

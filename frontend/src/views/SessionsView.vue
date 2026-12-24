@@ -1,10 +1,11 @@
-<script setup>
+<script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
-import { api, fmtTime, protocolLabel } from "../api.js";
-import { enumLabel, t, yesNo } from "../i18n.js";
-import { toast } from "../store.js";
-import { confirmDialog } from "../lib/confirm.js";
+import { api, fmtTime, protocolLabel } from "../api";
+import type { SessionDetail, SessionRecord } from "../types/api";
+import { enumLabel, t, yesNo } from "../i18n";
+import { toast } from "../store";
+import { confirmDialog } from "../lib/confirm";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -28,36 +29,36 @@ import {
 import CodeBlock from "../components/CodeBlock.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 
-const sessions = ref([]);
+const sessions = ref<SessionRecord[]>([]);
 const filters = reactive({ user_id: "", limit: 100 });
 const selected = ref("");
-const detail = ref(null);
+const detail = ref<SessionDetail | null>(null);
 const loading = ref(false);
 
-async function load() {
+async function load(): Promise<void> {
   loading.value = true;
   try {
     const params = new URLSearchParams({ limit: String(filters.limit) });
     if (filters.user_id.trim()) params.set("user_id", filters.user_id.trim());
-    const res = await api(`/api/sessions?${params.toString()}`);
+    const res = await api<{ sessions?: SessionRecord[] }>(`/api/sessions?${params.toString()}`);
     sessions.value = res.sessions || [];
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     loading.value = false;
   }
 }
 
-async function open(id) {
+async function open(id: string): Promise<void> {
   selected.value = id;
   try {
-    detail.value = await api(`/api/sessions/${id}`);
-  } catch (e) {
+    detail.value = await api<SessionDetail>(`/api/sessions/${id}`);
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-async function remove(s) {
+async function remove(s: { id: string }): Promise<void> {
   const ok = await confirmDialog({
     title: t("sessions.deleteConfirm", { id: s.id.slice(0, 8) }),
     confirmText: t("common.delete"),
@@ -71,7 +72,7 @@ async function remove(s) {
       detail.value = null;
     }
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }

@@ -1,13 +1,13 @@
-<script setup>
+<script setup lang="ts">
 import { reactiveOmit } from "@vueuse/core";
 import { cn } from "cn";
 import { Separator } from "reka-ui";
 
 const props = defineProps({
-  orientation: { type: String, required: false, default: "horizontal" },
+  orientation: { type: null, required: false },
   decorative: { type: Boolean, required: false, default: true },
   asChild: { type: Boolean, required: false },
-  as: { type: [String, Object, Function], required: false },
+  as: { type: null, required: false },
   class: {
     type: [Boolean, null, String, Object, Array],
     required: false,

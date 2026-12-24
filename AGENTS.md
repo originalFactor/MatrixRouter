@@ -43,7 +43,7 @@ MatrixRouter is a single-node, multi-protocol AI API gateway. It exposes OpenAI 
 
 - `backend/src/` plus `backend/include/matrixrouter/<domain>/` — C++20 implementation and public headers grouped by domain (`core`, `execution`, `protocol`, `routing`, `transport`, `accounting`, `persistence`, `session`, `provider`, `identity`, `audit`, `plugins`). Private headers live under `backend/src/{app,ingress,control}/`.
 - `backend/tests/` — single backend test source, `core_tests.cpp`.
-- `frontend/src/` — Vue 3 SFC/views/components, `store.js`, `api.js`; `frontend/dist` is generated Vite output consumed by CMake.
+- `frontend/src/` — Vue 3 SFC/views/components, `store.ts`, `api.ts`; `frontend/dist` is generated Vite output consumed by CMake.
 - `plugin-sdk/` — `include/mr/gw_plugin.h` (C ABI v1), C/C++ examples, and compile-only `tests/abi_header_test.c`.
 - `migrations/` — embedded SQLite migrations named `NNNN_name.sql` (currently `0001_init.sql`). Add new numbered files rather than editing applied migrations; rebuild/reconfigure to embed.
 - `manage.ps1` — unified project manager (`setup`, `build`, `publish`, `dev`, `help`).
@@ -83,7 +83,7 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 **Frontend**
 
 - Vue 3 SFCs use `<script setup>` and Composition API; plain ESM JavaScript, no TypeScript. No Vue Router/Pinia: pathname routing lives in `store.js` (`routeName`, `navigate`), `App.vue` (`VIEWS`), and `NAV_ITEMS`. New admin routes must stay in sync with `spaPaths` in `backend/src/control/static_routes.cpp`.
-- Shared state is module-level `reactive(...)` in `frontend/src/store.js`. All HTTP calls go through `api()` in `frontend/src/api.js` (same-origin credentials, JSON, throws `ApiError`). Views keep local refs and clean up intervals/timers in `onUnmounted`.
+- Shared state is module-level `reactive(...)` in `frontend/src/store.ts`. All HTTP calls go through `api()` in `frontend/src/api.ts` (same-origin credentials, JSON, throws `ApiError`). Views keep local refs and clean up intervals/timers in `onUnmounted`.
 - Vite `base` is `/`, output is `frontend/dist`, target is `es2020`; there is no `VITE_*`/env usage.
 
 **QuickJS plugins**
@@ -106,7 +106,7 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 - **Entry/bootstrap:** `backend/src/main.cpp`; `backend/src/app/{app_state.h,app_state.cpp,log.h,log.cpp}`; `backend/src/persistence/{db.cpp,migrations.cpp}`; `migrations/0001_init.sql`.
 - **Gateway core:** `backend/src/execution/executor.cpp` (high-risk state machine); `backend/src/execution/{pool,stream_sink,store}.cpp`; `backend/src/ingress/{gateway_routes,ws_controller,http_helpers}.cpp`; `backend/src/control/{admin_routes,internal_routes,static_routes}.cpp`.
 - **Contracts/domain:** `backend/include/matrixrouter/protocol/normalized.h`; `backend/src/protocol/{protocol,normalized,stream,sse}.cpp`; `backend/src/routing/router.cpp`; `backend/src/transport/upstream.cpp`; `backend/src/accounting/{store,pricing}.cpp`; `backend/src/provider/store.cpp`; `backend/src/session/{store,compaction}.cpp`; `backend/src/plugins/manager.cpp`; `plugin-sdk/include/mr/gw_plugin.h`.
-- **Client entry points:** `frontend/src/{main.js,App.vue,store.js,api.js}` and `frontend/src/views/*.vue`; plugin frontend examples under `plugins/examples/*/web/`.
+- **Client entry points:** `frontend/src/{main.ts,App.vue,store.ts,api.ts}` and `frontend/src/views/*.vue`; plugin frontend examples under `plugins/examples/*/web/`.
 - **Build/tooling:** `manage.ps1`, `CMakeLists.txt`, `vcpkg.json`, `frontend/package.json`, `frontend/vite.config.js`, `scripts/{gen_frontend.py,gen_migrations.py,e2e_test.mjs,mock_upstream.mjs}`.
 - **Tests:** `backend/tests/core_tests.cpp`, `plugin-sdk/tests/abi_header_test.c`, `scripts/e2e_test.mjs`.
 - **Docs/contracts:** `README.md`, `README-en.md`, `docs/{decisions,protocol-matrix,state-machine,transport,deployment}.md`, `docs/spec.md`, `docs/plan.md`; spec/plan are planning context.

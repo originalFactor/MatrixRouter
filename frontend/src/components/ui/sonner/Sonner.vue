@@ -1,4 +1,4 @@
-<script setup>
+<script setup lang="ts">
 import {
   CircleCheckIcon,
   InfoIcon,
@@ -12,26 +12,26 @@ import { cn } from "cn";
 import { Toaster as Sonner } from "vue-sonner";
 
 const props = defineProps({
-  id: { type: String, required: false },
+  id: { type: null, required: false },
   invert: { type: Boolean, required: false },
-  theme: { type: String, required: false },
-  position: { type: String, required: false },
-  closeButtonPosition: { type: String, required: false },
-  hotkey: { type: Array, required: false },
+  theme: { type: null, required: false },
+  position: { type: null, required: false },
+  closeButtonPosition: { type: null, required: false },
+  hotkey: { type: null, required: false },
   richColors: { type: Boolean, required: false },
   expand: { type: Boolean, required: false },
   duration: { type: Number, required: false },
   gap: { type: Number, required: false },
   visibleToasts: { type: Number, required: false },
   closeButton: { type: Boolean, required: false },
-  toastOptions: { type: Object, required: false },
+  toastOptions: { type: null, required: false },
   class: { type: String, required: false },
-  style: { type: Object, required: false },
-  offset: { type: [Object, String, Number], required: false },
-  mobileOffset: { type: [Object, String, Number], required: false },
-  dir: { type: String, required: false },
-  swipeDirections: { type: Array, required: false },
-  icons: { type: Object, required: false },
+  style: { type: null, required: false },
+  offset: { type: null, required: false },
+  mobileOffset: { type: null, required: false },
+  dir: { type: null, required: false },
+  swipeDirections: { type: null, required: false },
+  icons: { type: null, required: false },
   containerAriaLabel: { type: String, required: false },
 });
 const delegatedProps = reactiveOmit(props, "class", "toastOptions");

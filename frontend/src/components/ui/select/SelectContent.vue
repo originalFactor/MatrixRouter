@@ -1,4 +1,4 @@
-<script setup>
+<script setup lang="ts">
 import { reactiveOmit } from "@vueuse/core";
 import { cn } from "cn";
 import {
@@ -7,20 +7,20 @@ import {
   SelectViewport,
   useForwardPropsEmits,
 } from "reka-ui";
-import { SelectScrollDownButton, SelectScrollUpButton } from ".";
+import { SelectScrollDownButton, SelectScrollUpButton } from "./index";
 
 defineOptions({ inheritAttrs: false });
 
 const props = defineProps({
   forceMount: { type: Boolean, required: false },
-  position: { type: String, required: false, default: "item-aligned" },
+  position: { type: null, required: false },
   bodyLock: { type: Boolean, required: false },
   loop: { type: Boolean, required: false },
   memoDependencies: { type: Array, required: false },
   side: { type: null, required: false },
   sideOffset: { type: Number, required: false },
   sideFlip: { type: Boolean, required: false },
-  fallbackAxisSideDirection: { type: String, required: false },
+  fallbackAxisSideDirection: { type: null, required: false },
   align: { type: null, required: false, default: "center" },
   alignOffset: { type: Number, required: false },
   alignFlip: { type: Boolean, required: false },
@@ -29,16 +29,16 @@ const props = defineProps({
   collisionPadding: { type: [Number, Object], required: false },
   arrowPadding: { type: Number, required: false },
   hideShiftedArrow: { type: Boolean, required: false },
-  sticky: { type: String, required: false },
+  sticky: { type: null, required: false },
   hideWhenDetached: { type: Boolean, required: false },
-  positionStrategy: { type: String, required: false },
-  updatePositionStrategy: { type: String, required: false },
+  positionStrategy: { type: null, required: false },
+  updatePositionStrategy: { type: null, required: false },
   disableUpdateOnLayoutShift: { type: Boolean, required: false },
   prioritizePosition: { type: Boolean, required: false },
   reference: { type: null, required: false },
-  dir: { type: String, required: false },
+  dir: { type: null, required: false },
   asChild: { type: Boolean, required: false },
-  as: { type: [String, Object, Function], required: false },
+  as: { type: null, required: false },
   disableOutsidePointerEvents: { type: Boolean, required: false },
   class: {
     type: [Boolean, null, String, Object, Array],

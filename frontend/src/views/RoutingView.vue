@@ -1,9 +1,10 @@
-<script setup>
+<script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
-import { api, fmtTime, parseJsonText } from "../api.js";
-import { enumLabel, t, yesNo } from "../i18n.js";
-import { toast } from "../store.js";
-import { confirmDialog } from "../lib/confirm.js";
+import { api, fmtTime, parseJsonText } from "../api";
+import type { RoutingPolicy } from "../types/api";
+import { enumLabel, t, yesNo } from "../i18n";
+import { toast } from "../store";
+import { confirmDialog } from "../lib/confirm";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -35,7 +36,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import StatusBadge from "../components/StatusBadge.vue";
 
-const policies = ref([]);
+const policies = ref<RoutingPolicy[]>([]);
 const busy = ref(false);
 const form = reactive({
   id: "",
@@ -49,16 +50,16 @@ const form = reactive({
   enabled: true,
 });
 
-async function load() {
+async function load(): Promise<void> {
   try {
-    const res = await api("/api/routing-policies");
+    const res = await api<{ policies?: RoutingPolicy[] }>("/api/routing-policies");
     policies.value = res.policies || [];
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-function reset() {
+function reset(): void {
   Object.assign(form, {
     id: "",
     name: "",
@@ -72,7 +73,7 @@ function reset() {
   });
 }
 
-function edit(p) {
+function edit(p: RoutingPolicy): void {
   Object.assign(form, {
     id: p.id,
     name: p.name,
@@ -86,7 +87,7 @@ function edit(p) {
   });
 }
 
-async function save() {
+async function save(): Promise<void> {
   busy.value = true;
   try {
     const body = {
@@ -109,14 +110,14 @@ async function save() {
     }
     reset();
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     busy.value = false;
   }
 }
 
-async function remove(p) {
+async function remove(p: RoutingPolicy): Promise<void> {
   const ok = await confirmDialog({
     title: t("routing.deleteConfirm", { name: p.name }),
     confirmText: t("common.delete"),
@@ -127,7 +128,7 @@ async function remove(p) {
     toast(t("routing.deleted"), "success");
     if (form.id === p.id) reset();
     await load();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }

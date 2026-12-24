@@ -1,15 +1,11 @@
-<script setup>
+<script setup lang="ts">
 import { computed } from "vue";
 import { Badge } from "@/components/ui/badge";
-import { statusTone } from "@/api.js";
+import { statusTone, type StatusTone } from "@/api";
 
-const props = defineProps({
-  status: { type: String, default: "" },
-  label: { type: String, default: "" },
-  tone: { type: String, default: "" },
-});
+const props = defineProps<{ status?: string; label?: string; tone?: StatusTone | "" }>();
 
-const resolvedTone = computed(() => props.tone || statusTone(props.status));
+const resolvedTone = computed<StatusTone>(() => props.tone || statusTone(props.status));
 
 const variant = computed(() => {
   if (resolvedTone.value === "destructive") return "destructive";

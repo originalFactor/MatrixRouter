@@ -1,10 +1,18 @@
-<script setup>
+<script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
-import { api, fmtMicros, fmtTime } from "../api.js";
-import { enumLabel, t } from "../i18n.js";
-import { toast } from "../store.js";
-import { confirmDialog } from "../lib/confirm.js";
+import { api, fmtMicros, fmtTime } from "../api";
+import type { BillingRecord, LedgerEntry, UserDetail, UserDetailUser } from "../types/api";
+import type { User } from "../store";
+
+interface UserRow extends User {
+  created_at: string;
+  status: string;
+  wallet?: { balance_micros?: number | null; currency?: string } | null;
+}
+import { enumLabel, t } from "../i18n";
+import { toast } from "../store";
+import { confirmDialog } from "../lib/confirm";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -36,59 +44,61 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import SecretBox from "../components/SecretBox.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 
-const users = ref([]);
+const users = ref<UserRow[]>([]);
 const selectedId = ref("");
-const detail = ref(null);
-const ledger = ref([]);
-const billing = ref([]);
+const detail = ref<UserDetail | null>(null);
+const ledger = ref<LedgerEntry[]>([]);
+const billing = ref<BillingRecord[]>([]);
 const tab = ref("overview");
 const busy = ref(false);
 const error = ref("");
-const secretResult = ref(null);
+const secretResult = ref<{ title: string; value: string } | null>(null);
 
 const createForm = reactive({ username: "", role: "user" });
 const adjustForm = reactive({ amount: "", note: "", idempotencyKey: "" });
 const keyLabel = ref("default");
 const quotaForm = reactive({ max_concurrent: 8, max_requests_per_minute: 300 });
 
-const selected = computed(() => detail.value?.user || users.value.find((u) => u.id === selectedId.value));
+const selected = computed<UserDetailUser | UserRow | undefined>(
+  () => detail.value?.user || users.value.find((u) => u.id === selectedId.value),
+);
 
-async function loadUsers() {
+async function loadUsers(): Promise<void> {
   try {
-    const res = await api("/api/users");
+    const res = await api<{ users?: UserRow[] }>("/api/users");
     users.value = res.users || [];
-  } catch (e) {
+  } catch (e: any) {
     error.value = e.message;
     toast(e.message, "error");
   }
 }
 
-async function selectUser(id) {
+async function selectUser(id: string): Promise<void> {
   selectedId.value = id;
   tab.value = "overview";
   secretResult.value = null;
   await loadDetail();
 }
 
-async function loadDetail() {
+async function loadDetail(): Promise<void> {
   if (!selectedId.value) return;
   try {
     const [d, l, b] = await Promise.all([
-      api(`/api/users/${selectedId.value}`),
-      api(`/api/users/${selectedId.value}/ledger?limit=100`),
-      api(`/api/users/${selectedId.value}/billing?limit=100`),
+      api<UserDetail>(`/api/users/${selectedId.value}`),
+      api<{ entries?: LedgerEntry[] }>(`/api/users/${selectedId.value}/ledger?limit=100`),
+      api<{ records?: BillingRecord[] }>(`/api/users/${selectedId.value}/billing?limit=100`),
     ]);
     detail.value = d;
     ledger.value = l.entries || [];
     billing.value = b.records || [];
     quotaForm.max_concurrent = d.quota?.max_concurrent ?? 8;
     quotaForm.max_requests_per_minute = d.quota?.max_requests_per_minute ?? 300;
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
-async function run(action, okMessage) {
+async function run(action: () => Promise<unknown>, okMessage?: string): Promise<void> {
   busy.value = true;
   error.value = "";
   try {
@@ -96,7 +106,7 @@ async function run(action, okMessage) {
     if (okMessage) toast(okMessage, "success");
     await loadUsers();
     await loadDetail();
-  } catch (e) {
+  } catch (e: any) {
     error.value = e.message;
     toast(e.message, "error");
   } finally {
@@ -104,11 +114,11 @@ async function run(action, okMessage) {
   }
 }
 
-async function createUser() {
+async function createUser(): Promise<void> {
   if (!createForm.username.trim()) return;
   busy.value = true;
   try {
-    const res = await api("/api/users", {
+    const res = await api<{ user: User; invite_token: string }>("/api/users", {
       method: "POST",
       body: { username: createForm.username.trim(), role: createForm.role },
     });
@@ -120,7 +130,7 @@ async function createUser() {
     toast(t("users.userCreated"), "success");
     await loadUsers();
     await selectUser(res.user.id);
-  } catch (e) {
+  } catch (e: any) {
     error.value = e.message;
     toast(e.message, "error");
   } finally {
@@ -128,11 +138,11 @@ async function createUser() {
   }
 }
 
-async function regenerateInvite() {
+async function regenerateInvite(): Promise<void> {
   if (!selectedId.value) return;
   busy.value = true;
   try {
-    const res = await api(`/api/users/${selectedId.value}/invites`, { method: "POST", body: {} });
+    const res = await api<{ invite_token: string }>(`/api/users/${selectedId.value}/invites`, { method: "POST", body: {} });
     secretResult.value = {
       title: t("users.newInviteTitle"),
       value: `${window.location.origin}/invite?token=${res.invite_token}`,
@@ -140,14 +150,14 @@ async function regenerateInvite() {
     toast(t("users.inviteRegenerated"), "success");
     await loadUsers();
     await loadDetail();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     busy.value = false;
   }
 }
 
-async function adjustWallet() {
+async function adjustWallet(): Promise<void> {
   const amount = Number(adjustForm.amount);
   if (!Number.isFinite(amount) || amount === 0) {
     toast(t("users.invalidAmount"), "error");
@@ -166,24 +176,24 @@ async function adjustWallet() {
   }, t("users.walletAdjusted"));
 }
 
-async function createApiKey() {
+async function createApiKey(): Promise<void> {
   busy.value = true;
   try {
-    const res = await api(`/api/users/${selectedId.value}/api-keys`, {
+    const res = await api<{ key: string }>(`/api/users/${selectedId.value}/api-keys`, {
       method: "POST",
       body: { label: keyLabel.value || "default" },
     });
     secretResult.value = { title: t("users.newKeyTitle"), value: res.key };
     toast(t("users.keyCreated"), "success");
     await loadDetail();
-  } catch (e) {
+  } catch (e: any) {
     toast(e.message, "error");
   } finally {
     busy.value = false;
   }
 }
 
-async function revokeApiKey(keyId) {
+async function revokeApiKey(keyId: string): Promise<void> {
   const ok = await confirmDialog({
     title: t("users.revokeKeyConfirm"),
     confirmText: t("users.revoke"),
@@ -195,7 +205,7 @@ async function revokeApiKey(keyId) {
   );
 }
 
-async function toggleStatus() {
+async function toggleStatus(): Promise<void> {
   const u = selected.value;
   if (!u) return;
   const next = u.status === "disabled" ? "active" : "disabled";
@@ -212,7 +222,7 @@ async function toggleStatus() {
   );
 }
 
-async function saveQuota() {
+async function saveQuota(): Promise<void> {
   await run(
     () =>
       api(`/api/users/${selectedId.value}/quota`, {
@@ -226,14 +236,14 @@ async function saveQuota() {
   );
 }
 
-async function revokeAdminSessions() {
+async function revokeAdminSessions(): Promise<void> {
   await run(
     () => api(`/api/users/${selectedId.value}/sessions/revoke`, { method: "POST", body: {} }),
     t("users.adminSessionsRevoked"),
   );
 }
 
-async function deleteGatewaySessions() {
+async function deleteGatewaySessions(): Promise<void> {
   const ok = await confirmDialog({
     title: t("users.deleteGatewaySessionsConfirm"),
     confirmText: t("common.delete"),
@@ -376,7 +386,7 @@ onMounted(async () => {
                 {{ fmtMicros(detail?.wallet?.balance_micros, detail?.wallet?.currency) }}
               </dd>
               <dt class="text-muted-foreground">{{ t("users.inviteExpires") }}</dt>
-              <dd>{{ selected.invite_expires_at ? fmtTime(selected.invite_expires_at) : "-" }}</dd>
+              <dd>{{ selected.invite_expires_at ? fmtTime(String(selected.invite_expires_at)) : "-" }}</dd>
             </dl>
 
             <section class="grid gap-3 rounded-lg border p-4">
