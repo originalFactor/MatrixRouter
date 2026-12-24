@@ -8,6 +8,7 @@
 #include <iostream>
 #include <limits>
 #include <chrono>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -2580,10 +2581,10 @@ void testReview8Secrets() {
   std::vector<unsigned char> keyBytes(32);
   for (size_t i = 0; i < keyBytes.size(); ++i) keyBytes[i] = static_cast<unsigned char>(i + 1);
   MasterKey mk = MasterKey::fromBytes(keyBytes);
-  PluginSecretStore secrets(f.db, mk);
-  secrets.put("r8", "A", "plain-a");
-  secrets.put("r8", "B", "plain-b");
-  svc.secrets = &secrets;
+  auto secretsPtr = std::make_shared<PluginSecretStore>(f.db, mk);
+  secretsPtr->put("r8", "A", "plain-a");
+  secretsPtr->put("r8", "B", "plain-b");
+  svc.secrets = secretsPtr;
   std::atomic<int> fetchCalls{0};
   std::mutex callsMtx;
   std::vector<std::pair<std::string, std::string>> lastHeaderSeen;
@@ -2992,11 +2993,11 @@ void testReview9WiringAndPump() {
     // and the plugin must no longer be reported as loaded.
     CHECK(elapsed < 20000);
     CHECK(!mgr->hasPlugins());
+    CHECK(!mgr->hasPhaseHooks(ExtensionPhase::IngressRequest));
     auto after = mgr->listPluginsJson();
     CHECK_EQ(after.size(), static_cast<Json::ArrayIndex>(0));
     stuck.join();
     mgr.reset();
-    CHECK(true); // reaching here without UAF/crash proves no cross-thread free
     fs::remove_all(base);
   }
 
@@ -3365,7 +3366,10 @@ void testReview9ShutdownStuck() {
   // worker thread; zombie registry frees if the worker was stuck.
   auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
   std::weak_ptr<PluginJsRuntime> rtWeak = rt;
-  worker->start("stuck", [&rtWeak]() {
+  const size_t orphanBaseline = quickjsOrphanCount();
+  // Capture the weak_ptr BY VALUE: if stop() detaches this thread, a reference
+  // to the test stack would dangle after the test returns.
+  worker->start("stuck", [rtWeak]() {
     if (auto rt = rtWeak.lock()) {
       rt->shutdown();
       if (!rt->finalized()) rt->retainZombie();
@@ -3383,6 +3387,7 @@ void testReview9ShutdownStuck() {
   {
     PluginJsRuntime probe(svc, pkg);
     probe.shutdown();
+    CHECK(probe.finalized()); // no JS ever created: terminal without an owner
     std::string ec, em;
     CHECK(!probe.load(ec, em));
     CHECK_EQ(ec, std::string("runtime_shutdown"));
@@ -3402,14 +3407,16 @@ void testReview9ShutdownStuck() {
   rt->shutdown();
   CHECK(!rt->finalized());
   rt.reset(); // drop our reference while the worker is still busy
-  // The runtime must still be alive: the worker-exit hook holds a weak_ptr
-  // and the zombie registry retains it. Must not crash (ASan would flag a
-  // cross-thread free).
+  // Destructor on the non-owner thread must retain the Impl as an orphan
+  // (never free QuickJS here); the owner worker-exit sweep reaps it later.
+  CHECK_EQ(quickjsOrphanCount(), orphanBaseline + 1);
+  CHECK(rtWeak.expired()); // wrapper destroyed, Impl kept alive by registry
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  CHECK_EQ(quickjsOrphanCount(), orphanBaseline + 1);
   release.store(true);
-  worker->stop(); // worker-exit hook finalizes JS on the worker thread
+  worker->stop(); // exits on owner thread: sweep finalizes + drops orphan
   worker.reset();
-  CHECK(true); // no UAF/crash: reaching here proves the caller did not free JS
+  CHECK_EQ(quickjsOrphanCount(), orphanBaseline);
 }
 
 void testReview8WorkerAffinity() {
@@ -3548,15 +3555,17 @@ void testReview10RuntimeAndPolicy() {
     CHECK(mgr->hasPlugins());
     // Continuous invoke/hasHook from 4 threads while another thread shuts down.
     std::atomic<bool> stop{false};
+    std::atomic<int> invocations{0};
     std::vector<std::thread> callers;
     for (int t = 0; t < 4; ++t) {
-      callers.emplace_back([&mgr, &stop]() {
+      callers.emplace_back([&mgr, &stop, &invocations]() {
         while (!stop.load()) {
           auto state = std::make_shared<PluginRequestState>();
           PluginRequestMeta meta;
           meta.requestId = "race";
           mgr->hasPhaseHooks(ExtensionPhase::IngressRequest);
           mgr->onRequest(state, meta);
+          invocations.fetch_add(1);
         }
       });
     }
@@ -3564,8 +3573,12 @@ void testReview10RuntimeAndPolicy() {
     mgr->shutdown();
     stop.store(true);
     for (auto& th : callers) th.join();
+    // Behavioural assertions: callers actually exercised the hot path, and
+    // shutdown removed the plugin from every dispatch path.
+    CHECK(invocations.load() > 0);
+    CHECK(!mgr->hasPlugins());
+    CHECK(!mgr->hasPhaseHooks(ExtensionPhase::IngressRequest));
     mgr.reset();
-    CHECK(true);
     fs::remove_all(base);
   }
 
@@ -3590,6 +3603,8 @@ void testReview10RuntimeAndPolicy() {
     auto worker = std::make_shared<PluginJsWorker>();
     worker->start("r10zombie");
     auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    std::weak_ptr<PluginJsRuntime> rtWeak = rt;
+    const size_t orphanBaseline = quickjsOrphanCount();
     bool ok = false;
     worker->run([rt, &ok]() { std::string c, m; ok = rt->load(c, m); }, 3000);
     CHECK(ok);
@@ -3603,15 +3618,18 @@ void testReview10RuntimeAndPolicy() {
     // Owner thread is gone. Drop the last reference here (a non-owner thread):
     // the destructor must retain the Impl as an orphan instead of freeing JS.
     rt.reset();
+    CHECK_EQ(quickjsOrphanCount(), orphanBaseline + 1);
+    CHECK(rtWeak.expired()); // wrapper gone; Impl kept alive by orphan registry
     // A later worker exit (new worker thread) must not free it from its own
-    // thread; the orphan stays alive until its owner thread exits. We cannot
-    // wait for the dead owner thread — just verify no crash and that a fresh
-    // worker start/stop does not trip. (ASan would catch a cross-thread free.)
+    // thread unless that worker reuses the dead owner's thread id (in which
+    // case the owner loop is provably gone and the sweep may reap it). Either
+    // way the registry never grows and the retained wrapper stays safe.
     auto worker2 = std::make_shared<PluginJsWorker>();
     worker2->start("r10zombie2");
     worker2->stop();
     worker2.reset();
-    CHECK(true);
+    size_t after = quickjsOrphanCount();
+    CHECK(after == orphanBaseline || after == orphanBaseline + 1);
   }
 
   // -------------------------------------------------------------------------
@@ -3700,20 +3718,23 @@ void testReview10RuntimeAndPolicy() {
   }
 
   // -------------------------------------------------------------------------
-  // 5. Snapshot circuit breaker: half-open retry after cooldown must recover
-  // (newly exposed hook becomes visible again) instead of stopping forever.
+  // 5. Snapshot circuit breaker: degraded is set only once the breaker opens;
+  // the half-open probe after cooldown must actually run one refresh and make
+  // a hook that was newly exposed AFTER the breaker opened visible again.
   // -------------------------------------------------------------------------
   {
     const std::string js =
         "let broken = false;\n"
+        "let enabled = false;\n"
+        "let hits = 0;\n"
         "export function arm() { broken = true; }\n"
-        "export function fix() { broken = false; }\n"
-        "let leftovers = 0;\n"
-        "export function onResponseComplete(ev) { leftovers += 1; }\n"
+        "export function fix() { broken = false; enabled = true; }\n"
+        "export function hitCount() { return hits; }\n"
+        "function lateHook(ev) { hits += 1; }\n"
         "export default {\n"
         "  get hooks() {\n"
         "    if (broken) throw new Error(\"hostile\");\n"
-        "    return { onResponseComplete };\n"
+        "    return enabled ? { responseComplete: lateHook } : {};\n"
         "  },\n"
         "};\n";
     PluginPackage pkg;
@@ -3733,40 +3754,72 @@ void testReview10RuntimeAndPolicy() {
     bool ok = false;
     worker->run([rt, &ok]() { std::string c, m; ok = rt->load(c, m); }, 3000);
     CHECK(ok);
-    // Trap the snapshot breaker open by arming the throwing getter, then
-    // running enough hinting calls to hit 5 consecutive refresh failures.
-    worker->run([rt]() {
-      std::vector<Json::Value> noArgs; Json::Value out; std::string ec, em;
-      rt->callExport("arm", noArgs, out, ec, em, 1000);
-    }, 3000);
-    auto state = std::make_shared<PluginRequestState>();
-    ExtensionHostContext ctx;
-    for (int i = 0; i < 6; ++i) {
-      worker->run([rt, state, ctx]() {
-        Json::Value payload(Json::objectValue);
-        rt->invokePhase(ExtensionPhase::ResponseComplete, payload, ctx, state.get(), nullptr);
-      }, 4000);
+    CHECK(!rt->hasHook(ExtensionPhase::ResponseComplete)); // loaded disabled
+    auto call = [&](const std::string& name, int timeoutMs) {
+      struct Box {
+        bool ok = false;
+        Json::Value out;
+        bool completed = false;
+      };
+      auto box = std::make_shared<Box>();
+      auto oc = worker->runOutcome([rt, name, box]() {
+        std::vector<Json::Value> noArgs;
+        std::string ec, em;
+        box->ok = rt->callExport(name, noArgs, box->out, ec, em, 1000);
+      }, timeoutMs);
+      box->completed = oc.completed;
+      return box;
+    };
+    // First refresh failure (hostile getter) must NOT mark the snapshot
+    // degraded: policy phases keep the normal snapshot answer (false).
+    auto armBox = call("arm", 3000);
+    CHECK(armBox->completed);
+    CHECK(armBox->ok);
+    CHECK(!rt->hasHook(ExtensionPhase::UpstreamRequest));
+    CHECK(!rt->hasHook(ExtensionPhase::IngressRequest));
+    // Four more failures (total 5) open the breaker: degraded becomes true,
+    // so policy phases answer conservatively; non-policy phases and the
+    // snapshot's own (stale) membership stay unchanged.
+    for (int i = 0; i < 4; ++i) {
+      auto b = call("arm", 3000);
+      CHECK(b->completed);
+      CHECK(b->ok);
     }
-    // While the snapshot circuit is open the snapshot is degraded: policy
-    // phases answer conservatively ("hook may be visible"), so a policy hook
-    // is not silently skipped just because the snapshot is stale.
     CHECK(rt->hasHook(ExtensionPhase::UpstreamRequest));
     CHECK(rt->hasHook(ExtensionPhase::IngressRequest));
-    // Fix the getter; the breaker opens for kSnapshotCooldownMs (5s). Within
-    // the cooldown the snapshot stays stale but the semi-open probe after the
-    // cooldown re-reads and recovers.
-    worker->run([rt]() {
-      std::vector<Json::Value> noArgs; Json::Value out; std::string ec, em;
-      rt->callExport("fix", noArgs, out, ec, em, 1000);
-    }, 3000);
-    // The degraded flag must be visible while open (conservative hasHook for
-    // policy phases: true even if the snapshot lacked the phase).
+    CHECK(!rt->hasHook(ExtensionPhase::ResponseComplete));
+    // Expose the hook now, but within the cooldown the snapshot is not
+    // refreshed yet.
+    auto fixBox = call("fix", 3000);
+    CHECK(fixBox->completed);
+    CHECK(fixBox->ok);
+    CHECK(!rt->hasHook(ExtensionPhase::ResponseComplete));
     std::this_thread::sleep_for(std::chrono::milliseconds(5100));
-    worker->run([rt, state, ctx]() {
-      Json::Value payload(Json::objectValue);
-      rt->invokePhase(ExtensionPhase::ResponseComplete, payload, ctx, state.get(), nullptr);
-    }, 4000);
+    // Next call after cooldown triggers the half-open probe; it must actually
+    // execute the refresh once (new hook becomes visible) and close the
+    // breaker (degraded cleared).
+    auto probeCall = call("hitCount", 4000);
+    CHECK(probeCall->completed);
+    CHECK(probeCall->ok);
     CHECK(rt->hasHook(ExtensionPhase::ResponseComplete));
+    CHECK(!rt->hasHook(ExtensionPhase::UpstreamRequest));
+    // Invoke the newly visible hook and verify it really runs once (a
+    // permanently stuck probe/worker fails these assertions via runOutcome).
+    auto state = std::make_shared<PluginRequestState>();
+    ExtensionHostContext ctx;
+    auto invokeBox = std::make_shared<ExtensionInvokeResult>();
+    auto invokeOc = worker->runOutcome([rt, state, ctx, invokeBox]() {
+      Json::Value payload(Json::objectValue);
+      *invokeBox = rt->invokePhase(ExtensionPhase::ResponseComplete, payload, ctx, state.get(),
+                                   nullptr);
+    }, 4000);
+    CHECK(invokeOc.completed);
+    CHECK(invokeBox->hookFound);
+    CHECK(!invokeBox->failed);
+    auto countBox = call("hitCount", 3000);
+    CHECK(countBox->completed);
+    CHECK(countBox->ok);
+    CHECK_EQ(countBox->out.asInt(), 1);
     CHECK(!rt->wakeupRetryPending());
     worker->run([rt]() { rt->shutdown(); }, 3000);
     worker->stop();
@@ -4026,12 +4079,21 @@ void testReview10RedactionAndCors() {
     CHECK(v.find("leak2") == std::string::npos);
     CHECK(v.find("x=1") != std::string::npos);
   }
-  // Session identifiers are visible; session credentials remain redacted.
+  // Session identifiers are visible ONLY for the three exact allowlisted
+  // spellings; every other session-bearing name is redacted (session_code,
+  // session_jwt, session_otp, session_csrf, session_ticket, ...).
   {
     Json::Value snap(Json::objectValue);
     snap["sessionId"] = "sess-123";
     snap["session_id"] = "sess-456";
+    snap["x-session-id"] = "sess-abc";
     snap["session"] = "sess-789";
+    snap["session_code"] = "code-leak";
+    snap["session_jwt"] = "jwt-leak";
+    snap["session_otp"] = "otp-leak";
+    snap["session_csrf"] = "csrf-leak";
+    snap["session_ticket"] = "ticket-leak";
+    snap["session_name"] = "name-leak";
     snap["sessionToken"] = "tok-leak";
     snap["session_token"] = "tok-leak2";
     snap["session_cookie"] = "ck-leak";
@@ -4039,16 +4101,31 @@ void testReview10RedactionAndCors() {
     Json::Value r = redactJsonForPlugin(snap);
     CHECK_EQ(r["sessionId"].asString(), std::string("sess-123"));
     CHECK_EQ(r["session_id"].asString(), std::string("sess-456"));
-    CHECK_EQ(r["session"].asString(), std::string("sess-789"));
+    CHECK_EQ(r["x-session-id"].asString(), std::string("sess-abc"));
+    CHECK(r["session"].isNull());
+    CHECK(r["session_code"].isNull());
+    CHECK(r["session_jwt"].isNull());
+    CHECK(r["session_otp"].isNull());
+    CHECK(r["session_csrf"].isNull());
+    CHECK(r["session_ticket"].isNull());
+    CHECK(r["session_name"].isNull());
     CHECK(r["sessionToken"].isNull());
     CHECK(r["session_token"].isNull());
     CHECK(r["session_cookie"].isNull());
     CHECK(r["session_secret"].isNull());
     // ctx()/invoke payload uses redactJsonForPlugin: sessionId stays visible.
-    CHECK(isSecretName("sessionid") == false);
-    CHECK(isSecretName("x-session-id") == false);
-    CHECK(isSecretName("sessiontoken") == true);
-    CHECK(isSecretName("authorization") == true);
+    CHECK(!isSecretName("sessionid"));
+    CHECK(!isSecretName("session_id"));
+    CHECK(!isSecretName("x-session-id"));
+    CHECK(isSecretName("sessiontoken"));
+    CHECK(isSecretName("session_code"));
+    CHECK(isSecretName("session_jwt"));
+    CHECK(isSecretName("session_otp"));
+    CHECK(isSecretName("session_csrf"));
+    CHECK(isSecretName("session_ticket"));
+    CHECK(isSecretName("session"));
+    CHECK(isSecretName("x-session-id2"));
+    CHECK(isSecretName("authorization"));
   }
   // CORS helpers: only opaque origin (`null`) on public routes gets a grant.
   {
@@ -4082,6 +4159,444 @@ void testReview10RedactionAndCors() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Review #11 lifecycle, finalization ordering, orphan cap, worker hardening.
+// ---------------------------------------------------------------------------
+void testReview11LifecycleAndRedaction() {
+  namespace fs = std::filesystem;
+
+  // --- 1. Orphan cap is a hard limit: retain rejected, registry stays
+  // capped (quarantine, no off-owner free), load/reload fail closed. ---
+  {
+    quickjsResetOrphanRegistryForTest();
+    CHECK_EQ(quickjsOrphanCount(), static_cast<size_t>(0));
+    CHECK(!quickjsOrphanRegistryFull());
+
+    const std::string base =
+        (fs::temp_directory_path() / ("mr_r11orph_" + randomHex(4))).string();
+    const std::string dir = base + "/r11orph";
+    writePluginDir(dir,
+                   R"({"id":"r11orph","name":"r11orph","version":"1.0.0","entry":"index.js","type":"quickjs","capabilities":["request_header_modify"]})",
+                   "export function onRequest(req) { return { headers: { \"x-r11\": \"1\" } }; }\n");
+    Fixture f;
+    Config cfg;
+    cfg.plugins.enabled = true;
+    cfg.plugins.js_timeout_ms = 200;
+    PluginsConfig::Entry e;
+    e.id = "r11orph";
+    e.path = dir;
+    ExtensionCapabilitySet set;
+    set.requestHeaderModify = true;
+    e.granted_capabilities = set.legacyMask();
+    e.granted_capabilities_v2 = set.v2Mask();
+    cfg.plugins.entries = {e};
+    std::mutex logMtx;
+    std::vector<std::string> logs;
+    auto logFn = [&](const std::string& m) {
+      std::lock_guard<std::mutex> lock(logMtx);
+      logs.push_back(m);
+    };
+    auto mgr = std::make_unique<PluginManager>(f.db, cfg, logFn);
+    mgr->loadConfigured();
+    CHECK(mgr->hasPlugins());
+
+    struct Pair {
+      std::shared_ptr<PluginJsWorker> worker;
+      std::shared_ptr<PluginJsRuntime> rt;
+    };
+    std::vector<Pair> rts;
+    auto warnings = std::make_shared<std::vector<std::string>>();
+    auto warnMtx = std::make_shared<std::mutex>();
+    for (int i = 0; i < 17; ++i) {
+      PluginPackage pkg;
+      pkg.id = "r11orphcap" + std::to_string(i);
+      pkg.entry = "index.js";
+      pkg.files["index.js"] = "export function onRequest() { return {}; }\n";
+      QuickJsHostServices svc;
+      svc.pluginId = pkg.id;
+      svc.jsTimeoutMs = 200;
+      svc.loadTimeoutMs = 1500;
+      svc.log = [warnings, warnMtx](int level, const std::string& msg) {
+        if (level >= 3) {
+          std::lock_guard<std::mutex> lock(*warnMtx);
+          warnings->push_back(msg);
+        }
+      };
+      auto worker = std::make_shared<PluginJsWorker>();
+      worker->start(pkg.id);
+      auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+      bool ok = false;
+      worker->run([rt, &ok]() {
+        std::string c, m;
+        ok = rt->load(c, m);
+      }, 3000);
+      CHECK(ok);
+      worker->stop(); // owner thread exits without finalizing JS
+      rts.push_back({worker, rt});
+    }
+    for (int i = 0; i < 16; ++i) {
+      rts[i].rt->shutdown(); // non-owner marks terminal only
+      CHECK(!rts[i].rt->finalized());
+      rts[i].rt.reset(); // destructor on main thread -> retained orphan
+      CHECK_EQ(quickjsOrphanCount(), static_cast<size_t>(i + 1));
+    }
+    CHECK(quickjsOrphanRegistryFull());
+    // The 17th retain is rejected at the cap: no unbounded push, warning
+    // recorded, Impl kept alive instead of freed from a non-owner thread.
+    rts[16].rt->shutdown();
+    rts[16].rt.reset();
+    CHECK_EQ(quickjsOrphanCount(), static_cast<size_t>(16));
+    {
+      std::lock_guard<std::mutex> lock(*warnMtx);
+      bool sawWarn = false;
+      for (const auto& w : *warnings) {
+        if (w.find("orphan registry full") != std::string::npos) sawWarn = true;
+      }
+      CHECK(sawWarn);
+    }
+    // A fresh runtime load is refused fail-closed with a specific error code.
+    {
+      PluginPackage pkg;
+      pkg.id = "r11orphafter";
+      pkg.entry = "index.js";
+      pkg.files["index.js"] = "export function onRequest() { return {}; }\n";
+      QuickJsHostServices svc;
+      svc.pluginId = pkg.id;
+      svc.jsTimeoutMs = 200;
+      svc.loadTimeoutMs = 1500;
+      auto worker = std::make_shared<PluginJsWorker>();
+      worker->start("r11orphafter");
+      auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+      bool ok = true;
+      std::string ec, em;
+      worker->run([rt, &ok, &ec, &em]() { ok = rt->load(ec, em); }, 2000);
+      CHECK(!ok);
+      CHECK_EQ(ec, std::string("orphan_registry_full"));
+      worker->run([rt]() { rt->shutdown(); }, 2000);
+      worker->stop();
+      rt.reset();
+      worker.reset();
+    }
+    // Manager reload is refused while full; the previous instance is kept.
+    std::string reloadErr;
+    CHECK(!mgr->reloadPlugin("r11orph", reloadErr));
+    CHECK(mgr->hasPlugins());
+    // Manager fresh load is refused too and records the reason in the log.
+    {
+      auto mgr2 = std::make_unique<PluginManager>(f.db, cfg, logFn);
+      mgr2->loadConfigured();
+      CHECK(!mgr2->hasPlugins());
+    }
+    bool sawLog = false;
+    {
+      std::lock_guard<std::mutex> lock(logMtx);
+      for (const auto& l : logs) {
+        if (l.find("orphan registry full") != std::string::npos) sawLog = true;
+      }
+    }
+    CHECK(sawLog);
+    mgr->shutdown();
+    mgr.reset();
+    quickjsResetOrphanRegistryForTest();
+    CHECK_EQ(quickjsOrphanCount(), static_cast<size_t>(0));
+    CHECK(!quickjsOrphanRegistryFull());
+    fs::remove_all(base);
+  }
+
+  // --- 2. Lifecycle state machine: onJsThread() is false before pinning;
+  // shutdown before/racing load never leaves a resurrected JS runtime. ---
+  {
+    PluginPackage pkg;
+    pkg.id = "r11race";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] = "export function onRequest() { return {}; }\n";
+    QuickJsHostServices svc;
+    svc.pluginId = pkg.id;
+    svc.jsTimeoutMs = 200;
+    svc.loadTimeoutMs = 1500;
+    {
+      PluginJsRuntime unpinned(svc, pkg);
+      CHECK(!unpinned.onJsThread());
+      CHECK(!unpinned.ownedByCurrentThread());
+      unpinned.shutdown();
+      CHECK(unpinned.finalized());
+      std::string ec, em;
+      CHECK(!unpinned.load(ec, em));
+      CHECK_EQ(ec, std::string("runtime_shutdown"));
+    }
+    {
+      PluginJsRuntime probe(svc, pkg);
+      std::thread th([&probe]() { probe.shutdown(); });
+      th.join();
+      CHECK(probe.finalized());
+      std::string ec, em;
+      CHECK(!probe.load(ec, em));
+      CHECK_EQ(ec, std::string("runtime_shutdown"));
+    }
+    for (int iter = 0; iter < 25; ++iter) {
+      auto worker = std::make_shared<PluginJsWorker>();
+      worker->start("r11loadrace");
+      auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+      CHECK(!rt->onJsThread());
+      std::atomic<bool> go{false};
+      bool ok = false;
+      std::string ec, em;
+      std::thread loader([&, rt, worker]() {
+        while (!go.load()) std::this_thread::yield();
+        bool completed = worker->run([rt, &ok, &ec, &em]() { ok = rt->load(ec, em); }, 3000);
+        if (!completed) {
+          ok = false;
+          ec = "worker_timeout";
+        }
+      });
+      std::thread stopper([&, rt]() {
+        while (!go.load()) std::this_thread::yield();
+        rt->shutdown();
+      });
+      go.store(true);
+      loader.join();
+      stopper.join();
+      if (!rt->finalized()) {
+        auto oc = worker->runOutcome([rt]() { rt->shutdown(); }, 3000);
+        CHECK(oc.completed);
+      }
+      CHECK(rt->finalized());
+      if (!ok) CHECK_EQ(ec, std::string("runtime_shutdown"));
+      // Terminal: a load after shutdown/finalize must always be refused.
+      bool secondOk = true;
+      std::string ec2, em2;
+      auto oc = worker->runOutcome(
+          [rt, &secondOk, &ec2, &em2]() { secondOk = rt->load(ec2, em2); }, 2000);
+      CHECK(oc.completed);
+      CHECK(!secondOk);
+      CHECK_EQ(ec2, std::string("runtime_shutdown"));
+      worker->stop();
+      rt.reset();
+      worker.reset();
+    }
+  }
+
+  // --- 3. finalizedFlag is set only after all QuickJS frees complete: a
+  // destructor dropping the last wrapper reference mid-finalize retains Impl
+  // as an orphan instead of resetting it under the free loop. ---
+  {
+    PluginPackage pkg;
+    pkg.id = "r11fin";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] = "export function onRequest() { return {}; }\n";
+    std::shared_ptr<PluginJsRuntime> rt;
+    std::atomic<bool> dropped{false};
+    std::string seen;
+    std::mutex seenMtx;
+    QuickJsHostServices svc;
+    svc.pluginId = pkg.id;
+    svc.jsTimeoutMs = 200;
+    svc.loadTimeoutMs = 1500;
+    svc.log = [&rt, &dropped, &seen, &seenMtx](int, const std::string& msg) {
+      if (msg == "finalizing js runtime") {
+        {
+          std::lock_guard<std::mutex> lock(seenMtx);
+          seen = msg;
+        }
+        dropped.store(true);
+        rt.reset(); // drop last wrapper reference while freeJs is running
+      }
+    };
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("r11fin");
+    rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    bool ok = false;
+    worker->run([rt, &ok]() {
+      std::string c, m;
+      ok = rt->load(c, m);
+    }, 3000);
+    CHECK(ok);
+    const size_t baseline = quickjsOrphanCount();
+    auto raw = rt.get();
+    bool completed = false;
+    worker->run([raw, &completed]() {
+      raw->shutdown();
+      completed = true;
+    }, 3000);
+    CHECK(completed);
+    CHECK(dropped.load());
+    {
+      std::lock_guard<std::mutex> lock(seenMtx);
+      CHECK_EQ(seen, std::string("finalizing js runtime"));
+    }
+    CHECK(rt == nullptr);
+    CHECK_EQ(quickjsOrphanCount(), baseline + 1);
+    worker->stop(); // owner exits: sweep reaps the orphan
+    CHECK_EQ(quickjsOrphanCount(), baseline);
+    worker.reset();
+  }
+
+  // --- 4. Detach path: stop() bounded-join timeout detaches a stuck worker;
+  // the destructor on a non-owner thread retains the orphan and the detached
+  // owner thread finalizes/reaps it when it exits. ---
+  {
+    PluginPackage pkg;
+    pkg.id = "r11detach";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] = "export function onRequest() { return {}; }\n";
+    QuickJsHostServices svc;
+    svc.pluginId = pkg.id;
+    svc.jsTimeoutMs = 200;
+    svc.loadTimeoutMs = 1500;
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("r11detach");
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    bool ok = false;
+    worker->run([rt, &ok]() {
+      std::string c, m;
+      ok = rt->load(c, m);
+    }, 3000);
+    CHECK(ok);
+    auto gate = std::make_shared<std::atomic<bool>>(false);
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    CHECK(worker->post([gate, started]() {
+      started->store(true);
+      for (int i = 0; i < 1600 && !gate->load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }));
+    while (!started->load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const size_t baseline = quickjsOrphanCount();
+    rt->shutdown(); // non-owner marks terminal
+    CHECK(!rt->finalized());
+    auto stopDone = std::make_shared<std::atomic<bool>>(false);
+    std::thread stopper([worker, stopDone]() {
+      worker->stop();
+      stopDone->store(true);
+    });
+    rt.reset(); // non-owner destructor while worker is stuck -> orphan
+    CHECK_EQ(quickjsOrphanCount(), baseline + 1);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(9);
+    while (!stopDone->load() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(stopDone->load()); // permanent join hang fails this assertion
+    stopper.join();
+    CHECK_EQ(quickjsOrphanCount(), baseline + 1); // still stuck: not reaped
+    gate->store(true);
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (quickjsOrphanCount() != baseline && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_EQ(quickjsOrphanCount(), baseline);
+    worker.reset();
+  }
+
+  // --- 5. Worker hardening: start/stop serialized, job exceptions do not
+  // terminate the process (worker keeps running), start after stop refused. ---
+  {
+    auto w = std::make_shared<PluginJsWorker>();
+    std::thread s1([w]() { w->start("r11w1"); });
+    std::thread s2([w]() { w->start("r11w2"); });
+    s1.join();
+    s2.join();
+    std::atomic<int> ran{0};
+    CHECK(w->post([]() { throw std::runtime_error("job boom"); }));
+    auto oc = w->runOutcome([&ran]() { ran.fetch_add(1); }, 2000);
+    CHECK(oc.completed);
+    CHECK_EQ(ran.load(), 1);
+    std::thread stop1([w]() { w->stop(); });
+    std::thread stop2([w]() { w->stop(); });
+    stop1.join();
+    stop2.join();
+    auto after = w->runOutcome([&ran]() { ran.fetch_add(1); }, 500);
+    CHECK(after.queued);
+    CHECK(!after.completed);
+    CHECK_EQ(ran.load(), 1);
+    w->start("r11w3"); // refused: no restart after stop
+    auto after2 = w->runOutcome([&ran]() { ran.fetch_add(1); }, 500);
+    CHECK(after2.queued);
+    CHECK_EQ(ran.load(), 1);
+    w.reset();
+  }
+
+  // --- 6. Host stores are held via weak_ptr: after store teardown (simulating
+  // a detached worker outliving the manager) kv/secret host calls fail closed
+  // instead of dereferencing a dangling raw svc pointer. ---
+  {
+    Fixture f;
+    PluginPackage pkg;
+    pkg.id = "r11weak";
+    pkg.entry = "index.js";
+    pkg.files["index.js"] =
+        "import { kv, secret } from \"matrixrouter\";\n"
+        "export function onRequest() {\n"
+        "  let s = \"\";\n"
+        "  try { secret(\"k\"); s = \"ok\"; } catch (e) { s = e.code || \"err\"; }\n"
+        "  const v = kv.get(\"x\");\n"
+        "  kv.set(\"x\", \"v\");\n"
+        "  return { headers: { \"x-kv\": String(v), \"x-sec\": s } };\n"
+        "}\n";
+    QuickJsHostServices svc;
+    svc.pluginId = pkg.id;
+    svc.granted.requestHeaderModify = true;
+    svc.granted.persistentKv = true;
+    svc.granted.secrets = true;
+    svc.allowedSecrets = {"k"};
+    svc.jsTimeoutMs = 300;
+    svc.loadTimeoutMs = 1500;
+    auto kvStore = std::make_shared<PluginKvStore>(f.db);
+    kvStore->set(pkg.id, "x", "before");
+    std::vector<unsigned char> keyBytes(32, 7);
+    MasterKey mk = MasterKey::fromBytes(keyBytes);
+    auto secretStore = std::make_shared<PluginSecretStore>(f.db, mk);
+    secretStore->put(pkg.id, "k", "secret-value");
+    svc.kv = kvStore;
+    svc.secrets = secretStore;
+    auto worker = std::make_shared<PluginJsWorker>();
+    worker->start("r11weak");
+    auto rt = std::make_shared<PluginJsRuntime>(svc, pkg);
+    bool ok = false;
+    worker->run([rt, &ok]() {
+      std::string c, m;
+      ok = rt->load(c, m);
+    }, 3000);
+    CHECK(ok);
+    auto invoke = [&]() {
+      struct R {
+        std::string kv;
+        std::string sec;
+        bool failed = true;
+      };
+      auto box = std::make_shared<R>();
+      auto oc = worker->runOutcome([rt, box]() {
+        auto state = std::make_shared<PluginRequestState>();
+        ExtensionHostContext ctx;
+        Json::Value payload(Json::objectValue);
+        ExtensionInvokeResult res = rt->invokePhase(ExtensionPhase::IngressRequest, payload, ctx,
+                                                    state.get(), nullptr);
+        box->failed = res.failed;
+        for (const auto& op : res.decision.headerOps) {
+          std::string n = toLower(op.name);
+          if (n == "x-kv") box->kv = op.value;
+          else if (n == "x-sec") box->sec = op.value;
+        }
+      }, 3000);
+      CHECK(oc.completed);
+      return box;
+    };
+    auto before = invoke();
+    CHECK(!before->failed);
+    CHECK_EQ(before->kv, std::string("before"));
+    CHECK_EQ(before->sec, std::string("ok"));
+    kvStore.reset();
+    secretStore.reset();
+    auto after = invoke();
+    CHECK(!after->failed);
+    CHECK_EQ(after->kv, std::string("null"));
+    CHECK_EQ(after->sec, std::string("secret_not_found"));
+    worker->run([rt]() { rt->shutdown(); }, 3000);
+    worker->stop();
+    rt.reset();
+    worker.reset();
+  }
+}
+
 } // namespace
 
 int main() {
@@ -4109,6 +4624,7 @@ int main() {
     testReview9ShutdownStuck();
     testReview10RuntimeAndPolicy();
     testReview10RedactionAndCors();
+    testReview11LifecycleAndRedaction();
     testTransportCancelAndTeardown();
   } catch (const std::exception& e) {
     std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";

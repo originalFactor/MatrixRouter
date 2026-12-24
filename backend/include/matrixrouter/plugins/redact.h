@@ -53,29 +53,26 @@ inline bool isCredentialName(const std::string& lowerName) {
   return false;
 }
 
-// Session identifiers are NOT credentials: a session id is a visible routing
-// / grouping handle that plugins and ctx() need to observe. Only fields that
-// carry session *credential* material ("session token", "session cookie",
-// "session secret", "session_key") are treated as secret. Returns true for
-// names that look session-shaped but are not credentials (so they escape the
-// credential heuristic in isCredentialName above).
+// Session identifiers are NOT credentials: exactly three spellings are
+// visible routing/grouping handles that plugins and ctx() need to observe:
+//   sessionId / session_id / x-session-id  (compared lower-cased)
+// Every other name containing "session" (session_code, session_jwt,
+// session_otp, session_csrf, session_ticket, session_token, bare "session",
+// ...) is treated as secret material and redacted. The allowlist is exact:
+// no wildcard or suffix/prefix rule (e.g. "x-session-id2" is not allowed).
 inline bool isSessionIdentifierName(const std::string& lowerName) {
-  if (lowerName == "session" || lowerName == "sessionid" || lowerName == "session_id") return true;
-  if (lowerName.find("session") == std::string::npos) return false;
-  static const char* kSecretSessionWords[] = {"token", "secret", "cookie", "password",
-                                              "passwd", "credential", "key", "auth", "bearer"};
-  for (const char* w : kSecretSessionWords) {
-    if (lowerName.find(w) != std::string::npos) return false;
-  }
-  // Anything else that merely names a session field ("x-session-id",
-  // "conversation_session", "session_name") is an identifier, not material.
-  return true;
+  return lowerName == "sessionid" || lowerName == "session_id" ||
+         lowerName == "x-session-id";
 }
 
-// Credential heuristic with session-identifier exclusion. Use this for
-// header/field name checks everywhere a plugin or outbound surface sees names.
+// Credential/session heuristic. Use this for header/field name checks
+// everywhere a plugin or outbound surface sees names: a name that bears
+// "session" but is not one of the three exact visible identifiers is secret
+// regardless of the credential word list (so session_code/session_jwt/
+// session_otp/session_csrf/session_ticket cannot bypass redaction).
 inline bool isSecretName(const std::string& lowerName) {
   if (isSessionIdentifierName(lowerName)) return false;
+  if (lowerName.find("session") != std::string::npos) return true;
   return isCredentialName(lowerName);
 }
 

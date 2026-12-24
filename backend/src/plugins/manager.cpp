@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -995,8 +996,9 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       ctx.abi_version = GW_ABI_VERSION;
       ctx.struct_size = static_cast<uint32_t>(sizeof(gw_upstream_select_ctx));
       ctx.request_id = stdToGw(call.meta.requestId);
-      ctx.policy_id = stdToGw("");
-      ctx.previous_error_category = stdToGw("");
+      std::string emptyPolicy;
+      ctx.policy_id = stdToGw(emptyPolicy);
+      ctx.previous_error_category = stdToGw(emptyPolicy);
       ctx.candidates = gwCands.empty() ? nullptr : gwCands.data();
       ctx.candidate_count = static_cast<uint32_t>(gwCands.size());
       ctx.attempt_no = call.attemptNo;
@@ -1042,8 +1044,12 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       chunk.struct_size = static_cast<uint32_t>(sizeof(gw_response_chunk));
       chunk.request_id = stdToGw(call.meta.requestId);
       chunk.protocol = stdToGw(call.meta.protocol);
-      chunk.delta_type = stdToGw(call.deltaType ? *call.deltaType : std::string());
-      chunk.delta_text = stdToGw(call.deltaText ? *call.deltaText : std::string());
+      // Borrowed-view strings must outlive the hook call: materialise the
+      // optional values in locals (the ternary would create a temporary).
+      std::string deltaType = call.deltaType ? *call.deltaType : std::string();
+      std::string deltaText = call.deltaText ? *call.deltaText : std::string();
+      chunk.delta_type = stdToGw(deltaType);
+      chunk.delta_text = stdToGw(deltaText);
       chunk.sequence = call.sequence;
       chunk.attempt_no = call.attemptNo;
       chunk.is_final = call.isFinal ? 1u : 0u;
@@ -1081,8 +1087,9 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       ev.struct_size = static_cast<uint32_t>(sizeof(gw_log_event));
       ev.request_id = stdToGw(call.meta.requestId);
       ev.level = static_cast<uint32_t>(call.logLevel);
-      ev.message =
-          stdToGw(sanitizeForLog(call.logMessage ? *call.logMessage : std::string(), 1024));
+      std::string logMessage =
+          sanitizeForLog(call.logMessage ? *call.logMessage : std::string(), 1024);
+      ev.message = stdToGw(logMessage);
       gw_hook_result res{};
       res.abi_version = GW_ABI_VERSION;
       res.struct_size = static_cast<uint32_t>(sizeof(gw_hook_result));
@@ -1453,8 +1460,8 @@ struct PluginManager::Impl {
   std::vector<std::shared_ptr<JsExtensionProvider>> jsProviders;
   std::vector<ExtensionProvider*> ordered; // sorted view
   std::atomic<bool> stopping{false};
-  std::unique_ptr<PluginKvStore> kvStore;
-  std::unique_ptr<PluginSecretStore> secretStore;
+  std::shared_ptr<PluginKvStore> kvStore;
+  std::shared_ptr<PluginSecretStore> secretStore;
   std::unique_ptr<PluginConfigStore> configStore;
   std::unique_ptr<PluginTaskStore> taskStore;
   std::map<std::string, PluginRouteInfo> routes;
@@ -1466,7 +1473,7 @@ struct PluginManager::Impl {
   Impl(SqliteDb& d, Config c, std::function<void(const std::string&)> l,
        const MasterKey* mk = nullptr, const std::string& dbPath = "")
       : db(d), cfg(std::move(c)), log(std::move(l)), masterKey(mk), databasePath(dbPath) {
-    kvStore = std::make_unique<PluginKvStore>(db, cfg.plugins.kv_max_bytes);
+    kvStore = std::make_shared<PluginKvStore>(db, cfg.plugins.kv_max_bytes);
     configStore = std::make_unique<PluginConfigStore>(db);
     taskStore = std::make_unique<PluginTaskStore>(db);
   }
@@ -1884,6 +1891,14 @@ struct PluginManager::Impl {
                     "plugin_load_failed", "quickjs");
       return nullptr;
     }
+    if (quickjsOrphanRegistryFull()) {
+      // Fail closed: a new/updated runtime could not be retained safely if its
+      // worker detached while the orphan registry is full.
+      recordFailure(configId, path, "",
+                    "quickjs orphan registry full; refusing to load plugin",
+                    "plugin_load_failed", "quickjs");
+      return nullptr;
+    }
     PluginPackage pkg;
     std::string errorCode, errorMessage;
     if (!loadPluginPackage(path, pkg, errorCode, errorMessage)) {
@@ -2028,11 +2043,11 @@ struct PluginManager::Impl {
     svc.log = [pluginId = pkg.id, l = log](int level, const std::string& msg) {
       if (l) l("plugin[" + pluginId + "] js: " + msg);
     };
-    svc.kv = kvStore.get();
+    svc.kv = kvStore;
     if (masterKey && !secretStore) {
-      secretStore = std::make_unique<PluginSecretStore>(db, *masterKey);
+      secretStore = std::make_shared<PluginSecretStore>(db, *masterKey);
     }
-    svc.secrets = secretStore.get();
+    svc.secrets = secretStore;
 
     std::weak_ptr<JsExtensionProvider> provWeak = provider;
     svc.fetchHttp = [provWeak](const std::string& method, const std::string& url,

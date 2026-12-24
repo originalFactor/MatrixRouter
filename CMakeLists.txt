@@ -15,7 +15,7 @@ find_package(Drogon CONFIG REQUIRED)
 find_package(boost_beast CONFIG REQUIRED)
 find_package(boost_asio CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
-find_package(JsonCpp CONFIG REQUIRED)
+find_package(jsoncpp CONFIG REQUIRED)
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 

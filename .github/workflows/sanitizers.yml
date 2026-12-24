@@ -1,0 +1,132 @@
+name: sanitizers
+
+on:
+  push:
+  pull_request:
+
+# ASan+UBSan and TSan jobs for the QuickJS runtime lifecycle tests. The full
+# backend_tests binary runs in both jobs, including shutdown-stuck,
+# concurrent invoke+shutdown, detach+destructor and orphan-cap cases.
+jobs:
+  deps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      VCPKG_DISABLE_METRICS: "1"
+      VCPKG_MAX_CONCURRENCY: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache vcpkg dependencies
+        id: vcpkg-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            vcpkg_installed
+            vcpkg/downloads
+          key: vcpkg-linux-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-linux-
+      - name: Setup vcpkg
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git "$GITHUB_WORKSPACE/vcpkg"
+          "$GITHUB_WORKSPACE/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+      - name: Install dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        run: |
+          "$GITHUB_WORKSPACE/vcpkg/vcpkg" install --triplet x64-linux \
+            "--x-install-root=$GITHUB_WORKSPACE/vcpkg_installed"
+
+  asan-ubsan:
+    needs: deps
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      VCPKG_DISABLE_METRICS: "1"
+      VCPKG_MAX_CONCURRENCY: "2"
+      ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+      UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+      - name: Restore vcpkg dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            vcpkg_installed
+            vcpkg/downloads
+          key: vcpkg-linux-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-linux-
+      - name: Ensure vcpkg dependencies
+        run: |
+          if [ ! -f "$GITHUB_WORKSPACE/vcpkg_installed/x64-linux/share/drogon/DrogonConfig.cmake" ]; then
+            git clone https://github.com/microsoft/vcpkg.git "$GITHUB_WORKSPACE/vcpkg"
+            "$GITHUB_WORKSPACE/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+            "$GITHUB_WORKSPACE/vcpkg/vcpkg" install --triplet x64-linux \
+              "--x-install-root=$GITHUB_WORKSPACE/vcpkg_installed"
+          fi
+      - name: Configure (ASan + UBSan)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/vcpkg_installed/x64-linux" \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build backend tests (ASan + UBSan)
+        run: cmake --build build --target backend_tests --parallel 2
+      - name: Run backend tests (ASan + UBSan)
+        run: ctest --test-dir build --output-on-failure
+
+  tsan:
+    needs: deps
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      VCPKG_DISABLE_METRICS: "1"
+      VCPKG_MAX_CONCURRENCY: "2"
+      TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+      - name: Restore vcpkg dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            vcpkg_installed
+            vcpkg/downloads
+          key: vcpkg-linux-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-linux-
+      - name: Ensure vcpkg dependencies
+        run: |
+          if [ ! -f "$GITHUB_WORKSPACE/vcpkg_installed/x64-linux/share/drogon/DrogonConfig.cmake" ]; then
+            git clone https://github.com/microsoft/vcpkg.git "$GITHUB_WORKSPACE/vcpkg"
+            "$GITHUB_WORKSPACE/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+            "$GITHUB_WORKSPACE/vcpkg/vcpkg" install --triplet x64-linux \
+              "--x-install-root=$GITHUB_WORKSPACE/vcpkg_installed"
+          fi
+      - name: Configure (TSan)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/vcpkg_installed/x64-linux" \
+            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=thread" \
+            -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=thread"
+      - name: Build backend tests (TSan)
+        run: cmake --build build --target backend_tests --parallel 2
+      - name: Run backend tests (TSan)
+        run: ctest --test-dir build --output-on-failure

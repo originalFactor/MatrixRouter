@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <json/json.h>
@@ -60,8 +61,11 @@ struct QuickJsHostServices {
   size_t routeMaxBodyBytes = 1024 * 1024;
 
   std::function<void(int level, const std::string& msg)> log;
-  PluginKvStore* kv = nullptr;
-  PluginSecretStore* secrets = nullptr;
+  // Weak references to host stores owned by PluginManager: a runtime whose
+  // worker thread was detached (stuck job) can outlive the manager, so these
+  // must never dangle. Consumers lock and fail closed when expired.
+  std::weak_ptr<PluginKvStore> kv;
+  std::weak_ptr<PluginSecretStore> secrets;
   // Starts an asynchronous outbound HTTP fetch. The host performs the network
   // call (on a helper thread) and then calls handle->resume(result) on the JS
   // worker thread. result = {status, headers, body_base64} | {error}.
@@ -173,6 +177,8 @@ class PluginJsRuntime : public std::enable_shared_from_this<PluginJsRuntime> {
   // in a process-level zombie registry until the owning worker thread runs
   // its final release; nothing is freed from a non-owner thread.
   void shutdown();
+  // True only on the pinned JS owner thread (never true for arbitrary threads
+  // before load() pins an owner).
   bool onJsThread() const;
   // True once the owning thread has freed JS (shutdown ran on its owner).
   bool finalized() const;
@@ -184,10 +190,6 @@ class PluginJsRuntime : public std::enable_shared_from_this<PluginJsRuntime> {
   // worker-exit hook sees an already-retained runtime at the start of its exit.
   bool reapableOnCurrentThread() const;
   void markReapable();
-  // Milliseconds since this runtime was handed to the zombie registry (0 if
-  // never retained). Used by the sweep to force-reap a zombie that has waited
-  // past the cap on its owner thread.
-  int64_t zombieAgeMs(int64_t nowMs) const;
   // Retains this runtime in the process-level zombie registry until a worker
   // thread (or process exit) frees it. Used when shutdown could not run on
   // the owner in time; avoids freeing QuickJS from a non-owner thread.
@@ -218,7 +220,7 @@ class PluginJsRuntime : public std::enable_shared_from_this<PluginJsRuntime> {
 
  private:
   void initJs();
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
   ExtensionDescriptor descriptor_;
   std::atomic<uint64_t> calls_{0};
   std::atomic<uint64_t> errors_{0};
@@ -226,6 +228,13 @@ class PluginJsRuntime : public std::enable_shared_from_this<PluginJsRuntime> {
   std::string lastError_;
   friend struct PluginJsRuntimeImplAccess;
 };
+
+// Test/diagnostic introspection of the process-level orphan registry.
+// `quickjsOrphanRegistryFull()` is true when new loads/reloads must fail
+// closed because a detached runtime could no longer be retained safely.
+size_t quickjsOrphanCount();
+bool quickjsOrphanRegistryFull();
+void quickjsResetOrphanRegistryForTest();
 
 // ---------------------------------------------------------------------------
 // Dedicated single-thread executor for one QuickJS runtime.
@@ -240,7 +249,8 @@ class PluginJsWorker {
 
   // start() takes the plugin id and an optional worker-exit hook invoked on
   // the worker thread just before it exits (after stop() was requested and
-  // the in-flight job finished). The hook must not throw.
+  // the in-flight job finished). The hook must not throw. start()/stop() are
+  // serialized by an internal control mutex; start() after stop() is refused.
   void start(const std::string& pluginId,
              std::function<void()> onWorkerExit = nullptr);
   void stop();
