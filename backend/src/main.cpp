@@ -19,11 +19,15 @@
 #include "matrixrouter/audit/store.h"
 #include "matrixrouter/core/config.h"
 #include "matrixrouter/core/crypto.h"
+#include "matrixrouter/core/settings.h"
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/execution/executor.h"
 #include "matrixrouter/execution/pool.h"
 #include "matrixrouter/execution/store.h"
+#include "matrixrouter/identity/registration.h"
 #include "matrixrouter/identity/store.h"
+#include "matrixrouter/identity/verification.h"
+#include "matrixrouter/mail/service.h"
 #include "matrixrouter/persistence/db.h"
 #include "matrixrouter/persistence/migrations.h"
 #include "matrixrouter/plugins/manager.h"
@@ -149,6 +153,21 @@ int main(int argc, char** argv) {
 
     setAppState(std::move(state));
     AppState& st = appState();
+    st.settings = std::make_unique<SettingsStore>(*st.db);
+    st.verificationCodes = std::make_unique<EmailVerificationStore>(*st.db);
+    st.mail = std::make_unique<MailService>([&st]() {
+      SmtpConfig smtp = st.settings->getSmtpConfig(*st.masterKey);
+      smtp.caBundlePath = st.cfg.ca_bundle_path.value_or("");
+      return smtp;
+    });
+    st.registration = std::make_unique<RegistrationService>(
+        *st.db, *st.identity, *st.verificationCodes, *st.masterKey, *st.audit,
+        [&st]() { return st.settings->getRegistrationConfig(); },
+        [&st](const std::string& to, const std::string& subject, const std::string& text,
+              const std::string& html, std::string* err) {
+          return st.mail->send(to, subject, text, html, err);
+        },
+        st.cfg.accounting.default_currency);
     st.providers->protocolValidator = [&st](const std::string& protocol) {
       return st.plugins && st.plugins->hasProviderProtocol(protocol);
     };
@@ -222,6 +241,7 @@ int main(int argc, char** argv) {
           try {
             appState().sessions->cleanupExpired(nowIso());
             appState().executor->runRetentionCleanup();
+            if (appState().registration) appState().registration->cleanupExpiredCodes();
           } catch (const std::exception& e) {
             logWarn(std::string("cleanup error: ") + e.what());
           }
@@ -233,6 +253,7 @@ int main(int argc, char** argv) {
     st2.shuttingDown.store(true);
     if (pluginSchedulerThread.joinable()) pluginSchedulerThread.join();
     if (pluginTimerThread.joinable()) pluginTimerThread.join();
+    if (st2.mail) st2.mail->shutdown();
     st2.executor->cancelAll();
     if (st2.pool) st2.pool->shutdown();
     if (st2.plugins) st2.plugins->shutdown();

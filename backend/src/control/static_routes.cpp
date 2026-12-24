@@ -91,6 +91,8 @@ void registerStaticRoutes() {
       "/admin/sessions",
       "/admin/audit",
       "/admin/plugins",
+      "/admin/settings",
+      "/admin/register",
       "/admin/playground",
   };
   for (const auto& path : legacyRedirects) {
@@ -103,9 +105,9 @@ void registerStaticRoutes() {
   }
 
   const std::vector<std::string> spaPaths = {
-      "/dashboard", "/login",    "/invite",  "/account",  "/users",   "/providers",
-      "/templates", "/routing",  "/pricing", "/requests", "/sessions", "/audit",
-      "/plugins",   "/playground",
+      "/dashboard", "/login",    "/register", "/invite",   "/account",  "/users",   "/providers",
+      "/templates", "/routing",  "/pricing",  "/requests", "/sessions", "/audit",
+      "/plugins",   "/settings", "/playground",
   };
   for (const auto& path : spaPaths) registerSpaPath(path);
 

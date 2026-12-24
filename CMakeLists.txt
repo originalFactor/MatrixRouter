@@ -15,6 +15,7 @@ find_package(Drogon CONFIG REQUIRED)
 find_package(boost_beast CONFIG REQUIRED)
 find_package(boost_asio CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(CURL CONFIG REQUIRED)
 find_package(jsoncpp CONFIG REQUIRED)
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -113,6 +114,7 @@ target_link_libraries(matrixrouter_core PUBLIC
   Boost::asio
   OpenSSL::SSL
   OpenSSL::Crypto
+  CURL::libcurl
   JsonCpp::JsonCpp
   unofficial::sqlite3::sqlite3
 )

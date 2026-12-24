@@ -75,6 +75,7 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - **供应商密钥池** — AES-256-GCM 加密密钥、健康状态追踪、路由、冷却与提交前重试。
 - **QuickJS 插件** — 内嵌 quickjs-ng 二级插件运行时（签到头示例 `plugins/examples/checkin-demo`），与原生 ABI v1 插件共享统一扩展接口与能力授权；Node sidecar 进程已删除。
 - **原生插件** — 进程内 C ABI v1 插件，支持能力位、allowlist/SHA-256 校验与同步钩子。
+- **SMTP 与邮箱注册** — 基于 libcurl（OpenSSL 后端）的异步 SMTP 发件队列、管理员测试邮件与邮箱验证码注册（默认关闭，支持域名白名单、过期与限流）。
 - **内嵌管理后台** — 在根路径（`/dashboard`）提供的 Vue 3 SPA，包含 24 小时统计图表。
 
 <p align="right">(<a href="#readme-top">返回顶部</a>)</p>
@@ -91,6 +92,7 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - [Boost.Beast](https://www.boost.org/doc/libs/latest/libs/beast/doc/html/index.html)（上游 HTTP/WebSocket）
 - [SQLite](https://www.sqlite.org/)
 - [JsonCpp](https://github.com/open-source-parsers/jsoncpp)
+- [libcurl](https://curl.se/libcurl/)（SMTP，OpenSSL 后端）
 - [Vue 3](https://vuejs.org/) + [Vite 6](https://vite.dev/)
 - [Node.js](https://nodejs.org/)（e2e 测试）
 
@@ -110,7 +112,7 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - Ninja
 - Python 3（CMake 配置阶段运行资源/迁移生成脚本时需要）
 - Node.js ≥ 20
-- `vcpkg_installed/x64-windows` 下的 vcpkg 依赖
+- `vcpkg_installed/x64-windows` 下的 vcpkg 依赖（`drogon`、`openssl`、`sqlite3`、`boost-beast`、`curl` 的 `openssl` 后端）
 - QuickJS 运行时源代码：仓库以 git submodule 固定 `third_party/quickjs-ng`（v0.18.0，`.gitmodules` 指向 quickjs-ng 上游）。首次检出执行 `git submodule update --init --recursive` 拉取；若该目录缺失，CMake 配置阶段会通过 FetchContent 联网克隆同一版本（需要网络访问），详见 `docs/deployment.md`。
 
 <a id="installation"></a>
@@ -156,7 +158,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 
 1. 在 **供应商与密钥** 中配置供应商模板/账号/密钥。
 2. 在 **计费定价** 中添加价格版本，并（可选）在 **路由策略** 中配置路由策略。
-3. 在 **用户与钱包** 中创建用户，接受邀请链接，为钱包充值，并创建网关 API 密钥。
+3. 在 **用户与钱包** 中创建用户，接受邀请链接，为钱包充值，并创建网关 API 密钥；或在 **系统设置** 中配置 SMTP 并开启邮箱验证码自助注册。
 4. 调用 `/v1/chat/completions`、`/v1/responses`（含 WebSocket Upgrade）、`/v1/messages`。
 
 配置、主密钥轮换、备份/恢复、插件运维见 [`docs/deployment.md`](docs/deployment.md)。
@@ -169,7 +171,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 ## 测试
 
 ```powershell
-ctest --test-dir build --output-on-failure     # 后端单元/集成测试（207 项检查）
+ctest --test-dir build --output-on-failure     # 后端单元/集成测试（1275 项检查）
 node scripts\e2e_test.mjs                      # 实时 e2e：协议、SSE、WS、计费、会话、QuickJS/原生插件
 ```
 

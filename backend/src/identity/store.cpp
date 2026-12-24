@@ -12,6 +12,7 @@ User userFromRow(const SqlRow& r) {
   User u;
   u.id = rowText(r, "id");
   u.username = rowText(r, "username");
+  u.email = rowText(r, "email");
   u.passwordHash = rowText(r, "password_hash");
   u.role = rowText(r, "role");
   u.status = rowText(r, "status");
@@ -62,6 +63,13 @@ std::optional<User> IdentityStore::findUserByUsername(const std::string& usernam
   return userFromRow(*row);
 }
 
+std::optional<User> IdentityStore::findUserByEmail(const std::string& email) {
+  if (email.empty()) return std::nullopt;
+  auto row = db_.queryOne("SELECT * FROM users WHERE email = ?", {SqlValue::text(email)});
+  if (!row) return std::nullopt;
+  return userFromRow(*row);
+}
+
 std::optional<User> IdentityStore::findUserByInviteTokenHash(const std::string& hash) {
   auto row = db_.queryOne("SELECT * FROM users WHERE invite_token_hash = ?",
                           {SqlValue::text(hash)});
@@ -86,11 +94,12 @@ User IdentityStore::createUser(const std::string& username, const std::string& r
                                const std::string& status, const std::string& passwordHash,
                                const std::string& inviteTokenHash,
                                const std::string& inviteExpiresAt,
-                               const std::string& currency) {
+                               const std::string& currency, const std::string& email) {
   Transaction txn(db_);
   User u;
   u.id = newId();
   u.username = username;
+  u.email = email;
   u.role = role;
   u.status = status;
   u.passwordHash = passwordHash;
@@ -100,9 +109,10 @@ User IdentityStore::createUser(const std::string& username, const std::string& r
   u.updatedAt = u.createdAt;
   try {
     db_.execute(
-        "INSERT INTO users(id, username, password_hash, role, status, invite_token_hash, "
-        "invite_expires_at, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO users(id, username, email, password_hash, role, status, invite_token_hash, "
+        "invite_expires_at, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
         {SqlValue::text(u.id), SqlValue::text(u.username),
+         u.email.empty() ? SqlValue::null() : SqlValue::text(u.email),
          u.passwordHash.empty() ? SqlValue::null() : SqlValue::text(u.passwordHash),
          SqlValue::text(u.role), SqlValue::text(u.status),
          u.inviteTokenHash.empty() ? SqlValue::null() : SqlValue::text(u.inviteTokenHash),
@@ -110,6 +120,10 @@ User IdentityStore::createUser(const std::string& username, const std::string& r
          SqlValue::text(u.createdAt), SqlValue::text(u.updatedAt)});
   } catch (const SqliteError& e) {
     if ((e.code & 0xff) == SQLITE_CONSTRAINT) {
+      std::string msg = e.what();
+      if (!email.empty() && msg.find("users.email") != std::string::npos) {
+        throw ApiError(409, "email_taken", "This email cannot be registered");
+      }
       throw ApiError(409, "username_taken", "Username already exists");
     }
     throw;

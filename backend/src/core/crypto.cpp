@@ -9,6 +9,7 @@
 #include <sstream>
 
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/rand.h>
 
 #include "matrixrouter/core/util.h"
@@ -247,6 +248,18 @@ std::string MasterKey::decrypt(const std::string& envelope, const std::string& c
 
 std::string MasterKey::reencrypt(const std::string& envelope, const std::string& context) const {
   return encrypt(decrypt(envelope, context), context);
+}
+
+std::string MasterKey::hmacSha256Hex(const std::string& data, const std::string& context) const {
+  std::string message = makeAad(context) + "|" + data;
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int len = 0;
+  if (!HMAC(EVP_sha256(), current_.bytes.data(), static_cast<int>(current_.bytes.size()),
+            reinterpret_cast<const unsigned char*>(message.data()), message.size(), digest,
+            &len)) {
+    throw CryptoError("hmac generation failed");
+  }
+  return hexEncode(digest, len);
 }
 
 std::string passwordHash(const std::string& password, int iterations) {

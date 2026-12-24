@@ -1,0 +1,69 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <json/json.h>
+
+#include "matrixrouter/core/crypto.h"
+#include "matrixrouter/persistence/db.h"
+
+namespace mr {
+
+struct SmtpConfig {
+  bool enabled = false;
+  std::string host;
+  int port = 587;
+  std::string security = "starttls"; // none | starttls | ssl
+  std::string username;
+  std::string password; // decrypted in memory only; never logged or returned
+  bool passwordConfigured = false;
+  std::string fromAddress;
+  std::string fromDisplayName = "MatrixRouter";
+  std::string replyTo;
+  int connectTimeoutMs = 10000;
+  int sendTimeoutMs = 30000;
+  // Optional CA bundle path inherited from the gateway config (not persisted
+  // in the DB settings row).
+  std::string caBundlePath;
+};
+
+struct RegistrationConfig {
+  bool enabled = false;
+  std::vector<std::string> allowedEmailDomains; // empty = unrestricted
+  int codeTtlSeconds = 600;
+  int resendCooldownSeconds = 60;
+  int emailHourlyLimit = 5;
+  int ipHourlyLimit = 20;
+  int maxCodeAttempts = 5;
+  std::string productName = "MatrixRouter";
+};
+
+class SettingsStore {
+ public:
+  explicit SettingsStore(SqliteDb& db) : db_(db) {}
+
+  SmtpConfig getSmtpConfig(const MasterKey& masterKey);
+  // Parses/validates JSON input, preserves the stored password when the
+  // `password` field is omitted or empty, and encrypts a new password with
+  // the master key. Returns the saved config (password in memory only).
+  SmtpConfig saveSmtpConfig(const Json::Value& input, const MasterKey& masterKey);
+  static Json::Value smtpConfigToPublicJson(const SmtpConfig& cfg);
+
+  RegistrationConfig getRegistrationConfig();
+  RegistrationConfig saveRegistrationConfig(const Json::Value& input);
+  static Json::Value registrationConfigToJson(const RegistrationConfig& cfg);
+
+  static void validateSmtpConfig(const SmtpConfig& cfg);
+  static void validateRegistrationConfig(const RegistrationConfig& cfg);
+  static std::string normalizeDomainWhitelistEntry(const std::string& raw);
+
+ private:
+  Json::Value getJson(const std::string& key);
+  void setJson(const std::string& key, const Json::Value& value);
+
+  SqliteDb& db_;
+};
+
+} // namespace mr

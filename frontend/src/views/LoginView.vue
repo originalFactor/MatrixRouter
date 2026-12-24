@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { reactive, ref } from "vue";
+import { onMounted, reactive, ref } from "vue";
 import { CircleAlertIcon, Loader2Icon } from "@lucide/vue";
 import { api } from "../api";
 import type { User } from "../store";
+import { navigate } from "../store";
 import { t } from "../i18n";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -15,6 +16,16 @@ const emit = defineEmits<{ "logged-in": [user: User] }>();
 const form = reactive({ username: "", password: "" });
 const error = ref("");
 const busy = ref(false);
+const registrationEnabled = ref(false);
+
+onMounted(async () => {
+  try {
+    const options = await api<{ enabled?: boolean }>("/api/auth/registration-options");
+    registrationEnabled.value = Boolean(options.enabled);
+  } catch {
+    registrationEnabled.value = false;
+  }
+});
 
 async function submit(): Promise<void> {
   error.value = "";
@@ -79,7 +90,17 @@ async function submit(): Promise<void> {
             {{ busy ? t("login.signingIn") : t("login.signIn") }}
           </Button>
         </form>
-        <p class="text-xs text-muted-foreground">{{ t("login.inviteHint") }}</p>
+        <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span>{{ t("login.inviteHint") }}</span>
+          <button
+            v-if="registrationEnabled"
+            type="button"
+            class="shrink-0 underline underline-offset-4 hover:text-foreground"
+            @click="navigate('/register')"
+          >
+            {{ t("login.createAccount") }}
+          </button>
+        </div>
       </CardContent>
     </Card>
   </div>

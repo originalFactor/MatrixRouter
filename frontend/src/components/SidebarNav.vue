@@ -10,6 +10,7 @@ import {
   RouteIcon,
   ScrollTextIcon,
   ServerIcon,
+  SettingsIcon,
   TagsIcon,
   UserCircleIcon,
   UsersIcon,
@@ -35,6 +36,7 @@ const NAV_ICONS: Record<string, Component> = {
   ListChecks: ListChecksIcon,
   MessagesSquare: MessagesSquareIcon,
   Puzzle: PuzzleIcon,
+  Settings: SettingsIcon,
   ScrollText: ScrollTextIcon,
   UserCircle: UserCircleIcon,
 };

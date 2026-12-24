@@ -43,6 +43,120 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function createMockSmtp() {
+  const messages = [];
+  let connections = 0;
+  const username = "e2e-smtp-user";
+  const password = "e2e-smtp-pass";
+  const verifyPlain = (b64) => {
+    try {
+      const decoded = Buffer.from(b64, "base64").toString("utf8");
+      const parts = decoded.split("\0");
+      return parts.length >= 3 && parts[1] === username && parts[2] === password;
+    } catch {
+      return false;
+    }
+  };
+  return new Promise((resolve, reject) => {
+    const server = net.createServer((socket) => {
+      connections++;
+      socket.write("220 mock ESMTP\r\n");
+      let buffer = "";
+      let inData = false;
+      let dataLines = [];
+      let authStep = 0;
+      let authUser = "";
+      const handleLine = (line) => {
+        if (inData) {
+          if (line === ".") {
+            messages.push(dataLines.join("\r\n"));
+            dataLines = [];
+            inData = false;
+            socket.write("250 2.0.0 OK queued\r\n");
+          } else {
+            dataLines.push(line.startsWith("..") ? line.slice(1) : line);
+          }
+          return;
+        }
+        if (authStep === 1) {
+          authUser = Buffer.from(line, "base64").toString("utf8");
+          authStep = 2;
+          socket.write("334 UGFzc3dvcmQ6\r\n");
+          return;
+        }
+        if (authStep === 2) {
+          const pass = Buffer.from(line, "base64").toString("utf8");
+          authStep = 0;
+          if (authUser === username && pass === password) socket.write("235 2.7.0 OK\r\n");
+          else socket.write("535 5.7.8 Authentication failed\r\n");
+          return;
+        }
+        if (authStep === 3) {
+          authStep = 0;
+          if (verifyPlain(line)) socket.write("235 2.7.0 OK\r\n");
+          else socket.write("535 5.7.8 Authentication failed\r\n");
+          return;
+        }
+        const up = line.toUpperCase();
+        if (up.startsWith("EHLO")) socket.write("250-mock\r\n250 AUTH PLAIN LOGIN\r\n");
+        else if (up.startsWith("HELO")) socket.write("250 mock\r\n");
+        else if (up.startsWith("AUTH PLAIN")) {
+          const arg = line.slice(10).trim();
+          if (!arg) {
+            authStep = 3;
+            socket.write("334 \r\n");
+          } else if (verifyPlain(arg)) socket.write("235 2.7.0 OK\r\n");
+          else socket.write("535 5.7.8 Authentication failed\r\n");
+        } else if (up.startsWith("AUTH LOGIN")) {
+          authStep = 1;
+          socket.write("334 VXNlcm5hbWU6\r\n");
+        } else if (up.startsWith("MAIL FROM")) socket.write("250 2.1.0 OK\r\n");
+        else if (up.startsWith("RCPT TO")) socket.write("250 2.1.5 OK\r\n");
+        else if (up === "DATA") {
+          inData = true;
+          socket.write("354 End data with <CR><LF>.<CR><LF>\r\n");
+        } else if (up === "QUIT") {
+          socket.write("221 2.0.0 Bye\r\n");
+          socket.end();
+        } else socket.write("500 Unknown command\r\n");
+      };
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf8");
+        let idx;
+        while ((idx = buffer.indexOf("\r\n")) !== -1) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          handleLine(line);
+        }
+      });
+      socket.on("error", () => {});
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      resolve({
+        port: server.address().port,
+        messages,
+        get connections() {
+          return connections;
+        },
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+function extractVerificationCode(rawMessage) {
+  const plain = rawMessage.match(
+    /Content-Type: text\/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n([\s\S]*?)\r\n--/,
+  );
+  if (plain) {
+    const text = Buffer.from(plain[1].replace(/\r?\n/g, ""), "base64").toString("utf8");
+    const m = text.match(/verification code is: (\d{6})/);
+    if (m) return m[1];
+  }
+  return "";
+}
+
 async function waitFor(fn, timeoutMs = 15000, intervalMs = 150) {
   const deadline = Date.now() + timeoutMs;
   let lastErr;
@@ -405,6 +519,7 @@ async function main() {
   const mock = createMockUpstream();
   const mockPort = await mock.listen(0);
   const mockBase = `http://127.0.0.1:${mockPort}`;
+  const mockSmtp = await createMockSmtp();
   const mainPort = await freePort();
   const pluginPort = await freePort();
   let gw;
@@ -1059,6 +1174,236 @@ async function main() {
     eq(await walletMicros(base, adminToken, bob.userId), walletBeforeFail, "wallet unchanged on failure");
     console.log("[e2e] failure path ok");
 
+    // 10b. SMTP delivery + email-verification open registration ---------------
+    {
+      console.log("[e2e] smtp + registration");
+      const optsOff = await apiFetch(base, "/api/auth/registration-options");
+      eq(optsOff.status, 200, "registration options available");
+      eq(optsOff.json.enabled, false, "open registration disabled by default");
+      const sendOff = await apiFetch(base, "/api/auth/register/send-code", {
+        method: "POST",
+        body: { email: "someone@example.com" },
+      });
+      eq(sendOff.status, 403, "send-code rejected when registration disabled");
+      eq(sendOff.json.error.code, "registration_disabled", "disabled error code");
+      const registerOff = await apiFetch(base, "/api/auth/register", {
+        method: "POST",
+        body: { email: "someone@example.com", username: "someone", password: "StrongPass1!", code: "123456" },
+      });
+      eq(registerOff.status, 403, "register rejected when registration disabled");
+
+      const smtpSaved = await adminReq(base, adminToken, "PUT", "/api/smtp-config", {
+        enabled: true,
+        host: "127.0.0.1",
+        port: mockSmtp.port,
+        security: "none",
+        username: "e2e-smtp-user",
+        password: "e2e-smtp-pass",
+        from_address: "no-reply@example.com",
+        from_display_name: "MatrixRouter E2E",
+        reply_to: "",
+        connect_timeout_ms: 3000,
+        send_timeout_ms: 5000,
+      });
+      eq(smtpSaved.enabled, true, "smtp enabled");
+      eq(smtpSaved.password_configured, true, "smtp password configured");
+      ok(!("password" in smtpSaved), "smtp API never returns plaintext password");
+      ok(!("password_ciphertext" in smtpSaved), "smtp API never returns ciphertext");
+      const smtpFetched = await adminReq(base, adminToken, "GET", "/api/smtp-config");
+      ok(!("password" in smtpFetched), "smtp GET omits password");
+      ok(!JSON.stringify(smtpFetched).includes("e2e-smtp-pass"), "smtp GET never echoes password");
+
+      const beforeTest = mockSmtp.messages.length;
+      const testMail = await apiFetch(base, "/api/smtp-config/test", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: { to: "smtp-test@example.com" },
+      });
+      eq(testMail.status, 200, "smtp test endpoint responds");
+      eq(testMail.json.ok, true, `smtp test accepted (${testMail.text})`);
+      eq(testMail.json.category, "none", "smtp test category none");
+      await waitFor(() => mockSmtp.messages.length > beforeTest, 5000);
+      ok(
+        mockSmtp.messages[mockSmtp.messages.length - 1].includes("smtp-test@example.com"),
+        "mock SMTP captured test email",
+      );
+
+      await adminReq(base, adminToken, "PUT", "/api/registration-config", {
+        enabled: true,
+        allowed_email_domains: ["example.com"],
+        code_ttl_seconds: 600,
+        resend_cooldown_seconds: 60,
+        email_hourly_limit: 10,
+        ip_hourly_limit: 100,
+        max_code_attempts: 5,
+        product_name: "MatrixRouter E2E",
+      });
+      const optsOn = await apiFetch(base, "/api/auth/registration-options");
+      eq(optsOn.status, 200, "registration options after enable");
+      eq(optsOn.json.enabled, true, "open registration enabled");
+      ok(optsOn.json.allowed_email_domains.includes("example.com"), "domain whitelist exposed");
+
+      const badDomain = await apiFetch(base, "/api/auth/register/send-code", {
+        method: "POST",
+        body: { email: "user@other.com" },
+      });
+      eq(badDomain.status, 400, "domain whitelist rejects other domain");
+      eq(badDomain.json.error.code, "email_domain_not_allowed", "domain whitelist error code");
+
+      // Cooldown enforcement to the same address.
+      const coolBefore = mockSmtp.messages.length;
+      const coolFirst = await apiFetch(base, "/api/auth/register/send-code", {
+        method: "POST",
+        body: { email: "cooldown@example.com" },
+      });
+      eq(coolFirst.status, 200, "first code request accepted");
+      await waitFor(
+        () => mockSmtp.messages.slice(coolBefore).some((m) => m.includes("To: <cooldown@example.com>")),
+        5000,
+      );
+      const coolSecond = await apiFetch(base, "/api/auth/register/send-code", {
+        method: "POST",
+        body: { email: "cooldown@example.com" },
+      });
+      eq(coolSecond.status, 429, "resend cooldown enforced");
+      eq(coolSecond.json.error.code, "rate_limit_exceeded", "cooldown error code");
+
+      // Full registration flow: send code -> wrong code rejected -> correct code
+      // creates account + session -> new credentials can log in.
+      const beforeRegMail = mockSmtp.messages.length;
+      const sendReg = await apiFetch(base, "/api/auth/register/send-code", {
+        method: "POST",
+        body: { email: "e2e-register@example.com" },
+      });
+      eq(sendReg.status, 200, "send registration code");
+      eq(sendReg.json.ok, true, "send registration code ok");
+      await waitFor(
+        () =>
+          mockSmtp.messages
+            .slice(beforeRegMail)
+            .some((m) => m.includes("To: <e2e-register@example.com>")),
+        5000,
+      );
+      const regMail = mockSmtp.messages
+        .slice(beforeRegMail)
+        .reverse()
+        .find((m) => m.includes("To: <e2e-register@example.com>"));
+      const regCode = extractVerificationCode(regMail);
+      ok(/^\d{6}$/.test(regCode), "verification code extracted from email");
+
+      const wrongCode = regCode === "000000" ? "111111" : "000000";
+      const badCodeRes = await apiFetch(base, "/api/auth/register", {
+        method: "POST",
+        body: {
+          email: "e2e-register@example.com",
+          username: "e2ereg",
+          password: "E2ePass123!",
+          code: wrongCode,
+        },
+      });
+      eq(badCodeRes.status, 400, "wrong verification code rejected");
+      eq(badCodeRes.json.error.code, "invalid_verification_code", "wrong code error code");
+
+      const registerRes = await apiFetch(base, "/api/auth/register", {
+        method: "POST",
+        body: {
+          email: "e2e-register@example.com",
+          username: "e2ereg",
+          password: "E2ePass123!",
+          code: regCode,
+        },
+      });
+      eq(registerRes.status, 201, `registration succeeded (${registerRes.text})`);
+      ok(typeof registerRes.json.token === "string" && registerRes.json.token.length > 0, "registration issues session token");
+      eq(registerRes.json.user.email, "e2e-register@example.com", "registered user email");
+      eq(registerRes.json.user.role, "user", "registered user role");
+      const regMe = await apiFetch(base, "/api/auth/me", {
+        headers: { Authorization: `Bearer ${registerRes.json.token}` },
+      });
+      eq(regMe.status, 200, "registration session token authenticates");
+      eq(regMe.json.user.username, "e2ereg", "session belongs to new user");
+      const newLoginToken = await login(base, "e2ereg", "E2ePass123!");
+      ok(newLoginToken.length > 0, "new account can log in");
+
+      // Expired code is rejected (short TTL configured by admin).
+      await adminReq(base, adminToken, "PUT", "/api/registration-config", {
+        code_ttl_seconds: 1,
+        resend_cooldown_seconds: 0,
+      });
+      const beforeExpiredMail = mockSmtp.messages.length;
+      const expiredSend = await apiFetch(base, "/api/auth/register/send-code", {
+        method: "POST",
+        body: { email: "expired@example.com" },
+      });
+      eq(expiredSend.status, 200, "send code for expiry test");
+      await waitFor(
+        () =>
+          mockSmtp.messages
+            .slice(beforeExpiredMail)
+            .some((m) => m.includes("To: <expired@example.com>")),
+        5000,
+      );
+      const expiredMail = mockSmtp.messages
+        .slice(beforeExpiredMail)
+        .reverse()
+        .find((m) => m.includes("To: <expired@example.com>"));
+      const expiredCode = extractVerificationCode(expiredMail);
+      ok(/^\d{6}$/.test(expiredCode), "expired-test code extracted");
+      await sleep(1300);
+      const expiredRes = await apiFetch(base, "/api/auth/register", {
+        method: "POST",
+        body: {
+          email: "expired@example.com",
+          username: "expireduser",
+          password: "E2ePass123!",
+          code: expiredCode,
+        },
+      });
+      eq(expiredRes.status, 400, "expired verification code rejected");
+      eq(expiredRes.json.error.code, "invalid_verification_code", "expired code error code");
+
+      // Anti-enumeration: sending to an existing address returns the exact same
+      // response body as an unregistered address.
+      await adminReq(base, adminToken, "PUT", "/api/registration-config", {
+        code_ttl_seconds: 600,
+        resend_cooldown_seconds: 0,
+      });
+      const enumBefore = mockSmtp.messages.length;
+      const enumExisting = await apiFetch(base, "/api/auth/register/send-code", {
+        method: "POST",
+        body: { email: "e2e-register@example.com" },
+      });
+      const enumFresh = await apiFetch(base, "/api/auth/register/send-code", {
+        method: "POST",
+        body: { email: "fresh-enum@example.com" },
+      });
+      eq(enumExisting.status, 200, "existing email send-code status");
+      eq(enumFresh.status, 200, "fresh email send-code status");
+      eq(enumExisting.text, enumFresh.text, "send-code responses identical (anti-enumeration)");
+      await waitFor(
+        () =>
+          mockSmtp.messages
+            .slice(enumBefore)
+            .some((m) => m.includes("To: <e2e-register@example.com>")) &&
+          mockSmtp.messages
+            .slice(enumBefore)
+            .some((m) => m.includes("To: <fresh-enum@example.com>")),
+        5000,
+      );
+      const existingNotice = mockSmtp.messages
+        .slice(enumBefore)
+        .find((m) => m.includes("To: <e2e-register@example.com>"));
+      const freshCodeMail = mockSmtp.messages
+        .slice(enumBefore)
+        .find((m) => m.includes("To: <fresh-enum@example.com>"));
+      ok(extractVerificationCode(existingNotice) === "", "existing address receives no code");
+      ok(/^\d{6}$/.test(extractVerificationCode(freshCodeMail)), "fresh address receives a code");
+      await adminReq(base, adminToken, "PUT", "/api/registration-config", {
+        resend_cooldown_seconds: 60,
+      });
+      console.log("[e2e] smtp + registration ok");
+    }
+
     // 11. Plugin loading and hooks (separate gateway instance) -------------
     const cDll = path.join(ROOT, "build", "gw_example_c.dll");
     const cppDll = path.join(ROOT, "build", "gw_example_cpp.dll");
@@ -1190,6 +1535,7 @@ async function main() {
   } finally {
     cleanup();
     await mock.close().catch(() => {});
+    await mockSmtp.close().catch(() => {});
     await sleep(150);
   }
 }

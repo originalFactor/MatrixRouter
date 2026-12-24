@@ -11,6 +11,7 @@ namespace mr {
 struct User {
   std::string id;
   std::string username;
+  std::string email;
   std::string passwordHash;
   std::string role;
   std::string status;
@@ -50,13 +51,15 @@ class IdentityStore {
 
   std::optional<User> findUserById(const std::string& id);
   std::optional<User> findUserByUsername(const std::string& username);
+  std::optional<User> findUserByEmail(const std::string& email);
   std::optional<User> findUserByInviteTokenHash(const std::string& hash);
   std::vector<User> listUsers();
   int countUsers();
 
   User createUser(const std::string& username, const std::string& role, const std::string& status,
                   const std::string& passwordHash, const std::string& inviteTokenHash,
-                  const std::string& inviteExpiresAt, const std::string& currency = "USD");
+                  const std::string& inviteExpiresAt, const std::string& currency = "USD",
+                  const std::string& email = "");
   void updateUser(const std::string& id, const std::optional<std::string>& role,
                   const std::optional<std::string>& status);
   void setInvite(const std::string& userId, const std::string& inviteTokenHash,

@@ -98,6 +98,7 @@ export const NAV_ITEMS: NavItem[] = [
   { name: "requests", labelKey: "nav.requests", icon: "ListChecks", admin: true, group: "admin" },
   { name: "sessions", labelKey: "nav.sessions", icon: "MessagesSquare", admin: true, group: "admin" },
   { name: "plugins", labelKey: "nav.plugins", icon: "Puzzle", admin: true, group: "admin" },
+  { name: "settings", labelKey: "nav.settings", icon: "Settings", admin: true, group: "admin" },
   { name: "audit", labelKey: "nav.audit", icon: "ScrollText", admin: true, group: "admin" },
 ];
 

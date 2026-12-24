@@ -6,7 +6,7 @@
 
 | 组件 | 位置 | 说明 |
 |---|---|---|
-| 网关二进制 | `matrixrouter.exe` + 同目录运行库 DLL | Drogon/Trantor/OpenSSL/JsonCpp/SQLite/zlib/brotli/c-ares |
+| 网关二进制 | `matrixrouter.exe` + 同目录运行库 DLL | Drogon/Trantor/OpenSSL/JsonCpp/SQLite/libcurl/zlib/brotli/c-ares |
 | 插件目录 | `plugins/`（示例：`gw_example_c.dll`、`gw_example_cpp.dll`） | 原生动态库，按配置 allowlist 加载 |
 | 数据目录 | 默认 `data/` | `matrixrouter.db`（SQLite）与 `master.key`（首次启动生成） |
 | 配置 | `config.json`（参考 `config.example.json`） | 可用 `--config <path>` 或 `MR_CONFIG` 指定 |
@@ -14,7 +14,7 @@
 
 ## 2. 构建（Windows x64）
 
-前置：Visual Studio Build Tools（含 MSVC 工具链与 Windows SDK）、CMake ≥ 3.21、Ninja、Python 3、Node.js 20+，以及 vcpkg（`VCPKG_ROOT` 或 `C:\vcpkg`，依赖 `drogon`、`openssl`、`sqlite3`）。QuickJS 运行时使用 `third_party/quickjs-ng`（git submodule，`.gitmodules` 指向 `https://github.com/quickjs-ng/quickjs.git`，固定 v0.18.0）：首次检出先执行 `git submodule update --init --recursive`；若目录不存在，CMake 配置阶段通过 FetchContent 联网克隆同一 tag（构建需要网络，离线构建请提前初始化 submodule 或放置该目录源码）。
+前置：Visual Studio Build Tools（含 MSVC 工具链与 Windows SDK）、CMake ≥ 3.21、Ninja、Python 3、Node.js 20+，以及 vcpkg（`VCPKG_ROOT` 或 `C:\vcpkg`，依赖 `drogon`、`openssl`、`sqlite3`、`boost-beast`、`curl`；`curl` 显式启用 `openssl` 后端并关闭默认特性，避免 Windows 下回退到 Schannel）。QuickJS 运行时使用 `third_party/quickjs-ng`（git submodule，`.gitmodules` 指向 `https://github.com/quickjs-ng/quickjs.git`，固定 v0.18.0）：首次检出先执行 `git submodule update --init --recursive`；若目录不存在，CMake 配置阶段通过 FetchContent 联网克隆同一 tag（构建需要网络，离线构建请提前初始化 submodule 或放置该目录源码）。
 
 ```powershell
 # 校验工具链并安装 vcpkg / npm 依赖
@@ -47,7 +47,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
    .\matrixrouter.exe --config config.json
    ```
 3. 打开 `http://127.0.0.1:8080/dashboard`，用 `admin` 与上述密码登录。
-4. 在 **Users & Wallet** 创建普通用户，复制一次性邀请链接；用户在 `/invite?token=...` 设置密码后登录 `/account` 创建网关 API key。
+4. 在 **Users & Wallet** 创建普通用户，复制一次性邀请链接；用户在 `/invite?token=...` 设置密码后登录 `/account` 创建网关 API key。也可在 **系统设置** 配置 SMTP、发送测试邮件并开启 `/register` 邮箱验证码注册（默认关闭）。
 5. 在 **Providers & Keys** 创建供应商模板/账户，并录入供应商密钥（加密存储，界面只显示短前缀）。
 6. 在 **Pricing** 配置价格版本（模型匹配 `*` 或精确模型名），在 **Routing** 配置路由策略；未配置有效价格时请求会被 400 `price_not_configured` 拒绝。
 
@@ -74,6 +74,14 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 | `retention.*` | `0`（永久保留） | `usage_days` / `billing_days` / `audit_days`，由清理定时器执行 |
 
 配置校验失败会拒绝启动并输出明确错误。
+
+### 运行时系统设置（SQLite `system_settings`）
+
+SMTP 与开放注册配置保存在 SQLite `system_settings` 表中，通过管理员界面 **系统设置** 或 API（`GET/PUT /api/smtp-config`、`POST /api/smtp-config/test`、`GET/PUT /api/registration-config`）修改；旧部署升级后默认保持关闭。
+
+- **SMTP**：`enabled`、`host`、`port`、`security`（`none|starttls|ssl`，默认 `starttls`）、`username`、`password`、`from_address`、`from_display_name`、`reply_to`、`connect_timeout_ms`、`send_timeout_ms`。密码使用主密钥 AES-256-GCM 加密（上下文 `smtp_password`），API 与审计只返回 `password_configured` 布尔值；TLS 证书校验始终开启且不可关闭。AUTH 由 libcurl 自动协商 PLAIN/LOGIN。发件走独立有界队列与工作线程（满时拒绝并告警，失败指数退避重试最多 3 次，退出时限额排空/中止），不阻塞请求线程。
+- **开放注册**：`enabled`（默认 `false`）、`allowed_email_domains`（空=不限）、`code_ttl_seconds`（默认 `600`）、`resend_cooldown_seconds`（默认 `60`）、`email_hourly_limit`、`ip_hourly_limit`、`max_code_attempts`、`product_name`。验证码为 6 位数字（OpenSSL `RAND_bytes`），数据库只存主密钥 HMAC-SHA256 哈希；一次性、过期/尝试超限失效、新码覆盖旧码；发送限流与登录限流复用现有设施，已注册邮箱与未注册邮箱的发送接口响应一致。
+- **审计**：`smtp_config_updated`、`smtp_test_sent`、`registration_config_updated`、`register_code_sent`、`register_code_failed`、`register_code_rate_limited`、`user_registered` 等事件写入现有审计表，不记录验证码明文与 SMTP 密码。
 
 ## 5. 主密钥管理、轮换与备份恢复
 

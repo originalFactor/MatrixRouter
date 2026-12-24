@@ -13,10 +13,14 @@
 #include "matrixrouter/audit/store.h"
 #include "matrixrouter/core/config.h"
 #include "matrixrouter/core/crypto.h"
+#include "matrixrouter/core/settings.h"
 #include "matrixrouter/execution/executor.h"
 #include "matrixrouter/execution/pool.h"
 #include "matrixrouter/execution/store.h"
+#include "matrixrouter/identity/registration.h"
 #include "matrixrouter/identity/store.h"
+#include "matrixrouter/identity/verification.h"
+#include "matrixrouter/mail/service.h"
 #include "matrixrouter/persistence/db.h"
 #include "matrixrouter/plugins/manager.h"
 #include "matrixrouter/plugins/plugin_store.h"
@@ -35,6 +39,10 @@ struct AppState {
   std::unique_ptr<ProviderStore> providers;
   std::unique_ptr<RequestStore> requests;
   std::unique_ptr<SessionStore> sessions;
+  std::unique_ptr<SettingsStore> settings;
+  std::unique_ptr<EmailVerificationStore> verificationCodes;
+  std::unique_ptr<MailService> mail;
+  std::unique_ptr<RegistrationService> registration;
   std::unique_ptr<PluginManager> plugins;
   std::unique_ptr<PluginTaskStore> pluginTasks;
   std::unique_ptr<WorkerPool> pool;

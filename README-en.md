@@ -73,6 +73,7 @@ Features:
 - **Provider key pool** — AES-256-GCM encrypted keys, health tracking, routing, cooldowns and pre-commit retries.
 - **QuickJS plugins** — embedded quickjs-ng tier-2 plugin runtime (check-in example `plugins/examples/checkin-demo`) sharing the unified extension interface and capability grants with native ABI v1 plugins; the Node sidecar process was removed.
 - **Native plugins** — in-process C ABI v1 plugins with capability flags, allowlist/SHA-256 checks and synchronous hooks.
+- **SMTP and email registration** — libcurl (OpenSSL backend) asynchronous SMTP delivery queue, admin test-mail endpoint and open email-verification registration (disabled by default; domain allowlist, expiry and rate limits).
 - **Embedded admin console** — Vue 3 SPA served at the root path (`/dashboard`) with 24-hour charts.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -87,6 +88,7 @@ Features:
 - [Boost.Beast](https://www.boost.org/doc/libs/latest/libs/beast/doc/html/index.html)（上游 HTTP/WebSocket）
 - [SQLite](https://www.sqlite.org/)
 - [JsonCpp](https://github.com/open-source-parsers/jsoncpp)
+- [libcurl](https://curl.se/libcurl/) (SMTP, OpenSSL backend)
 - [Vue 3](https://vuejs.org/) + [Vite 6](https://vite.dev/)
 - [Node.js](https://nodejs.org/) (e2e tests)
 
@@ -102,7 +104,7 @@ Features:
 - Ninja
 - Python 3 (required at CMake configure time for asset/migration generators)
 - Node.js ≥ 20
-- vcpkg dependencies under `vcpkg_installed/x64-windows`
+- vcpkg dependencies under `vcpkg_installed/x64-windows` (`drogon`, `openssl`, `sqlite3`, `boost-beast`, `curl` with the `openssl` backend)
 - QuickJS runtime sources: the repository pins `third_party/quickjs-ng` as a git submodule (v0.18.0; `.gitmodules` points at the quickjs-ng upstream). Run `git submodule update --init --recursive` after a fresh checkout; if the directory is missing, CMake configure falls back to cloning the same tag through FetchContent (requires network access). See `docs/deployment.md`.
 
 ### Installation
@@ -142,7 +144,7 @@ Open `http://127.0.0.1:8080/` for the homepage, or `http://127.0.0.1:8080/dashbo
 
 1. Configure a provider template/account/key in **Providers & Keys**.
 2. Add a price version in **Pricing** and (optionally) a routing policy in **Routing**.
-3. Create a user in **Users & Wallet**, accept the invite link, top up the wallet, and create a gateway API key.
+3. Create a user in **Users & Wallet**, accept the invite link, top up the wallet, and create a gateway API key; or configure SMTP and enable email-code self-registration in **Settings**.
 4. Call `/v1/chat/completions`, `/v1/responses` (including WebSocket Upgrade) or `/v1/messages`.
 
 See [`docs/deployment.md`](docs/deployment.md) for configuration, master key rotation, backup/restore, plugin operations.
@@ -153,7 +155,7 @@ See [`docs/deployment.md`](docs/deployment.md) for configuration, master key rot
 ## Testing
 
 ```powershell
-ctest --test-dir build --output-on-failure     # backend unit/integration (207 checks)
+ctest --test-dir build --output-on-failure     # backend unit/integration (1275 checks)
 node scripts\e2e_test.mjs                      # live e2e: protocols, SSE, WS, accounting, sessions, QuickJS/native plugins
 ```
 

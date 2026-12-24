@@ -1,6 +1,8 @@
 // Backend unit and integration tests (no network listeners required).
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <map>
 #include <cstdint>
 #include <filesystem>
@@ -8,11 +10,13 @@
 #include <iostream>
 #include <limits>
 #include <chrono>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <curl/curl.h>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 
@@ -22,10 +26,16 @@
 #include "matrixrouter/audit/store.h"
 #include "matrixrouter/core/config.h"
 #include "matrixrouter/core/crypto.h"
+#include "matrixrouter/core/settings.h"
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/execution/executor.h"
 #include "matrixrouter/execution/store.h"
+#include "matrixrouter/identity/registration.h"
 #include "matrixrouter/identity/store.h"
+#include "matrixrouter/identity/verification.h"
+#include "matrixrouter/mail/mime.h"
+#include "matrixrouter/mail/service.h"
+#include "matrixrouter/mail/smtp.h"
 #include "matrixrouter/persistence/db.h"
 #include "matrixrouter/persistence/migrations.h"
 #include "matrixrouter/plugins/manager.h"
@@ -43,6 +53,7 @@
 #include "matrixrouter/session/store.h"
 #include "matrixrouter/transport/upstream.h"
 #include "ingress/plugin_routes.h"
+#include "mock_smtp.h"
 
 using namespace mr;
 
@@ -4721,6 +4732,777 @@ void testReview11LifecycleAndRedaction() {
   }
 }
 
+void testLegacyDbMigrationUpgrade() {
+  // Simulate a pre-0006 deployment: schema_migrations already records 1..5 and
+  // users exists without the email column. Migration 0006 must upgrade it.
+  SqliteDb db(":memory:");
+  db.exec(
+      "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+      "applied_at TEXT NOT NULL);");
+  for (int v = 1; v <= 5; ++v) {
+    db.execute("INSERT INTO schema_migrations(version, name, applied_at) VALUES(?,?,?)",
+               {SqlValue::integer(v), SqlValue::text("legacy"), SqlValue::text(nowIso())});
+  }
+  db.exec(
+      "CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, "
+      "password_hash TEXT, role TEXT NOT NULL CHECK(role IN ('admin','user')), "
+      "status TEXT NOT NULL CHECK(status IN ('active','disabled','invited')), "
+      "invite_token_hash TEXT, invite_expires_at TEXT, created_at TEXT NOT NULL, "
+      "updated_at TEXT NOT NULL);");
+  db.execute(
+      "INSERT INTO users(id, username, password_hash, role, status, created_at, updated_at) "
+      "VALUES('legacy-1','legacyadmin',NULL,'admin','active',?,?)",
+      {SqlValue::text(nowIso()), SqlValue::text(nowIso())});
+  db.exec(
+      "CREATE TABLE wallet_accounts (user_id TEXT PRIMARY KEY REFERENCES users(id) "
+      "ON DELETE CASCADE, balance_micros INTEGER NOT NULL DEFAULT 0, "
+      "currency TEXT NOT NULL DEFAULT 'USD', status TEXT NOT NULL DEFAULT 'active', "
+      "updated_at TEXT NOT NULL);");
+  applyMigrations(db, "");
+  auto version6 = db.queryOne("SELECT name FROM schema_migrations WHERE version = 6");
+  CHECK(version6.has_value());
+  auto settingsTable = db.queryOne(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='system_settings'");
+  CHECK(settingsTable.has_value());
+  auto codesTable = db.queryOne(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='email_verification_codes'");
+  CHECK(codesTable.has_value());
+  IdentityStore identity(db);
+  auto legacy = identity.findUserByUsername("legacyadmin");
+  CHECK(legacy.has_value());
+  if (legacy) CHECK(legacy->email.empty());
+  User modern = identity.createUser("modern", "user", "active", passwordHash("Pass1234!"), "",
+                                    "", "USD", "modern@example.com");
+  CHECK_EQ(identity.findUserByEmail("modern@example.com")->id, modern.id);
+  applyMigrations(db, ""); // idempotent after upgrade
+  auto count = db.queryOne("SELECT COUNT(*) AS c FROM schema_migrations WHERE version = 6");
+  CHECK_EQ(rowInt(*count, "c"), static_cast<int64_t>(1));
+}
+
+void testMimeAndSettings() {
+  // Address and domain validation.
+  CHECK(isValidEmailAddress("Alice@Example.com"));
+  CHECK(isValidEmailAddress("no-reply+tag@example.co.uk"));
+  CHECK(!isValidEmailAddress("bad\r\nBcc: evil@example.com"));
+  CHECK(!isValidEmailAddress("a b@example.com"));
+  CHECK(!isValidEmailAddress("a@b@c.com"));
+  CHECK(!isValidEmailAddress("a@localhost"));
+  CHECK(!isValidEmailAddress("@example.com"));
+  CHECK_EQ(normalizeEmail("  Alice@Example.COM "), std::string("alice@example.com"));
+  CHECK_EQ(emailDomain("alice@example.com"), std::string("example.com"));
+  CHECK(isValidDomainName("example.com"));
+  CHECK(!isValidDomainName("-bad.example.com"));
+  CHECK(!isValidDomainName("singlelabel"));
+  CHECK_EQ(encodeRfc2047("plain-ascii"), std::string("plain-ascii"));
+  CHECK(encodeRfc2047("验证码 123456").find("=?UTF-8?B?") == 0);
+  CHECK(encodeRfc2047("验证码 123456").find("?=") != std::string::npos);
+
+  // MIME construction: multipart/alternative, base64 UTF-8 bodies, RFC 2047
+  // subject + display name, generated Date/Message-ID.
+  MailEnvelope env;
+  env.to = "alice@example.com";
+  env.subject = "验证码 123456";
+  env.textBody = "Your code: 123456\r\n中文正文";
+  env.htmlBody = "<p>Your code: <b>123456</b></p><p>中文正文</p>";
+  MimeBuildOptions options;
+  options.fromAddress = "no-reply@example.com";
+  options.fromDisplayName = "矩阵路由";
+  options.replyTo = "support@example.com";
+  options.dateMs = 1700000000000LL;
+  std::string mime = buildMimeMessage(env, options);
+  CHECK(mime.find("From: =?UTF-8?B?") != std::string::npos);
+  CHECK(mime.find("Subject: =?UTF-8?B?") != std::string::npos);
+  CHECK(mime.find("To: <alice@example.com>\r\n") != std::string::npos);
+  CHECK(mime.find("Reply-To: <support@example.com>\r\n") != std::string::npos);
+  CHECK(mime.find("Message-ID: <") != std::string::npos);
+  CHECK(mime.find("Date: ") != std::string::npos);
+  CHECK(mime.find("MIME-Version: 1.0") != std::string::npos);
+  CHECK(mime.find("Content-Type: multipart/alternative; boundary=\"") != std::string::npos);
+  CHECK(mime.find("Content-Type: text/plain; charset=UTF-8") != std::string::npos);
+  CHECK(mime.find("Content-Type: text/html; charset=UTF-8") != std::string::npos);
+  CHECK(mime.find("Content-Transfer-Encoding: base64") != std::string::npos);
+  CHECK(mime.find(base64Encode(env.textBody)) != std::string::npos);
+  CHECK(mime.find(base64Encode(env.htmlBody)) != std::string::npos);
+  CHECK(mime.find("--mr-alt-") != std::string::npos);
+
+  // Header injection rejection for every untrusted header field.
+  auto expectFormatError = [](const MailEnvelope& e, const MimeBuildOptions& o) {
+    bool threw = false;
+    try {
+      buildMimeMessage(e, o);
+    } catch (const MailFormatError&) {
+      threw = true;
+    }
+    CHECK(threw);
+  };
+  {
+    MailEnvelope e = env;
+    e.to = "alice@example.com\r\nBcc: evil@example.com";
+    expectFormatError(e, options);
+  }
+  {
+    MailEnvelope e = env;
+    e.subject = "hello\r\nBcc: evil@example.com";
+    expectFormatError(e, options);
+  }
+  {
+    MimeBuildOptions o = options;
+    o.fromAddress = "no-reply@example.com\nX-Evil: 1";
+    expectFormatError(env, o);
+  }
+  {
+    MimeBuildOptions o = options;
+    o.fromDisplayName = "Name\r\nBcc: evil@example.com";
+    expectFormatError(env, o);
+  }
+  {
+    MimeBuildOptions o = options;
+    o.replyTo = "support@example.com\r\nBcc: evil@example.com";
+    expectFormatError(env, o);
+  }
+
+  // Verification template contains the code/TTL and the ignore hint, no URLs.
+  std::string text, html;
+  renderVerificationEmail("MatrixRouter", "654321", 600, text, html);
+  CHECK(text.find("654321") != std::string::npos);
+  CHECK(text.find("10 minute") != std::string::npos);
+  CHECK(text.find("ignore this email") != std::string::npos);
+  CHECK(text.find("http://") == std::string::npos);
+  CHECK(text.find("https://") == std::string::npos);
+  CHECK(html.find("654321") != std::string::npos);
+  CHECK(html.find("<html") != std::string::npos);
+
+  // Settings store: encrypted password, public JSON never leaks, preserve on
+  // update, validation errors.
+  Fixture f;
+  SettingsStore settings(f.db);
+  auto keyBytes = MasterKey::parseKeyMaterial(MasterKey::generateBase64Key());
+  MasterKey mk = MasterKey::fromBytes(keyBytes);
+  CHECK(!settings.getSmtpConfig(mk).enabled);
+  CHECK(!settings.getRegistrationConfig().enabled);
+  Json::Value body(Json::objectValue);
+  body["enabled"] = false;
+  body["host"] = "smtp.example.com";
+  body["port"] = 587;
+  body["security"] = "starttls";
+  body["username"] = "mailer";
+  body["password"] = "super-secret-smtp-password";
+  body["from_address"] = "no-reply@example.com";
+  body["from_display_name"] = "MatrixRouter";
+  SmtpConfig saved = settings.saveSmtpConfig(body, mk);
+  CHECK_EQ(saved.password, std::string("super-secret-smtp-password"));
+  CHECK(saved.passwordConfigured);
+  auto rawRowOpt = f.db.queryOne(
+      "SELECT value_json FROM system_settings WHERE key = 'smtp_config'");
+  CHECK(rawRowOpt.has_value());
+  std::string rawJson = rawRowOpt ? rowText(*rawRowOpt, "value_json") : std::string();
+  CHECK(rawJson.find("super-secret-smtp-password") == std::string::npos);
+  CHECK(rawJson.find("mr1:") != std::string::npos);
+  Json::Value pub = SettingsStore::smtpConfigToPublicJson(saved);
+  CHECK(!pub.isMember("password"));
+  CHECK(!pub.isMember("password_ciphertext"));
+  std::string pubStr = dumpJson(pub);
+  CHECK(pubStr.find("super-secret-smtp-password") == std::string::npos);
+  CHECK(pub["password_configured"].asBool());
+  SmtpConfig loaded = settings.getSmtpConfig(mk);
+  CHECK_EQ(loaded.password, std::string("super-secret-smtp-password"));
+  CHECK_EQ(loaded.host, std::string("smtp.example.com"));
+  // Updating without a password preserves the stored ciphertext.
+  Json::Value update(Json::objectValue);
+  update["host"] = "smtp2.example.com";
+  SmtpConfig updated = settings.saveSmtpConfig(update, mk);
+  CHECK_EQ(updated.host, std::string("smtp2.example.com"));
+  CHECK_EQ(updated.password, std::string("super-secret-smtp-password"));
+  // clear_password removes it.
+  Json::Value clear(Json::objectValue);
+  clear["clear_password"] = true;
+  SmtpConfig cleared = settings.saveSmtpConfig(clear, mk);
+  CHECK(cleared.password.empty());
+  CHECK(!cleared.passwordConfigured);
+  CHECK(settings.getSmtpConfig(mk).password.empty());
+  // Validation: bad security / injection / invalid sender.
+  bool badSecurity = false;
+  try {
+    Json::Value bad(Json::objectValue);
+    bad["security"] = "tls-insecure";
+    settings.saveSmtpConfig(bad, mk);
+  } catch (const ApiError& e) {
+    badSecurity = e.status == 400;
+  }
+  CHECK(badSecurity);
+  bool badHeader = false;
+  try {
+    Json::Value bad(Json::objectValue);
+    bad["from_display_name"] = "x\r\nBcc: y";
+    settings.saveSmtpConfig(bad, mk);
+  } catch (const ApiError& e) {
+    badHeader = e.status == 400;
+  }
+  CHECK(badHeader);
+
+  Json::Value regBody(Json::objectValue);
+  regBody["enabled"] = true;
+  regBody["allowed_email_domains"] = Json::Value(Json::arrayValue);
+  regBody["allowed_email_domains"].append("@Example.COM");
+  regBody["allowed_email_domains"].append("example.com");
+  regBody["code_ttl_seconds"] = 300;
+  regBody["resend_cooldown_seconds"] = 30;
+  regBody["email_hourly_limit"] = 4;
+  regBody["ip_hourly_limit"] = 10;
+  regBody["max_code_attempts"] = 5;
+  regBody["product_name"] = "TestGateway";
+  RegistrationConfig regCfg = settings.saveRegistrationConfig(regBody);
+  CHECK(regCfg.enabled);
+  CHECK_EQ(regCfg.allowedEmailDomains.size(), static_cast<size_t>(1));
+  CHECK_EQ(regCfg.allowedEmailDomains[0], std::string("example.com"));
+  CHECK_EQ(settings.getRegistrationConfig().codeTtlSeconds, 300);
+  bool badTtl = false;
+  try {
+    Json::Value bad(Json::objectValue);
+    bad["code_ttl_seconds"] = 0;
+    settings.saveRegistrationConfig(bad);
+  } catch (const ApiError& e) {
+    badTtl = e.status == 400;
+  }
+  CHECK(badTtl);
+}
+
+void testSmtpClientAndMailService() {
+  // Failure classification from libcurl codes/error text.
+  CHECK(classifySmtpFailure(CURLE_LOGIN_DENIED, "") == SmtpFailureKind::Auth);
+  CHECK(classifySmtpFailure(CURLE_AUTH_ERROR, "") == SmtpFailureKind::Auth);
+  CHECK(classifySmtpFailure(CURLE_SSL_CONNECT_ERROR, "") == SmtpFailureKind::Tls);
+  CHECK(classifySmtpFailure(CURLE_PEER_FAILED_VERIFICATION, "") == SmtpFailureKind::Tls);
+  CHECK(classifySmtpFailure(CURLE_COULDNT_CONNECT, "") == SmtpFailureKind::Connection);
+  CHECK(classifySmtpFailure(CURLE_COULDNT_RESOLVE_HOST, "") == SmtpFailureKind::Connection);
+  CHECK(classifySmtpFailure(CURLE_SEND_ERROR, "550 5.1.1 Recipient rejected") ==
+        SmtpFailureKind::Rejected);
+  CHECK(classifySmtpFailure(0, "535 5.7.8 Authentication failed") == SmtpFailureKind::Auth);
+  CHECK(classifySmtpFailure(0, "SSL certificate problem") == SmtpFailureKind::Tls);
+  CHECK(classifySmtpFailure(CURLE_URL_MALFORMAT, "") == SmtpFailureKind::Config);
+  CHECK(std::string(smtpFailureKindName(SmtpFailureKind::Rejected)) == "rejected");
+
+  SmtpConfig cfg;
+  cfg.enabled = true;
+  cfg.host = "127.0.0.1";
+  cfg.security = "none";
+  cfg.username = "smtp-user";
+  cfg.password = "smtp-pass";
+  cfg.fromAddress = "no-reply@example.com";
+  cfg.fromDisplayName = "MatrixRouter 测试";
+  cfg.connectTimeoutMs = 3000;
+  cfg.sendTimeoutMs = 5000;
+  MailEnvelope env;
+  env.to = "alice@example.com";
+  env.subject = "验证码 123456";
+  env.textBody = "Your code: 123456";
+  env.htmlBody = "<p>Your code: <b>123456</b></p>";
+  MimeBuildOptions mbo;
+  mbo.fromAddress = cfg.fromAddress;
+  mbo.fromDisplayName = cfg.fromDisplayName;
+  std::string mime = buildMimeMessage(env, mbo);
+
+  // Full SMTP send through mock server (EHLO/AUTH/MAIL/RCPT/DATA capture).
+  MockSmtpServer server;
+  cfg.port = server.port();
+  MailSendResult sent = sendSmtpMessage(cfg, env.to, mime, nullptr);
+  CHECK(sent.ok);
+  if (!sent.ok) std::cerr << "smtp success path failed: " << sent.message << "\n";
+  CHECK(server.waitForMessages(1, 5000));
+  auto captured = server.messages();
+  CHECK_EQ(captured.size(), static_cast<size_t>(1));
+  if (!captured.empty()) {
+    CHECK(captured[0].find("Message-ID: <") != std::string::npos);
+    CHECK(captured[0].find("Subject: =?UTF-8?B?") != std::string::npos);
+    CHECK(captured[0].find("multipart/alternative") != std::string::npos);
+    CHECK(captured[0].find("To: <alice@example.com>") != std::string::npos);
+  }
+
+  // Authentication failure -> Auth category and no password leak.
+  SmtpConfig badAuth = cfg;
+  badAuth.password = "wrong-password-123";
+  MailSendResult authRes = sendSmtpMessage(badAuth, env.to, mime, nullptr);
+  CHECK(!authRes.ok);
+  CHECK(authRes.kind == SmtpFailureKind::Auth);
+  CHECK(authRes.message.find("wrong-password-123") == std::string::npos);
+
+  // Rejected recipient -> Rejected category.
+  {
+    MockSmtpServer::Options opts;
+    opts.rejectRcpt = true;
+    MockSmtpServer rejectServer(opts);
+    SmtpConfig rejectCfg = cfg;
+    rejectCfg.port = rejectServer.port();
+    MailSendResult rejectRes = sendSmtpMessage(rejectCfg, env.to, mime, nullptr);
+    CHECK(!rejectRes.ok);
+    CHECK(rejectRes.kind == SmtpFailureKind::Rejected);
+  }
+
+  // STARTTLS failure path -> TLS category.
+  {
+    MockSmtpServer::Options opts;
+    opts.advertiseStarttls = true;
+    opts.failStarttlsHandshake = true;
+    MockSmtpServer tlsServer(opts);
+    SmtpConfig tlsCfg = cfg;
+    tlsCfg.port = tlsServer.port();
+    tlsCfg.security = "starttls";
+    MailSendResult tlsRes = sendSmtpMessage(tlsCfg, env.to, mime, nullptr);
+    CHECK(!tlsRes.ok);
+    CHECK(tlsRes.kind == SmtpFailureKind::Tls);
+  }
+
+  // Connection refused -> Connection category.
+  {
+    boost::asio::io_context ioc;
+    boost::asio::ip::tcp::acceptor acc(
+        ioc, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), 0));
+    int deadPort = acc.local_endpoint().port();
+    acc.close();
+    SmtpConfig deadCfg = cfg;
+    deadCfg.port = deadPort;
+    MailSendResult connRes = sendSmtpMessage(deadCfg, env.to, mime, nullptr);
+    CHECK(!connRes.ok);
+    CHECK(connRes.kind == SmtpFailureKind::Connection);
+  }
+
+  // MailService async send uses worker thread and keeps queue bounded.
+  {
+    SmtpConfig serviceCfg = cfg;
+    serviceCfg.port = server.port();
+    MailServiceOptions opts;
+    opts.queueCapacity = 8;
+    opts.maxAttempts = 2;
+    opts.retryBaseDelayMs = 10;
+    opts.shutdownDrainMs = 1000;
+    MailService service([serviceCfg]() { return serviceCfg; }, opts);
+    std::string err;
+    CHECK(service.send(env.to, env.subject, env.textBody, env.htmlBody, &err));
+    CHECK(server.waitForMessages(2, 5000));
+    // Header injection is rejected before enqueue.
+    CHECK(!service.send("alice@example.com\r\nBcc: x@example.com", "s", "t", "h", &err));
+    CHECK(err.find("Invalid mail message") != std::string::npos);
+    service.shutdown();
+    CHECK(service.stats().sent >= 1);
+  }
+
+  // Retry with exponential backoff succeeds on the third attempt.
+  {
+    SmtpConfig retryCfg = cfg;
+    std::atomic<int> attempts{0};
+    MailServiceOptions opts;
+    opts.maxAttempts = 3;
+    opts.retryBaseDelayMs = 10;
+    opts.shutdownDrainMs = 1000;
+    MailService service(
+        [retryCfg]() { return retryCfg; },
+        [&attempts](const SmtpConfig&, const std::string&, const std::string&,
+                    std::atomic<bool>*) {
+          int n = ++attempts;
+          MailSendResult r;
+          if (n < 3) {
+            r.kind = SmtpFailureKind::Connection;
+            r.message = "transient";
+          } else {
+            r.ok = true;
+            r.kind = SmtpFailureKind::None;
+            r.message = "ok";
+          }
+          return r;
+        },
+        opts);
+    CHECK(service.send("alice@example.com", "retry", "t", "h"));
+    int64_t deadline = nowMs() + 3000;
+    while (nowMs() < deadline && service.stats().sent < 1) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK_EQ(attempts.load(), 3);
+    CHECK_EQ(service.stats().sent, static_cast<uint64_t>(1));
+    service.shutdown();
+  }
+
+  // Bounded queue fails closed; shutdown aborts in-flight transfer promptly.
+  {
+    SmtpConfig queueCfg = cfg;
+    std::mutex blockMutex;
+    std::condition_variable blockCv;
+    bool started = false;
+    MailServiceOptions opts;
+    opts.queueCapacity = 1;
+    opts.maxAttempts = 1;
+    opts.shutdownDrainMs = 100;
+    MailService service(
+        [queueCfg]() { return queueCfg; },
+        [&](const SmtpConfig&, const std::string&, const std::string&,
+            std::atomic<bool>* abort) {
+          {
+            std::lock_guard<std::mutex> lock(blockMutex);
+            started = true;
+          }
+          blockCv.notify_all();
+          std::unique_lock<std::mutex> lock(blockMutex);
+          while (!(abort && abort->load())) {
+            blockCv.wait_for(lock, std::chrono::milliseconds(5));
+          }
+          MailSendResult r;
+          r.kind = SmtpFailureKind::Connection;
+          r.message = "aborted";
+          return r;
+        },
+        opts);
+    CHECK(service.send("alice@example.com", "one", "t", "h"));
+    {
+      std::unique_lock<std::mutex> lock(blockMutex);
+      blockCv.wait_for(lock, std::chrono::milliseconds(1000), [&]() { return started; });
+    }
+    CHECK(service.send("bob@example.com", "two", "t", "h"));
+    std::string err;
+    CHECK(!service.send("carol@example.com", "three", "t", "h", &err));
+    CHECK(err.find("full") != std::string::npos);
+    CHECK(service.stats().rejected == 1);
+    int64_t start = nowMs();
+    service.shutdown();
+    CHECK(nowMs() - start < 2000);
+    CHECK(service.stats().dropped >= 1);
+    CHECK(!service.send("dave@example.com", "late", "t", "h", &err));
+  }
+
+  // Graceful drain delivers queued work before shutdown returns.
+  {
+    SmtpConfig drainCfg = cfg;
+    MailServiceOptions opts;
+    opts.maxAttempts = 1;
+    opts.shutdownDrainMs = 2000;
+    MailService service(
+        [drainCfg]() { return drainCfg; },
+        [](const SmtpConfig&, const std::string&, const std::string&, std::atomic<bool>*) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(30));
+          MailSendResult r;
+          r.ok = true;
+          r.kind = SmtpFailureKind::None;
+          r.message = "ok";
+          return r;
+        },
+        opts);
+    CHECK(service.send("alice@example.com", "drain", "t", "h"));
+    service.shutdown();
+    CHECK_EQ(service.stats().sent, static_cast<uint64_t>(1));
+  }
+}
+
+void testRegistrationFlowAndSecurity() {
+  Fixture f;
+  IdentityStore identity(f.db);
+  AccountingStore accounting(f.db);
+  AuditStore audit(f.db);
+  EmailVerificationStore codes(f.db);
+  MasterKey mk = MasterKey::fromBytes(
+      MasterKey::parseKeyMaterial(MasterKey::generateBase64Key()));
+
+  RegistrationConfig reg;
+  reg.enabled = true;
+  reg.allowedEmailDomains = {"example.com"};
+  reg.codeTtlSeconds = 600;
+  reg.resendCooldownSeconds = 60;
+  reg.emailHourlyLimit = 5;
+  reg.ipHourlyLimit = 20;
+  reg.maxCodeAttempts = 5;
+  reg.productName = "MatrixRouter";
+
+  struct CapturedMail {
+    std::string to;
+    std::string subject;
+    std::string text;
+    std::string html;
+  };
+  std::mutex mailMutex;
+  std::vector<CapturedMail> mails;
+  bool mailOk = true;
+  auto dispatch = [&](const std::string& to, const std::string& subject,
+                      const std::string& text, const std::string& html,
+                      std::string* err) {
+    std::lock_guard<std::mutex> lock(mailMutex);
+    mails.push_back({to, subject, text, html});
+    if (!mailOk) {
+      if (err) *err = "Mail queue is full";
+      return false;
+    }
+    return true;
+  };
+  int64_t fakeNow = 1700000000000LL;
+  int codeSeq = 100000;
+  auto generator = [&codeSeq]() {
+    codeSeq++;
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%06d", codeSeq);
+    return std::string(buf);
+  };
+  RegistrationService svc(f.db, identity, codes, mk, audit, [&reg]() { return reg; },
+                          dispatch, "USD", [&fakeNow]() { return fakeNow; }, generator);
+
+  auto lastCodeFor = [&](const std::string& to) -> std::string {
+    std::lock_guard<std::mutex> lock(mailMutex);
+    for (auto it = mails.rbegin(); it != mails.rend(); ++it) {
+      if (it->to != to) continue;
+      size_t pos = it->text.find("verification code is: ");
+      if (pos == std::string::npos) continue;
+      pos += std::string("verification code is: ").size();
+      if (pos + 6 <= it->text.size()) return it->text.substr(pos, 6);
+    }
+    return "";
+  };
+
+  // Code generation: 6 digits, crypto random source (not constant).
+  bool allDigits = true;
+  std::string firstCode = RegistrationService::generateVerificationCode();
+  bool sawDifferent = false;
+  for (int i = 0; i < 100; ++i) {
+    std::string c = RegistrationService::generateVerificationCode();
+    if (!RegistrationService::isValidCodeFormat(c)) allDigits = false;
+    if (c != firstCode) sawDifferent = true;
+  }
+  CHECK(allDigits);
+  CHECK(sawDifferent);
+  CHECK(!RegistrationService::isValidCodeFormat("12345"));
+  CHECK(!RegistrationService::isValidCodeFormat("12a456"));
+  CHECK(RegistrationService::isValidCodeFormat("012345"));
+  std::string h1 = RegistrationService::hashCode(mk, "a@example.com", "123456");
+  std::string h2 = RegistrationService::hashCode(mk, "a@example.com", "123456");
+  CHECK_EQ(h1, h2);
+  CHECK(h1 != RegistrationService::hashCode(mk, "a@example.com", "654321"));
+  CHECK(h1 != RegistrationService::hashCode(mk, "b@example.com", "123456"));
+  CHECK_EQ(h1.size(), static_cast<size_t>(64));
+
+  // Domain whitelist behavior.
+  CHECK(RegistrationService::emailDomainAllowed("a@example.com", {}));
+  CHECK(RegistrationService::emailDomainAllowed("a@EXAMPLE.com", {"example.com"}));
+  CHECK(!RegistrationService::emailDomainAllowed("a@other.com", {"example.com"}));
+  CHECK(!RegistrationService::emailDomainAllowed("a@sub.example.com", {"example.com"}));
+  reg.allowedEmailDomains = {"example.com"};
+  CHECK_API_ERROR(svc.sendVerificationCode("a@other.com", "10.0.0.1"),
+                  "email_domain_not_allowed");
+  CHECK_API_ERROR(svc.sendVerificationCode("not-an-email", "10.0.0.1"), "invalid_email");
+
+  // Disabled registration is rejected.
+  reg.enabled = false;
+  CHECK_API_ERROR(svc.sendVerificationCode("alice@example.com", "10.0.0.1"),
+                  "registration_disabled");
+  CHECK_API_ERROR(svc.registerAccount("alice@example.com", "alice", "StrongPass1!", "123456",
+                                      "10.0.0.1"),
+                  "registration_disabled");
+  reg.enabled = true;
+
+  // Send -> old code invalidated by new code -> register with new code ->
+  // account active with email, wallet, one-time code, audit events.
+  svc.resetRateLimitsForTest();
+  reg.resendCooldownSeconds = 0;
+  mails.clear();
+  auto send1 = svc.sendVerificationCode(" Alice@Example.COM ", "10.0.0.2");
+  CHECK(send1.ok);
+  CHECK_EQ(send1.expiresInSeconds, 600);
+  CHECK_EQ(send1.resendCooldownSeconds, 0);
+  std::string code1 = lastCodeFor("alice@example.com");
+  CHECK_EQ(code1.size(), static_cast<size_t>(6));
+  auto stored1 = codes.findLatest("alice@example.com");
+  CHECK(stored1.has_value());
+  if (stored1) {
+    CHECK_EQ(stored1->codeHash,
+             RegistrationService::hashCode(mk, "alice@example.com", code1));
+    CHECK(stored1->codeHash.find(code1) == std::string::npos);
+    CHECK_EQ(stored1->attempts, 0);
+    CHECK_EQ(stored1->ip, std::string("10.0.0.2"));
+  }
+  // Ensure DB never stores plaintext code.
+  auto rows = f.db.query("SELECT * FROM email_verification_codes");
+  CHECK_EQ(rows.size(), static_cast<size_t>(1));
+  if (!rows.empty()) {
+    CHECK(rowText(rows[0], "code_hash").find(code1) == std::string::npos);
+  }
+  auto send2 = svc.sendVerificationCode("alice@example.com", "10.0.0.2");
+  CHECK(send2.ok);
+  std::string code2 = lastCodeFor("alice@example.com");
+  CHECK(code2 != code1);
+  auto storedOld = codes.findLatest("alice@example.com");
+  CHECK(storedOld.has_value());
+  if (storedOld) {
+    CHECK_EQ(storedOld->codeHash,
+             RegistrationService::hashCode(mk, "alice@example.com", code2));
+  }
+  CHECK_API_ERROR(svc.registerAccount("alice@example.com", "alice", "StrongPass1!", code1,
+                                      "10.0.0.2"),
+                  "invalid_verification_code");
+  User alice = svc.registerAccount("alice@example.com", "alice", "StrongPass1!", code2,
+                                   "10.0.0.2");
+  CHECK_EQ(alice.role, std::string("user"));
+  CHECK_EQ(alice.status, std::string("active"));
+  CHECK_EQ(alice.email, std::string("alice@example.com"));
+  CHECK(verifyPassword("StrongPass1!", alice.passwordHash));
+  CHECK(identity.findUserByEmail("alice@example.com").has_value());
+  CHECK(accounting.getWallet(alice.id).has_value());
+  CHECK(!codes.findLatest("alice@example.com").has_value());
+  CHECK_API_ERROR(svc.registerAccount("alice@example.com", "alice2", "StrongPass1!", code2,
+                                      "10.0.0.2"),
+                  "invalid_verification_code");
+  CHECK(audit.listAudit(50, 0, "register_code_sent").size() >= 1);
+  CHECK(audit.listAudit(50, 0, "user_registered").size() >= 1);
+  CHECK(audit.listAudit(50, 0, "register_code_failed").size() >= 1);
+
+  // Attempts limit: 5 wrong tries invalidate even the correct code.
+  svc.resetRateLimitsForTest();
+  reg.resendCooldownSeconds = 0;
+  reg.maxCodeAttempts = 5;
+  auto sendBob = svc.sendVerificationCode("bob@example.com", "10.0.0.3");
+  CHECK(sendBob.ok);
+  std::string bobCode = lastCodeFor("bob@example.com");
+  for (int i = 0; i < 5; ++i) {
+    std::string wrong = bobCode == "000000" ? "111111" : "000000";
+    CHECK_API_ERROR(svc.registerAccount("bob@example.com", "bob", "StrongPass1!", wrong,
+                                        "10.0.0.3"),
+                    "invalid_verification_code");
+  }
+  CHECK(!codes.findLatest("bob@example.com").has_value());
+  CHECK_API_ERROR(svc.registerAccount("bob@example.com", "bob", "StrongPass1!", bobCode,
+                                      "10.0.0.3"),
+                  "invalid_verification_code");
+  CHECK(!identity.findUserByEmail("bob@example.com").has_value());
+
+  // Expiry: code past TTL is rejected and removed; cleanup removes expired rows.
+  svc.resetRateLimitsForTest();
+  reg.resendCooldownSeconds = 0;
+  reg.codeTtlSeconds = 10;
+  auto sendCarol = svc.sendVerificationCode("carol@example.com", "10.0.0.4");
+  CHECK(sendCarol.ok);
+  std::string carolCode = lastCodeFor("carol@example.com");
+  fakeNow += 11000;
+  CHECK_API_ERROR(svc.registerAccount("carol@example.com", "carol", "StrongPass1!",
+                                      carolCode, "10.0.0.4"),
+                  "invalid_verification_code");
+  CHECK(!codes.findLatest("carol@example.com").has_value());
+  reg.codeTtlSeconds = 600;
+
+  // Cooldown + per-email hourly limit + per-IP hourly limit all return the
+  // same unified rate-limit error message.
+  svc.resetRateLimitsForTest();
+  reg.resendCooldownSeconds = 60;
+  reg.emailHourlyLimit = 5;
+  reg.ipHourlyLimit = 20;
+  CHECK(svc.sendVerificationCode("dave@example.com", "10.0.0.5").ok);
+  std::string cooldownMsg;
+  bool cooldownHit = false;
+  try {
+    svc.sendVerificationCode("dave@example.com", "10.0.0.6");
+  } catch (const ApiError& e) {
+    cooldownHit = e.status == 429 && e.code == "rate_limit_exceeded";
+    cooldownMsg = e.what();
+  }
+  CHECK(cooldownHit);
+  CHECK_EQ(cooldownMsg, std::string("Too many verification code requests; try again later"));
+  fakeNow += 61000;
+  CHECK(svc.sendVerificationCode("dave@example.com", "10.0.0.6").ok);
+
+  svc.resetRateLimitsForTest();
+  reg.resendCooldownSeconds = 0;
+  reg.emailHourlyLimit = 2;
+  reg.ipHourlyLimit = 20;
+  CHECK(svc.sendVerificationCode("limit@example.com", "10.0.0.7").ok);
+  fakeNow += 1000;
+  CHECK(svc.sendVerificationCode("limit@example.com", "10.0.0.7").ok);
+  fakeNow += 1000;
+  bool emailLimitHit = false;
+  try {
+    svc.sendVerificationCode("limit@example.com", "10.0.0.7");
+  } catch (const ApiError& e) {
+    emailLimitHit = e.status == 429 && e.code == "rate_limit_exceeded";
+    CHECK_EQ(std::string(e.what()), cooldownMsg);
+  }
+  CHECK(emailLimitHit);
+
+  svc.resetRateLimitsForTest();
+  reg.resendCooldownSeconds = 0;
+  reg.emailHourlyLimit = 10;
+  reg.ipHourlyLimit = 2;
+  CHECK(svc.sendVerificationCode("ip1@example.com", "10.0.0.8").ok);
+  CHECK(svc.sendVerificationCode("ip2@example.com", "10.0.0.8").ok);
+  bool ipLimitHit = false;
+  try {
+    svc.sendVerificationCode("ip3@example.com", "10.0.0.8");
+  } catch (const ApiError& e) {
+    ipLimitHit = e.status == 429 && e.code == "rate_limit_exceeded";
+    CHECK_EQ(std::string(e.what()), cooldownMsg);
+  }
+  CHECK(ipLimitHit);
+  fakeNow += 3600001;
+  CHECK(svc.sendVerificationCode("ip3@example.com", "10.0.0.8").ok);
+  reg.emailHourlyLimit = 5;
+  reg.ipHourlyLimit = 20;
+
+  // Anti-enumeration: existing and new addresses get identical send responses;
+  // existing address receives an "already exists" notice and no stored code.
+  User existing = identity.createUser("existing", "user", "active", passwordHash("Pass1234!"),
+                                      "", "", "USD", "existing@example.com");
+  svc.resetRateLimitsForTest();
+  reg.resendCooldownSeconds = 0;
+  mails.clear();
+  auto existingRes = svc.sendVerificationCode("existing@example.com", "10.0.0.9");
+  auto newRes = svc.sendVerificationCode("fresh@example.com", "10.0.0.9");
+  CHECK_EQ(existingRes.ok, newRes.ok);
+  CHECK_EQ(existingRes.expiresInSeconds, newRes.expiresInSeconds);
+  CHECK_EQ(existingRes.resendCooldownSeconds, newRes.resendCooldownSeconds);
+  CHECK_EQ(existingRes.message, newRes.message);
+  CHECK(!codes.findLatest("existing@example.com").has_value());
+  CHECK(codes.findLatest("fresh@example.com").has_value());
+  {
+    std::lock_guard<std::mutex> lock(mailMutex);
+    bool existingNotice = false;
+    bool freshCode = false;
+    for (const auto& m : mails) {
+      if (m.to == "existing@example.com" && m.text.find("already exists") != std::string::npos) {
+        existingNotice = true;
+        CHECK(m.text.find("verification code is:") == std::string::npos);
+      }
+      if (m.to == "fresh@example.com" && m.text.find("verification code is:") != std::string::npos) {
+        freshCode = true;
+      }
+    }
+    CHECK(existingNotice);
+    CHECK(freshCode);
+  }
+  (void)existing;
+
+  // Queue full / mail unavailable fails closed for new registrations.
+  svc.resetRateLimitsForTest();
+  reg.resendCooldownSeconds = 0;
+  mailOk = false;
+  CHECK_API_ERROR(svc.sendVerificationCode("queuefull@example.com", "10.0.0.10"),
+                  "mail_unavailable");
+  CHECK(!codes.findLatest("queuefull@example.com").has_value());
+  mailOk = true;
+
+  // Existing email registration after valid code (race) -> email_taken.
+  svc.resetRateLimitsForTest();
+  codes.replaceCode("existing@example.com",
+                    RegistrationService::hashCode(mk, "existing@example.com", "777777"),
+                    isoFromMs(fakeNow + 600000), "10.0.0.11");
+  CHECK_API_ERROR(svc.registerAccount("existing@example.com", "existing2", "StrongPass1!",
+                                      "777777", "10.0.0.11"),
+                  "email_taken");
+
+  // Username conflict leaves email/account state consistent and consumes code.
+  svc.resetRateLimitsForTest();
+  reg.resendCooldownSeconds = 0;
+  CHECK(svc.sendVerificationCode("newbie@example.com", "10.0.0.12").ok);
+  std::string newbieCode = lastCodeFor("newbie@example.com");
+  CHECK_API_ERROR(svc.registerAccount("newbie@example.com", "alice", "StrongPass1!",
+                                      newbieCode, "10.0.0.12"),
+                  "username_taken");
+  CHECK(!identity.findUserByEmail("newbie@example.com").has_value());
+
+  // Explicit cleanup removes expired rows.
+  codes.replaceCode("expired@example.com", "hash", isoFromMs(fakeNow - 1000), "10.0.0.13");
+  CHECK(svc.cleanupExpiredCodes() >= 1);
+  CHECK(!codes.findLatest("expired@example.com").has_value());
+}
+
 } // namespace
 
 int main() {
@@ -4749,6 +5531,10 @@ int main() {
     testReview10RuntimeAndPolicy();
     testReview10RedactionAndCors();
     testReview11LifecycleAndRedaction();
+    testLegacyDbMigrationUpgrade();
+    testMimeAndSettings();
+    testSmtpClientAndMailService();
+    testRegistrationFlowAndSecurity();
     testTransportCancelAndTeardown();
   } catch (const std::exception& e) {
     std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";

@@ -14,6 +14,7 @@ import LanguageSwitcher from "./components/LanguageSwitcher.vue";
 import ConfirmDialog from "./components/ConfirmDialog.vue";
 import SidebarNav from "./components/SidebarNav.vue";
 import LoginView from "./views/LoginView.vue";
+import RegisterView from "./views/RegisterView.vue";
 import InviteView from "./views/InviteView.vue";
 import HomeView from "./views/HomeView.vue";
 
@@ -29,6 +30,7 @@ const VIEW_LOADERS: Record<string, () => Promise<Component>> = {
   requests: () => import("./views/RequestsView.vue"),
   sessions: () => import("./views/SessionsView.vue"),
   plugins: () => import("./views/PluginsView.vue"),
+  settings: () => import("./views/SettingsView.vue"),
   audit: () => import("./views/AuditView.vue"),
   account: () => import("./views/AccountView.vue"),
   "plugin-frame": () => import("./views/PluginFrameView.vue"),
@@ -42,8 +44,11 @@ const mobileNavOpen = ref(false);
 const route = computed(() => routeName());
 const admin = computed(() => isAdmin());
 const showInvite = computed(() => route.value === "invite");
+const showRegister = computed(() => !store.user && route.value === "register");
 const showHome = computed(() => !store.user && route.value === "home");
-const showLogin = computed(() => !store.user && !showInvite.value && !showHome.value);
+const showLogin = computed(
+  () => !store.user && !showInvite.value && !showRegister.value && !showHome.value,
+);
 const routeAllowed = (name: string): boolean =>
   Boolean(VIEWS[name]) && (NAV_ITEMS.find((i) => i.name === name)?.admin ? admin.value : true);
 const effectiveRoute = computed(() => {
@@ -111,7 +116,7 @@ onMounted(async () => {
   await loadPluginFrontends();
   store.ready = true;
   if (store.user) {
-    if (route.value === "login" || route.value === "invite") {
+    if (route.value === "login" || route.value === "invite" || route.value === "register") {
       navigate(isAdmin() ? "/dashboard" : "/account");
     } else {
       const allowed = routeAllowed(route.value);
@@ -130,6 +135,7 @@ onMounted(async () => {
     </div>
   </div>
   <InviteView v-else-if="showInvite" />
+  <RegisterView v-else-if="showRegister" @logged-in="onLoggedIn" />
   <HomeView v-else-if="showHome" />
   <LoginView v-else-if="showLogin" @logged-in="onLoggedIn" />
   <div v-else class="flex h-full overflow-hidden bg-muted/30">

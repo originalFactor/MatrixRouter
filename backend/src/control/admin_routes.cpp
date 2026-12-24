@@ -13,15 +13,21 @@
 #include <drogon/drogon.h>
 
 #include "app/app_state.h"
+#include "app/log.h"
 #include "ingress/http_helpers.h"
 #include "matrixrouter/accounting/catalog.h"
 #include "matrixrouter/accounting/store.h"
 #include "matrixrouter/transport/upstream.h"
 #include "matrixrouter/audit/store.h"
 #include "matrixrouter/core/crypto.h"
+#include "matrixrouter/core/settings.h"
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/execution/store.h"
+#include "matrixrouter/identity/registration.h"
 #include "matrixrouter/identity/store.h"
+#include "matrixrouter/mail/mime.h"
+#include "matrixrouter/mail/service.h"
+#include "matrixrouter/mail/smtp.h"
 #include "matrixrouter/provider/store.h"
 #include "matrixrouter/session/store.h"
 #include "matrixrouter/plugins/plugin_store.h"
@@ -314,23 +320,34 @@ Json::Value parseJsonColumn(const std::string& s) {
 
 // ----------------------------- Handler helpers -----------------------------
 
+bool allowLoginAttempt(AppState& state, const std::string& ip) {
+  std::lock_guard<std::mutex> lock(state.loginMutex);
+  int64_t minute = nowMs() / 60000;
+  auto& w = state.loginWindows[ip];
+  if (w.first != minute) {
+    w.first = minute;
+    w.second = 0;
+  }
+  if (w.second >= state.cfg.admin.login_rate_limit_per_minute) return false;
+  w.second++;
+  return true;
+}
+
+std::string issueAdminSession(AppState& state, const User& user) {
+  std::string token = randomHex(32);
+  std::string expires =
+      isoFromMs(nowMs() + int64_t(state.cfg.admin.session_ttl_minutes) * 60000LL);
+  state.identity->createAdminSession(user.id, sha256Hex(token), expires);
+  return token;
+}
+
 void handleLogin(const drogon::HttpRequestPtr& req, HttpCallback reply) {
   try {
     AppState& state = appState();
     std::string ip = peerIp(req);
-    {
-      std::lock_guard<std::mutex> lock(state.loginMutex);
-      int64_t minute = nowMs() / 60000;
-      auto& w = state.loginWindows[ip];
-      if (w.first != minute) {
-        w.first = minute;
-        w.second = 0;
-      }
-      if (w.second >= state.cfg.admin.login_rate_limit_per_minute) {
-        reply(errorResponse(429, "rate_limit_exceeded", "Too many login attempts; retry later"));
-        return;
-      }
-      w.second++;
+    if (!allowLoginAttempt(state, ip)) {
+      reply(errorResponse(429, "rate_limit_exceeded", "Too many login attempts; retry later"));
+      return;
     }
     Json::Value body = bodyJson(req);
     std::string username = reqStr(body, "username");
@@ -355,9 +372,7 @@ void handleLogin(const drogon::HttpRequestPtr& req, HttpCallback reply) {
         // Rehash failure must not block a valid login; the old hash remains valid.
       }
     }
-    std::string token = randomHex(32);
-    std::string expires = isoFromMs(nowMs() + int64_t(state.cfg.admin.session_ttl_minutes) * 60000LL);
-    state.identity->createAdminSession(user->id, sha256Hex(token), expires);
+    std::string token = issueAdminSession(state, *user);
     state.audit->record("user", user->id, "admin_login_succeeded", "user", user->id, "{}");
     Json::Value out(Json::objectValue);
     out["user"] = userToJson(*user);
@@ -419,7 +434,94 @@ void handleAcceptInvite(const drogon::HttpRequestPtr& req, HttpCallback reply) {
   }
 }
 
+void handleRegistrationOptions(const drogon::HttpRequestPtr& req, HttpCallback reply) {
+  (void)req;
+  try {
+    AppState& state = appState();
+    RegistrationConfig cfg = state.settings->getRegistrationConfig();
+    Json::Value out(Json::objectValue);
+    out["enabled"] = cfg.enabled;
+    Json::Value domains(Json::arrayValue);
+    for (const auto& d : cfg.allowedEmailDomains) domains.append(d);
+    out["allowed_email_domains"] = domains;
+    out["code_ttl_seconds"] = cfg.codeTtlSeconds;
+    out["resend_cooldown_seconds"] = cfg.resendCooldownSeconds;
+    out["product_name"] = cfg.productName;
+    reply(jsonResponse(200, out));
+  } catch (const ApiError& e) {
+    reply(errorResponse(e.status, e.code, e.what()));
+  } catch (const std::exception&) {
+    reply(errorResponse(500, "internal_error", "Internal error"));
+  }
+}
+
+void handleRegisterSendCode(const drogon::HttpRequestPtr& req, HttpCallback reply) {
+  try {
+    AppState& state = appState();
+    Json::Value body = bodyJson(req);
+    std::string email = reqStr(body, "email");
+    SendCodeResult res = state.registration->sendVerificationCode(email, peerIp(req));
+    Json::Value out(Json::objectValue);
+    out["ok"] = true;
+    out["expires_in_seconds"] = res.expiresInSeconds;
+    out["resend_cooldown_seconds"] = res.resendCooldownSeconds;
+    out["message"] = res.message;
+    reply(jsonResponse(200, out));
+  } catch (const ApiError& e) {
+    reply(errorResponse(e.status, e.code, e.what()));
+  } catch (const std::exception&) {
+    reply(errorResponse(500, "internal_error", "Internal error"));
+  }
+}
+
+void handleRegister(const drogon::HttpRequestPtr& req, HttpCallback reply) {
+  try {
+    AppState& state = appState();
+    std::string ip = peerIp(req);
+    if (!allowLoginAttempt(state, ip)) {
+      reply(errorResponse(429, "rate_limit_exceeded",
+                          "Too many login attempts; retry later"));
+      return;
+    }
+    Json::Value body = bodyJson(req);
+    std::string email = reqStr(body, "email");
+    std::string username = reqStr(body, "username");
+    std::string password = reqStr(body, "password");
+    std::string code = trim(reqStr(body, "code"));
+    User user = state.registration->registerAccount(email, username, password, code, ip);
+    std::string token = issueAdminSession(state, user);
+    Json::Value out(Json::objectValue);
+    out["user"] = userToJson(user);
+    out["token"] = token;
+    auto resp = jsonResponse(201, out);
+    setCookie(resp, "mr_admin_session", token, state.cfg.admin.session_ttl_minutes * 60);
+    reply(resp);
+  } catch (const ApiError& e) {
+    reply(errorResponse(e.status, e.code, e.what()));
+  } catch (const std::exception&) {
+    reply(errorResponse(500, "internal_error", "Internal error"));
+  }
+}
+
 void registerAuthRoutes() {
+  drogon::app().registerHandler(
+      "/api/auth/registration-options",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        handleRegistrationOptions(req, std::move(cb));
+      },
+      {drogon::Get});
+  drogon::app().registerHandler(
+      "/api/auth/register/send-code",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        handleRegisterSendCode(req, std::move(cb));
+      },
+      {drogon::Post});
+  drogon::app().registerHandler(
+      "/api/auth/register",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        handleRegister(req, std::move(cb));
+      },
+      {drogon::Post});
   drogon::app().registerHandler(
       "/api/auth/login",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
@@ -2289,11 +2391,147 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 }
 
+void registerAdminSettingsRoutes() {
+  drogon::app().registerHandler(
+      "/api/smtp-config",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          SmtpConfig cfg = state.settings->getSmtpConfig(*state.masterKey);
+          reply(jsonResponse(200, SettingsStore::smtpConfigToPublicJson(cfg)));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/api/smtp-config",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          SmtpConfig saved = state.settings->saveSmtpConfig(body, *state.masterKey);
+          Json::Value snapshot = SettingsStore::smtpConfigToPublicJson(saved);
+          state.audit->record("admin", actor->id, "smtp_config_updated", "system_setting",
+                              "smtp_config", dumpJson(snapshot));
+          logInfo("SMTP configuration updated (enabled=" +
+                  std::string(saved.enabled ? "true" : "false") + ", host=" +
+                  sanitizeForLog(saved.host, 120) + ", security=" + saved.security + ")");
+          reply(jsonResponse(200, snapshot));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Put});
+
+  drogon::app().registerHandler(
+      "/api/smtp-config/test",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          std::string to = trim(reqRequiredStr(body, "to"));
+          if (!isValidEmailAddress(to)) {
+            throw ApiError(400, "invalid_email", "Enter a valid recipient email address");
+          }
+          std::string textBody =
+              "This is a MatrixRouter SMTP test message.\r\n\r\n"
+              "If you received this email, your SMTP settings are working.\r\n";
+          std::string htmlBody =
+              "<!doctype html><html><body style=\"font-family:Arial,sans-serif;color:#111\">"
+              "<p>This is a MatrixRouter SMTP test message.</p>"
+              "<p>If you received this email, your SMTP settings are working.</p>"
+              "</body></html>";
+          HttpCallback completion = reply;
+          auto onDone = [completion](const MailSendResult& result) mutable {
+            Json::Value out(Json::objectValue);
+            out["ok"] = result.ok;
+            out["category"] = smtpFailureKindName(result.kind);
+            out["message"] = result.message;
+            out["curl_code"] = static_cast<Json::Int64>(result.curlCode);
+            auto response = jsonResponse(200, out);
+            auto loop = drogon::app().getLoop();
+            if (loop) {
+              loop->queueInLoop([completion, response]() mutable { completion(response); });
+            }
+          };
+          std::string err;
+          bool queued = state.mail->sendTest(to, "MatrixRouter SMTP test", textBody, htmlBody,
+                                             onDone, &err);
+          if (!queued) {
+            reply(errorResponse(503, "mail_unavailable", err.empty() ? "SMTP is unavailable" : err));
+          }
+          state.audit->record("admin", actor->id, "smtp_test_sent", "system_setting",
+                              "smtp_config", "{}");
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
+      "/api/registration-config",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          reply(jsonResponse(200, SettingsStore::registrationConfigToJson(
+                                      state.settings->getRegistrationConfig())));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/api/registration-config",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          RegistrationConfig saved = state.settings->saveRegistrationConfig(body);
+          Json::Value snapshot = SettingsStore::registrationConfigToJson(saved);
+          state.audit->record("admin", actor->id, "registration_config_updated",
+                              "system_setting", "registration_config", dumpJson(snapshot));
+          reply(jsonResponse(200, snapshot));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Put});
+}
+
 } // namespace
 
 void registerAdminRoutes() {
   registerAuthRoutes();
   registerMeRoutes();
+  registerAdminSettingsRoutes();
   registerAdminUserRoutes();
   registerAdminProviderRoutes();
   registerAdminRoutingPricingRoutes();

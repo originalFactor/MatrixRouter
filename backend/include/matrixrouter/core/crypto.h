@@ -28,6 +28,11 @@ class MasterKey {
                       const std::string& context = "provider_key") const;
   std::string reencrypt(const std::string& envelope,
                         const std::string& context = "provider_key") const;
+  // HMAC-SHA256 keyed by the current master key, domain-separated by context.
+  // Used e.g. for keyed hashes (email verification codes) that never store
+  // the original value or the key-derived digest key.
+  std::string hmacSha256Hex(const std::string& data,
+                            const std::string& context = "email_verification_code") const;
 
   const std::string& keyId() const { return current_.id; }
   bool canDecrypt(const std::string& envelope) const;

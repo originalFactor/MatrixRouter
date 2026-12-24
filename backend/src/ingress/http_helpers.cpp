@@ -110,6 +110,7 @@ Json::Value userToJson(const User& u) {
   Json::Value j(Json::objectValue);
   j["id"] = u.id;
   j["username"] = u.username;
+  j["email"] = u.email.empty() ? Json::Value(Json::nullValue) : Json::Value(u.email);
   j["role"] = u.role;
   j["status"] = u.status;
   j["created_at"] = u.createdAt;
