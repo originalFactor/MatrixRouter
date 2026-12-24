@@ -19,7 +19,7 @@ async function submit() {
   error.value = "";
   busy.value = true;
   try {
-    const res = await api("/admin/api/auth/login", {
+    const res = await api("/api/auth/login", {
       method: "POST",
       body: { username: form.username.trim(), password: form.password },
     });
@@ -38,11 +38,7 @@ async function submit() {
       <CardHeader class="gap-4">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2.5">
-            <span
-              class="grid size-8 place-items-center rounded-lg bg-gradient-to-br from-blue-500 to-violet-500 text-sm font-bold text-white shadow-sm"
-            >
-              M
-            </span>
+            <img src="@assets/logo.svg" alt="MatrixRouter" class="size-8 shrink-0 rounded-lg shadow-sm" />
             <span class="font-semibold tracking-tight">MatrixRouter</span>
           </div>
           <LanguageSwitcher />

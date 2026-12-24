@@ -6,6 +6,27 @@ export default {
   "app.signOut": "退出登录",
   "app.menu": "打开导航",
 
+  // Homepage
+  "home.title": "MatrixRouter",
+  "home.eyebrow": "多协议 AI 网关",
+  "home.headline": "一个入口，连接所有 AI API。",
+  "home.subtitle": "统一接入 OpenAI Chat、OpenAI Responses 与 Anthropic Messages，支持预付计费、审计与插件扩展。",
+  "home.openConsole": "打开控制台",
+  "home.openDashboard": "打开仪表盘",
+  "home.openAccount": "我的账户",
+  "home.signIn": "登录",
+  "home.feature.protocols.title": "跨协议转换",
+  "home.feature.protocols.body": "同一入口支持 Chat Completions、Responses 与 Messages，互转协议请求。",
+  "home.feature.wallet.title": "预付钱包计费",
+  "home.feature.wallet.body": "微单位金额、只追加账本与幂等终态结算。",
+  "home.feature.routing.title": "弹性路由",
+  "home.feature.routing.body": "加密密钥池、健康状态、冷却与失败重试。",
+  "home.endpoints.title": "网关端点",
+  "home.endpoints.chat": "Chat Completions",
+  "home.endpoints.responses": "Responses",
+  "home.endpoints.messages": "Anthropic Messages",
+  "home.footer": "单节点 · SQLite · 可扩展",
+
   // Common
   "common.language": "语言",
   "common.yes": "是",
@@ -132,6 +153,9 @@ export default {
   "nav.plugins": "插件",
   "nav.audit": "审计与配置",
   "nav.account": "我的账户",
+  "nav.groupUser": "用户",
+  "nav.groupAdmin": "管理",
+  "nav.groupPlugins": "插件",
 
   // API helpers
   "api.requestFailed": "请求失败（{status}）",

@@ -39,7 +39,7 @@ async function load() {
   try {
     const params = new URLSearchParams({ limit: String(filters.limit) });
     if (filters.user_id.trim()) params.set("user_id", filters.user_id.trim());
-    const res = await api(`/admin/api/sessions?${params.toString()}`);
+    const res = await api(`/api/sessions?${params.toString()}`);
     sessions.value = res.sessions || [];
   } catch (e) {
     toast(e.message, "error");
@@ -51,7 +51,7 @@ async function load() {
 async function open(id) {
   selected.value = id;
   try {
-    detail.value = await api(`/admin/api/sessions/${id}`);
+    detail.value = await api(`/api/sessions/${id}`);
   } catch (e) {
     toast(e.message, "error");
   }
@@ -64,7 +64,7 @@ async function remove(s) {
   });
   if (!ok) return;
   try {
-    await api(`/admin/api/sessions/${s.id}`, { method: "DELETE" });
+    await api(`/api/sessions/${s.id}`, { method: "DELETE" });
     toast(t("sessions.deleted"), "success");
     if (selected.value === s.id) {
       selected.value = "";

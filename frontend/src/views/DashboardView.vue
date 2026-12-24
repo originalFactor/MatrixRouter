@@ -88,8 +88,8 @@ async function load() {
   error.value = "";
   try {
     const [sum, ts] = await Promise.all([
-      api(`/admin/api/stats/summary?range_hours=${rangeHours.value}`),
-      api(`/admin/api/stats/timeseries?range_hours=${rangeHours.value}&bucket_minutes=${bucketMinutes.value}`),
+      api(`/api/stats/summary?range_hours=${rangeHours.value}`),
+      api(`/api/stats/timeseries?range_hours=${rangeHours.value}&bucket_minutes=${bucketMinutes.value}`),
     ]);
     summary.value = sum;
     buckets.value = ts.buckets || [];

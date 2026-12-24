@@ -51,7 +51,7 @@ const form = reactive({
 
 async function load() {
   try {
-    const res = await api("/admin/api/routing-policies");
+    const res = await api("/api/routing-policies");
     policies.value = res.policies || [];
   } catch (e) {
     toast(e.message, "error");
@@ -101,10 +101,10 @@ async function save() {
     };
     if (!body.name) throw new Error(t("routing.nameRequired"));
     if (form.id) {
-      await api(`/admin/api/routing-policies/${form.id}`, { method: "PATCH", body });
+      await api(`/api/routing-policies/${form.id}`, { method: "PATCH", body });
       toast(t("routing.updated"), "success");
     } else {
-      await api("/admin/api/routing-policies", { method: "POST", body });
+      await api("/api/routing-policies", { method: "POST", body });
       toast(t("routing.created"), "success");
     }
     reset();
@@ -123,7 +123,7 @@ async function remove(p) {
   });
   if (!ok) return;
   try {
-    await api(`/admin/api/routing-policies/${p.id}`, { method: "DELETE" });
+    await api(`/api/routing-policies/${p.id}`, { method: "DELETE" });
     toast(t("routing.deleted"), "success");
     if (form.id === p.id) reset();
     await load();

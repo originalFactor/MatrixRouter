@@ -33,13 +33,13 @@ async function submit() {
   }
   busy.value = true;
   try {
-    await api("/admin/api/auth/accept-invite", {
+    await api("/api/auth/accept-invite", {
       method: "POST",
       body: { token, password: form.password },
     });
     done.value = true;
     toast(t("invite.successToast"), "success");
-    window.setTimeout(() => navigate("/admin/login"), 900);
+    window.setTimeout(() => navigate("/login"), 900);
   } catch (e) {
     error.value = e.message || t("invite.failed");
   } finally {

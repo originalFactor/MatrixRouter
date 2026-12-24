@@ -39,7 +39,7 @@ async function loadAudit() {
   try {
     const params = new URLSearchParams({ limit: String(filters.limit) });
     if (filters.action.trim()) params.set("action", filters.action.trim());
-    const res = await api(`/admin/api/audit?${params.toString()}`);
+    const res = await api(`/api/audit?${params.toString()}`);
     events.value = res.events || [];
   } catch (e) {
     toast(e.message, "error");
@@ -59,7 +59,7 @@ async function loadVersions() {
       entity_type: versionQuery.entity_type.trim(),
       entity_id: versionQuery.entity_id.trim(),
     });
-    const res = await api(`/admin/api/config-versions?${params.toString()}`);
+    const res = await api(`/api/config-versions?${params.toString()}`);
     versions.value = res.versions || [];
     if (!versions.value.length) toast(t("audit.noVersionsFound"), "info");
   } catch (e) {

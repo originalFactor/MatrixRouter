@@ -51,7 +51,7 @@ const tplForm = reactive({
 
 async function load() {
   try {
-    const res = await api("/admin/api/provider-templates");
+    const res = await api("/api/provider-templates");
     templates.value = res.templates || [];
   } catch (e) {
     toast(e.message, "error");
@@ -98,10 +98,10 @@ async function saveTemplate() {
     };
     if (!body.name || !body.base_url) throw new Error(t("providers.templateRequired"));
     if (tplForm.id) {
-      await api(`/admin/api/provider-templates/${tplForm.id}`, { method: "PATCH", body });
+      await api(`/api/provider-templates/${tplForm.id}`, { method: "PATCH", body });
       toast(t("providers.templateUpdated"), "success");
     } else {
-      await api("/admin/api/provider-templates", { method: "POST", body });
+      await api("/api/provider-templates", { method: "POST", body });
       toast(t("providers.templateCreated"), "success");
     }
     resetTemplateForm();
@@ -120,7 +120,7 @@ async function deleteTemplate(tpl) {
   });
   if (!ok) return;
   try {
-    await api(`/admin/api/provider-templates/${tpl.id}`, { method: "DELETE" });
+    await api(`/api/provider-templates/${tpl.id}`, { method: "DELETE" });
     toast(t("providers.templateDeleted"), "success");
     if (tplForm.id === tpl.id) resetTemplateForm();
     await load();

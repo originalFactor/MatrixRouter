@@ -55,7 +55,7 @@ const selected = computed(() => detail.value?.user || users.value.find((u) => u.
 
 async function loadUsers() {
   try {
-    const res = await api("/admin/api/users");
+    const res = await api("/api/users");
     users.value = res.users || [];
   } catch (e) {
     error.value = e.message;
@@ -74,9 +74,9 @@ async function loadDetail() {
   if (!selectedId.value) return;
   try {
     const [d, l, b] = await Promise.all([
-      api(`/admin/api/users/${selectedId.value}`),
-      api(`/admin/api/users/${selectedId.value}/ledger?limit=100`),
-      api(`/admin/api/users/${selectedId.value}/billing?limit=100`),
+      api(`/api/users/${selectedId.value}`),
+      api(`/api/users/${selectedId.value}/ledger?limit=100`),
+      api(`/api/users/${selectedId.value}/billing?limit=100`),
     ]);
     detail.value = d;
     ledger.value = l.entries || [];
@@ -108,13 +108,13 @@ async function createUser() {
   if (!createForm.username.trim()) return;
   busy.value = true;
   try {
-    const res = await api("/admin/api/users", {
+    const res = await api("/api/users", {
       method: "POST",
       body: { username: createForm.username.trim(), role: createForm.role },
     });
     secretResult.value = {
       title: t("users.inviteLinkTitle", { username: res.user.username }),
-      value: `${window.location.origin}/admin/invite?token=${res.invite_token}`,
+      value: `${window.location.origin}/invite?token=${res.invite_token}`,
     };
     createForm.username = "";
     toast(t("users.userCreated"), "success");
@@ -132,10 +132,10 @@ async function regenerateInvite() {
   if (!selectedId.value) return;
   busy.value = true;
   try {
-    const res = await api(`/admin/api/users/${selectedId.value}/invites`, { method: "POST", body: {} });
+    const res = await api(`/api/users/${selectedId.value}/invites`, { method: "POST", body: {} });
     secretResult.value = {
       title: t("users.newInviteTitle"),
-      value: `${window.location.origin}/admin/invite?token=${res.invite_token}`,
+      value: `${window.location.origin}/invite?token=${res.invite_token}`,
     };
     toast(t("users.inviteRegenerated"), "success");
     await loadUsers();
@@ -156,7 +156,7 @@ async function adjustWallet() {
   const micros = Math.round(amount * 1_000_000);
   const idem = adjustForm.idempotencyKey.trim() || `admin-adjust-${Date.now()}`;
   await run(async () => {
-    await api(`/admin/api/users/${selectedId.value}/wallet/adjust`, {
+    await api(`/api/users/${selectedId.value}/wallet/adjust`, {
       method: "POST",
       body: { amount_micros: micros, idempotency_key: idem, note: adjustForm.note },
     });
@@ -169,7 +169,7 @@ async function adjustWallet() {
 async function createApiKey() {
   busy.value = true;
   try {
-    const res = await api(`/admin/api/users/${selectedId.value}/api-keys`, {
+    const res = await api(`/api/users/${selectedId.value}/api-keys`, {
       method: "POST",
       body: { label: keyLabel.value || "default" },
     });
@@ -190,7 +190,7 @@ async function revokeApiKey(keyId) {
   });
   if (!ok) return;
   await run(
-    () => api(`/admin/api/users/${selectedId.value}/api-keys/${keyId}`, { method: "DELETE" }),
+    () => api(`/api/users/${selectedId.value}/api-keys/${keyId}`, { method: "DELETE" }),
     t("users.keyRevoked"),
   );
 }
@@ -207,7 +207,7 @@ async function toggleStatus() {
     if (!ok) return;
   }
   await run(
-    () => api(`/admin/api/users/${u.id}`, { method: "PATCH", body: { status: next } }),
+    () => api(`/api/users/${u.id}`, { method: "PATCH", body: { status: next } }),
     t("users.userStatusUpdated", { status: enumLabel("status", next) }),
   );
 }
@@ -215,7 +215,7 @@ async function toggleStatus() {
 async function saveQuota() {
   await run(
     () =>
-      api(`/admin/api/users/${selectedId.value}/quota`, {
+      api(`/api/users/${selectedId.value}/quota`, {
         method: "PUT",
         body: {
           max_concurrent: Number(quotaForm.max_concurrent),
@@ -228,7 +228,7 @@ async function saveQuota() {
 
 async function revokeAdminSessions() {
   await run(
-    () => api(`/admin/api/users/${selectedId.value}/sessions/revoke`, { method: "POST", body: {} }),
+    () => api(`/api/users/${selectedId.value}/sessions/revoke`, { method: "POST", body: {} }),
     t("users.adminSessionsRevoked"),
   );
 }
@@ -240,7 +240,7 @@ async function deleteGatewaySessions() {
   });
   if (!ok) return;
   await run(
-    () => api(`/admin/api/users/${selectedId.value}/sessions`, { method: "DELETE" }),
+    () => api(`/api/users/${selectedId.value}/sessions`, { method: "DELETE" }),
     t("users.gatewaySessionsDeleted"),
   );
 }

@@ -6,7 +6,7 @@
 
 ```bash
 BASE=http://127.0.0.1:8080
-TOKEN=$(curl -s $BASE/admin/api/auth/login -H 'Content-Type: application/json' \
+TOKEN=$(curl -s $BASE/api/auth/login -H 'Content-Type: application/json' \
   -d '{"username":"admin","password":"ChangeMe-Strong-Password!"}' | jq -r .token)
 AUTH="Authorization: Bearer $TOKEN"
 TPL_ID=<模板 id>
@@ -15,7 +15,7 @@ TPL_ID=<模板 id>
 ## 1. 添加第二个账户与多个密钥
 
 ```bash
-curl -s $BASE/admin/api/provider-accounts -H "$AUTH" -H 'Content-Type: application/json' -d '{
+curl -s $BASE/api/provider-accounts -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "template_id": "'$TPL_ID'",
   "name": "openai-backup",
   "priority": 200,
@@ -26,7 +26,7 @@ curl -s $BASE/admin/api/provider-accounts -H "$AUTH" -H 'Content-Type: applicati
 为每个账户录入多个密钥（同账户内按 `weight` 加权随机）：
 
 ```bash
-curl -s $BASE/admin/api/provider-accounts/<账户 id>/keys -H "$AUTH" \
+curl -s $BASE/api/provider-accounts/<账户 id>/keys -H "$AUTH" \
   -H 'Content-Type: application/json' -d '{"secret":"sk-2","name":"key-2","weight":2}'
 ```
 
@@ -37,7 +37,7 @@ curl -s $BASE/admin/api/provider-accounts/<账户 id>/keys -H "$AUTH" \
 全局策略，限制每次请求最多尝试 4 次：
 
 ```bash
-curl -s $BASE/admin/api/routing-policies -H "$AUTH" -H 'Content-Type: application/json' -d '{
+curl -s $BASE/api/routing-policies -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "name": "default-all",
   "scope": "global",
   "model_pattern": "*",
@@ -50,7 +50,7 @@ curl -s $BASE/admin/api/routing-policies -H "$AUTH" -H 'Content-Type: applicatio
 按用户覆盖（作用域最具体优先）：
 
 ```bash
-curl -s $BASE/admin/api/routing-policies -H "$AUTH" -H 'Content-Type: application/json' -d '{
+curl -s $BASE/api/routing-policies -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "name": "openai-only-for-bob",
   "scope": "user",
   "user_id": "<用户 id>",
@@ -70,7 +70,7 @@ curl -s $BASE/admin/api/routing-policies -H "$AUTH" -H 'Content-Type: applicatio
 ## 4. 模拟验证
 
 1. 停用高优先级账户的全部 key（或在密钥上指向一个会返回 429 的 mock 上游）。
-2. 发一个请求，`/admin/requests/{id}` 的 attempts 应显示第一个候选失败、第二个候选成功。
+2. 发一个请求，`/requests/{id}` 的 attempts 应显示第一个候选失败、第二个候选成功。
 3. 检查第一账户密钥的状态变为 `cooldown`（冷却时间见 `cooldown_until`）。
 4. 把 `max_attempts` 设为 1 再试，应返回协议化错误且不发往第二个候选。
 

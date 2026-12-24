@@ -55,7 +55,7 @@ curl -s $BASE/v1/responses \
 ## 4. 观察结果
 
 - 响应头 `X-MatrixRouter-Request-Id` 对应请求记录 ID；`X-MatrixRouter-Trace-Id` 为 trace。
-- 管理后台 `/admin/requests` 可见请求与 attempts；`/admin/account`（用户视角）可见用量与扣费。
+- 管理后台 `/requests` 可见请求与 attempts；`/account`（用户视角）可见用量与扣费。
 - 失败时查看错误码：`402 insufficient_balance` 表示余额不足；`400 price_not_configured` 表示缺少价格；`503 no_candidate` 表示无可用上游。
 
 下一步：[教程 5：流式、WebSocket 与工具调用](05-multi-protocol-and-streaming.md)。

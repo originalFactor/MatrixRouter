@@ -9,7 +9,7 @@
 
 ## 2. 供应商密钥加密
 
-- 明文仅在创建时提交（`POST /admin/api/provider-accounts/{id}/keys`），API 仅返回短前缀。
+- 明文仅在创建时提交（`POST /api/provider-accounts/{id}/keys`），API 仅返回短前缀。
 - 信封格式：`mr1:<keyid>:<base64(nonce|tag|ciphertext)>`，AAD/上下文绑定 `provider_key`。
 - 解密仅在候选选择后、调用上游前于 worker 线程执行；日志不输出明文密钥。
 
@@ -18,8 +18,8 @@
 ### 账号与会话
 
 - 登录标识：唯一 `username` + 密码，PBKDF2-HMAC-SHA256（210000 次迭代、随机盐）。角色 `admin` / `user`。
-- 邀请制：管理员创建用户生成一次性邀请 token（仅存 hash，默认 7 天过期 `admin.invite_ttl_hours`），用户在 `/admin/invite?token=...` 设置密码。
-- 管理员会话 token（256-bit 随机，仅存 hash），HttpOnly + SameSite=Strict Cookie，也支持 `Authorization: Bearer` 便于自动化；可登出、按用户撤销全部会话（`POST /admin/api/users/{id}/sessions/revoke`）、停用用户。
+- 邀请制：管理员创建用户生成一次性邀请 token（仅存 hash，默认 7 天过期 `admin.invite_ttl_hours`），用户在 `/invite?token=...` 设置密码。
+- 管理员会话 token（256-bit 随机，仅存 hash），HttpOnly + SameSite=Strict Cookie，也支持 `Authorization: Bearer` 便于自动化；可登出、按用户撤销全部会话（`POST /api/users/{id}/sessions/revoke`）、停用用户。
 - 登录限流 `admin.login_rate_limit_per_minute`（默认 20/IP/分钟）。
 
 ### 网关 API key
@@ -36,7 +36,7 @@
 
 - 所有管理写操作（用户、钱包、供应商、密钥、路由、定价、会话删除、API key、插件加载等）写入 `audit` 日志（actor、action、entity、detail、IP、时间）。
 - 配置变更同时生成 `config_versions` 快照（`provider_template`、`provider_account`、`routing_policy`、`price_version`、`quota_policy` 等）。
-- 审计不包含明文密钥；查询入口 `GET /admin/api/audit`。
+- 审计不包含明文密钥；查询入口 `GET /api/audit`。
 
 ## 5. 输入与数据保护
 
@@ -55,5 +55,5 @@
 - 能力授权统一：`plugins.allow[]` 白名单 + `granted_capabilities` 与插件声明的能力交叉校验；未授权调用报错并记 `hook_errors`/审计。能力位**不是**安全沙箱。
 - QuickJS：每插件独立 `JSRuntime`（`JS_SetMemoryLimit`/`JS_SetMaxStackSize`/`JS_SetInterruptHandler` 超时中止），不提供文件系统/`std`/`os`，模块加载仅允许 `"matrixrouter"` 与包内相对模块；`net_allowlist` 限制出站域名；`secret()` 返回引用对象，明文只在 `fetch` 头/体中由宿主解析，不进入 JS 变量。
 - 插件路由：`/<ns>/api/...` 需 `auth`（`admin`/`user`/`public`）、每路由限流与请求/响应大小上限；响应 header 黑名单同上游（`authorization, x-api-key, host, content-length, connection, transfer-encoding, cookie, proxy-authorization`）。
-- 插件前端：`/plugins/<id>/...` 需**未撤销**的管理员会话，只读 `assetsDir` 内文件；iframe 沙箱为 `sandbox="allow-scripts allow-forms"`（不含 `allow-same-origin`，插件页为不透明源，不能以同源身份调宿主 `/admin/api`）；CSP 含 `frame-ancestors 'self'; base-uri 'none'; form-action 'none'; object-src 'none'`；响应 `Cache-Control: private, no-cache`。`public` 档插件路由返回 `Access-Control-Allow-Origin: *`（无凭据）。
+- 插件前端：`/plugins/<id>/...` 需**未撤销**的管理员会话，只读 `assetsDir` 内文件；iframe 沙箱为 `sandbox="allow-scripts allow-forms"`（不含 `allow-same-origin`，插件页为不透明源，不能以同源身份调宿主 `/api`）；CSP 含 `frame-ancestors 'self'; base-uri 'none'; form-action 'none'; object-src 'none'`；响应 `Cache-Control: private, no-cache`。`public` 档插件路由返回 `Access-Control-Allow-Origin: *`（无凭据）。
 - 密钥：`plugin_secret` 以主密钥 AES-256-GCM 加密存储；日志经 `sanitizeForLog` 脱敏。

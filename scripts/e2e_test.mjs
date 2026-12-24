@@ -91,7 +91,7 @@ async function adminReq(base, token, method, urlPath, body) {
 }
 
 async function login(base, username, password) {
-  const res = await apiFetch(base, "/admin/api/auth/login", {
+  const res = await apiFetch(base, "/api/auth/login", {
     method: "POST",
     body: { username, password },
   });
@@ -168,7 +168,7 @@ async function startGateway({ port, dbPath, keyPath, plugins, logName }) {
 
 async function setupProvider(base, adminToken, mockBase) {
   const mk = async (name, protocol, baseUrl, authStyle, caps) => {
-    const tpl = await adminReq(base, adminToken, "POST", "/admin/api/provider-templates", {
+    const tpl = await adminReq(base, adminToken, "POST", "/api/provider-templates", {
       name,
       protocol,
       base_url: baseUrl,
@@ -176,7 +176,7 @@ async function setupProvider(base, adminToken, mockBase) {
       capabilities: caps,
       model_mapping: {},
     });
-    const acct = await adminReq(base, adminToken, "POST", "/admin/api/provider-accounts", {
+    const acct = await adminReq(base, adminToken, "POST", "/api/provider-accounts", {
       template_id: tpl.id,
       name: `${name}-acct`,
       priority: 10,
@@ -190,7 +190,7 @@ async function setupProvider(base, adminToken, mockBase) {
     vision: true,
     models: ["chat-model", "slow-chat-model", "fail-model"],
   });
-  await adminReq(base, adminToken, "POST", `/admin/api/provider-accounts/${chat.acct.id}/keys`, {
+  await adminReq(base, adminToken, "POST", `/api/provider-accounts/${chat.acct.id}/keys`, {
     name: "k1",
     secret: "sk-e2e-key",
   });
@@ -201,7 +201,7 @@ async function setupProvider(base, adminToken, mockBase) {
     vision: false,
     models: ["resp-model"],
   });
-  await adminReq(base, adminToken, "POST", `/admin/api/provider-accounts/${resp.acct.id}/keys`, {
+  await adminReq(base, adminToken, "POST", `/api/provider-accounts/${resp.acct.id}/keys`, {
     name: "k1",
     secret: "sk-e2e-key",
   });
@@ -211,7 +211,7 @@ async function setupProvider(base, adminToken, mockBase) {
     vision: false,
     models: ["claude-model"],
   });
-  await adminReq(base, adminToken, "POST", `/admin/api/provider-accounts/${anth.acct.id}/keys`, {
+  await adminReq(base, adminToken, "POST", `/api/provider-accounts/${anth.acct.id}/keys`, {
     name: "k1",
     secret: "sk-e2e-anthropic",
   });
@@ -219,12 +219,12 @@ async function setupProvider(base, adminToken, mockBase) {
 }
 
 async function createUserWithKey(base, adminToken, username, creditMicros) {
-  const created = await adminReq(base, adminToken, "POST", "/admin/api/users", {
+  const created = await adminReq(base, adminToken, "POST", "/api/users", {
     username,
     role: "user",
   });
   const password = "UserPass123!";
-  const accepted = await apiFetch(base, "/admin/api/auth/accept-invite", {
+  const accepted = await apiFetch(base, "/api/auth/accept-invite", {
     method: "POST",
     body: { token: created.invite_token, password },
   });
@@ -232,13 +232,13 @@ async function createUserWithKey(base, adminToken, username, creditMicros) {
   const userToken = await login(base, username, password);
   const userId = created.user.id;
   if (creditMicros) {
-    await adminReq(base, adminToken, "POST", `/admin/api/users/${userId}/wallet/adjust`, {
+    await adminReq(base, adminToken, "POST", `/api/users/${userId}/wallet/adjust`, {
       amount_micros: creditMicros,
       idempotency_key: `e2e-credit-${username}-${Date.now()}`,
       note: "e2e credit",
     });
   }
-  const keyRes = await apiFetch(base, "/admin/api/me/api-keys", {
+  const keyRes = await apiFetch(base, "/api/me/api-keys", {
     method: "POST",
     body: { label: "e2e" },
     headers: { Authorization: `Bearer ${userToken}` },
@@ -248,7 +248,7 @@ async function createUserWithKey(base, adminToken, username, creditMicros) {
 }
 
 async function walletMicros(base, adminToken, userId) {
-  const detail = await adminReq(base, adminToken, "GET", `/admin/api/users/${userId}`);
+  const detail = await adminReq(base, adminToken, "GET", `/api/users/${userId}`);
   return detail.wallet.balance_micros;
 }
 
@@ -454,10 +454,14 @@ async function main() {
       plugins: mainPlugins,
     });
     const base = gw.base;
+    const home = await apiFetch(base, "/");
+    eq(home.status, 200, "GET / serves the homepage");
+    ok((home.headers.get("content-type") || "").includes("text/html"), "homepage is HTML");
+    ok(home.text.includes('id="app"'), "homepage embeds the frontend entry");
     const adminToken = await login(base, "admin", ADMIN_PASSWORD);
     const providers = await setupProvider(base, adminToken, mockBase);
 
-    await adminReq(base, adminToken, "POST", "/admin/api/price-versions", {
+    await adminReq(base, adminToken, "POST", "/api/price-versions", {
       model_pattern: "*",
       currency: "USD",
       input_per_million_micros: 1000000,
@@ -499,17 +503,17 @@ async function main() {
     eq(upstream1[0].headers.authorization, "Bearer sk-e2e-key", "provider bearer key injected");
     eq(upstream1[0].body.model, "chat-model", "upstream model");
 
-    const reqDetail1 = await adminReq(base, adminToken, "GET", `/admin/api/requests/${requestId1}`);
+    const reqDetail1 = await adminReq(base, adminToken, "GET", `/api/requests/${requestId1}`);
     eq(reqDetail1.request.status, "succeeded", "request succeeded");
     eq(reqDetail1.usage.total_tokens, 15, "usage total tokens");
     eq(reqDetail1.billing.amount_micros, 20, "billing amount (10*1 + 5*2 micros)");
     eq(reqDetail1.billing.status, "settled", "billing settled");
     eq(await walletMicros(base, adminToken, bob.userId), 10_000_000 - 20, "wallet charged 20 micros");
 
-    const sessions1 = await adminReq(base, adminToken, "GET", `/admin/api/sessions?user_id=${bob.userId}`);
+    const sessions1 = await adminReq(base, adminToken, "GET", `/api/sessions?user_id=${bob.userId}`);
     const sess = sessions1.sessions.find((s) => s.id === sessionId);
     ok(sess, "session created for user");
-    const sessDetail1 = await adminReq(base, adminToken, "GET", `/admin/api/sessions/${sessionId}`);
+    const sessDetail1 = await adminReq(base, adminToken, "GET", `/api/sessions/${sessionId}`);
     eq(sessDetail1.messages.length, 2, "session has user+assistant messages");
 
     // 3. OpenAI Chat SSE stream in same session -----------------------------
@@ -530,7 +534,7 @@ async function main() {
       Array.isArray(upstreamStream[0].body.messages) && upstreamStream[0].body.messages.length >= 3,
       `session history sent upstream on second turn (${JSON.stringify(upstreamStream[0].body.messages)})`,
     );
-    const sessDetail2 = await adminReq(base, adminToken, "GET", `/admin/api/sessions/${sessionId}`);
+    const sessDetail2 = await adminReq(base, adminToken, "GET", `/api/sessions/${sessionId}`);
     eq(sessDetail2.messages.length, 4, "session has 4 messages after second turn");
 
     // 3b. Slow upstream stream: frames are 400ms apart (> the 250ms read
@@ -765,7 +769,7 @@ async function main() {
     console.log("[e2e] responses websocket ok");
 
     // 8. QuickJS plugin check-in/balance integration ------------------------
-    await adminReq(base, adminToken, "PATCH", `/admin/api/provider-accounts/${providers.chat.acct.id}`, {
+    await adminReq(base, adminToken, "PATCH", `/api/provider-accounts/${providers.chat.acct.id}`, {
       nonsecret_config: {
         sidecar: {
           checkin: {
@@ -785,20 +789,20 @@ async function main() {
     });
     // Wait until the plugin is loaded and able to run tasks.
     await waitFor(async () => {
-      const pl = await adminReq(base, adminToken, "GET", "/admin/api/plugins");
+      const pl = await adminReq(base, adminToken, "GET", "/api/plugins");
       return pl.plugins.some((p) => p.id === "checkin-demo" && p.status === "loaded");
     }, 10000);
-    await adminReq(base, adminToken, "POST", `/admin/api/provider-accounts/${providers.chat.acct.id}/tasks`, {
+    await adminReq(base, adminToken, "POST", `/api/provider-accounts/${providers.chat.acct.id}/tasks`, {
       type: "checkin",
       idempotency_key: `e2e-checkin-${Date.now()}`,
     });
-    await adminReq(base, adminToken, "POST", `/admin/api/provider-accounts/${providers.chat.acct.id}/tasks`, {
+    await adminReq(base, adminToken, "POST", `/api/provider-accounts/${providers.chat.acct.id}/tasks`, {
       type: "balance",
       idempotency_key: `e2e-balance-${Date.now()}`,
     });
     // The gateway's plugin task scheduler runs every 5s; wait for completion.
     const tasks = await waitFor(async () => {
-      const res = await adminReq(base, adminToken, "GET", "/admin/api/plugin-tasks?limit=50");
+      const res = await adminReq(base, adminToken, "GET", "/api/plugin-tasks?limit=50");
       const done = res.tasks.filter((t) => t.task_type === "checkin" || t.task_type === "balance")
         .filter((t) => t.status === "completed" || t.status === "failed");
       return done.length >= 2 ? done : null;
@@ -819,7 +823,7 @@ async function main() {
       base,
       adminToken,
       "GET",
-      `/admin/api/provider-accounts/${providers.chat.acct.id}`,
+      `/api/provider-accounts/${providers.chat.acct.id}`,
     );
     ok(chatAcct.last_checkin_at, "account last_checkin_at updated");
     eq(chatAcct.balance_micros, 12_500_000, "account balance_micros updated (12.5 * 1e6)");
@@ -983,7 +987,7 @@ async function main() {
     eq(health2.json.plugins_loaded, true, "plugins_loaded true on gateway2");
     const adminToken2 = await login(gw2.base, "admin", ADMIN_PASSWORD);
     await setupProvider(gw2.base, adminToken2, mockBase);
-    await adminReq(gw2.base, adminToken2, "POST", "/admin/api/price-versions", {
+    await adminReq(gw2.base, adminToken2, "POST", "/api/price-versions", {
       model_pattern: "*",
       currency: "USD",
       input_per_million_micros: 1000000,
@@ -996,7 +1000,7 @@ async function main() {
       body: { model: "chat-model", messages: [{ role: "user", content: "plugins" }] },
     });
     eq(pChat.status, 200, `chat request with plugins (${pChat.text})`);
-    const pluginList = await adminReq(gw2.base, adminToken2, "GET", "/admin/api/plugins");
+    const pluginList = await adminReq(gw2.base, adminToken2, "GET", "/api/plugins");
     const loaded = pluginList.plugins.filter((p) => p.status === "loaded");
     const nativeLoaded = loaded.filter((p) => p.kind === "native");
     eq(nativeLoaded.length, 2, `both C and C++ plugins loaded (${JSON.stringify(pluginList.plugins)})`);
@@ -1010,10 +1014,10 @@ async function main() {
     // 12. Custom providers (phase 4): mode A (built-in protocol adapter) and
     //     mode B (custom protocol buildRequest/parseResponse).
     {
-      const pl2 = await adminReq(gw2.base, adminToken2, "GET", "/admin/api/plugins");
+      const pl2 = await adminReq(gw2.base, adminToken2, "GET", "/api/plugins");
       ok(pl2.plugins.some((p) => p.id === "provider-demo" && p.status === "loaded"), "provider-demo plugin loaded");
       const mkProvider = async (name, protocol, models) => {
-        const tpl = await adminReq(gw2.base, adminToken2, "POST", "/admin/api/provider-templates", {
+        const tpl = await adminReq(gw2.base, adminToken2, "POST", "/api/provider-templates", {
           name,
           protocol,
           base_url: `${mockBase}`,
@@ -1021,11 +1025,11 @@ async function main() {
           capabilities: { stream: true, tools: true, json_mode: true, models },
           model_mapping: {},
         });
-        const acct = await adminReq(gw2.base, adminToken2, "POST", "/admin/api/provider-accounts", {
+        const acct = await adminReq(gw2.base, adminToken2, "POST", "/api/provider-accounts", {
           template_id: tpl.id,
           name: `${name}-acct`,
         });
-        await adminReq(gw2.base, adminToken2, "POST", `/admin/api/provider-accounts/${acct.id}/keys`, {
+        await adminReq(gw2.base, adminToken2, "POST", `/api/provider-accounts/${acct.id}/keys`, {
           name: "k1",
           secret: "sk-e2e-key",
         });

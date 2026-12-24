@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-MatrixRouter is a single-node, multi-protocol AI API gateway. It exposes OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`)—plus SSE and WebSocket variants under `/v1/ws/*`—with cross-protocol conversion, prepaid wallet accounting, persistent session compaction, encrypted provider-key pools, routing/cooldown/retry, native C ABI v1 plugins plus embedded QuickJS (quickjs-ng) plugins with per-plugin worker threads, and an embedded Vue 3 admin console at `/admin/`.
+MatrixRouter is a single-node, multi-protocol AI API gateway. It exposes OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`)—plus SSE and WebSocket variants under `/v1/ws/*`—with cross-protocol conversion, prepaid wallet accounting, persistent session compaction, encrypted provider-key pools, routing/cooldown/retry, native C ABI v1 plugins plus embedded QuickJS (quickjs-ng) plugins with per-plugin worker threads, and an embedded Vue 3 admin console at `/dashboard`.
 
 - First-release scope is single-instance, single-node, with SQLite.
 - Native plugins run in-process; capability flags are not a security sandbox, and there is no hot unload.
@@ -60,8 +60,8 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 | Workspace setup | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 setup` | Verifies MSVC/CMake/Ninja/Python/Node/vcpkg, installs vcpkg deps and frontend npm packages. |
 | Build | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 build` | Builds frontend (installing npm deps if missing) and backend; `-SkipFrontend` rebuilds backend only. |
 | Build and run | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 dev` | Builds frontend/backend and starts the gateway; accepts `-Config`, `-AdminPassword`, `-SkipFrontend`. |
-| Frontend dev server | `cd frontend; npm run dev` | Vite at `127.0.0.1:5173`; proxies `/admin/api`, `/v1`, `/internal` to `127.0.0.1:8080`. |
-| Run gateway | `.\build\matrixrouter.exe --config config.example.json` | First set `$env:MATRIXROUTER_ADMIN_PASSWORD = "<strong-password>"` (placeholder password; env name configured by `admin.bootstrap_password_env` in `config.example.json`). Also accepts `--config=<path>`, positional path, or `MR_CONFIG`; no config file is loaded implicitly. Admin UI: `http://127.0.0.1:8080/admin/`. |
+| Frontend dev server | `cd frontend; npm run dev` | Vite at `127.0.0.1:5173`; proxies `/api`, `/v1`, `/internal` to `127.0.0.1:8080`. |
+| Run gateway | `.\build\matrixrouter.exe --config config.example.json` | First set `$env:MATRIXROUTER_ADMIN_PASSWORD = "<strong-password>"` (placeholder password; env name configured by `admin.bootstrap_password_env` in `config.example.json`). Also accepts `--config=<path>`, positional path, or `MR_CONFIG`; no config file is loaded implicitly. Admin UI: `http://127.0.0.1:8080/dashboard`. |
 | Backend tests | `ctest --test-dir build --output-on-failure` | Runs CTest target `backend_core` (`build/backend_tests.exe`). |
 | E2E tests | `node scripts\e2e_test.mjs` | Requires built `build/matrixrouter.exe` and example plugin DLLs; writes artifacts under `build/e2e/`. |
 | Full release gate | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish [-Version 0.1.0] [-SkipTests]` | Builds frontend/backend, runs CTest + e2e unless skipped, stages and zips `dist/matrixrouter-<Version>-win-x64`. |
@@ -84,7 +84,7 @@ Run from the repository root in PowerShell unless noted. Build prerequisites: Wi
 
 - Vue 3 SFCs use `<script setup>` and Composition API; plain ESM JavaScript, no TypeScript. No Vue Router/Pinia: pathname routing lives in `store.js` (`routeName`, `navigate`), `App.vue` (`VIEWS`), and `NAV_ITEMS`. New admin routes must stay in sync with `spaPaths` in `backend/src/control/static_routes.cpp`.
 - Shared state is module-level `reactive(...)` in `frontend/src/store.js`. All HTTP calls go through `api()` in `frontend/src/api.js` (same-origin credentials, JSON, throws `ApiError`). Views keep local refs and clean up intervals/timers in `onUnmounted`.
-- Vite `base` is `/admin/`, output is `frontend/dist`, target is `es2020`; there is no `VITE_*`/env usage.
+- Vite `base` is `/`, output is `frontend/dist`, target is `es2020`; there is no `VITE_*`/env usage.
 
 **QuickJS plugins**
 

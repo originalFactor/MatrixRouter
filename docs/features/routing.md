@@ -35,7 +35,7 @@
 - 上游返回 429/5xx/401/403 时对上层密钥或账户设置冷却：`cooldown_until`，尊重 `Retry-After`，上限 `gateway.cooldown_max_seconds`（默认 300s），缺省 `gateway.cooldown_seconds`（默认 30s）。
 - 连续失败达到 `gateway.key_max_consecutive_failures`（默认 10）将 key 标记为 `invalid`。
 - 一次成功请求清除该 key 的冷却与连续失败计数。
-- 冷却中的 key 不参与候选选择；管理员可通过 `PATCH /admin/api/provider-keys/{id}` 手动改状态。
+- 冷却中的 key 不参与候选选择；管理员可通过 `PATCH /api/provider-keys/{id}` 手动改状态。
 
 ## 4. 并发与限流
 
@@ -45,7 +45,7 @@
 
 ## 5. 路由策略配置字段
 
-`POST/PATCH /admin/api/routing-policies` 的 Body：
+`POST/PATCH /api/routing-policies` 的 Body：
 
 | 字段 | 说明 |
 |---|---|

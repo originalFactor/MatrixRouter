@@ -73,7 +73,7 @@ Features:
 - **Provider key pool** — AES-256-GCM encrypted keys, health tracking, routing, cooldowns and pre-commit retries.
 - **QuickJS plugins** — embedded quickjs-ng tier-2 plugin runtime (check-in example `plugins/examples/checkin-demo`) sharing the unified extension interface and capability grants with native ABI v1 plugins; the Node sidecar process was removed.
 - **Native plugins** — in-process C ABI v1 plugins with capability flags, allowlist/SHA-256 checks and synchronous hooks.
-- **Embedded admin console** — Vue 3 SPA served at `/admin/` with 24-hour charts.
+- **Embedded admin console** — Vue 3 SPA served at the root path (`/dashboard`) with 24-hour charts.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -138,7 +138,7 @@ Extract the zip, set `MATRIXROUTER_ADMIN_PASSWORD`, then run:
 <!-- USAGE -->
 ## Usage
 
-Open `http://127.0.0.1:8080/admin/` and sign in as `admin`.
+Open `http://127.0.0.1:8080/` for the homepage, or `http://127.0.0.1:8080/dashboard` and sign in as `admin`.
 
 1. Configure a provider template/account/key in **Providers & Keys**.
 2. Add a price version in **Pricing** and (optionally) a routing policy in **Routing**.

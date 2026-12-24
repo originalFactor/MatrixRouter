@@ -57,8 +57,8 @@ const keyForm = reactive({ name: "default", secret: "", weight: 1 });
 async function load() {
   try {
     const [tplRes, acctRes] = await Promise.all([
-      api("/admin/api/provider-templates"),
-      api("/admin/api/provider-accounts"),
+      api("/api/provider-templates"),
+      api("/api/provider-accounts"),
     ]);
     templates.value = (tplRes.templates || []).filter((tpl) => tpl.id !== "default");
     accounts.value = acctRes.accounts || [];
@@ -74,7 +74,7 @@ async function load() {
 async function loadDetail() {
   if (!selectedId.value) return;
   try {
-    detail.value = await api(`/admin/api/provider-accounts/${selectedId.value}`);
+    detail.value = await api(`/api/provider-accounts/${selectedId.value}`);
   } catch (e) {
     toast(e.message, "error");
   }
@@ -123,10 +123,10 @@ async function saveAccount() {
     if (!body.template_id || !body.name) throw new Error(t("providers.templateAndNameRequired"));
     let res;
     if (accountForm.id) {
-      res = await api(`/admin/api/provider-accounts/${accountForm.id}`, { method: "PATCH", body });
+      res = await api(`/api/provider-accounts/${accountForm.id}`, { method: "PATCH", body });
       toast(t("providers.accountUpdated"), "success");
     } else {
-      res = await api("/admin/api/provider-accounts", { method: "POST", body });
+      res = await api("/api/provider-accounts", { method: "POST", body });
       toast(t("providers.accountCreated"), "success");
       selectedId.value = res.id;
     }
@@ -146,7 +146,7 @@ async function deleteAccount(a) {
   });
   if (!ok) return;
   try {
-    await api(`/admin/api/provider-accounts/${a.id}`, { method: "DELETE" });
+    await api(`/api/provider-accounts/${a.id}`, { method: "DELETE" });
     toast(t("providers.accountDeleted"), "success");
     if (selectedId.value === a.id) {
       selectedId.value = "";
@@ -166,7 +166,7 @@ async function addKey() {
   }
   busy.value = true;
   try {
-    const res = await api(`/admin/api/provider-accounts/${selectedId.value}/keys`, {
+    const res = await api(`/api/provider-accounts/${selectedId.value}/keys`, {
       method: "POST",
       body: { name: keyForm.name || "default", secret: keyForm.secret.trim(), weight: Number(keyForm.weight) },
     });
@@ -182,7 +182,7 @@ async function addKey() {
 
 async function setKeyStatus(k, status) {
   try {
-    await api(`/admin/api/provider-keys/${k.id}`, { method: "PATCH", body: { status } });
+    await api(`/api/provider-keys/${k.id}`, { method: "PATCH", body: { status } });
     toast(t("providers.keyStatusChanged", { status: enumLabel("status", status) }), "success");
     await loadDetail();
   } catch (e) {
@@ -197,7 +197,7 @@ async function deleteKey(k) {
   });
   if (!ok) return;
   try {
-    await api(`/admin/api/provider-keys/${k.id}`, { method: "DELETE" });
+    await api(`/api/provider-keys/${k.id}`, { method: "DELETE" });
     toast(t("providers.keyDeleted"), "success");
     await loadDetail();
   } catch (e) {
@@ -208,7 +208,7 @@ async function deleteKey(k) {
 async function enqueueTask(type) {
   if (!selectedId.value) return;
   try {
-    const res = await api(`/admin/api/provider-accounts/${selectedId.value}/tasks`, {
+    const res = await api(`/api/provider-accounts/${selectedId.value}/tasks`, {
       method: "POST",
       body: { type },
     });

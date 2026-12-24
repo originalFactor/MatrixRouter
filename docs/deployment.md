@@ -2,7 +2,7 @@
 
 ## 1. 交付物与目录边界
 
-“单二进制”指一个 C++ 网关可执行文件 `matrixrouter(.exe)`；Vue 管理前端构建产物已嵌入该二进制（`/admin/`）。以下内容独立交付：
+“单二进制”指一个 C++ 网关可执行文件 `matrixrouter(.exe)`；Vue 管理前端构建产物已嵌入该二进制（入口 `/dashboard`）。以下内容独立交付：
 
 | 组件 | 位置 | 说明 |
 |---|---|---|
@@ -46,8 +46,8 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
    ```powershell
    .\matrixrouter.exe --config config.json
    ```
-3. 打开 `http://127.0.0.1:8080/admin/`，用 `admin` 与上述密码登录。
-4. 在 **Users & Wallet** 创建普通用户，复制一次性邀请链接；用户在 `/admin/invite?token=...` 设置密码后登录 `/admin/account` 创建网关 API key。
+3. 打开 `http://127.0.0.1:8080/dashboard`，用 `admin` 与上述密码登录。
+4. 在 **Users & Wallet** 创建普通用户，复制一次性邀请链接；用户在 `/invite?token=...` 设置密码后登录 `/account` 创建网关 API key。
 5. 在 **Providers & Keys** 创建供应商模板/账户，并录入供应商密钥（加密存储，界面只显示短前缀）。
 6. 在 **Pricing** 配置价格版本（模型匹配 `*` 或精确模型名），在 **Routing** 配置路由策略；未配置有效价格时请求会被 400 `price_not_configured` 拒绝。
 
@@ -92,7 +92,7 @@ Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删�
 
 1. `plugins.enabled=true`，在 `plugins.allow[]` 加入目录 `plugins/examples/checkin-demo` 并授予能力（`outbound_fetch, persistent_kv, timers, provider_context, secrets, log, config_schema, route_register, frontend_assets` 等）。
 2. 供应商账户 `nonsecret_config.sidecar.checkin/balance` 配置保持兼容（URL/方法/headers/body/`response_path`/`scale`）。
-3. 任务由网关内置调度器（每 5s）执行并写回 `provider_accounts` 余额/签到时间；任务记录在 `plugin_task`，通过 `/admin/api/plugin-tasks` 查看。
+3. 任务由网关内置调度器（每 5s）执行并写回 `provider_accounts` 余额/签到时间；任务记录在 `plugin_task`，通过 `/api/plugin-tasks` 查看。
 4. 旧表 `sidecar_tasks/sidecar_state` 保留只读不再写入，可按需 `DELETE FROM sidecar_tasks`。
 5. 旧配置文件中的 `sidecar` 段会被记为未知 key 警告并忽略，不阻断启动；请删除该段。
 6. 详见 `docs/features/plugins-quickjs.md`。
@@ -116,19 +116,19 @@ Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删�
 ## 9. 监控与排障
 
 - `GET /health`：`status`、版本、`plugins_loaded`。
-- 管理 API：`/admin/api/stats/summary`、`/admin/api/stats/timeseries`（24h 折线图数据源，按本地时区显示）、`/admin/api/requests/{id}`（attempts/usage/billing）、`/admin/api/plugin-tasks`、`/admin/api/plugins`、`/admin/api/audit`、`/admin/api/config-versions`。
+- 管理 API：`/api/stats/summary`、`/api/stats/timeseries`（24h 折线图数据源，按本地时区显示）、`/api/requests/{id}`（attempts/usage/billing）、`/api/plugin-tasks`、`/api/plugins`、`/api/audit`、`/api/config-versions`。
 - 日志：标准输出/错误；请求错误信息经脱敏（上游密钥不会出现在错误或日志中）。
 - 常见问题：
   - `price_not_configured`：未配置生效中的价格版本或模型不匹配 `model_pattern`。
   - `insufficient_balance`：钱包余额低于预留估算（`default_output_tokens` 与输出单价决定预留量），需在 **Users & Wallet** 充值。
   - `unsupported_capability` / `unsupported_parameter`：跨协议不支持的字段或模板缺少对应能力位（如 `vision`、`json_schema`、`tools`），检查模板 `capabilities`。
-  - 插件任务失败：查看 `/admin/api/plugin-tasks` 的 `last_error` 与插件加载日志。
+  - 插件任务失败：查看 `/api/plugin-tasks` 的 `last_error` 与插件加载日志。
 
 ## 10. 配置版本与回滚
 
 每次创建/更新供应商模板、供应商账户、路由策略、价格版本与用户配额都会写入 `config_versions` 快照并记录审计事件。回滚流程：
 
-1. 通过 `GET /admin/api/config-versions?entity_type=<type>&entity_id=<id>`（或 **Audit & Config** 页面）查看历史快照。
+1. 通过 `GET /api/config-versions?entity_type=<type>&entity_id=<id>`（或 **Audit & Config** 页面）查看历史快照。
 2. 用对应 PATCH 管理 API（或页面编辑表单）把实体恢复为旧快照字段；系统会生成新的配置版本并留下审计记录。
 3. 本版本不提供自动一键回滚接口，回滚需显式提交旧值。
 

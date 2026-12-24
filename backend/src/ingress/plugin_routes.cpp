@@ -187,9 +187,9 @@ drogon::HttpResponsePtr handlePluginPreflight(const drogon::HttpRequestPtr& req)
   if (req->method() != drogon::Options) return nullptr;
   std::string path = req->path();
   if (path.empty() || path[0] != '/') return nullptr;
-  // Admin API routes live under /admin/api/... and are handled by the admin
+  // Console API routes live under /api/... and are handled by the admin
   // controller (same-origin SPA); leave their OPTIONS handling to Drogon.
-  if (startsWith(path, "/admin/")) return nullptr;
+  if (startsWith(path, "/api/")) return nullptr;
   std::string ns, tail;
   if (!handlePluginApi(req, ns, tail)) return nullptr;
   std::string fullPath = "/" + ns + "/api/" + tail;
@@ -266,6 +266,12 @@ void registerPluginRoutes() {
       [](const drogon::HttpRequestPtr& req,
          std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         AppState& state = appState();
+        // Console API routes live under /api/...; the regex above also matches
+        // /<ns>/api/... so this guard is what keeps plugin dispatch off them.
+        if (startsWith(req->path(), "/api/")) {
+          cb(errorResponse(404, "not_found", "Not found"));
+          return;
+        }
         if (!state.plugins) {
           cb(errorResponse(404, "not_found", "Not found"));
           return;

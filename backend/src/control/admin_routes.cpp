@@ -385,25 +385,25 @@ void handleAcceptInvite(const drogon::HttpRequestPtr& req, HttpCallback reply) {
 
 void registerAuthRoutes() {
   drogon::app().registerHandler(
-      "/admin/api/auth/login",
+      "/api/auth/login",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         handleLogin(req, std::move(cb));
       },
       {drogon::Post});
   drogon::app().registerHandler(
-      "/admin/api/auth/logout",
+      "/api/auth/logout",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         handleLogout(req, std::move(cb));
       },
       {drogon::Post});
   drogon::app().registerHandler(
-      "/admin/api/auth/accept-invite",
+      "/api/auth/accept-invite",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         handleAcceptInvite(req, std::move(cb));
       },
       {drogon::Post});
   drogon::app().registerHandler(
-      "/admin/api/auth/me",
+      "/api/auth/me",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto auth = authenticateSession(req);
@@ -422,7 +422,7 @@ void registerAuthRoutes() {
 
 void registerMeRoutes() {
   drogon::app().registerHandler(
-      "/admin/api/me",
+      "/api/me",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto user = requireUser(req, reply);
@@ -435,7 +435,7 @@ void registerMeRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/me/wallet",
+      "/api/me/wallet",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto user = requireUser(req, reply);
@@ -445,7 +445,7 @@ void registerMeRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/me/ledger",
+      "/api/me/ledger",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto user = requireUser(req, reply);
@@ -462,7 +462,7 @@ void registerMeRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/me/billing",
+      "/api/me/billing",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto user = requireUser(req, reply);
@@ -479,7 +479,7 @@ void registerMeRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/me/usage",
+      "/api/me/usage",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto user = requireUser(req, reply);
@@ -496,7 +496,7 @@ void registerMeRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/me/api-keys",
+      "/api/me/api-keys",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto user = requireUser(req, reply);
@@ -512,7 +512,7 @@ void registerMeRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/me/api-keys",
+      "/api/me/api-keys",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto user = requireUser(req, reply);
@@ -541,7 +541,7 @@ void registerMeRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/me/api-keys/{1}",
+      "/api/me/api-keys/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& keyId) {
         HttpCallback reply = std::move(cb);
@@ -561,7 +561,7 @@ void registerMeRoutes() {
       {drogon::Delete});
 
   drogon::app().registerHandler(
-      "/admin/api/me/requests",
+      "/api/me/requests",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto user = requireUser(req, reply);
@@ -578,7 +578,7 @@ void registerMeRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/me/sessions",
+      "/api/me/sessions",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto user = requireUser(req, reply);
@@ -595,7 +595,7 @@ void registerMeRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/me/sessions/{1}",
+      "/api/me/sessions/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& sessionId) {
         HttpCallback reply = std::move(cb);
@@ -617,7 +617,7 @@ void registerMeRoutes() {
 
 void registerAdminUserRoutes() {
   drogon::app().registerHandler(
-      "/admin/api/users",
+      "/api/users",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -636,7 +636,7 @@ void registerAdminUserRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/users",
+      "/api/users",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -679,7 +679,7 @@ void registerAdminUserRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}",
+      "/api/users/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId) {
         HttpCallback reply = std::move(cb);
@@ -709,7 +709,7 @@ void registerAdminUserRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}",
+      "/api/users/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId) {
         HttpCallback reply = std::move(cb);
@@ -739,7 +739,7 @@ void registerAdminUserRoutes() {
       {drogon::Patch});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}/invites",
+      "/api/users/{1}/invites",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId) {
         HttpCallback reply = std::move(cb);
@@ -774,7 +774,7 @@ void registerAdminUserRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}/wallet/adjust",
+      "/api/users/{1}/wallet/adjust",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId) {
         HttpCallback reply = std::move(cb);
@@ -815,7 +815,7 @@ void registerAdminUserRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}/ledger",
+      "/api/users/{1}/ledger",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId) {
         HttpCallback reply = std::move(cb);
@@ -839,7 +839,7 @@ void registerAdminUserRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}/billing",
+      "/api/users/{1}/billing",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId) {
         HttpCallback reply = std::move(cb);
@@ -857,7 +857,7 @@ void registerAdminUserRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}/api-keys",
+      "/api/users/{1}/api-keys",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId) {
         HttpCallback reply = std::move(cb);
@@ -877,7 +877,7 @@ void registerAdminUserRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}/api-keys",
+      "/api/users/{1}/api-keys",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId) {
         HttpCallback reply = std::move(cb);
@@ -911,7 +911,7 @@ void registerAdminUserRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}/api-keys/{2}",
+      "/api/users/{1}/api-keys/{2}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId, const std::string& keyId) {
         HttpCallback reply = std::move(cb);
@@ -931,7 +931,7 @@ void registerAdminUserRoutes() {
       {drogon::Delete});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}/sessions/revoke",
+      "/api/users/{1}/sessions/revoke",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId) {
         HttpCallback reply = std::move(cb);
@@ -946,7 +946,7 @@ void registerAdminUserRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}/sessions",
+      "/api/users/{1}/sessions",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId) {
         HttpCallback reply = std::move(cb);
@@ -962,7 +962,7 @@ void registerAdminUserRoutes() {
       {drogon::Delete});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}/quota",
+      "/api/users/{1}/quota",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId) {
         HttpCallback reply = std::move(cb);
@@ -982,7 +982,7 @@ void registerAdminUserRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/users/{1}/quota",
+      "/api/users/{1}/quota",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& userId) {
         HttpCallback reply = std::move(cb);
@@ -1018,7 +1018,7 @@ void registerAdminUserRoutes() {
 
 void registerAdminProviderRoutes() {
   drogon::app().registerHandler(
-      "/admin/api/provider-templates",
+      "/api/provider-templates",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1032,7 +1032,7 @@ void registerAdminProviderRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-templates",
+      "/api/provider-templates",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1061,7 +1061,7 @@ void registerAdminProviderRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-templates/{1}",
+      "/api/provider-templates/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& id) {
         HttpCallback reply = std::move(cb);
@@ -1077,7 +1077,7 @@ void registerAdminProviderRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-templates/{1}",
+      "/api/provider-templates/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& id) {
         HttpCallback reply = std::move(cb);
@@ -1110,7 +1110,7 @@ void registerAdminProviderRoutes() {
       {drogon::Patch});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-templates/{1}",
+      "/api/provider-templates/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& id) {
         HttpCallback reply = std::move(cb);
@@ -1131,7 +1131,7 @@ void registerAdminProviderRoutes() {
       {drogon::Delete});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-accounts",
+      "/api/provider-accounts",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1153,7 +1153,7 @@ void registerAdminProviderRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-accounts",
+      "/api/provider-accounts",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1182,7 +1182,7 @@ void registerAdminProviderRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-accounts/{1}",
+      "/api/provider-accounts/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& id) {
         HttpCallback reply = std::move(cb);
@@ -1206,7 +1206,7 @@ void registerAdminProviderRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-accounts/{1}",
+      "/api/provider-accounts/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& id) {
         HttpCallback reply = std::move(cb);
@@ -1239,7 +1239,7 @@ void registerAdminProviderRoutes() {
       {drogon::Patch});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-accounts/{1}",
+      "/api/provider-accounts/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& id) {
         HttpCallback reply = std::move(cb);
@@ -1259,7 +1259,7 @@ void registerAdminProviderRoutes() {
       {drogon::Delete});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-accounts/{1}/tasks",
+      "/api/provider-accounts/{1}/tasks",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& accountId) {
         HttpCallback reply = std::move(cb);
@@ -1285,7 +1285,7 @@ void registerAdminProviderRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-accounts/{1}/keys",
+      "/api/provider-accounts/{1}/keys",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& accountId) {
         HttpCallback reply = std::move(cb);
@@ -1307,7 +1307,7 @@ void registerAdminProviderRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-accounts/{1}/keys",
+      "/api/provider-accounts/{1}/keys",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& accountId) {
         HttpCallback reply = std::move(cb);
@@ -1341,7 +1341,7 @@ void registerAdminProviderRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-keys/{1}",
+      "/api/provider-keys/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& keyId) {
         HttpCallback reply = std::move(cb);
@@ -1367,7 +1367,7 @@ void registerAdminProviderRoutes() {
       {drogon::Patch});
 
   drogon::app().registerHandler(
-      "/admin/api/provider-keys/{1}",
+      "/api/provider-keys/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& keyId) {
         HttpCallback reply = std::move(cb);
@@ -1391,7 +1391,7 @@ void registerAdminProviderRoutes() {
 
 void registerAdminRoutingPricingRoutes() {
   drogon::app().registerHandler(
-      "/admin/api/routing-policies",
+      "/api/routing-policies",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1407,7 +1407,7 @@ void registerAdminRoutingPricingRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/routing-policies",
+      "/api/routing-policies",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1438,7 +1438,7 @@ void registerAdminRoutingPricingRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/routing-policies/{1}",
+      "/api/routing-policies/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& id) {
         HttpCallback reply = std::move(cb);
@@ -1454,7 +1454,7 @@ void registerAdminRoutingPricingRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/routing-policies/{1}",
+      "/api/routing-policies/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& id) {
         HttpCallback reply = std::move(cb);
@@ -1489,7 +1489,7 @@ void registerAdminRoutingPricingRoutes() {
       {drogon::Patch});
 
   drogon::app().registerHandler(
-      "/admin/api/routing-policies/{1}",
+      "/api/routing-policies/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& id) {
         HttpCallback reply = std::move(cb);
@@ -1505,7 +1505,7 @@ void registerAdminRoutingPricingRoutes() {
       {drogon::Delete});
 
   drogon::app().registerHandler(
-      "/admin/api/price-versions",
+      "/api/price-versions",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1544,7 +1544,7 @@ void registerAdminRoutingPricingRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/price-versions",
+      "/api/price-versions",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1588,7 +1588,7 @@ void registerAdminRoutingPricingRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/price-versions/{1}",
+      "/api/price-versions/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& id) {
         HttpCallback reply = std::move(cb);
@@ -1655,7 +1655,7 @@ void registerAdminRoutingPricingRoutes() {
       {drogon::Patch});
 
   drogon::app().registerHandler(
-      "/admin/api/price-versions/{1}",
+      "/api/price-versions/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& id) {
         HttpCallback reply = std::move(cb);
@@ -1677,7 +1677,7 @@ void registerAdminRoutingPricingRoutes() {
 
 void registerAdminInspectionRoutes() {
   drogon::app().registerHandler(
-      "/admin/api/requests",
+      "/api/requests",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1696,7 +1696,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/requests/{1}",
+      "/api/requests/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& requestId) {
         HttpCallback reply = std::move(cb);
@@ -1746,7 +1746,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/usage",
+      "/api/usage",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1793,7 +1793,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/sessions",
+      "/api/sessions",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1815,7 +1815,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/sessions/{1}",
+      "/api/sessions/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& sessionId) {
         HttpCallback reply = std::move(cb);
@@ -1847,7 +1847,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/sessions/{1}",
+      "/api/sessions/{1}",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& sessionId) {
         HttpCallback reply = std::move(cb);
@@ -1863,7 +1863,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Delete});
 
   drogon::app().registerHandler(
-      "/admin/api/audit",
+      "/api/audit",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1892,7 +1892,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/config-versions",
+      "/api/config-versions",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1921,7 +1921,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/stats/summary",
+      "/api/stats/summary",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1937,7 +1937,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/stats/timeseries",
+      "/api/stats/timeseries",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1972,7 +1972,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/plugins",
+      "/api/plugins",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -1984,7 +1984,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/plugin-tasks",
+      "/api/plugin-tasks",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);
@@ -2003,7 +2003,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
-      "/admin/api/plugin-tasks/{1}/cancel",
+      "/api/plugin-tasks/{1}/cancel",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& taskId) {
         HttpCallback reply = std::move(cb);
@@ -2024,7 +2024,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/plugins/{1}/reset-circuit",
+      "/api/plugins/{1}/reset-circuit",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& pluginId) {
         HttpCallback reply = std::move(cb);
@@ -2044,7 +2044,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/plugins/{1}/reload",
+      "/api/plugins/{1}/reload",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& pluginId) {
         HttpCallback reply = std::move(cb);
@@ -2062,7 +2062,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/plugins/{1}/unload",
+      "/api/plugins/{1}/unload",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& pluginId) {
         HttpCallback reply = std::move(cb);
@@ -2080,7 +2080,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/plugins/{1}/config",
+      "/api/plugins/{1}/config",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& pluginId) {
         HttpCallback reply = std::move(cb);
@@ -2106,7 +2106,7 @@ void registerAdminInspectionRoutes() {
       {drogon::Post});
 
   drogon::app().registerHandler(
-      "/admin/api/plugin-frontends",
+      "/api/plugin-frontends",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
         auto actor = requireAdmin(req, reply);

@@ -14,6 +14,7 @@ import ConfirmDialog from "./components/ConfirmDialog.vue";
 import SidebarNav from "./components/SidebarNav.vue";
 import LoginView from "./views/LoginView.vue";
 import InviteView from "./views/InviteView.vue";
+import HomeView from "./views/HomeView.vue";
 
 const asyncView = (loader) => defineAsyncComponent(loader);
 
@@ -40,12 +41,15 @@ const mobileNavOpen = ref(false);
 const route = computed(() => routeName());
 const admin = computed(() => isAdmin());
 const showInvite = computed(() => route.value === "invite");
-const showLogin = computed(() => !store.user && !showInvite.value);
+const showHome = computed(() => !store.user && route.value === "home");
+const showLogin = computed(() => !store.user && !showInvite.value && !showHome.value);
+const routeAllowed = (name) =>
+  Boolean(VIEWS[name]) && (NAV_ITEMS.find((i) => i.name === name)?.admin ? admin.value : true);
 const effectiveRoute = computed(() => {
   if (!store.user) return "dashboard";
-  if (!admin.value) return "account";
-  if (route.value === "plugin-frame") return "plugin-frame";
-  return VIEWS[route.value] ? route.value : "dashboard";
+  if (route.value === "plugin-frame" && admin.value) return "plugin-frame";
+  if (routeAllowed(route.value)) return route.value;
+  return admin.value ? "dashboard" : "account";
 });
 const currentView = computed(() => VIEWS[effectiveRoute.value] || VIEWS.dashboard);
 const activeLabel = computed(() => {
@@ -59,7 +63,7 @@ const activeLabel = computed(() => {
 
 function go(item) {
   if (item.path) navigate(item.path);
-  else navigate(item.name === "dashboard" ? "/admin/" : `/admin/${item.name}`);
+  else navigate(item.name === "dashboard" ? "/dashboard" : `/${item.name}`);
 }
 
 function onMobileNavigate(item) {
@@ -69,18 +73,18 @@ function onMobileNavigate(item) {
 
 function onLoggedIn(user) {
   store.user = user;
-  navigate(isAdmin() ? "/admin/" : "/admin/account");
+  navigate(isAdmin() ? "/dashboard" : "/account");
 }
 
 async function logout() {
   mobileNavOpen.value = false;
   try {
-    await api("/admin/api/auth/logout", { method: "POST" });
+    await api("/api/auth/logout", { method: "POST" });
   } catch {
     // The local session is cleared regardless of the logout response.
   }
   store.user = null;
-  navigate("/admin/login");
+  navigate("/login");
 }
 
 async function loadPluginFrontends() {
@@ -89,7 +93,7 @@ async function loadPluginFrontends() {
     return;
   }
   try {
-    const res = await api("/admin/api/plugin-frontends");
+    const res = await api("/api/plugin-frontends");
     PLUGIN_NAVS.splice(0, PLUGIN_NAVS.length, ...(res.frontends || []));
   } catch {
     PLUGIN_NAVS.splice(0, PLUGIN_NAVS.length);
@@ -98,7 +102,7 @@ async function loadPluginFrontends() {
 
 onMounted(async () => {
   try {
-    const res = await api("/admin/api/auth/me");
+    const res = await api("/api/auth/me");
     store.user = res.user;
   } catch {
     store.user = null;
@@ -107,9 +111,11 @@ onMounted(async () => {
   store.ready = true;
   if (store.user) {
     if (route.value === "login" || route.value === "invite") {
-      navigate(isAdmin() ? "/admin/" : "/admin/account");
-    } else if (!isAdmin() && route.value !== "account") {
-      navigate("/admin/account");
+      navigate(isAdmin() ? "/dashboard" : "/account");
+    } else {
+      const allowed = routeAllowed(route.value);
+      const fallback = isAdmin() ? "dashboard" : "account";
+      if (!allowed) navigate(`/${fallback}`);
     }
   }
 });
@@ -123,6 +129,7 @@ onMounted(async () => {
     </div>
   </div>
   <InviteView v-else-if="showInvite" />
+  <HomeView v-else-if="showHome" />
   <LoginView v-else-if="showLogin" @logged-in="onLoggedIn" />
   <div v-else class="flex h-full overflow-hidden bg-muted/30">
     <aside class="hidden w-60 shrink-0 border-r border-sidebar-border bg-sidebar md:block">

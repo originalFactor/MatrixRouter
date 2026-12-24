@@ -4,7 +4,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [`admin-api.md`](admin-api.md) | 管理 API `/admin/api/*` 全端点参考（认证、用户、钱包、供应商、密钥、路由、定价、请求、审计、统计、会话、插件） |
+| [`admin-api.md`](admin-api.md) | 管理 API `/api/*` 全端点参考（认证、用户、钱包、供应商、密钥、路由、定价、请求、审计、统计、会话、插件） |
 | [`gateway-api.md`](gateway-api.md) | 网关调用 `/v1/*`、API 密钥鉴权、请求/响应头、错误码、流式与 WebSocket |
 | [`protocol.md`](protocol.md) | 统一 IR、三协议入口/出口、跨协议转换、Responses WebSocket |
 | [`routing.md`](routing.md) | 候选选择、重试与提交边界、冷却与失效、并发与限流 |

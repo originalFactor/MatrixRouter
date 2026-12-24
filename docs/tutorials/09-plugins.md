@@ -99,7 +99,7 @@ static const gw_plugin_hooks g_hooks = {
 
 ## 5. 验证
 
-1. 启动日志与 `GET /admin/api/plugins`（后台 `/admin/plugins`）应显示 `loaded`，并带 hook 调用/错误/慢调用指标。
+1. 启动日志与 `GET /api/plugins`（后台 `/plugins`）应显示 `loaded`，并带 hook 调用/错误/慢调用指标。
 2. 发起一个请求，mock 或真实上游应收到你添加的请求头。
 3. 临时改坏 `sha256` 或把库改成无效文件，重启后应看到加载失败与审计事件，且其他插件不受影响。
 

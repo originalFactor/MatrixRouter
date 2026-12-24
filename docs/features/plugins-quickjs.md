@@ -89,8 +89,8 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
 
 - 启动：原生插件先加载，再加载 QuickJS 包（manifest → runtime → 执行入口 → 快照路由/前端/供应商登记 → 接入管线）。
 - 热重载/卸载仅限 QuickJS 插件：重载在锁外构建新实例；锁内 `commitJsProviderLocked` 在一个临界区替换该插件的 routes/providers/lifecycle（先全量校验再写入，冲突/失败时回滚旧注册并保留旧实例），成功后换入新实例并 `rebuildOrdered()`，旧实例在锁外 `shutdown()`。带路由/provider 的插件可正常重载。
-- 加载期绑定：package `id` 必须等于管理员 `allow[].id`（`ns:<id>` 形式也要求去掉 `ns:` 后等于 package id；`ns:` 只覆盖路由命名空间，不豁免身份绑定），否则 `plugin_id_mismatch`；重复 `id`（含 `foo` 与 `ns:foo`、native 与 native、native 与 QuickJS）的后一个插件被拒绝。插件任务无隐式 fallback：必须绑定 `plugin_id`，仅当恰有一个可处理该任务类型的插件时自动推断，否则入队返回 `plugin_id_required`。`POST /admin/api/plugins/{id}/reload`、`POST /admin/api/plugins/{id}/unload`（`requireAdmin`，写审计 `plugin_reloaded/plugin_unloaded`）；原生插件仍只启动加载（#11）。
-- 其它：`GET /admin/api/plugins`（含 `kind, priority, hooks_registered, routes, providers, circuit, frontend`）、`POST /admin/api/plugins/{id}/reset-circuit`、`POST /admin/api/plugins/{id}/config`、`GET /admin/api/plugin-frontends`、`GET /admin/api/plugin-tasks`、`POST /admin/api/plugin-tasks/{id}/cancel`、`POST /admin/api/provider-accounts/{id}/tasks`（手动触发，body `{type, plugin_id?, idempotency_key?}`）。
+- 加载期绑定：package `id` 必须等于管理员 `allow[].id`（`ns:<id>` 形式也要求去掉 `ns:` 后等于 package id；`ns:` 只覆盖路由命名空间，不豁免身份绑定），否则 `plugin_id_mismatch`；重复 `id`（含 `foo` 与 `ns:foo`、native 与 native、native 与 QuickJS）的后一个插件被拒绝。插件任务无隐式 fallback：必须绑定 `plugin_id`，仅当恰有一个可处理该任务类型的插件时自动推断，否则入队返回 `plugin_id_required`。`POST /api/plugins/{id}/reload`、`POST /api/plugins/{id}/unload`（`requireAdmin`，写审计 `plugin_reloaded/plugin_unloaded`）；原生插件仍只启动加载（#11）。
+- 其它：`GET /api/plugins`（含 `kind, priority, hooks_registered, routes, providers, circuit, frontend`）、`POST /api/plugins/{id}/reset-circuit`、`POST /api/plugins/{id}/config`、`GET /api/plugin-frontends`、`GET /api/plugin-tasks`、`POST /api/plugin-tasks/{id}/cancel`、`POST /api/provider-accounts/{id}/tasks`（手动触发，body `{type, plugin_id?, idempotency_key?}`）。
 
 ## 7. 签到示例（checkin-demo）
 
@@ -114,7 +114,7 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
 3. 在 `plugins.enabled=true` 下把 `plugins/examples/checkin-demo` 目录加入 `plugins.allow[]`，授予所需能力。
 4. 保留供应商账户 `nonsecret_config.sidecar.checkin/balance` 配置（兼容原结构）。
 5. 旧表 `sidecar_tasks/sidecar_state` 不再写入；确认无需历史后可 `DELETE FROM sidecar_tasks`。
-6. 管理后台 **Sidecar** 页面移除，任务改在 **Plugins** 页面查看/取消（`/admin/api/plugin-tasks`）。
+6. 管理后台 **Sidecar** 页面移除，任务改在 **Plugins** 页面查看/取消（`/api/plugin-tasks`）。
 
 
 ## 已知加固缺口（低权限信任仍不满足）

@@ -46,7 +46,7 @@
 启动网关后插件即被加载。管理后台 **Plugins** 页面可看到 `checkin-demo`（`kind=quickjs`）、能力、钩子、熔断与任务列表；如需手动触发：
 
 ```powershell
-POST /admin/api/provider-accounts/{id}/tasks  { "type": "checkin" }
+POST /api/provider-accounts/{id}/tasks  { "type": "checkin" }
 ```
 
 任务结果（`plugin_task`）与账户 `balance_micros / balance_currency / last_checkin_at / last_balance_at` 会自动更新；插件路由 `GET /p-checkin-demo/api/last-checkin` 返回最近一次结果，前端入口 `/plugins/checkin-demo/index.html` 以 iframe 挂载。

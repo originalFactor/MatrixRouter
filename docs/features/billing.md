@@ -7,7 +7,7 @@ MatrixRouter 使用预付钱包与只追加账本，金额统一为整数微单�
 - 每个用户有一个钱包账户；`wallets` 记录 `available_micros`、`reserved_micros`、`currency`。
 - 所有变动写入 `wallet_ledger`（只追加；数据库触发器拒绝 UPDATE/DELETE）。
 - 分录幂等键固定为：`reserve:<request_id>`、`release:<request_id>`、`charge:<request_id>`；重放同一幂等键返回既有分录，不重复变更余额。
-- 管理员充值/扣减通过 `POST /admin/api/users/{id}/wallet/adjust`（`{amount_micros, note?}`），写入单独分录。
+- 管理员充值/扣减通过 `POST /api/users/{id}/wallet/adjust`（`{amount_micros, note?}`），写入单独分录。
 
 ## 2. 请求计费流程
 
@@ -34,7 +34,7 @@ MatrixRouter 使用预付钱包与只追加账本，金额统一为整数微单�
 
 ## 4. 价格版本字段
 
-`POST /admin/api/price-versions` Body 见 `docs/features/admin-api.md` 第 6 节。要点：
+`POST /api/price-versions` Body 见 `docs/features/admin-api.md` 第 6 节。要点：
 
 - `model_pattern` 精确模型名或 `*` 通配；`provider` 为空表示任意供应商。
 - `effective_from` / `effective_to` 限定生效区间（UTC ISO-8601）。
@@ -47,5 +47,5 @@ MatrixRouter 使用预付钱包与只追加账本，金额统一为整数微单�
 
 ## 6. 查询
 
-- 用户：`GET /admin/api/me/wallet`、`/me/ledger`、`/me/billing`、`/me/usage`。
-- 管理员：`GET /admin/api/users/{id}/ledger`、`/billing`、`/admin/api/usage`、`/admin/api/stats/*`。
+- 用户：`GET /api/me/wallet`、`/me/ledger`、`/me/billing`、`/me/usage`。
+- 管理员：`GET /api/users/{id}/ledger`、`/billing`、`/api/usage`、`/api/stats/*`。

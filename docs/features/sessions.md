@@ -34,7 +34,7 @@
 
 - 会话内容以**明文**存储在 SQLite 数据目录（`sessions`、`session_messages`），依赖操作系统文件权限，不承诺静态加密。备份介质按敏感数据管理。
 - 过期清理与手动删除只删除 `sessions` 及级联的 `session_messages`，**不**级联删除 `usage` / `billing` / `audit`。
-- 删除入口：用户 `DELETE /admin/api/me/sessions/{id}`、管理员 `DELETE /admin/api/sessions/{id}` 或 `DELETE /admin/api/users/{id}/sessions`（全部）。
+- 删除入口：用户 `DELETE /api/me/sessions/{id}`、管理员 `DELETE /api/sessions/{id}` 或 `DELETE /api/users/{id}/sessions`（全部）。
 
 ## 5. Responses `previous_response_id`
 
@@ -46,6 +46,6 @@ Responses 协议的 `previous_response_id` 由网关进程内响应状态缓存�
 
 ## 6. 查询与运维
 
-- 用户：`GET /admin/api/me/sessions`、`GET/DELETE /admin/api/me/sessions/{id}`。
-- 管理员：`GET /admin/api/sessions`、`GET/DELETE /admin/api/sessions/{id}`。
-- 管理后台页面：`/admin/sessions`。
+- 用户：`GET /api/me/sessions`、`GET/DELETE /api/me/sessions/{id}`。
+- 管理员：`GET /api/sessions`、`GET/DELETE /api/sessions/{id}`。
+- 管理后台页面：`/sessions`。

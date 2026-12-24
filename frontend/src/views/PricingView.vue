@@ -60,7 +60,7 @@ const form = reactive(emptyForm());
 
 async function load() {
   try {
-    const res = await api("/admin/api/price-versions");
+    const res = await api("/api/price-versions");
     versions.value = res.price_versions || [];
   } catch (e) {
     toast(e.message, "error");
@@ -92,10 +92,10 @@ async function save() {
     for (const f of FIELDS) body[f.key] = Math.round(Number(form[f.key]) || 0);
     if (!body.model_pattern) throw new Error(t("pricing.modelPatternRequired"));
     if (form.id) {
-      await api(`/admin/api/price-versions/${form.id}`, { method: "PATCH", body });
+      await api(`/api/price-versions/${form.id}`, { method: "PATCH", body });
       toast(t("pricing.updated"), "success");
     } else {
-      await api("/admin/api/price-versions", { method: "POST", body });
+      await api("/api/price-versions", { method: "POST", body });
       toast(t("pricing.created"), "success");
     }
     reset();
@@ -114,7 +114,7 @@ async function remove(p) {
   });
   if (!ok) return;
   try {
-    await api(`/admin/api/price-versions/${p.id}`, { method: "DELETE" });
+    await api(`/api/price-versions/${p.id}`, { method: "DELETE" });
     toast(t("pricing.deleted"), "success");
     if (form.id === p.id) reset();
     await load();

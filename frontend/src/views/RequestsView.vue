@@ -51,7 +51,7 @@ async function load() {
     const params = new URLSearchParams({ limit: String(filters.limit) });
     if (filters.status && filters.status !== "all") params.set("status", filters.status);
     if (filters.user_id.trim()) params.set("user_id", filters.user_id.trim());
-    const res = await api(`/admin/api/requests?${params.toString()}`);
+    const res = await api(`/api/requests?${params.toString()}`);
     requests.value = res.requests || [];
   } catch (e) {
     toast(e.message, "error");
@@ -63,7 +63,7 @@ async function load() {
 async function open(id) {
   selected.value = id;
   try {
-    detail.value = await api(`/admin/api/requests/${id}`);
+    detail.value = await api(`/api/requests/${id}`);
   } catch (e) {
     toast(e.message, "error");
   }

@@ -36,7 +36,7 @@ $env:MATRIXROUTER_ADMIN_PASSWORD = "ChangeMe-Strong-Password!"
 
 ## 4. 登录后台
 
-打开 `http://127.0.0.1:8080/admin/`，用户名 `admin`，密码即上面的环境变量值。
+打开 `http://127.0.0.1:8080/dashboard`，用户名 `admin`，密码即上面的环境变量值。
 
 ## 5. 健康检查
 

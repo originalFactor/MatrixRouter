@@ -48,11 +48,11 @@ curl -s $BASE/v1/chat/completions \
 - 含图片/thinking 的消息整体保留；
 - 以 `source=gateway_summary` 的 user 消息写回摘要，并把被摘要的旧消息置 `active=0` 且清空内容。
 
-多轮长对话后可在后台 `/admin/sessions` 或 `GET /admin/api/sessions` 查看压缩效果。
+多轮长对话后可在后台 `/sessions` 或 `GET /api/sessions` 查看压缩效果。
 
 ## 4. 清理与会话删除
 
 - 会话 TTL `session.ttl_hours`（默认 24h），由清理定时器处理；删除会话只删 `sessions`/`session_messages`，不动账务、用量与审计。
-- 用户：`DELETE /admin/api/me/sessions/{id}`；管理员：`DELETE /admin/api/sessions/{id}` 或 `DELETE /admin/api/users/{id}/sessions`（全部）。
+- 用户：`DELETE /api/me/sessions/{id}`；管理员：`DELETE /api/sessions/{id}` 或 `DELETE /api/users/{id}/sessions`（全部）。
 
 规则细节与 `previous_response_id` 见 [`docs/features/sessions.md`](../features/sessions.md)。

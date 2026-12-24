@@ -34,8 +34,8 @@ async function load() {
   loading.value = true;
   try {
     const [res, taskRes] = await Promise.all([
-      api("/admin/api/plugins"),
-      api("/admin/api/plugin-tasks?limit=100"),
+      api("/api/plugins"),
+      api("/api/plugin-tasks?limit=100"),
     ]);
     plugins.value = res.plugins || [];
     tasks.value = taskRes.tasks || [];
@@ -48,7 +48,7 @@ async function load() {
 
 async function action(p, kind) {
   try {
-    await api(`/admin/api/plugins/${encodeURIComponent(p.id)}/${kind}`, { method: "POST" });
+    await api(`/api/plugins/${encodeURIComponent(p.id)}/${kind}`, { method: "POST" });
     const key =
       kind === "reload"
         ? "plugins.reloaded"
@@ -64,7 +64,7 @@ async function action(p, kind) {
 
 async function cancelTask(task) {
   try {
-    await api(`/admin/api/plugin-tasks/${encodeURIComponent(task.id)}/cancel`, {
+    await api(`/api/plugin-tasks/${encodeURIComponent(task.id)}/cancel`, {
       method: "POST",
     });
     toast(t("plugins.taskCancelled"), "success");

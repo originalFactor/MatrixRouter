@@ -6,20 +6,20 @@
 
 ```bash
 BASE=http://127.0.0.1:8080
-TOKEN=$(curl -s $BASE/admin/api/auth/login \
+TOKEN=$(curl -s $BASE/api/auth/login \
   -H 'Content-Type: application/json' \
   -d '{"username":"admin","password":"ChangeMe-Strong-Password!"}' | jq -r .token)
 AUTH="Authorization: Bearer $TOKEN"
 ```
 
-（管理后台页面 `/admin/providers`、`/admin/pricing` 可完成同样操作。）
+（管理后台页面 `/providers`、`/pricing` 可完成同样操作。）
 
 ## 2. 创建供应商模板
 
 以 OpenAI Chat 上游为例：
 
 ```bash
-curl -s $BASE/admin/api/provider-templates -H "$AUTH" -H 'Content-Type: application/json' -d '{
+curl -s $BASE/api/provider-templates -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "name": "OpenAI Chat",
   "protocol": "openai_chat",
   "base_url": "https://api.openai.com",
@@ -42,7 +42,7 @@ Anthropic 上游模板示例：`protocol: "anthropic_messages"`、`base_url: "ht
 ```bash
 TPL_ID=<上一步返回的模板 id>
 
-curl -s $BASE/admin/api/provider-accounts -H "$AUTH" -H 'Content-Type: application/json' -d '{
+curl -s $BASE/api/provider-accounts -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "template_id": "'$TPL_ID'",
   "name": "openai-main",
   "priority": 100,
@@ -55,7 +55,7 @@ curl -s $BASE/admin/api/provider-accounts -H "$AUTH" -H 'Content-Type: applicati
 ```bash
 ACC_ID=<账户 id>
 
-curl -s $BASE/admin/api/provider-accounts/$ACC_ID/keys -H "$AUTH" -H 'Content-Type: application/json' -d '{
+curl -s $BASE/api/provider-accounts/$ACC_ID/keys -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "secret": "sk-proj-...",
   "name": "key-1",
   "weight": 1
@@ -69,7 +69,7 @@ curl -s $BASE/admin/api/provider-accounts/$ACC_ID/keys -H "$AUTH" -H 'Content-Ty
 价格按「每百万 token 微单位」表示（1 USD = 1,000,000 微单位）。例如客户价输入 $2/M、输出 $8/M：
 
 ```bash
-curl -s $BASE/admin/api/price-versions -H "$AUTH" -H 'Content-Type: application/json' -d '{
+curl -s $BASE/api/price-versions -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "model_pattern": "gpt-4o*",
   "provider": "",
   "currency": "USD",
@@ -86,4 +86,4 @@ curl -s $BASE/admin/api/price-versions -H "$AUTH" -H 'Content-Type: application/
 
 ## 5. 验证
 
-管理后台 `/admin/providers` 应显示账户与密钥（前缀），`/admin/pricing` 显示价格版本。下一步：[教程 3：用户与 API key](03-users-and-keys.md)。
+管理后台 `/providers` 应显示账户与密钥（前缀），`/pricing` 显示价格版本。下一步：[教程 3：用户与 API key](03-users-and-keys.md)。

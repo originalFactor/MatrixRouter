@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
     drogonApp.setIntSignalHandler(requestShutdown);
     drogonApp.registerBeginningAdvice([]() {
       logInfo("listening on http://" + appState().cfg.listen + ":" +
-              std::to_string(appState().cfg.port) + " (admin UI at /admin/)");
+              std::to_string(appState().cfg.port) + " (console at /dashboard)");
     });
 
     // Plugin task scheduler and timer sweep run on dedicated background

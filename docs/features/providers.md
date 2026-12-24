@@ -42,7 +42,7 @@ ProviderTemplate (协议/地址/能力/映射)
 
 ## 4. 密钥存储与安全
 
-- 明文仅创建时提交（`POST /admin/api/provider-accounts/{id}/keys`，Body `{secret, name?, weight?}`），响应只返回 `prefix`（前 6 位 + `...`）。
+- 明文仅创建时提交（`POST /api/provider-accounts/{id}/keys`，Body `{secret, name?, weight?}`），响应只返回 `prefix`（前 6 位 + `...`）。
 - 加密：AES-256-GCM，信封 `mr1:<keyid>:<base64(nonce|tag|ciphertext)>`，绑定上下文 `provider_key`，主密钥来自环境变量或 `master_key_file`。详见 `docs/features/security.md`。
 - 状态：`active`、`cooldown`、`invalid`、`disabled`。`invalid` 由连续失败阈值自动标记；冷却见 `docs/features/routing.md`。
 - `weight` 控制同账户内 key 的随机权重。
@@ -53,7 +53,7 @@ ProviderTemplate (协议/地址/能力/映射)
 - 每次上游尝试记录结果到 `request_attempts`。
 - 成功清除该 key 的冷却与连续失败计数；429/5xx/401/403 设置冷却，尊重 `Retry-After`。
 - 达到 `gateway.key_max_consecutive_failures`（默认 10）标记 `invalid`。
-- 管理员可通过 `PATCH /admin/api/provider-keys/{key_id}` 修改 `status`/`weight`，`DELETE` 删除密钥。
+- 管理员可通过 `PATCH /api/provider-keys/{key_id}` 修改 `status`/`weight`，`DELETE` 删除密钥。
 
 ## 6. 上游传输
 

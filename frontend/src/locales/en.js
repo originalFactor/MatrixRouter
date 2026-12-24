@@ -6,6 +6,29 @@ export default {
   "app.signOut": "Sign out",
   "app.menu": "Open navigation",
 
+  // Homepage
+  "home.title": "MatrixRouter",
+  "home.eyebrow": "Multi-protocol AI gateway",
+  "home.headline": "One gateway for every AI API.",
+  "home.subtitle":
+    "Route OpenAI Chat, OpenAI Responses, and Anthropic Messages through one prepaid, auditable, extensible gateway.",
+  "home.openConsole": "Open console",
+  "home.openDashboard": "Open dashboard",
+  "home.openAccount": "My account",
+  "home.signIn": "Sign in",
+  "home.feature.protocols.title": "Cross-protocol conversion",
+  "home.feature.protocols.body":
+    "Accept Chat Completions, Responses, and Messages on one ingress and translate between them.",
+  "home.feature.wallet.title": "Prepaid wallet billing",
+  "home.feature.wallet.body": "Micro-unit accounting, append-only ledgers, and idempotent settlement.",
+  "home.feature.routing.title": "Resilient routing",
+  "home.feature.routing.body": "Encrypted provider key pools, cooldowns, retries, and health-aware selection.",
+  "home.endpoints.title": "Gateway endpoints",
+  "home.endpoints.chat": "Chat Completions",
+  "home.endpoints.responses": "Responses",
+  "home.endpoints.messages": "Anthropic Messages",
+  "home.footer": "Single-node · SQLite · Extensible",
+
   // Common
   "common.language": "Language",
   "common.yes": "yes",
@@ -131,6 +154,9 @@ export default {
   "nav.plugins": "Plugins",
   "nav.audit": "Audit & Config",
   "nav.account": "My Account",
+  "nav.groupUser": "User",
+  "nav.groupAdmin": "Admin",
+  "nav.groupPlugins": "Plugins",
 
   // API helpers
   "api.requestFailed": "Request failed ({status})",

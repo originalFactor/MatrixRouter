@@ -75,7 +75,7 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - **供应商密钥池** — AES-256-GCM 加密密钥、健康状态追踪、路由、冷却与提交前重试。
 - **QuickJS 插件** — 内嵌 quickjs-ng 二级插件运行时（签到头示例 `plugins/examples/checkin-demo`），与原生 ABI v1 插件共享统一扩展接口与能力授权；Node sidecar 进程已删除。
 - **原生插件** — 进程内 C ABI v1 插件，支持能力位、allowlist/SHA-256 校验与同步钩子。
-- **内嵌管理后台** — 在 `/admin/` 提供的 Vue 3 SPA，包含 24 小时统计图表。
+- **内嵌管理后台** — 在根路径（`/dashboard`）提供的 Vue 3 SPA，包含 24 小时统计图表。
 
 <p align="right">(<a href="#readme-top">返回顶部</a>)</p>
 
@@ -152,7 +152,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 
 ## 使用
 
-打开 `http://127.0.0.1:8080/admin/`，使用 `admin` 登录。
+访问 `http://127.0.0.1:8080/` 查看首页，或打开 `http://127.0.0.1:8080/dashboard` 使用 `admin` 登录。
 
 1. 在 **供应商与密钥** 中配置供应商模板/账号/密钥。
 2. 在 **计费定价** 中添加价格版本，并（可选）在 **路由策略** 中配置路由策略。

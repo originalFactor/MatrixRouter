@@ -16,7 +16,7 @@
 
 ## 2. 认证
 
-网关 API key 由用户在 `/admin/account`（或管理员在 `users/{id}/api-keys`）创建，格式 `mr_<12 hex>_<40 hex>`，明文只在创建时返回一次，服务端仅存 SHA-256。
+网关 API key 由用户在 `/account`（或管理员在 `users/{id}/api-keys`）创建，格式 `mr_<12 hex>_<40 hex>`，明文只在创建时返回一次，服务端仅存 SHA-256。
 
 - OpenAI/Responses 协议：`Authorization: Bearer mr_...`
 - Anthropic 协议：`x-api-key: mr_...`（也接受 `Authorization: Bearer`）

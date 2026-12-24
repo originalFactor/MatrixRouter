@@ -18,7 +18,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { enumLabel, t } from "@/i18n.js";
-import { NAV_ITEMS, PLUGIN_NAVS, isAdmin, store } from "@/store.js";
+import { NAV_GROUPS, NAV_ITEMS, PLUGIN_NAVS, isAdmin, store } from "@/store.js";
 
 defineProps({
   active: { type: String, default: "" },
@@ -39,49 +39,78 @@ const NAV_ICONS = {
   UserCircle: UserCircleIcon,
 };
 
-const visibleNav = computed(() => {
-  const base = NAV_ITEMS.filter((item) => (item.admin ? isAdmin() : true));
-  const pluginItems = PLUGIN_NAVS.filter((item) => isAdmin()).map((item) => ({
+const visibleGroups = computed(() =>
+  NAV_GROUPS.map((group) => ({
+    ...group,
+    items: NAV_ITEMS.filter((item) => item.group === group.id && (item.admin ? isAdmin() : true)),
+  })).filter((group) => group.items.length),
+);
+
+const pluginItems = computed(() =>
+  PLUGIN_NAVS.filter((item) => isAdmin()).map((item) => ({
     name: `plugin:${item.plugin_id}`,
     labelKey: "",
     label: item.navLabel,
     icon: item.icon || "Puzzle",
     admin: true,
-    path: `/admin/plugin/${item.plugin_id}`,
-  }));
-  return [...base, ...pluginItems];
-});
+    path: `/plugin/${item.plugin_id}`,
+  })),
+);
 </script>
 
 <template>
   <div class="flex h-full flex-col">
     <div class="flex items-center gap-2.5 px-3 py-2 text-sidebar-foreground">
-      <span
-        class="grid size-8 shrink-0 place-items-center rounded-lg bg-gradient-to-br from-blue-500 to-violet-500 text-sm font-bold text-white shadow-sm"
-      >
-        M
-      </span>
+      <img src="@assets/logo.svg" alt="MatrixRouter" class="size-8 shrink-0 rounded-lg shadow-sm" />
       <span class="text-base font-semibold tracking-tight">MatrixRouter</span>
     </div>
 
     <nav class="mt-4 flex flex-1 flex-col gap-1 overflow-y-auto px-2">
-      <Button
-        v-for="item in visibleNav"
-        :key="item.name"
-        variant="ghost"
-        :class="
-          cn(
-            'h-9 w-full justify-start gap-2.5 px-3 font-normal',
-            active === item.name
-              ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground'
-              : 'text-sidebar-foreground/75 hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground',
-          )
-        "
-        @click="$emit('navigate', item)"
-      >
-        <component :is="NAV_ICONS[item.icon]" />
-        <span class="truncate">{{ item.label || t(item.labelKey) }}</span>
-      </Button>
+      <div v-for="group in visibleGroups" :key="group.id" class="flex flex-col gap-1">
+        <div class="mt-2 px-3 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+          {{ t(group.labelKey) }}
+        </div>
+        <Button
+          v-for="item in group.items"
+          :key="item.name"
+          variant="ghost"
+          :class="
+            cn(
+              'h-9 w-full justify-start gap-2.5 px-3 font-normal',
+              active === item.name
+                ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground'
+                : 'text-sidebar-foreground/75 hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground',
+            )
+          "
+          @click="$emit('navigate', item)"
+        >
+          <component :is="NAV_ICONS[item.icon]" />
+          <span class="truncate">{{ item.label || t(item.labelKey) }}</span>
+        </Button>
+      </div>
+
+      <div v-if="pluginItems.length" class="flex flex-col gap-1">
+        <div class="mt-2 px-3 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+          {{ t("nav.groupPlugins") }}
+        </div>
+        <Button
+          v-for="item in pluginItems"
+          :key="item.name"
+          variant="ghost"
+          :class="
+            cn(
+              'h-9 w-full justify-start gap-2.5 px-3 font-normal',
+              active === item.name
+                ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground'
+                : 'text-sidebar-foreground/75 hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground',
+            )
+          "
+          @click="$emit('navigate', item)"
+        >
+          <component :is="NAV_ICONS[item.icon]" />
+          <span class="truncate">{{ item.label || t(item.labelKey) }}</span>
+        </Button>
+      </div>
     </nav>
 
     <div class="mt-4 border-t border-sidebar-border px-3 py-3">

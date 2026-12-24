@@ -40,13 +40,13 @@ const busy = ref(false);
 async function load() {
   try {
     const [m, k, l, b, u, r, s] = await Promise.all([
-      api("/admin/api/me"),
-      api("/admin/api/me/api-keys"),
-      api("/admin/api/me/ledger?limit=100"),
-      api("/admin/api/me/billing?limit=100"),
-      api("/admin/api/me/usage?limit=100"),
-      api("/admin/api/me/requests?limit=50"),
-      api("/admin/api/me/sessions?limit=50"),
+      api("/api/me"),
+      api("/api/me/api-keys"),
+      api("/api/me/ledger?limit=100"),
+      api("/api/me/billing?limit=100"),
+      api("/api/me/usage?limit=100"),
+      api("/api/me/requests?limit=50"),
+      api("/api/me/sessions?limit=50"),
     ]);
     me.value = m;
     keys.value = k.keys || [];
@@ -63,7 +63,7 @@ async function load() {
 async function createKey() {
   busy.value = true;
   try {
-    const res = await api("/admin/api/me/api-keys", {
+    const res = await api("/api/me/api-keys", {
       method: "POST",
       body: { label: keyLabel.value || "default" },
     });
@@ -84,7 +84,7 @@ async function revokeKey(k) {
   });
   if (!ok) return;
   try {
-    await api(`/admin/api/me/api-keys/${k.id}`, { method: "DELETE" });
+    await api(`/api/me/api-keys/${k.id}`, { method: "DELETE" });
     toast(t("account.keyRevoked"), "success");
     await load();
   } catch (e) {
@@ -99,7 +99,7 @@ async function deleteSession(s) {
   });
   if (!ok) return;
   try {
-    await api(`/admin/api/me/sessions/${s.id}`, { method: "DELETE" });
+    await api(`/api/me/sessions/${s.id}`, { method: "DELETE" });
     toast(t("account.sessionDeleted"), "success");
     await load();
   } catch (e) {

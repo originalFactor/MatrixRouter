@@ -47,45 +47,86 @@ void registerSpaPath(const std::string& path) {
       {drogon::Get});
 }
 
-} // namespace
+void serveNotFound(const std::function<void(const drogon::HttpResponsePtr&)>& callback) {
+  auto resp = drogon::HttpResponse::newHttpResponse();
+  resp->setStatusCode(drogon::k404NotFound);
+  resp->setContentTypeCodeAndCustomString(drogon::CT_CUSTOM, "text/plain; charset=utf-8");
+  resp->setBody("Not found");
+  callback(resp);
+}
 
-void registerStaticRoutes() {
+void redirectToDashboard(const std::function<void(const drogon::HttpResponsePtr&)>& cb) {
+   cb(drogon::HttpResponse::newRedirectionResponse("/dashboard", drogon::k302Found));
+ }
+
+void registerHomePage() {
   drogon::app().registerHandler(
       "/",
       [](const drogon::HttpRequestPtr&, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
-        cb(drogon::HttpResponse::newRedirectionResponse("/admin/", drogon::k302Found));
+        serveIndex(cb);
       },
       {drogon::Get});
+}
 
-  drogon::app().registerHandler(
+} // namespace
+
+void registerStaticRoutes() {
+  // The public homepage lives at `/`; the console lives at `/dashboard` and
+  // its sibling paths. Legacy `/admin/*` URLs redirect to the dashboard.
+  registerHomePage();
+
+  const std::vector<std::string> legacyRedirects = {
       "/admin",
-      [](const drogon::HttpRequestPtr&, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
-        cb(drogon::HttpResponse::newRedirectionResponse("/admin/", drogon::k302Found));
-      },
-      {drogon::Get});
+      "/admin/",
+      "/admin/dashboard",
+      "/admin/login",
+      "/admin/invite",
+      "/admin/account",
+      "/admin/users",
+      "/admin/providers",
+      "/admin/templates",
+      "/admin/routing",
+      "/admin/pricing",
+      "/admin/requests",
+      "/admin/sessions",
+      "/admin/audit",
+      "/admin/plugins",
+      "/admin/playground",
+  };
+  for (const auto& path : legacyRedirects) {
+    drogon::app().registerHandler(
+        path,
+        [](const drogon::HttpRequestPtr&, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+          redirectToDashboard(cb);
+        },
+        {drogon::Get});
+  }
 
   const std::vector<std::string> spaPaths = {
-      "/admin/",          "/admin/login",      "/admin/invite",   "/admin/account",
-      "/admin/users",     "/admin/providers",  "/admin/templates", "/admin/routing",  "/admin/pricing",
-      "/admin/requests",  "/admin/sessions",   "/admin/audit",
-      "/admin/plugins",   "/admin/playground",
+      "/dashboard", "/login",    "/invite",  "/account",  "/users",   "/providers",
+      "/templates", "/routing",  "/pricing", "/requests", "/sessions", "/audit",
+      "/plugins",   "/playground",
   };
   for (const auto& path : spaPaths) registerSpaPath(path);
+
+  drogon::app().registerHandler(
+      "/assets/{1}",
+      [](const drogon::HttpRequestPtr&, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& name) {
+        const EmbeddedAsset* asset = findEmbeddedAsset("assets/" + name);
+        if (!asset) {
+          serveNotFound(cb);
+          return;
+        }
+        cb(assetResponse(*asset, true));
+      },
+      {drogon::Get});
 
   drogon::app().registerHandler(
       "/admin/assets/{1}",
       [](const drogon::HttpRequestPtr&, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& name) {
-        const EmbeddedAsset* asset = findEmbeddedAsset("assets/" + name);
-        if (!asset) {
-          auto resp = drogon::HttpResponse::newHttpResponse();
-          resp->setStatusCode(drogon::k404NotFound);
-          resp->setContentTypeCodeAndCustomString(drogon::CT_CUSTOM, "text/plain; charset=utf-8");
-          resp->setBody("Not found");
-          cb(resp);
-          return;
-        }
-        cb(assetResponse(*asset, true));
+        cb(drogon::HttpResponse::newRedirectionResponse("/assets/" + name, drogon::k302Found));
       },
       {drogon::Get});
 
