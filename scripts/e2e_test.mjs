@@ -2149,6 +2149,55 @@ async function main() {
     // The removed sidecar internal endpoint must be gone.
     const noSidecar = await apiFetch(base, "/internal/sidecar/heartbeat", { method: "POST", body: {} });
     ok(noSidecar.status === 404 || noSidecar.status === 405, "sidecar internal endpoint removed");
+    const catalog = await adminReq(base, adminToken, "GET", "/api/provider-accounts");
+    const forms = catalog.task_forms;
+    eq(forms.checkin["checkin-demo"].fields[1].name, "cookie", "check-in credential form");
+    eq(forms.balance["checkin-demo"].fields.length, 1, "balance credential form");
+    const bound = await adminReq(base, adminToken, "POST", "/api/provider-accounts", {
+      name: "task-only",
+      base_urls: [mockBase],
+      protocols: ["chat"],
+      task_config: {
+        checkin: {
+          plugin_id: "checkin-demo",
+          credentials: { authorization: "Bearer test-task-checkin", cookie: "session=test-task-cookie" },
+        },
+        balance: {
+          plugin_id: "checkin-demo",
+          credentials: { authorization: "Bearer test-task-balance" },
+        },
+      },
+    });
+    ok(!JSON.stringify(bound).includes("test-task-"), "credential values hidden");
+    eq(bound.task_config.checkin.configured_credentials.length, 2, "saved fields");
+    const accountPath = `/api/provider-accounts/${bound.id}`;
+    for (const [url, method, body] of [
+      [accountPath, "PATCH", { task_config: { checkin: { plugin_id: "checkin-demo", credentials: { authorization: null } } } }],
+      [accountPath + "/tasks", "POST", { type: "checkin", plugin_id: "other" }],
+    ]) {
+      const invalid = await apiFetch(base, url, {
+        method, body, headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      eq(invalid.status, 400, "reject missing required field or conflicting task plugin");
+    }
+    bound.task_config.balance.enabled = true;
+    await adminReq(base, adminToken, "PATCH", accountPath, { task_config: bound.task_config });
+    await adminReq(base, adminToken, "POST", accountPath + "/tasks", { type: "checkin" });
+    const runs = await waitFor(async () => {
+      const res = await adminReq(base, adminToken, "GET", "/api/plugin-tasks");
+      const done = res.tasks.filter((task) => task.account_id === bound.id && task.status === "completed");
+      return done.length >= 2 ? done : null;
+    }, 30000);
+    ok(!JSON.stringify(runs).includes("test-task-"), "task payloads hide credential values");
+    for (const type of ["checkin", "balance"]) {
+      const sent = mock.state.requests.filter((r) => r.headers.authorization === "Bearer test-task-" + type);
+      eq(sent.length, 1, "one delegated " + type);
+      eq(sent[0].path, "/" + type, "plugin chose endpoint");
+      if (type === "checkin") eq(sent[0].headers.cookie, "session=test-task-cookie", "cookie resolved");
+    }
+    const updated = await adminReq(base, adminToken, "GET", accountPath);
+    ok(updated.last_checkin_at, "bound task recorded check-in");
+    eq(updated.balance_micros, 12_500_000, "scheduled plugin balance");
     console.log("[e2e] checkin plugin ok");
 
     // 9. Auth and balance errors -------------------------------------------

@@ -180,6 +180,20 @@ describe("routing config round-trip", () => {
 });
 
 describe("task_config round-trip", () => {
+  it("sends only newly entered plugin credentials and keeps each task independent", () => {
+    const saved = {
+      checkin: { plugin_id: "daily", configured_credentials: ["token"], enabled: true },
+      balance: { plugin_id: "wallet", configured_credentials: ["token"] },
+    };
+    const form = taskConfigFromJson(saved);
+    expect(taskConfigToJson(form)).toEqual(saved);
+    form.checkin.credentials = { token: "", cookie: "new" };
+    expect(taskConfigToJson(form)).toEqual({
+      ...saved,
+      checkin: { ...saved.checkin, credentials: { cookie: "new" } },
+    });
+  });
+
   it("round-trips sidecar shape with unknown fields, bodies, headers and nested values", () => {
     const sample = {
       sidecar: {

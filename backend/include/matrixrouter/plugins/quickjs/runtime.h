@@ -135,7 +135,8 @@ class PluginJsRuntime : public std::enable_shared_from_this<PluginJsRuntime> {
                             const std::string& authSecret, Json::Value& outJson,
                             std::string& errorCode, std::string& errorMessage, int timeoutMs,
                             std::vector<std::string> authSecretHosts = {},
-                            std::vector<std::string> authSecretSchemes = {});
+                            std::vector<std::string> authSecretSchemes = {},
+                            const Json::Value& credentials = Json::nullValue);
 
   // Invokes a lifecycle-registered route handler by index.
   bool invokeRoute(int handlerIndex, const Json::Value& requestArg, Json::Value& outJson,

@@ -12,12 +12,14 @@ import {
   layerConfigCodec,
   modelsCodec,
   taskConfigCodec,
+  type TaskType,
   validateUrlValue,
   type JsonFieldController,
   type JsonObject,
   type LayerConfigForm,
   type ModelEntryState,
   type TaskConfigForm,
+  type TaskForms,
 } from "../lib/jsonForms";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -184,14 +186,17 @@ function resetKeyForm(): void {
   keyForm.protocols = [];
 }
 
+const taskForms = ref<TaskForms>({});
+
 async function load(): Promise<void> {
   try {
     const [tplRes, acctRes] = await Promise.all([
       api<{ templates?: ProviderTemplate[] }>("/api/provider-templates"),
-      api<{ accounts?: ProviderAccount[] }>("/api/provider-accounts"),
+      api<{ accounts?: ProviderAccount[]; task_forms?: TaskForms }>("/api/provider-accounts"),
     ]);
     templates.value = (tplRes.templates || []).filter((tpl) => tpl.id !== "default");
     accounts.value = acctRes.accounts || [];
+    taskForms.value = acctRes.task_forms || {};
     if (selectedId.value) await loadDetail();
   } catch (e: any) {
     toast(e.message, "error");
@@ -234,6 +239,16 @@ async function selectAccount(id: string): Promise<void> {
 }
 
 async function saveAccount(): Promise<void> {
+  for (const type of ["checkin", "balance"] as const) {
+    const action = accountForm.task_config.form[type];
+    const fields = taskForms.value[type]?.[action.pluginId]?.fields || [];
+    for (const field of fields) {
+      if (field.required && !action.configured.includes(field.name) && !action.credentials[field.name]?.trim()) {
+        toast(t("providers.task.required", { label: field.label }), "error");
+        return;
+      }
+    }
+  }
   const fieldError = firstError([
     accountForm.models.validate(),
     accountForm.task_config.validate(),
@@ -400,8 +415,9 @@ async function deleteKey(k: { id: string; name: string; prefix: string }): Promi
   }
 }
 
-async function enqueueTask(type: string): Promise<void> {
-  if (!selectedId.value) return;
+async function enqueueTask(type: TaskType): Promise<void> {
+  if (busy.value || !accountForm.id || accountForm.id !== selectedId.value) return;
+  busy.value = true;
   try {
     const res = await api<{ task_id: string }>(`/api/provider-accounts/${selectedId.value}/tasks`, {
       method: "POST",
@@ -416,6 +432,8 @@ async function enqueueTask(type: string): Promise<void> {
     );
   } catch (e: any) {
     toast(e.message, "error");
+  } finally {
+    busy.value = false;
   }
 }
 
@@ -711,17 +729,14 @@ onMounted(async () => {
 
           <div class="grid gap-4">
             <div class="rounded-lg border p-3">
-              <AdvancedJsonField
-                :controller="accountForm.task_config"
-                :label="t('providers.taskConfigLabel')"
-                :hint="t('providers.taskConfigHint')"
-                :rows="10"
-              >
-                <TaskConfigFields
-                  :form="accountForm.task_config.form"
-                  id-prefix="acct-task"
-                />
-              </AdvancedJsonField>
+              <TaskConfigFields
+                :form="accountForm.task_config.form"
+                :plugins="taskForms"
+                :saved="accountForm.id && detail?.id === accountForm.id ? detail.task_config : undefined"
+                :busy="busy || accountForm.id !== selectedId"
+                @enqueue="enqueueTask"
+                id-prefix="acct-task"
+              />
             </div>
             <div class="rounded-lg border p-3">
               <AdvancedJsonField
@@ -757,16 +772,6 @@ onMounted(async () => {
             })
           }}
         </CardDescription>
-        <CardAction>
-          <div class="flex flex-wrap justify-end gap-2">
-            <Button variant="outline" size="sm" @click="enqueueTask('checkin')">
-              {{ t("providers.enqueueCheckin") }}
-            </Button>
-            <Button variant="outline" size="sm" @click="enqueueTask('balance')">
-              {{ t("providers.enqueueBalance") }}
-            </Button>
-          </div>
-        </CardAction>
       </CardHeader>
       <CardContent class="grid gap-4">
         <div class="rounded-lg border">

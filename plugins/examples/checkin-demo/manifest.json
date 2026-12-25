@@ -15,6 +15,15 @@
     "route_register",
     "frontend_assets"
   ],
+  "task_forms": {
+    "checkin": [
+      { "name": "authorization", "label": "Authorization", "placeholder": "Bearer …", "required": true },
+      { "name": "cookie", "label": "Cookie" }
+    ],
+    "balance": [
+      { "name": "authorization", "label": "Authorization", "placeholder": "Bearer …", "required": true }
+    ]
+  },
   "net_allowlist": [],
   "frontend": {
     "assetsDir": "web",

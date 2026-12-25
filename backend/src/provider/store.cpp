@@ -559,6 +559,15 @@ Json::Value accountToJson(const ProviderAccount& a) {
   Json::Value taskCfg;
   if (!tryParseJson(a.taskConfigJson, taskCfg) || !taskCfg.isObject())
     taskCfg = Json::Value(Json::objectValue);
+  for (auto* root : {&taskCfg, taskCfg.isMember("sidecar") ? &taskCfg["sidecar"] : nullptr}) {
+    if (!root || !root->isObject()) continue;
+    for (const char* type : {"checkin", "balance"}) {
+      if (root->isMember(type) && (*root)[type].isObject()) {
+        (*root)[type].removeMember("_sealed");
+        (*root)[type].removeMember("_binding");
+      }
+    }
+  }
   j["task_config"] = taskCfg;
   j["config"] =
       tryParseJson(a.configJson, taskCfg) && taskCfg.isObject() ? taskCfg

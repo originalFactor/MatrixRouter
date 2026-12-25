@@ -92,12 +92,48 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
 - 加载期绑定：package `id` 必须等于管理员 `allow[].id`（`ns:<id>` 形式也要求去掉 `ns:` 后等于 package id；`ns:` 只覆盖路由命名空间，不豁免身份绑定），否则 `plugin_id_mismatch`；重复 `id`（含 `foo` 与 `ns:foo`、native 与 native、native 与 QuickJS）的后一个插件被拒绝。插件任务无隐式 fallback：必须绑定 `plugin_id`，仅当恰有一个可处理该任务类型的插件时自动推断，否则入队返回 `plugin_id_required`。`POST /api/plugins/{id}/reload`、`POST /api/plugins/{id}/unload`（`requireAdmin`，写审计 `plugin_reloaded/plugin_unloaded`）；原生插件仍只启动加载（#11）。
 - 其它：`GET /api/plugins`（含 `kind, priority, hooks_registered, routes, providers, circuit, frontend`）、`POST /api/plugins/{id}/reset-circuit`、`POST /api/plugins/{id}/config`、`GET /api/plugin-frontends`、`GET /api/plugin-tasks`、`POST /api/plugin-tasks/{id}/cancel`、`POST /api/provider-accounts/{id}/tasks`（手动触发，body `{type, plugin_id?, idempotency_key?}`）。
 
-## 7. 签到示例（checkin-demo）
+## 7. 注册账户任务与凭据表单
+
+QuickJS 插件在 `manifest.json` 的 `task_forms` 中按任务类型注册字段，并导出 `onPluginTask(task)` 或同名函数 `checkin`、`balance`。控制台按已加载的插件和实际导出过滤选项。以下清单片段注册两个任务。
+
+```json
+{
+  "task_forms": {
+    "checkin": [
+      { "name": "authorization", "label": "Authorization", "required": true, "placeholder": "Bearer …" },
+      { "name": "cookie", "label": "Cookie" }
+    ],
+    "balance": [
+      { "name": "authorization", "label": "Authorization", "required": true }
+    ]
+  }
+}
+```
+
+每项任务最多 32 个单行凭据字段，空数组表示该任务无需凭据。`name` 在同一表单内唯一，长度为 1 至 64 个字符，可用英文字母、数字、下划线和连字符，保留 `__proto__`、`constructor`、`prototype`。`label` 必填，`required` 默认为 `false`。
+
+宿主按账户、任务类型、插件 ID 加密保存凭据。任务队列记录绑定标识，执行前复核绑定和目标地址。插件用 `task.credentials.authorization` 等不透明引用作为 `fetch` 请求头的完整值。引用只在本次任务内有效，限账户首个基础地址的主机和端口，并受出站授权约束。插件自行决定路径、方法、请求体和结果解析。绑定任务可独立于供应商 API 密钥池运行。
+
+```js
+import { fetch } from "matrixrouter";
+
+export async function checkin(task) {
+  const base = task.request.template_base_url.replace(/\/+$/, "");
+  const response = await fetch(base + "/checkin", {
+    method: "POST",
+    headers: { authorization: task.credentials.authorization }
+  });
+  return { ok: response.ok, result: { checked_in: response.ok } };
+}
+```
+
+### 签到示例（checkin-demo）
 
 `plugins/examples/checkin-demo/`：
 
 - `manifest.json`：声明 `outbound_fetch, persistent_kv, timers, provider_context, secrets, log, config_schema, route_register, frontend_assets`。
-- `index.js`：导出 `onPluginTask(task)`，等价原 `sidecar.mjs::executeUpstream`：
+- `index.js` 导出 `onPluginTask(task)`。表单绑定时向账户首个基础地址追加 `/checkin` 或 `/balance`，使用填写的 Authorization 和可选 Cookie，余额读取 `data.balance` 并乘以 1000000。
+- 旧 URL 配置保留以下处理方式
   - 方法默认签到 `POST`、余额 `GET`；`headers` 原样合并；
   - 认证头通过宿主注入的 `task.auth_value` 引用（`bearer` → `Authorization: Bearer <key>`；`x-api-key` → `X-Api-Key`），明文不进入 JS 变量；
   - 自动补 `Idempotency-Key`；

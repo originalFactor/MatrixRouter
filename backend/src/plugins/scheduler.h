@@ -5,6 +5,10 @@
 namespace mr {
 
 struct AppState;
+struct ProviderAccount;
+
+void prepareTaskConfig(AppState& state, ProviderAccount& account,
+                       const std::string& previousConfig);
 
 // Runs due plugin tasks (plugin_task table) through the plugin manager and
 // reports outcomes back to provider accounts / audit.

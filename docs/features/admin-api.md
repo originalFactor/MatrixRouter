@@ -86,7 +86,9 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 - `protocols` 为默认协议顺序（`chat`/`responses`/`messages`，兼容旧名 `openai_chat`/`openai_responses`/`anthropic_messages`），空数组时继承全局默认 `chat,responses,messages`。
 - `models` 为模型过滤数组：字符串或 `{"name":"alias","upstream":"upstream-model"}`；空数组表示不限制；非空时限制路由并参与 `/v1/models` 聚合（按生效密钥/供应商模型去重排序）。
 - `config` 为层级覆盖对象（`headers`/`capabilities`/`model_mapping`/`timeouts`/`retry`/`compaction`），深度合并到模板层之上；其中 `capabilities` 仅承载 `models` 白名单与参考性 `max_context_tokens`，旧功能开关忽略。
-- `task_config` 用于插件（签到/余额）任务配置，形如 `{"sidecar":{"checkin":{"enabled":true,"interval_minutes":1440,"url":"https://...","method":"POST","headers":{},"body":{},"response_path":"data.checkin","scale":1}}}`（`balance` 同构，也兼容平铺 `task_config.checkin`；旧 `nonsecret_config` 作为兼容回退读取）。`enabled=true` 时由插件任务调度器按 `interval_minutes` 自动入队，否则仅能手动 `POST .../tasks`。字段见 `docs/features/plugins-quickjs.md`。
+- `GET /api/provider-accounts` 同时返回 `task_forms[任务类型][插件 ID]`。含 `fields` 的插件支持表单绑定，字段定义见 [QuickJS 插件说明](plugins-quickjs.md)。
+- 账户创建和更新时可传 `"task_config":{"checkin":{"plugin_id":"checkin-demo","credentials":{"authorization":"Bearer …"},"enabled":true,"interval_minutes":1440}}`。余额任务使用 `balance`。同一绑定下，空字符串或省略字段会保留已保存值，传 `null` 可删除可选凭据。响应中的 `configured_credentials` 仅列出已保存字段名。提交 `task_config` 会整体替换任务配置，省略某项任务即可解除该项绑定。
+- 手动执行只需提交 `type`，指定冲突的 `plugin_id` 返回 400。定时任务使用相同的绑定，默认间隔为 360 分钟。旧版 URL 任务仍支持平铺和 `sidecar` 结构。
 - `priority` 缺省 100（数值越小优先级越高），`weight` 缺省 1，`status` 缺省 `active`（另有 `disabled`）。
 - 旧形态转换：`template_id` → `template_ids` 单项；`endpoint` → 单元素 `base_urls`（`endpoint` 优先于模板旧 `base_url`）；旧模板的 `protocol`/`base_url`/`auth_style`/`model_mapping`/`capabilities.models` 会复制到供应商字段。PATCH 使用旧 `template_id` 切换模板时同样转换差异字段与模型列表。
 

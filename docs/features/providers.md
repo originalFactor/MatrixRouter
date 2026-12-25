@@ -45,7 +45,7 @@ Global（配置 + 运行时压缩设置）
 | `auth_style` | 鉴权头风格：`bearer`（默认）或 `x-api-key` |
 | `protocols` | 默认协议顺序（`chat` / `responses` / `messages`，亦接受旧名 `openai_chat` 等）；空时继承全局默认 `chat,responses,messages` |
 | `models` | 模型列表 JSON 数组：字符串或 `{"name":"alias","upstream":"upstream-model"}`；空数组表示不限制；非空时仅匹配列表（含别名映射）并参与 `/v1/models` 聚合 |
-| `task_config` | 插件签到/余额任务配置（URL/方法/headers/body/`response_path`/`scale` 等，见 `plugins-quickjs.md`）；兼容旧 `nonsecret_config` |
+| `task_config` | 签到和余额任务分别绑定 `plugin_id`，按插件表单填写 `credentials`，可设置定时执行；兼容旧 `nonsecret_config` |
 | `config` | 层级覆盖配置 JSON（`headers`、`capabilities`、`model_mapping`、`timeouts`、`retry`、`compaction`），深度合并到模板层之上 |
 | `priority` | 优先级，数值越小越优先，默认 100 |
 | `weight` | 权重，默认 1；与密钥权重相乘作为加权随机权重 |

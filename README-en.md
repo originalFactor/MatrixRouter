@@ -71,10 +71,10 @@ Features:
 - **Prepaid wallet accounting** — integer micro-unit money, append-only ledger and idempotent terminal settlement.
 - **Persistent sessions and auto compaction** — stateful and stateless requests are both recorded; compaction is triggered solely by IR item count with a four-level fallback chain (Responses compaction trigger, `/responses/compact`, cross-provider summary model, local pack), persistent cache and manual compaction; session commit runs in a SQLite savepoint so it cannot lose billing.
 - **Provider key pool** — layered config (global < templates < provider < key; templates hold common config while providers/keys override protocols, models, `base_urls` and auth style); `/v1/models` aggregates effective models; AES-256-GCM encrypted keys, health tracking, priority/direct-protocol/failure/weighted routing, cooldowns, 404/405 protocol-level isolation and bounded pre-commit retries.
-- **QuickJS plugins** — embedded quickjs-ng tier-2 plugin runtime (check-in example `plugins/examples/checkin-demo`) sharing the unified extension interface and capability grants with native ABI v1 plugins; the Node sidecar process was removed.
+- **QuickJS plugins** — embedded quickjs-ng tier-2 plugin runtime (check-in example `plugins/examples/checkin-demo`) sharing the unified extension interface and capability grants with native ABI v1 plugins; the Node sidecar process was removed. Choose a plugin for each provider account’s check-in and balance tasks, then fill in its credential form. Save the account to run tasks manually or on a schedule. See the [plugin tutorial](docs/tutorials/08-quickjs-plugin.md).
 - **Native plugins** — in-process C ABI v1 plugins with capability flags, allowlist/SHA-256 checks and synchronous hooks.
 - **SMTP and email registration** — libcurl (OpenSSL backend) asynchronous SMTP delivery queue, admin test-mail endpoint and open email-verification registration (disabled by default; domain allowlist, expiry and rate limits).
-- **Embedded admin console** — Vue 3 SPA served at the root path (`/dashboard`) with 24-hour charts.
+- **Embedded admin console** — Vue 3 SPA served at the root path (`/dashboard`) with 24-hour charts. On desktop, global error notifications appear in the lower-right corner of the viewport.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 

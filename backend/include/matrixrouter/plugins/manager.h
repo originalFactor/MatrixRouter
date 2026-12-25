@@ -86,6 +86,7 @@ struct PluginTaskContext {
   std::string taskType;
   std::string accountId;
   std::string providerKeyId;
+  Json::Value credentials;
   std::string providerKey; // decrypted provider API key for this task (never logged)
   std::string authStyle;
   Json::Value requestSnapshot = Json::Value(Json::objectValue);
@@ -179,6 +180,8 @@ class PluginManager {
   // ---- Plugin tasks (phase 1, replaces sidecar) --------------------------
   // Runs a plugin task on the plugin's JS worker thread; returns the outcome.
   PluginTaskOutcome runPluginTask(const PluginTaskContext& ctx);
+  // Loaded handlers by task type and plugin ID, including registered fields.
+  Json::Value taskForms() const;
   // Returns true when some loaded plugin can handle plugin tasks (exports
   // onPluginTask) or explicitly handles the task type.
   bool hasTaskHandler(const std::string& taskType) const;

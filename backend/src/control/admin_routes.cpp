@@ -194,11 +194,16 @@ void applyAccountBody(const Json::Value& body, ProviderAccount& a, bool creating
   if (hasField(body, "auth_style")) a.authStyle = reqStr(body, "auth_style");
   if (hasField(body, "protocols")) a.protocols = reqStringArray(body, "protocols");
   if (hasField(body, "models")) a.modelsJson = jsonFieldToStr(body, "models", "[]");
+  const auto previousTasks = a.taskConfigJson;
   bool taskProvided = hasField(body, "task_config");
   if (taskProvided) a.taskConfigJson = jsonFieldToStr(body, "task_config", "{}");
   if (hasField(body, "nonsecret_config")) {
     a.nonsecretConfigJson = jsonFieldToStr(body, "nonsecret_config", "{}");
     if (!taskProvided) a.taskConfigJson = a.nonsecretConfigJson;
+  }
+  if (taskProvided || hasField(body, "nonsecret_config")) {
+    if (creating) a.id = newId();
+    prepareTaskConfig(appState(), a, previousTasks);
   }
   if (hasField(body, "config")) a.configJson = jsonFieldToStr(body, "config", a.configJson);
   if (creating || hasField(body, "priority"))
@@ -1453,6 +1458,7 @@ void registerAdminProviderRoutes() {
           arr.append(aj);
         }
         out["accounts"] = arr;
+        if (state.plugins) out["task_forms"] = state.plugins->taskForms();
         reply(jsonResponse(200, out));
       },
       {drogon::Get});

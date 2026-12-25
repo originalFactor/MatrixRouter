@@ -73,10 +73,10 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - **预付钱包计费** — 整数微单位金额、只追加账本和幂等的终态结算。
 - **持久会话与自动压缩** — 有状态/无状态请求均记录会话；压缩仅按 IR item 数量触发，支持四级降级链（Responses compaction trigger、`/responses/compact`、跨供应商摘要模型、pack 兜底）、持久化缓存与手动压缩；会话提交在 SQLite SAVEPOINT 中执行，因此不会丢失计费。
 - **供应商密钥池** — 全局 < 模板 < 供应商 < 密钥分层配置（模板只保存公共配置，供应商/密钥可覆盖协议、模型、`base_urls` 与鉴权方式）；`/v1/models` 按生效模型聚合；AES-256-GCM 加密密钥、健康状态追踪、按优先级/直连协议/连续失败/加权随机选路、冷却、404/405 协议级隔离与提交前有界重试。
-- **QuickJS 插件** — 内嵌 quickjs-ng 二级插件运行时（签到头示例 `plugins/examples/checkin-demo`），与原生 ABI v1 插件共享统一扩展接口与能力授权；Node sidecar 进程已删除。
+- **QuickJS 插件** — 内嵌 quickjs-ng 二级插件运行时（签到示例 `plugins/examples/checkin-demo`），与原生 ABI v1 插件共享统一扩展接口与能力授权；Node sidecar 进程已删除。 在供应商账户中为签到和余额查询分别选择插件，按插件注册的表单填写凭据。保存后可手动执行或设置定时间隔。详见[签到与余额插件教程](docs/tutorials/08-quickjs-plugin.md)。
 - **原生插件** — 进程内 C ABI v1 插件，支持能力位、allowlist/SHA-256 校验与同步钩子。
 - **SMTP 与邮箱注册** — 基于 libcurl（OpenSSL 后端）的异步 SMTP 发件队列、管理员测试邮件与邮箱验证码注册（默认关闭，支持域名白名单、过期与限流）。
-- **内嵌管理后台** — 在根路径（`/dashboard`）提供的 Vue 3 SPA，包含 24 小时统计图表。
+- **内嵌管理后台** — 在根路径（`/dashboard`）提供的 Vue 3 SPA，包含 24 小时统计图表。桌面端的全局错误提示悬浮在窗口右下角。
 
 <p align="right">(<a href="#readme-top">返回顶部</a>)</p>
 

@@ -3639,7 +3639,8 @@ bool PluginJsRuntime::callExportWithSecret(const std::string& name,
                                            const std::string& authSecret, Json::Value& outJson,
                                            std::string& errorCode, std::string& errorMessage,
                                            int timeoutMs, std::vector<std::string> authSecretHosts,
-                                           std::vector<std::string> authSecretSchemes) {
+                                           std::vector<std::string> authSecretSchemes,
+                                           const Json::Value& credentials) {
   if (impl_) impl_->policyInCall.store(true);
   errorCode.clear();
   errorMessage.clear();
@@ -3680,6 +3681,23 @@ bool PluginJsRuntime::callExportWithSecret(const std::string& name,
   std::vector<JSValue> argv;
   argv.reserve(args.size());
   for (const auto& a : args) argv.push_back(jsonToJs(ctx, a));
+  if (credentials.isObject() && !argv.empty() && JS_IsObject(argv[0])) {
+    JSValue refs = JS_NewObjectProto(ctx, JS_NULL);
+    for (const auto& key : credentials.getMemberNames()) {
+      JSValue ref = impl_->newSecretRef(ctx, credentials[key].asString(),
+                                        authSecretHosts, authSecretSchemes, true);
+      if (JS_IsException(ref) || JS_SetPropertyStr(ctx, refs, key.c_str(), ref) < 0) {
+        JS_FreeValue(ctx, refs);
+        for (auto& value : argv) JS_FreeValue(ctx, value);
+        JS_FreeValue(ctx, fn);
+        clearPendingException(ctx);
+        endDeadline(impl_.get(), prev);
+        errorCode = "task_credentials_unavailable";
+        return false;
+      }
+    }
+    JS_SetPropertyStr(ctx, argv[0], "credentials", refs);
+  }
   if (!authSecret.empty() && !argv.empty() && JS_IsObject(argv[0])) {
     // Hosts derived from task target URLs are exact bindings (host or
     // host:port), never patterns: a "*" / ".com" target must fail closed.

@@ -3249,7 +3249,8 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
       const std::string url = snapshot[key].asString();
       if (parseHttpUrl(url, scheme, host, port, path, err) && !host.empty()) {
         std::string bind = host;
-        if (hasExplicitPort(url)) bind = host + ":" + std::to_string(port);
+        if (ctx.credentials.isObject() || hasExplicitPort(url))
+          bind = host + ":" + std::to_string(port);
         if (std::find(authHosts.begin(), authHosts.end(), bind) == authHosts.end()) {
           authHosts.push_back(bind);
         }
@@ -3259,7 +3260,7 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   addAuthHost(ctx.requestSnapshot);
   // Fail closed: a task whose snapshot exposes no parseable target host must
   // not let the provider key travel anywhere in the plugin allowlist.
-  if (authHosts.empty() && !authValue.empty()) {
+  if (authHosts.empty() && (!authValue.empty() || !ctx.credentials.empty())) {
     // Sentinel that can never match a real host (the '*' host is rejected by
     // the binding matcher below, and this name is not a valid host).
     authHosts.push_back("__auth_host_required__");
@@ -3278,18 +3279,18 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   std::string taskType = ctx.taskType;
   Json::Value taskArg = arg;
   bool ran = prov->worker->run(
-      [prov, authValue, taskArg, taskType, timeoutMs, box, authHosts]() {
+      [prov, authValue, taskArg, taskType, timeoutMs, box, authHosts, credentials = ctx.credentials]() {
         Json::Value arg = taskArg;
         auto rt = prov->jsRuntime();
         if (!rt) return;
         TaskBox tb;
         if (rt->hasExport("onPluginTask")) {
           tb.ok = rt->callExportWithSecret("onPluginTask", {arg}, authValue, tb.out,
-                                           tb.errCode, tb.errMsg, timeoutMs, authHosts);
+                                           tb.errCode, tb.errMsg, timeoutMs, authHosts, {}, credentials);
         } else if (rt->hasExport(taskType)) {
           tb.ok = rt->callExportWithSecret(taskType, {arg, prov->lifecycleJson()},
                                            authValue, tb.out, tb.errCode, tb.errMsg,
-                                           timeoutMs, authHosts);
+                                           timeoutMs, authHosts, {}, credentials);
         } else {
           tb.errCode = "plugin_task_unavailable";
           tb.errMsg = "plugin does not export onPluginTask or checkin/balance";
@@ -3337,32 +3338,51 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
 }
 
 std::string PluginManager::taskPluginId(const std::string& taskType) const {
+  const auto ids = taskForms()[taskType].getMemberNames();
+  return ids.size() == 1 ? ids.front() : std::string();
+}
+
+Json::Value PluginManager::taskForms() const {
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
-  std::string found;
-  int count = 0;
-  for (auto& p : impl_->jsProviders) {
+  Json::Value forms(Json::objectValue);
+  for (const auto& p : impl_->jsProviders) {
     auto rt = p->jsRuntime();
-    if (!p->loaded.load() || !rt) continue;
-    if (rt->hasExport("onPluginTask") || rt->hasExport(taskType)) {
-      found = p->descInfo.id;
-      ++count;
+    if (!p->loaded.load() || p->stopping.load() || !rt) continue;
+    const auto& manifest = p->pkg.manifest;
+    for (const char* type : {"checkin", "balance"}) {
+      if (!rt->hasExport("onPluginTask") && !rt->hasExport(type)) continue;
+      Json::Value entry(Json::objectValue);
+      entry["name"] = p->descInfo.displayName;
+      if (manifest["task_forms"].isObject()) {
+        const auto& fields = manifest["task_forms"][type];
+        if (!fields.isArray() || fields.size() > 32) continue;
+        std::set<std::string> names;
+        bool valid = true;
+        for (const auto& field : fields) {
+          const auto name = field.isObject() ? jsonString(field, "name") : "";
+          if (name.empty() || name.size() > 64 || name == "__proto__" ||
+              name == "constructor" || name == "prototype" ||
+              name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos ||
+              !names.insert(name).second || jsonString(field, "label").empty() ||
+              (field.isMember("placeholder") && !field["placeholder"].isString()) ||
+              (field.isMember("required") && !field["required"].isBool())) {
+            valid = false;
+            break;
+          }
+        }
+        if (!valid) continue;
+        entry["fields"] = fields;
+      } else if (manifest.isMember("task_forms")) {
+        continue;
+      }
+      forms[type][p->descInfo.id] = entry;
     }
   }
-  return count == 1 ? found : std::string();
+  return forms;
 }
 
 bool PluginManager::hasTaskHandler(const std::string& taskType) const {
-  (void)taskType;
-  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
-  for (auto& p : impl_->jsProviders) {
-    auto rt = p->jsRuntime();
-    if (!p->loaded.load() || !rt) continue;
-    if (rt->hasExport("onPluginTask") || rt->hasExport("checkin") ||
-        rt->hasExport("balance")) {
-      return true;
-    }
-  }
-  return false;
+  return !taskForms()[taskType].empty();
 }
 
 void PluginManager::runDueTimers() {

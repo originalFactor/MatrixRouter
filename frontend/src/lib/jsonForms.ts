@@ -1273,7 +1273,15 @@ export const routingConfigCodec: JsonCodec<RoutingConfigForm, JsonObject> = {
 
 export type TaskType = "checkin" | "balance";
 
+export type TaskForms = Partial<Record<TaskType, Record<string, {
+  name: string;
+  fields?: Array<{ name: string; label: string; required?: boolean; placeholder?: string }>;
+}>>>;
+
 export interface TaskActionForm {
+  pluginId: string;
+  credentials: Record<string, string>;
+  configured: string[];
   present: boolean;
   enabled: boolean;
   enabledPresent: boolean;
@@ -1304,6 +1312,9 @@ export interface TaskConfigForm {
 
 export function defaultTaskActionForm(): TaskActionForm {
   return {
+    pluginId: "",
+    credentials: {},
+    configured: [],
     present: false,
     enabled: false,
     enabledPresent: false,
@@ -1341,8 +1352,14 @@ function taskActionFromJson(value: unknown): TaskActionForm {
   const action = defaultTaskActionForm();
   if (!isPlainObject(value)) return action;
   action.present = true;
+  if (typeof value.plugin_id === "string") action.pluginId = value.plugin_id;
+  if (Array.isArray(value.configured_credentials))
+    action.configured = value.configured_credentials.filter((key): key is string => typeof key === "string");
   for (const [key, raw] of Object.entries(value)) {
     switch (key) {
+      case "plugin_id":
+      case "configured_credentials":
+        break;
       case "enabled":
         if (typeof raw === "boolean") {
           action.enabled = raw;
@@ -1404,6 +1421,12 @@ function taskActionFromJson(value: unknown): TaskActionForm {
 
 export function taskActionToJson(action: TaskActionForm): JsonObject {
   const out = cloneJson(action.unknown);
+  if (action.pluginId) {
+    out.plugin_id = action.pluginId;
+    if (action.configured.length) out.configured_credentials = [...action.configured];
+    const entries = Object.entries(action.credentials).filter(([, value]) => value !== "");
+    if (entries.length) out.credentials = Object.fromEntries(entries);
+  }
   if (action.enabledPresent || action.enabled) out.enabled = action.enabled;
   const intervalText = String(action.interval_minutes ?? "").trim();
   if (intervalText !== "") {
@@ -1440,6 +1463,7 @@ export function taskActionToJson(action: TaskActionForm): JsonObject {
 
 export function validateTaskAction(action: TaskActionForm): Record<string, string> {
   const out: Record<string, string> = {};
+  if (action.enabled && !action.pluginId && !action.url) out.plugin_id = t("providers.task.select");
   if (action.url !== "") {
     const err = validateUrlValue(action.url, false);
     if (err) out.url = err;

@@ -51,6 +51,14 @@ function buildAuthHeader(task, req, headers) {
 export async function onPluginTask(task) {
   log.info(`plugin task ${task.task_type} for account ${task.account_id}`);
   const req = task.request && typeof task.request === "object" ? task.request : {};
+  if (task.credentials?.authorization) {
+    const base = req.template_base_url.replace(/\/+$/, "");
+    req.url = base + "/" + task.task_type;
+    if (task.task_type === "balance") {
+      req.response_path = "data.balance";
+      req.scale = 1000000;
+    }
+  }
   const url = req.url;
   if (typeof url !== "string" || !/^https?:\/\//i.test(url)) {
     return { ok: false, retryable: false, httpStatus: 0, error: "task request url is invalid" };
@@ -66,7 +74,10 @@ export async function onPluginTask(task) {
   // that fetch() resolves into the header; the plaintext never enters JS.
   const authStyle = req.auth_style || task.auth_style || "bearer";
   if (!hasHeader(headers, "authorization") && !hasHeader(headers, "x-api-key")) {
-    if (task.auth_value) {
+    if (task.credentials?.authorization) {
+      headers.authorization = task.credentials.authorization;
+      if (task.credentials.cookie) headers.cookie = task.credentials.cookie;
+    } else if (task.auth_value) {
       if (authStyle === "x-api-key") headers["x-api-key"] = task.auth_value;
       else headers["authorization"] = task.auth_value;
     } else {
@@ -202,8 +213,6 @@ registerFrontend({
   assetsDir: "web",
 });
 
-// Scheduled balance probe every 5 minutes: scans provider accounts with
-// nonsecret_config.sidecar.balance.url and stores the last observation.
 export const onLog = (event) => {
   log.debug(`plugin log ${event.level}: ${event.message}`);
 };

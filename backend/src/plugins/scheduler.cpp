@@ -25,9 +25,38 @@ std::optional<ProviderKey> firstActiveKey(AppState& state, const std::string& ac
   return std::nullopt;
 }
 
-std::string firstActiveKeyId(AppState& state, const std::string& accountId) {
-  auto key = firstActiveKey(state, accountId);
-  return key ? key->id : std::string();
+const Json::Value& taskRoot(const Json::Value& config) {
+  return config.isObject() && config["sidecar"].isObject() ? config["sidecar"] : config;
+}
+
+std::string credentialContext(const std::string& account, const std::string& type,
+                              const std::string& plugin) {
+  return "provider_task:" + account + ":" + type + ":" + plugin;
+}
+
+Json::Value readCredentials(AppState& state, const Json::Value& action,
+                            const std::string& context) {
+  Json::Value values(Json::objectValue);
+  if (action.isObject() && action["_sealed"].isString()) {
+    if (!tryParseJson(state.masterKey->decrypt(action["_sealed"].asString(), context), values) ||
+        !values.isObject()) throw ApiError(500, "task_credentials_invalid", "Invalid credentials");
+  }
+  return values;
+}
+
+void validateCredentials(const Json::Value& fields, const Json::Value& values) {
+  if (!fields.isArray())
+    throw ApiError(400, "plugin_task_unavailable", "Plugin has no form for this task");
+  for (const auto& field : fields) {
+    auto name = field["name"].asString();
+    if (jsonBool(field, "required", false) && trim(jsonString(values, name.c_str())).empty())
+      throw ApiError(400, "credential_required", "Required credential: " + name);
+  }
+  for (const auto& name : values.getMemberNames()) {
+    if (std::none_of(fields.begin(), fields.end(), [&](const auto& field) {
+          return field["name"].asString() == name;
+        })) throw ApiError(400, "invalid_credential", "Unknown task credential");
+  }
 }
 
 // Builds the task payload snapshot from an account's task_config (new model;
@@ -186,6 +215,74 @@ void applyTaskOutcome(AppState& state, const PluginTask& task, const PluginTaskO
 
 } // namespace
 
+void prepareTaskConfig(AppState& state, ProviderAccount& account,
+                       const std::string& previousConfig) {
+  Json::Value cfg, old, legacy;
+  if (!tryParseJson(account.taskConfigJson, cfg) || !cfg.isObject())
+    throw ApiError(400, "invalid_argument", "Expected task_config object");
+  tryParseJson(previousConfig, old);
+  tryParseJson(account.nonsecretConfigJson, legacy);
+  const auto& previous = taskRoot(old);
+  bool migratedLegacy = false;
+  const auto forms = state.plugins ? state.plugins->taskForms() : Json::Value(Json::objectValue);
+  for (const char* type : {"checkin", "balance"}) {
+    for (const auto* root : {&legacy, legacy.isObject() && legacy.isMember("sidecar")
+                                         ? &legacy["sidecar"] : nullptr}) {
+      if (root && root->isObject() && (*root)[type].isObject() &&
+          ((*root)[type].isMember("credentials") || (*root)[type].isMember("_sealed")))
+        throw ApiError(400, "invalid_argument", "Use task_config for credentials");
+    }
+    for (auto* root : {&cfg, cfg.isMember("sidecar") ? &cfg["sidecar"] : nullptr}) {
+      if (!root || !root->isObject() || !root->isMember(type)) continue;
+      auto& action = (*root)[type];
+      if (!action.isObject()) continue;
+      action.removeMember("_sealed");
+      action.removeMember("_binding");
+      action.removeMember("configured_credentials");
+      if (!action.isMember("plugin_id") && !action.isMember("credentials")) continue;
+      const auto plugin = jsonString(action, "plugin_id");
+      if (plugin.empty() || root != &taskRoot(cfg))
+        throw ApiError(400, "plugin_id_required", "Select a task plugin");
+      if ((action.isMember("enabled") && !action["enabled"].isBool()) ||
+          (action.isMember("interval_minutes") &&
+           (!action["interval_minutes"].isInt() || action["interval_minutes"].asInt() < 1)))
+        throw ApiError(400, "invalid_argument", "Invalid task schedule");
+      // Retire the corresponding fallback so removing a binding cannot
+      // silently re-enable a legacy scheduled request.
+      if (legacy.isObject()) {
+        Json::Value removed;
+        if (legacy.removeMember(type, &removed)) migratedLegacy = true;
+        if (legacy.isMember("sidecar") && legacy["sidecar"].isObject() &&
+            legacy["sidecar"].removeMember(type, &removed)) migratedLegacy = true;
+      }
+      const auto& prior = previous[type];
+      bool same = jsonString(prior, "plugin_id") == plugin;
+      const auto context = credentialContext(account.id, type, plugin);
+      auto values = same ? readCredentials(state, prior, context) : Json::Value(Json::objectValue);
+      Json::Value input;
+      if (action.removeMember("credentials", &input)) {
+        if (!input.isObject()) throw ApiError(400, "invalid_credential", "Expected credentials object");
+        for (const auto& name : input.getMemberNames()) {
+          const auto& value = input[name];
+          if (value.isNull()) values.removeMember(name);
+          else if (!value.isString() || value.asString().find_first_of("\r\n\0", 0, 3) != std::string::npos)
+            throw ApiError(400, "invalid_credential", "Expected single-line credential");
+          else if (!value.asString().empty()) values[name] = value;
+        }
+      }
+      const auto& fields = forms[type][plugin]["fields"];
+      if (!same || !input.empty() || fields.isArray()) validateCredentials(fields, values);
+      action["_binding"] = same && input.empty() && prior["_binding"].isString()
+                               ? prior["_binding"].asString() : newId();
+      action["_sealed"] = state.masterKey->encrypt(dumpJson(values), context);
+      action["configured_credentials"] = Json::Value(Json::arrayValue);
+      for (const auto& name : values.getMemberNames()) action["configured_credentials"].append(name);
+    }
+  }
+  if (migratedLegacy) account.nonsecretConfigJson = dumpJson(legacy);
+  account.taskConfigJson = dumpJson(cfg);
+}
+
 std::string enqueuePluginTask(AppState& state, const std::string& accountId,
                               const std::string& type, const std::string& actorId,
                               const std::string& customIdempotencyKey,
@@ -195,38 +292,45 @@ std::string enqueuePluginTask(AppState& state, const std::string& accountId,
   }
   auto account = state.providers->getAccount(accountId);
   if (!account) throw ApiError(404, "account_not_found", "Provider account not found");
-  auto tpl = state.providers->getTemplate(account->templateId);
-  if (!tpl) throw ApiError(404, "template_not_found", "Provider template not found");
-  std::string keyId = firstActiveKeyId(state, accountId);
-  if (keyId.empty()) {
-    throw ApiError(400, "provider_key_required", "Provider account has no active key");
-  }
-  if (!state.plugins || !state.plugins->hasTaskHandler(type)) {
-    throw ApiError(404, "plugin_task_unavailable",
-                   "No plugin is loaded that can handle plugin tasks");
-  }
-  Json::Value snapshot = buildTaskPayload(state, *account, *tpl, type);
-  std::string targetPlugin = pluginId;
-  if (targetPlugin.empty()) {
-    // No implicit fallback: the task must name the plugin that will receive the
-    // account's provider key. When exactly one plugin can handle the task type
-    // it is inferred; otherwise the caller must pass pluginId explicitly.
-    targetPlugin = state.plugins->taskPluginId(type);
-    if (targetPlugin.empty()) {
-      throw ApiError(400, "plugin_id_required",
-                     "Multiple plugins handle plugin tasks; specify plugin_id");
-    }
+  if (!state.plugins || !state.plugins->hasTaskHandler(type))
+    throw ApiError(404, "plugin_task_unavailable", "No handler for this task");
+  Json::Value cfg;
+  tryParseJson(account->taskConfigJson, cfg);
+  const auto& action = taskRoot(cfg)[type];
+  auto targetPlugin = jsonString(action, "plugin_id");
+  Json::Value snapshot(Json::objectValue);
+  if (!targetPlugin.empty()) {
+    if (!pluginId.empty() && pluginId != targetPlugin)
+      throw ApiError(400, "plugin_mismatch", "Task is bound to a different plugin");
+    const auto forms = state.plugins->taskForms();
+    if (!forms[type][targetPlugin]["fields"].isArray() || !action["_binding"].isString())
+      throw ApiError(400, "plugin_task_unavailable", "Configured task plugin unavailable");
+    snapshot["binding_id"] = action["_binding"];
+    snapshot["template_base_url"] = redactUrlForPlugin(
+        account->baseUrls.empty() ? account->endpoint : account->baseUrls.front());
+  } else {
+    auto tpl = state.providers->getTemplate(account->templateId);
+    if (!tpl) throw ApiError(404, "template_not_found", "Provider template not found");
+    snapshot = buildTaskPayload(state, *account, *tpl, type);
+    if (jsonString(snapshot, "provider_key_id").empty())
+      throw ApiError(400, "provider_key_required", "Provider account has no active key");
+    targetPlugin = pluginId.empty() ? state.plugins->taskPluginId(type) : pluginId;
+    if (targetPlugin.empty())
+      throw ApiError(400, "plugin_id_required", "Specify plugin_id");
+    if (!state.plugins->taskForms()[type].isMember(targetPlugin))
+      throw ApiError(400, "plugin_task_unavailable", "Unsupported plugin task");
   }
   std::string idem = type + ":" + accountId + ":" +
                      (customIdempotencyKey.empty() ? newId() : customIdempotencyKey);
-  // PluginTaskStore lives in PluginManager's Impl; expose via appState helper.
   std::string taskId = state.pluginTasks->enqueue(targetPlugin, accountId, type, idem,
                                                   dumpJson(snapshot), nowIso(),
                                                   state.cfg.plugins.max_task_attempts);
   Json::Value detail(Json::objectValue);
   detail["type"] = type;
   detail["account_id"] = accountId;
-  state.audit->record("admin", actorId.empty() ? "admin" : actorId, "plugin_task_enqueued",
+  detail["plugin_id"] = targetPlugin;
+  state.audit->record(actorId.empty() ? "system" : "admin",
+                      actorId.empty() ? "scheduler" : actorId, "plugin_task_enqueued",
                       "plugin_task", taskId, dumpJson(detail));
   return taskId;
 }
@@ -264,8 +368,26 @@ void runPluginTaskScheduler(AppState& state) {
     }
     PluginTaskOutcome outcome;
     try {
+      if (ctx.requestSnapshot.isMember("binding_id")) {
+        auto account = state.providers->getAccount(ctx.accountId);
+        Json::Value config;
+        if (!account || !tryParseJson(account->taskConfigJson, config) || !config.isObject())
+          throw ApiError(400, "task_changed", "Task account unavailable");
+        const auto& action = taskRoot(config)[ctx.taskType];
+        const auto url = account->baseUrls.empty() ? account->endpoint : account->baseUrls.front();
+        if (jsonString(action, "plugin_id") != ctx.pluginId ||
+            action["_binding"] != ctx.requestSnapshot["binding_id"] ||
+            redactUrlForPlugin(url) != jsonString(ctx.requestSnapshot, "template_base_url"))
+          throw ApiError(400, "task_changed", "Task binding changed");
+        ctx.credentials = readCredentials(state, action,
+            credentialContext(ctx.accountId, ctx.taskType, ctx.pluginId));
+        const auto forms = state.plugins->taskForms();
+        validateCredentials(forms[ctx.taskType][ctx.pluginId]["fields"], ctx.credentials);
+      }
       // Executes on the plugin's JS worker thread (blocking wait here).
       outcome = state.plugins->runPluginTask(ctx);
+    } catch (const ApiError& e) {
+      outcome.error = e.code;
     } catch (const std::exception& e) {
       outcome.ok = false;
       outcome.retryable = true;
@@ -281,11 +403,8 @@ void runPluginTaskScheduler(AppState& state) {
     }
   }
 
-  // 2. Periodic account scanning: enqueue tasks from nonsecret_config's
-  //    checkin/balance config with interval_minutes bucket de-duplication
-  //    (same rule the removed sidecar scheduler used).
+  // 2. Use the same plugin selection and validation for scheduled runs.
   if (!state.cfg.plugins.enabled) return;
-  std::string now = nowIso();
   int64_t nowMs = mr::nowMs();
   for (const auto& account : state.providers->listAccounts()) {
     if (account.status != "active") continue;
@@ -293,11 +412,11 @@ void runPluginTaskScheduler(AppState& state) {
     if (!tryParseJson(account.taskConfigJson, cfg) || !cfg.isObject() || cfg.empty()) {
       if (!tryParseJson(account.nonsecretConfigJson, cfg) || !cfg.isObject()) continue;
     }
-    const Json::Value* sc = cfg["sidecar"].isObject() ? &cfg["sidecar"] : &cfg;
+    const auto& root = taskRoot(cfg);
     for (const std::string taskType : {"checkin", "balance"}) {
-      const Json::Value& typeCfg = (*sc)[taskType];
+      const auto& typeCfg = root[taskType];
       if (!typeCfg.isObject() || !jsonBool(typeCfg, "enabled", false) ||
-          !typeCfg["url"].isString()) {
+          (!typeCfg["url"].isString() && !typeCfg["plugin_id"].isString())) {
         continue;
       }
       int intervalMinutes = static_cast<int>(jsonInt64(typeCfg, "interval_minutes", 0));
@@ -311,38 +430,16 @@ void runPluginTaskScheduler(AppState& state) {
           already = true;
           break;
         }
-        if (t.idempotencyKey.find(":" + std::to_string(bucket)) != std::string::npos) {
+        if (t.idempotencyKey == taskType + ":" + account.id + ":" + std::to_string(bucket)) {
           already = true;
           break;
         }
       }
       if (already) continue;
-      auto tpl = state.providers->getTemplate(account.templateId);
-      if (!tpl) continue;
-      if (firstActiveKeyId(state, account.id).empty()) continue;
-      Json::Value snapshot;
       try {
-        snapshot = buildTaskPayload(state, account, *tpl, taskType);
-      } catch (const std::exception&) {
-        continue;
-      }
-      // The task must name the plugin that will receive the account's provider
-      // key; when exactly one plugin handles the task type it is inferred,
-      // otherwise the periodic scan skips (no implicit fallback).
-      std::string targetPlugin = state.plugins ? state.plugins->taskPluginId(taskType)
-                                               : std::string();
-      if (targetPlugin.empty()) continue;
-      std::string idem = taskType + ":" + account.id + ":" + std::to_string(bucket);
-      try {
-        std::string taskId = state.pluginTasks->enqueue(targetPlugin, account.id, taskType,
-                                                        idem, dumpJson(snapshot), now, 5);
-        Json::Value detail(Json::objectValue);
-        detail["type"] = taskType;
-        detail["account_id"] = account.id;
-        state.audit->record("system", "scheduler", "plugin_task_enqueued", "plugin_task", taskId,
-                            dumpJson(detail));
+        enqueuePluginTask(state, account.id, taskType, "", std::to_string(bucket));
       } catch (const ApiError&) {
-        // duplicate bucket task already exists
+        // Duplicate bucket or unavailable task configuration.
       }
     }
   }
