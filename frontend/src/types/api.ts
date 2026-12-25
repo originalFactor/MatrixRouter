@@ -135,6 +135,13 @@ export interface SessionDetail {
   };
 }
 
+export type ProviderDefaults = Pick<ProviderTemplate, "timeouts" | "retry" | "compaction">;
+
+export interface ProviderTemplateList {
+  templates: ProviderTemplate[];
+  defaults?: ProviderDefaults;
+}
+
 export interface ProviderTemplate {
   id: string;
   name: string;

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { inheritPlaceholder } from "../lib/providerDefaults";
+import type { JsonObject } from "../types/api";
 import { t } from "../i18n";
 import { validateRetry, type RetryForm } from "../lib/jsonForms";
 import { Input } from "@/components/ui/input";
@@ -7,6 +9,7 @@ import { Label } from "@/components/ui/label";
 
 const props = defineProps<{
   form: RetryForm;
+  inherited?: JsonObject;
   idPrefix?: string;
 }>();
 
@@ -37,7 +40,7 @@ const FIELDS: Array<{
         :min="field.min"
         :max="field.max"
         :step="field.step"
-        :placeholder="t('providers.inheritPlaceholder')"
+        :placeholder="inheritPlaceholder(inherited?.[field.key])"
         :aria-invalid="!!errors[field.key]"
       />
       <p v-if="errors[field.key]" class="text-xs text-destructive">{{ errors[field.key] }}</p>

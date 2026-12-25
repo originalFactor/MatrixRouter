@@ -3,6 +3,7 @@ import { onMounted, reactive, ref } from "vue";
 import { api, fmtTime } from "../api";
 import type { RoutingPolicy } from "../types/api";
 import { enumLabel, t, yesNo } from "../i18n";
+import { revealConfigError } from "../lib/configMenu";
 import { toast } from "../store";
 import { confirmDialog } from "../lib/confirm";
 import {
@@ -99,9 +100,10 @@ function edit(p: RoutingPolicy): void {
   form.config.load(p.config || {});
 }
 
-async function save(): Promise<void> {
+async function save(event: Event): Promise<void> {
   const fieldError = firstError([form.config.validate()]);
   if (fieldError) {
+    void revealConfigError(event);
     toast(fieldError, "error");
     return;
   }

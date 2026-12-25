@@ -74,7 +74,7 @@ Features:
 - **QuickJS plugins** — embedded quickjs-ng tier-2 plugin runtime (check-in example `plugins/examples/checkin-demo`) sharing the unified extension interface and capability grants with native ABI v1 plugins; the Node sidecar process was removed. Choose a plugin for each provider account’s check-in and balance tasks, then fill in its credential form. Save the account to run tasks manually or on a schedule. See the [plugin tutorial](docs/tutorials/08-quickjs-plugin.md).
 - **Native plugins** — in-process C ABI v1 plugins with capability flags, allowlist/SHA-256 checks and synchronous hooks.
 - **SMTP and email registration** — libcurl (OpenSSL backend) asynchronous SMTP delivery queue, admin test-mail endpoint and open email-verification registration (disabled by default; domain allowlist, expiry and rate limits).
-- **Embedded admin console** — Vue 3 SPA served at the root path (`/dashboard`) with 24-hour charts. On desktop, global error notifications appear in the lower-right corner of the viewport.
+- **Embedded admin console** — Vue 3 SPA served at the root path (`/dashboard`) with 24-hour charts. On desktop, global error notifications appear in the lower-right corner of the viewport. Settings, provider tasks and overrides, templates, and routing lists use accordion cards. Open one card per group or select its heading again to collapse it. Switching cards preserves draft input. Submitting a form reveals the first invalid configuration section.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 

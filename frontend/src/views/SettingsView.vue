@@ -1,18 +1,22 @@
 <script setup lang="ts">
+import ConfigMenu from "@/components/ConfigMenu.vue";
+import ConfigSection from "@/components/ConfigSection.vue";
 import { onMounted, reactive, ref } from "vue";
-import { CircleAlertIcon, Loader2Icon, RefreshCwIcon, SendIcon } from "@lucide/vue";
+import {
+  CircleAlertIcon,
+  Loader2Icon,
+  MailIcon,
+  RadioTowerIcon,
+  RefreshCwIcon,
+  SendIcon,
+  ShrinkIcon,
+  UserPlusIcon,
+} from "@lucide/vue";
 import { api } from "../api";
 import { t } from "../i18n";
 import { toast } from "../store";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -365,11 +369,8 @@ onMounted(loadAll);
 
 <template>
   <div class="grid gap-6">
-    <div class="flex flex-wrap items-end justify-between gap-3">
-      <div class="grid gap-1">
-        <h2 class="text-xl font-semibold tracking-tight">{{ t("settings.title") }}</h2>
-        <p class="text-sm text-muted-foreground">{{ t("settings.subtitle") }}</p>
-      </div>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <p class="text-sm text-muted-foreground">{{ t("settings.subtitle") }}</p>
       <Button variant="outline" size="sm" :disabled="loading" @click="loadAll">
         <RefreshCwIcon :class="{ 'animate-spin': loading }" />
         {{ t("common.refresh") }}
@@ -386,349 +387,347 @@ onMounted(loadAll);
       {{ t("settings.loading") }}
     </div>
 
-    <template v-else>
-      <Card>
-        <CardHeader>
-          <CardTitle>{{ t("settings.smtpTitle") }}</CardTitle>
-          <CardDescription>{{ t("settings.smtpSubtitle") }}</CardDescription>
-        </CardHeader>
-        <CardContent class="grid gap-5">
-          <div class="flex items-center gap-3">
-            <Switch id="smtp-enabled" v-model="smtp.enabled" />
-            <Label for="smtp-enabled">{{ t("settings.enabled") }}</Label>
+    <ConfigMenu v-else>
+      <ConfigSection
+        value="smtp"
+        :icon="MailIcon"
+        :title="t('settings.smtpTitle')"
+        :description="t('settings.smtpSubtitle')"
+        :enabled="smtp.enabled"
+      >
+        <div class="flex items-center gap-3">
+          <Switch id="smtp-enabled" v-model="smtp.enabled" />
+          <Label for="smtp-enabled">{{ t("settings.enabled") }}</Label>
+        </div>
+        <div class="grid gap-4 md:grid-cols-2">
+          <div class="grid gap-2">
+            <Label for="smtp-host">{{ t("settings.host") }}</Label>
+            <Input id="smtp-host" v-model="smtp.host" :placeholder="t('settings.hostPlaceholder')" />
           </div>
-          <div class="grid gap-4 md:grid-cols-2">
-            <div class="grid gap-2">
-              <Label for="smtp-host">{{ t("settings.host") }}</Label>
-              <Input id="smtp-host" v-model="smtp.host" :placeholder="t('settings.hostPlaceholder')" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="smtp-port">{{ t("settings.port") }}</Label>
-              <Input id="smtp-port" v-model.number="smtp.port" type="number" min="1" max="65535" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="smtp-security">{{ t("settings.security") }}</Label>
-              <Select v-model="smtp.security">
-                <SelectTrigger id="smtp-security" class="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="starttls">{{ t("settings.securityStarttls") }}</SelectItem>
-                  <SelectItem value="ssl">{{ t("settings.securitySsl") }}</SelectItem>
-                  <SelectItem value="none">{{ t("settings.securityNone") }}</SelectItem>
-                </SelectContent>
-              </Select>
-              <p class="text-xs text-muted-foreground">{{ t("settings.securityTlsHint") }}</p>
-            </div>
-            <div class="grid gap-2">
-              <Label for="smtp-username">{{ t("settings.username") }}</Label>
-              <Input id="smtp-username" v-model="smtp.username" autocomplete="off" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="smtp-password">{{ t("settings.password") }}</Label>
-              <Input
-                id="smtp-password"
-                v-model="smtp.password"
-                type="password"
-                autocomplete="new-password"
-                :placeholder="t('settings.passwordPlaceholder')"
-              />
-              <p v-if="smtp.password_configured" class="text-xs text-muted-foreground">
-                {{ t("settings.passwordConfigured") }}
-              </p>
-            </div>
-            <div class="grid gap-2">
-              <Label for="smtp-from-name">{{ t("settings.fromDisplayName") }}</Label>
-              <Input id="smtp-from-name" v-model="smtp.from_display_name" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="smtp-from-address">{{ t("settings.fromAddress") }}</Label>
-              <Input
-                id="smtp-from-address"
-                v-model="smtp.from_address"
-                type="email"
-                :placeholder="t('settings.fromAddressPlaceholder')"
-              />
-            </div>
-            <div class="grid gap-2">
-              <Label for="smtp-reply-to">{{ t("settings.replyTo") }}</Label>
-              <Input id="smtp-reply-to" v-model="smtp.reply_to" type="email" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="smtp-connect-timeout">{{ t("settings.connectTimeout") }}</Label>
-              <Input id="smtp-connect-timeout" v-model.number="smtp.connect_timeout_ms" type="number" min="500" max="120000" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="smtp-send-timeout">{{ t("settings.sendTimeout") }}</Label>
-              <Input id="smtp-send-timeout" v-model.number="smtp.send_timeout_ms" type="number" min="1000" max="300000" />
-            </div>
-            <div class="grid gap-2 md:col-span-2">
-              <Label for="smtp-ca-cert">{{ t("settings.caCert") }}</Label>
-              <Textarea
-                id="smtp-ca-cert"
-                v-model="smtp.ca_certificate_pem"
-                class="font-mono text-xs"
-                :placeholder="t('settings.caCertPlaceholder')"
-              />
-              <p class="text-xs text-muted-foreground">{{ t("settings.caCertHint") }}</p>
-            </div>
-            <div class="grid gap-2 md:col-span-2">
-              <div class="flex items-center gap-3">
-                <Switch id="smtp-skip-verify" v-model="smtp.insecure_tls_skip_verify" />
-                <Label for="smtp-skip-verify">{{ t("settings.skipTlsVerify") }}</Label>
-              </div>
-              <Alert v-if="smtp.insecure_tls_skip_verify" variant="destructive">
-                <CircleAlertIcon />
-                <AlertDescription>{{ t("settings.skipTlsVerifyWarning") }}</AlertDescription>
-              </Alert>
-              <p v-else class="text-xs text-muted-foreground">{{ t("settings.skipTlsVerifyWarning") }}</p>
-            </div>
+          <div class="grid gap-2">
+            <Label for="smtp-port">{{ t("settings.port") }}</Label>
+            <Input id="smtp-port" v-model.number="smtp.port" type="number" min="1" max="65535" />
           </div>
-          <div class="flex flex-wrap items-center gap-3">
-            <Button :disabled="savingSmtp" @click="saveSmtp">
-              <Loader2Icon v-if="savingSmtp" class="animate-spin" />
-              {{ t("settings.save") }}
-            </Button>
+          <div class="grid gap-2">
+            <Label for="smtp-security">{{ t("settings.security") }}</Label>
+            <Select v-model="smtp.security">
+              <SelectTrigger id="smtp-security" class="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="starttls">{{ t("settings.securityStarttls") }}</SelectItem>
+                <SelectItem value="ssl">{{ t("settings.securitySsl") }}</SelectItem>
+                <SelectItem value="none">{{ t("settings.securityNone") }}</SelectItem>
+              </SelectContent>
+            </Select>
+            <p class="text-xs text-muted-foreground">{{ t("settings.securityTlsHint") }}</p>
           </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>{{ t("settings.testTitle") }}</CardTitle>
-          <CardDescription>{{ t("settings.testSubtitle") }}</CardDescription>
-        </CardHeader>
-        <CardContent class="grid gap-4">
-          <form class="flex flex-wrap items-end gap-3" @submit.prevent="sendTest">
-            <div class="grid min-w-64 flex-1 gap-2">
-              <Label for="smtp-test-to">{{ t("settings.testRecipient") }}</Label>
-              <Input id="smtp-test-to" v-model="testForm.to" type="email" required />
-            </div>
-            <Button type="submit" variant="outline" :disabled="testing">
-              <Loader2Icon v-if="testing" class="animate-spin" />
-              <SendIcon v-else />
-              {{ testing ? t("settings.testSending") : t("settings.testSend") }}
-            </Button>
-          </form>
-          <Alert v-if="testResult" :variant="testResult.ok ? undefined : 'destructive'">
-            <CircleAlertIcon />
-            <AlertDescription>
-              <span v-if="testResult.ok">{{ t("settings.testAccepted") }}</span>
-              <span v-else>
-                {{
-                  t("settings.testFailed", {
-                    category: t(`smtpCategory.${testResult.category}`),
-                    message: testResult.message,
-                  })
-                }}
-              </span>
-            </AlertDescription>
-          </Alert>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>{{ t("settings.regTitle") }}</CardTitle>
-          <CardDescription>{{ t("settings.regSubtitle") }}</CardDescription>
-        </CardHeader>
-        <CardContent class="grid gap-5">
-          <div class="flex items-center gap-3">
-            <Switch id="reg-enabled" v-model="reg.enabled" />
-            <Label for="reg-enabled">{{ t("settings.regEnabled") }}</Label>
+          <div class="grid gap-2">
+            <Label for="smtp-username">{{ t("settings.username") }}</Label>
+            <Input id="smtp-username" v-model="smtp.username" autocomplete="off" />
           </div>
-          <div class="grid gap-4 md:grid-cols-2">
-            <div class="grid gap-2 md:col-span-2">
-              <Label for="reg-domains">{{ t("settings.regDomains") }}</Label>
-              <TagListEditor
-                id="reg-domains"
-                v-model="reg.domains"
-                :placeholder="t('settings.regDomainsListPlaceholder')"
-              />
-              <p class="text-xs text-muted-foreground">{{ t("settings.regDomainsHint") }}</p>
-            </div>
-            <div class="grid gap-2">
-              <Label for="reg-product">{{ t("settings.regProductName") }}</Label>
-              <Input id="reg-product" v-model="reg.product_name" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="reg-ttl">{{ t("settings.regTtl") }}</Label>
-              <Input id="reg-ttl" v-model.number="reg.code_ttl_seconds" type="number" min="1" max="86400" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="reg-cooldown">{{ t("settings.regCooldown") }}</Label>
-              <Input id="reg-cooldown" v-model.number="reg.resend_cooldown_seconds" type="number" min="0" max="86400" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="reg-email-limit">{{ t("settings.regEmailLimit") }}</Label>
-              <Input id="reg-email-limit" v-model.number="reg.email_hourly_limit" type="number" min="1" max="1000" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="reg-ip-limit">{{ t("settings.regIpLimit") }}</Label>
-              <Input id="reg-ip-limit" v-model.number="reg.ip_hourly_limit" type="number" min="1" max="10000" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="reg-attempts">{{ t("settings.regAttempts") }}</Label>
-              <Input id="reg-attempts" v-model.number="reg.max_code_attempts" type="number" min="1" max="20" />
-            </div>
+          <div class="grid gap-2">
+            <Label for="smtp-password">{{ t("settings.password") }}</Label>
+            <Input
+              id="smtp-password"
+              v-model="smtp.password"
+              type="password"
+              autocomplete="new-password"
+              :placeholder="t('settings.passwordPlaceholder')"
+            />
+            <p v-if="smtp.password_configured" class="text-xs text-muted-foreground">
+              {{ t("settings.passwordConfigured") }}
+            </p>
           </div>
-          <div class="flex flex-wrap items-center gap-3">
-            <Button :disabled="savingReg" @click="saveRegistration">
-              <Loader2Icon v-if="savingReg" class="animate-spin" />
-              {{ t("settings.regSave") }}
-            </Button>
+          <div class="grid gap-2">
+            <Label for="smtp-from-name">{{ t("settings.fromDisplayName") }}</Label>
+            <Input id="smtp-from-name" v-model="smtp.from_display_name" />
           </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>{{ t("settings.compactionTitle") }}</CardTitle>
-          <CardDescription>{{ t("settings.compactionSubtitle") }}</CardDescription>
-        </CardHeader>
-        <CardContent class="grid gap-5">
-          <div class="grid gap-4 md:grid-cols-2">
-            <div class="grid gap-2">
-              <Label for="comp-max-items">{{ t("settings.compactionMaxItems") }}</Label>
-              <Input id="comp-max-items" v-model.number="compaction.max_items" type="number" min="2" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="comp-target-ratio">{{ t("providers.targetRatio") }}</Label>
-              <Input id="comp-target-ratio" v-model.number="compaction.target_ratio" type="number" min="0" max="1" step="any" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="comp-max-ratio">{{ t("providers.maxRatio") }}</Label>
-              <Input id="comp-max-ratio" v-model.number="compaction.max_ratio" type="number" min="0" max="1" step="any" :placeholder="t('providers.noThreshold')" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="comp-max-requests">{{ t("providers.maxRequests") }}</Label>
-              <Input id="comp-max-requests" v-model.number="compaction.max_requests" type="number" min="0" />
-            </div>
+          <div class="grid gap-2">
+            <Label for="smtp-from-address">{{ t("settings.fromAddress") }}</Label>
+            <Input
+              id="smtp-from-address"
+              v-model="smtp.from_address"
+              type="email"
+              :placeholder="t('settings.fromAddressPlaceholder')"
+            />
           </div>
-          <p class="text-xs text-muted-foreground">{{ t("providers.ratioHint") }}</p>
-          <div class="grid gap-3">
+          <div class="grid gap-2">
+            <Label for="smtp-reply-to">{{ t("settings.replyTo") }}</Label>
+            <Input id="smtp-reply-to" v-model="smtp.reply_to" type="email" />
+          </div>
+          <div class="grid gap-2">
+            <Label for="smtp-connect-timeout">{{ t("settings.connectTimeout") }}</Label>
+            <Input id="smtp-connect-timeout" v-model.number="smtp.connect_timeout_ms" type="number" min="500" max="120000" />
+          </div>
+          <div class="grid gap-2">
+            <Label for="smtp-send-timeout">{{ t("settings.sendTimeout") }}</Label>
+            <Input id="smtp-send-timeout" v-model.number="smtp.send_timeout_ms" type="number" min="1000" max="300000" />
+          </div>
+          <div class="grid gap-2 md:col-span-2">
+            <Label for="smtp-ca-cert">{{ t("settings.caCert") }}</Label>
+            <Textarea
+              id="smtp-ca-cert"
+              v-model="smtp.ca_certificate_pem"
+              class="font-mono text-xs"
+              :placeholder="t('settings.caCertPlaceholder')"
+            />
+            <p class="text-xs text-muted-foreground">{{ t("settings.caCertHint") }}</p>
+          </div>
+          <div class="grid gap-2 md:col-span-2">
             <div class="flex items-center gap-3">
-              <Switch id="comp-native" v-model="compaction.native_trigger_enabled" />
-              <Label for="comp-native">{{ t("settings.compactionNative") }}</Label>
+              <Switch id="smtp-skip-verify" v-model="smtp.insecure_tls_skip_verify" />
+              <Label for="smtp-skip-verify">{{ t("settings.skipTlsVerify") }}</Label>
             </div>
-            <div class="flex items-center gap-3">
-              <Switch id="comp-endpoint" v-model="compaction.compact_endpoint_enabled" />
-              <Label for="comp-endpoint">{{ t("settings.compactionCompactEndpoint") }}</Label>
-            </div>
-            <div class="grid gap-4 md:grid-cols-2">
-              <div class="grid gap-2">
-                <Label for="comp-endpoint-path">{{ t("settings.compactionCompactPath") }}</Label>
-                <Input id="comp-endpoint-path" v-model="compaction.compact_endpoint_path" />
-              </div>
-              <div class="grid gap-2">
-                <Label for="comp-compact-timeout">{{ t("providers.compactionTimeout") }}</Label>
-                <Input id="comp-compact-timeout" v-model.number="compaction.timeout_ms" type="number" min="100" max="600000" />
-              </div>
-            </div>
-            <div class="flex items-center gap-3">
-              <Switch id="comp-summary" v-model="compaction.summary_enabled" />
-              <Label for="comp-summary">{{ t("settings.compactionSummary") }}</Label>
-            </div>
-            <div class="grid gap-4 md:grid-cols-2">
-              <div class="grid gap-2">
-                <Label for="comp-summary-model">{{ t("settings.compactionSummaryModel") }}</Label>
-                <Input id="comp-summary-model" v-model="compaction.summary_model" />
-              </div>
-              <div class="grid gap-2">
-                <Label for="comp-summary-provider">{{ t("settings.compactionSummaryProvider") }}</Label>
-                <Input id="comp-summary-provider" v-model="compaction.summary_provider" />
-              </div>
-              <p class="text-xs text-muted-foreground md:col-span-2">{{ t("settings.compactionProviderHint") }}</p>
-              <div class="grid gap-2 md:col-span-2">
-                <Label for="comp-summary-prompt">{{ t("settings.compactionSummaryPrompt") }}</Label>
-                <Textarea id="comp-summary-prompt" v-model="compaction.summary_prompt" class="font-mono text-xs min-h-24" />
-              </div>
-            </div>
-            <div class="flex items-center gap-3">
-              <Switch id="comp-pack" v-model="compaction.pack_enabled" />
-              <Label for="comp-pack">{{ t("settings.compactionPack") }}</Label>
-            </div>
-            <div class="grid gap-4 md:grid-cols-2">
-              <div class="grid gap-2">
-                <Label for="comp-cache-ttl">{{ t("settings.compactionCacheTtl") }}</Label>
-                <Input id="comp-cache-ttl" v-model.number="compaction.cache_ttl_hours" type="number" min="1" />
-              </div>
-            </div>
+            <Alert v-if="smtp.insecure_tls_skip_verify" variant="destructive">
+              <CircleAlertIcon />
+              <AlertDescription>{{ t("settings.skipTlsVerifyWarning") }}</AlertDescription>
+            </Alert>
+            <p v-else class="text-xs text-muted-foreground">{{ t("settings.skipTlsVerifyWarning") }}</p>
           </div>
-          <div class="flex flex-wrap items-center gap-3">
-            <Button :disabled="savingCompaction" @click="saveCompaction">
-              <Loader2Icon v-if="savingCompaction" class="animate-spin" />
-              {{ t("settings.compactionSave") }}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
+        </div>
+        <div class="flex flex-wrap items-center gap-3">
+          <Button :disabled="savingSmtp" @click="saveSmtp">
+            <Loader2Icon v-if="savingSmtp" class="animate-spin" />
+            {{ t("settings.save") }}
+          </Button>
+        </div>
+      </ConfigSection>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>{{ t("settings.markersTitle") }}</CardTitle>
-          <CardDescription>{{ t("settings.markersSubtitle") }}</CardDescription>
-        </CardHeader>
-        <CardContent class="grid gap-4">
-          <div class="rounded-lg border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{{ t("settings.markersProvider") }}</TableHead>
-                  <TableHead>{{ t("settings.markersKey") }}</TableHead>
-                  <TableHead>{{ t("settings.markersModel") }}</TableHead>
-                  <TableHead>{{ t("settings.markersProtocol") }}</TableHead>
-                  <TableHead>{{ t("settings.markersFeature") }}</TableHead>
-                  <TableHead>{{ t("settings.markersMarkedAt") }}</TableHead>
-                  <TableHead>{{ t("settings.markersExpiresAt") }}</TableHead>
-                  <TableHead class="text-right"></TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                <TableRow v-for="marker in markers" :key="marker.id">
-                  <TableCell class="font-medium">
-                    {{ marker.provider_name || marker.provider_account_id }}
-                  </TableCell>
-                  <TableCell class="font-mono text-xs">{{ marker.key_prefix || "-" }}</TableCell>
-                  <TableCell class="font-mono text-xs">{{ marker.model }}</TableCell>
-                  <TableCell class="font-mono text-xs">{{ marker.protocol }}</TableCell>
-                  <TableCell class="font-mono text-xs">{{ marker.feature }}</TableCell>
-                  <TableCell class="text-xs tabular-nums">{{ marker.marked_at }}</TableCell>
-                  <TableCell class="text-xs tabular-nums">
-                    <span>{{ marker.expires_at }}</span>
-                    <span v-if="marker.expired" class="ml-1 text-destructive">
-                      ({{ t("settings.markersExpired") }})
-                    </span>
-                  </TableCell>
-                  <TableCell class="text-right">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      :disabled="clearingMarker === marker.id"
-                      @click="clearMarker(marker.id)"
-                    >
-                      <Loader2Icon
-                        v-if="clearingMarker === marker.id"
-                        class="animate-spin"
-                      />
-                      {{ t("settings.markersClear") }}
-                    </Button>
-                  </TableCell>
-                </TableRow>
-                <TableEmpty v-if="!markers.length" :colspan="8">
-                  {{ t("settings.markersEmpty") }}
-                </TableEmpty>
-              </TableBody>
-            </Table>
+      <ConfigSection
+        value="test"
+        :icon="SendIcon"
+        :title="t('settings.testTitle')"
+        :description="t('settings.testSubtitle')"
+      >
+        <form class="flex flex-wrap items-end gap-3" @submit.prevent="sendTest">
+          <div class="grid min-w-64 flex-1 gap-2">
+            <Label for="smtp-test-to">{{ t("settings.testRecipient") }}</Label>
+            <Input id="smtp-test-to" v-model="testForm.to" type="email" required />
           </div>
-          <p v-if="markers.some((m) => m.last_error)" class="text-xs text-muted-foreground">
-            {{ t("settings.markersLastError") }}:
-            <span v-for="marker in markers.filter((m) => m.last_error)" :key="`err-${marker.id}`" class="mr-3 font-mono">
-              {{ marker.model }}/{{ marker.feature }}: {{ marker.last_error }}
+          <Button type="submit" variant="outline" :disabled="testing">
+            <Loader2Icon v-if="testing" class="animate-spin" />
+            <SendIcon v-else />
+            {{ testing ? t("settings.testSending") : t("settings.testSend") }}
+          </Button>
+        </form>
+        <Alert v-if="testResult" :variant="testResult.ok ? undefined : 'destructive'">
+          <CircleAlertIcon />
+          <AlertDescription>
+            <span v-if="testResult.ok">{{ t("settings.testAccepted") }}</span>
+            <span v-else>
+              {{
+                t("settings.testFailed", {
+                  category: t(`smtpCategory.${testResult.category}`),
+                  message: testResult.message,
+                })
+              }}
             </span>
-          </p>
-        </CardContent>
-      </Card>
-    </template>
+          </AlertDescription>
+        </Alert>
+      </ConfigSection>
+
+      <ConfigSection
+        value="reg"
+        :icon="UserPlusIcon"
+        :title="t('settings.regTitle')"
+        :description="t('settings.regSubtitle')"
+        :enabled="reg.enabled"
+      >
+        <div class="flex items-center gap-3">
+          <Switch id="reg-enabled" v-model="reg.enabled" />
+          <Label for="reg-enabled">{{ t("settings.regEnabled") }}</Label>
+        </div>
+        <div class="grid gap-4 md:grid-cols-2">
+          <div class="grid gap-2 md:col-span-2">
+            <Label for="reg-domains">{{ t("settings.regDomains") }}</Label>
+            <TagListEditor
+              id="reg-domains"
+              v-model="reg.domains"
+              :placeholder="t('settings.regDomainsListPlaceholder')"
+            />
+            <p class="text-xs text-muted-foreground">{{ t("settings.regDomainsHint") }}</p>
+          </div>
+          <div class="grid gap-2">
+            <Label for="reg-product">{{ t("settings.regProductName") }}</Label>
+            <Input id="reg-product" v-model="reg.product_name" />
+          </div>
+          <div class="grid gap-2">
+            <Label for="reg-ttl">{{ t("settings.regTtl") }}</Label>
+            <Input id="reg-ttl" v-model.number="reg.code_ttl_seconds" type="number" min="1" max="86400" />
+          </div>
+          <div class="grid gap-2">
+            <Label for="reg-cooldown">{{ t("settings.regCooldown") }}</Label>
+            <Input id="reg-cooldown" v-model.number="reg.resend_cooldown_seconds" type="number" min="0" max="86400" />
+          </div>
+          <div class="grid gap-2">
+            <Label for="reg-email-limit">{{ t("settings.regEmailLimit") }}</Label>
+            <Input id="reg-email-limit" v-model.number="reg.email_hourly_limit" type="number" min="1" max="1000" />
+          </div>
+          <div class="grid gap-2">
+            <Label for="reg-ip-limit">{{ t("settings.regIpLimit") }}</Label>
+            <Input id="reg-ip-limit" v-model.number="reg.ip_hourly_limit" type="number" min="1" max="10000" />
+          </div>
+          <div class="grid gap-2">
+            <Label for="reg-attempts">{{ t("settings.regAttempts") }}</Label>
+            <Input id="reg-attempts" v-model.number="reg.max_code_attempts" type="number" min="1" max="20" />
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-3">
+          <Button :disabled="savingReg" @click="saveRegistration">
+            <Loader2Icon v-if="savingReg" class="animate-spin" />
+            {{ t("settings.regSave") }}
+          </Button>
+        </div>
+      </ConfigSection>
+
+      <ConfigSection
+        value="compaction"
+        :icon="ShrinkIcon"
+        :title="t('settings.compactionTitle')"
+        :description="t('settings.compactionSubtitle')"
+      >
+        <div class="grid gap-4 md:grid-cols-2">
+          <div class="grid gap-2">
+            <Label for="comp-max-items">{{ t("settings.compactionMaxItems") }}</Label>
+            <Input id="comp-max-items" v-model.number="compaction.max_items" type="number" min="2" />
+          </div>
+          <div class="grid gap-2">
+            <Label for="comp-target-ratio">{{ t("providers.targetRatio") }}</Label>
+            <Input id="comp-target-ratio" v-model.number="compaction.target_ratio" type="number" min="0" max="1" step="any" />
+          </div>
+          <div class="grid gap-2">
+            <Label for="comp-max-ratio">{{ t("providers.maxRatio") }}</Label>
+            <Input id="comp-max-ratio" v-model.number="compaction.max_ratio" type="number" min="0" max="1" step="any" :placeholder="t('providers.noThreshold')" />
+          </div>
+          <div class="grid gap-2">
+            <Label for="comp-max-requests">{{ t("providers.maxRequests") }}</Label>
+            <Input id="comp-max-requests" v-model.number="compaction.max_requests" type="number" min="0" />
+          </div>
+        </div>
+        <p class="text-xs text-muted-foreground">{{ t("providers.ratioHint") }}</p>
+        <div class="grid gap-3">
+          <div class="flex items-center gap-3">
+            <Switch id="comp-native" v-model="compaction.native_trigger_enabled" />
+            <Label for="comp-native">{{ t("settings.compactionNative") }}</Label>
+          </div>
+          <div class="flex items-center gap-3">
+            <Switch id="comp-endpoint" v-model="compaction.compact_endpoint_enabled" />
+            <Label for="comp-endpoint">{{ t("settings.compactionCompactEndpoint") }}</Label>
+          </div>
+          <div class="grid gap-4 md:grid-cols-2">
+            <div class="grid gap-2">
+              <Label for="comp-endpoint-path">{{ t("settings.compactionCompactPath") }}</Label>
+              <Input id="comp-endpoint-path" v-model="compaction.compact_endpoint_path" />
+            </div>
+            <div class="grid gap-2">
+              <Label for="comp-compact-timeout">{{ t("providers.compactionTimeout") }}</Label>
+              <Input id="comp-compact-timeout" v-model.number="compaction.timeout_ms" type="number" min="100" max="600000" />
+            </div>
+          </div>
+          <div class="flex items-center gap-3">
+            <Switch id="comp-summary" v-model="compaction.summary_enabled" />
+            <Label for="comp-summary">{{ t("settings.compactionSummary") }}</Label>
+          </div>
+          <div class="grid gap-4 md:grid-cols-2">
+            <div class="grid gap-2">
+              <Label for="comp-summary-model">{{ t("settings.compactionSummaryModel") }}</Label>
+              <Input id="comp-summary-model" v-model="compaction.summary_model" />
+            </div>
+            <div class="grid gap-2">
+              <Label for="comp-summary-provider">{{ t("settings.compactionSummaryProvider") }}</Label>
+              <Input id="comp-summary-provider" v-model="compaction.summary_provider" />
+            </div>
+            <p class="text-xs text-muted-foreground md:col-span-2">{{ t("settings.compactionProviderHint") }}</p>
+            <div class="grid gap-2 md:col-span-2">
+              <Label for="comp-summary-prompt">{{ t("settings.compactionSummaryPrompt") }}</Label>
+              <Textarea id="comp-summary-prompt" v-model="compaction.summary_prompt" class="font-mono text-xs min-h-24" />
+            </div>
+          </div>
+          <div class="flex items-center gap-3">
+            <Switch id="comp-pack" v-model="compaction.pack_enabled" />
+            <Label for="comp-pack">{{ t("settings.compactionPack") }}</Label>
+          </div>
+          <div class="grid gap-4 md:grid-cols-2">
+            <div class="grid gap-2">
+              <Label for="comp-cache-ttl">{{ t("settings.compactionCacheTtl") }}</Label>
+              <Input id="comp-cache-ttl" v-model.number="compaction.cache_ttl_hours" type="number" min="1" />
+            </div>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-3">
+          <Button :disabled="savingCompaction" @click="saveCompaction">
+            <Loader2Icon v-if="savingCompaction" class="animate-spin" />
+            {{ t("settings.compactionSave") }}
+          </Button>
+        </div>
+      </ConfigSection>
+
+      <ConfigSection
+        value="markers"
+        :icon="RadioTowerIcon"
+        :title="t('settings.markersTitle')"
+        :description="t('settings.markersSubtitle')"
+        :count="markers.length"
+      >
+        <div class="rounded-lg border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{{ t("settings.markersProvider") }}</TableHead>
+                <TableHead>{{ t("settings.markersKey") }}</TableHead>
+                <TableHead>{{ t("settings.markersModel") }}</TableHead>
+                <TableHead>{{ t("settings.markersProtocol") }}</TableHead>
+                <TableHead>{{ t("settings.markersFeature") }}</TableHead>
+                <TableHead>{{ t("settings.markersMarkedAt") }}</TableHead>
+                <TableHead>{{ t("settings.markersExpiresAt") }}</TableHead>
+                <TableHead class="text-right"></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow v-for="marker in markers" :key="marker.id">
+                <TableCell class="font-medium">
+                  {{ marker.provider_name || marker.provider_account_id }}
+                </TableCell>
+                <TableCell class="font-mono text-xs">{{ marker.key_prefix || "-" }}</TableCell>
+                <TableCell class="font-mono text-xs">{{ marker.model }}</TableCell>
+                <TableCell class="font-mono text-xs">{{ marker.protocol }}</TableCell>
+                <TableCell class="font-mono text-xs">{{ marker.feature }}</TableCell>
+                <TableCell class="text-xs tabular-nums">{{ marker.marked_at }}</TableCell>
+                <TableCell class="text-xs tabular-nums">
+                  <span>{{ marker.expires_at }}</span>
+                  <span v-if="marker.expired" class="ml-1 text-destructive">
+                    ({{ t("settings.markersExpired") }})
+                  </span>
+                </TableCell>
+                <TableCell class="text-right">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    :disabled="clearingMarker === marker.id"
+                    @click="clearMarker(marker.id)"
+                  >
+                    <Loader2Icon
+                      v-if="clearingMarker === marker.id"
+                      class="animate-spin"
+                    />
+                    {{ t("settings.markersClear") }}
+                  </Button>
+                </TableCell>
+              </TableRow>
+              <TableEmpty v-if="!markers.length" :colspan="8">
+                {{ t("settings.markersEmpty") }}
+              </TableEmpty>
+            </TableBody>
+          </Table>
+        </div>
+        <p v-if="markers.some((m) => m.last_error)" class="text-xs text-muted-foreground">
+          {{ t("settings.markersLastError") }}:
+          <span v-for="marker in markers.filter((m) => m.last_error)" :key="`err-${marker.id}`" class="mr-3 font-mono">
+            {{ marker.model }}/{{ marker.feature }}: {{ marker.last_error }}
+          </span>
+        </p>
+      </ConfigSection>
+    </ConfigMenu>
   </div>
 </template>

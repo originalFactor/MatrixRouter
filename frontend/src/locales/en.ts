@@ -204,7 +204,9 @@ const messages: Record<string, string> = {
 
   // Settings
   "settings.title": "Settings",
-  "settings.subtitle": "SMTP delivery, open registration and auto compaction.",
+  "config.enabled": "Enabled",
+  "config.disabled": "Disabled",
+  "settings.subtitle": "Manage email delivery, registration, auto compaction and learned capabilities.",
   "settings.loading": "Loading…",
   "settings.smtpTitle": "SMTP mail delivery",
   "settings.smtpSubtitle": "Used for registration verification emails. The password is encrypted at rest and never returned by the API.",
@@ -505,7 +507,8 @@ const messages: Record<string, string> = {
   "providers.compactionMaxItems": "Max items",
   "providers.compactionSummaryModel": "Summary model",
   "providers.compactionCacheTtlHours": "Cache TTL (hours)",
-  "providers.inheritPlaceholder": "Inherit",
+  "providers.inheritPlaceholder": "Inherit: {value}",
+  "providers.inheritEmpty": "Empty",
   "providers.invalidNumber": "{field} must be an integer",
   "providers.saveTemplate": "Save template",
   "providers.createTemplateAction": "Create template",
@@ -757,7 +760,6 @@ const messages: Record<string, string> = {
   "forms.typeString": "String",
   "forms.typeNumber": "Number",
   "forms.typeBoolean": "Boolean",
-  "forms.triStateInherit": "Inherit",
   "forms.triStateOn": "Enabled",
   "forms.triStateOff": "Disabled",
 

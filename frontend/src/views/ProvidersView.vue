@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { inheritedConfig } from "../lib/providerDefaults";
+import { computed, onMounted, reactive, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
 import { api, fmtMicros, fmtTime, protocolLabel } from "../api";
-import type { ProviderAccount, ProviderKey, ProviderTemplate } from "../types/api";
+import type { ProviderAccount, ProviderKey, ProviderDefaults, ProviderTemplate, ProviderTemplateList } from "../types/api";
 import { enumLabel, t } from "../i18n";
+import { revealConfigError } from "../lib/configMenu";
 import { toast } from "../store";
 import { confirmDialog } from "../lib/confirm";
 import {
@@ -60,6 +62,7 @@ import TaskConfigFields from "../components/TaskConfigFields.vue";
 const PROTOCOL_CHOICES: string[] = ["chat", "responses", "messages"];
 
 const templates = ref<ProviderTemplate[]>([]);
+const defaults = ref<ProviderDefaults>({});
 const accounts = ref<ProviderAccount[]>([]);
 const selectedId = ref("");
 const detail = ref<ProviderAccount | null>(null);
@@ -94,6 +97,9 @@ function blankAccountForm(): AccountForm {
 }
 
 const accountForm = reactive<AccountForm>(blankAccountForm());
+const inherited = computed(() =>
+  inheritedConfig(defaults.value, templates.value, accountForm.template_ids),
+);
 
 interface KeyForm {
   id: string;
@@ -173,9 +179,10 @@ const taskForms = ref<TaskForms>({});
 async function load(): Promise<void> {
   try {
     const [tplRes, acctRes] = await Promise.all([
-      api<{ templates?: ProviderTemplate[] }>("/api/provider-templates"),
+      api<ProviderTemplateList>("/api/provider-templates"),
       api<{ accounts?: ProviderAccount[]; task_forms?: TaskForms }>("/api/provider-accounts"),
     ]);
+    defaults.value = tplRes.defaults ?? {};
     templates.value = (tplRes.templates || []).filter((tpl) => tpl.id !== "default");
     accounts.value = acctRes.accounts || [];
     taskForms.value = acctRes.task_forms || {};
@@ -218,12 +225,13 @@ async function selectAccount(id: string): Promise<void> {
   resetKeyForm();
 }
 
-async function saveAccount(): Promise<void> {
+async function saveAccount(event: Event): Promise<void> {
   for (const type of ["checkin", "balance"] as const) {
     const action = accountForm.task_config.form[type];
     const fields = taskForms.value[type]?.[action.pluginId]?.fields || [];
     for (const field of fields) {
       if (field.required && !action.configured.includes(field.name) && !action.credentials[field.name]?.trim()) {
+        void revealConfigError(event, type);
         toast(t("providers.task.required", { label: field.label }), "error");
         return;
       }
@@ -236,6 +244,7 @@ async function saveAccount(): Promise<void> {
     accountForm.config.validate(),
   ]);
   if (fieldError) {
+    void revealConfigError(event);
     toast(fieldError, "error");
     return;
   }
@@ -655,7 +664,8 @@ onMounted(async () => {
           </AdvancedJsonField>
 
           <div class="grid gap-4">
-            <div class="rounded-lg border p-3">
+            <div class="grid gap-3">
+              <h3 class="font-medium">{{ t("providers.taskConfig") }}</h3>
               <TaskConfigFields
                 :form="accountForm.task_config.form"
                 :plugins="taskForms"
@@ -674,6 +684,7 @@ onMounted(async () => {
               >
                 <LayerConfigFields
                   :form="accountForm.config.form"
+                  :inherited="inherited"
                   id-prefix="acct-config"
                 />
               </AdvancedJsonField>

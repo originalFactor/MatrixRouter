@@ -202,7 +202,9 @@ const messages: Record<string, string> = {
 
   // Settings
   "settings.title": "系统设置",
-  "settings.subtitle": "SMTP 发件、开放注册与自动压缩。",
+  "config.enabled": "已启用",
+  "config.disabled": "已停用",
+  "settings.subtitle": "管理邮件投递、开放注册、自动压缩和上游能力标记。",
   "settings.loading": "加载中…",
   "settings.smtpTitle": "SMTP 发件",
   "settings.smtpSubtitle": "用于发送注册验证码邮件。密码加密存储，接口永远不会返回明文。",
@@ -268,7 +270,7 @@ const messages: Record<string, string> = {
   "settings.compactionCacheTtl": "压缩缓存 TTL（小时）",
   "settings.compactionSave": "保存压缩设置",
   "settings.compactionSaved": "压缩设置已保存",
-  "settings.markersTitle": "已学习不可用",
+  "settings.markersTitle": "上游不可用能力标记",
   "settings.markersSubtitle": "根据真实上游响应学习到的功能拒绝记录（供应商 + 密钥 + 模型 + 协议 + 功能）。记录会按 TTL 自动过期，供应商配置变化时自动失效；手动清除后下一次请求会重新探测原生功能。",
   "settings.markersEmpty": "暂无已学习不可用记录。",
   "settings.markersProvider": "供应商",
@@ -503,7 +505,8 @@ const messages: Record<string, string> = {
   "providers.compactionMaxItems": "最大条目数",
   "providers.compactionSummaryModel": "摘要模型",
   "providers.compactionCacheTtlHours": "缓存 TTL（小时）",
-  "providers.inheritPlaceholder": "继承",
+  "providers.inheritPlaceholder": "继承：{value}",
+  "providers.inheritEmpty": "空",
   "providers.invalidNumber": "{field} 必须是整数",
   "providers.saveTemplate": "保存模板",
   "providers.createTemplateAction": "创建模板",
@@ -755,7 +758,6 @@ const messages: Record<string, string> = {
   "forms.typeString": "字符串",
   "forms.typeNumber": "数字",
   "forms.typeBoolean": "布尔",
-  "forms.triStateInherit": "继承",
   "forms.triStateOn": "开启",
   "forms.triStateOff": "关闭",
 

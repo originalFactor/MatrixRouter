@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
+import RoutingConfigFields from "./RoutingConfigFields.vue";
 import AdvancedJsonField from "../components/AdvancedJsonField.vue";
 import TagListEditor from "../components/TagListEditor.vue";
 import KeyValueEditor from "../components/KeyValueEditor.vue";
 import {
+  routingConfigCodec,
   timeoutsCodec,
   createJsonField,
   headerNameError,
@@ -192,5 +194,27 @@ describe("AdvancedJsonField", () => {
     expect(controller.mode).toBe("form");
     expect(controller.form.connect_ms).toEqual("2000");
     expect(controller.serialize()).toEqual({ connect_ms: 2000, custom: 2 });
+  });
+});
+
+describe("Configuration accordion", () => {
+  it("keeps uncommitted tags while switching cards and allows closing the last card", async () => {
+    const wrapper = mount(RoutingConfigFields, {
+      props: { form: routingConfigCodec.parse({}) },
+    });
+    const triggers = wrapper.findAll("[data-config-trigger]");
+    const expanded = () => triggers.map(trigger => trigger.attributes("aria-expanded"));
+    expect(expanded()).toEqual(["false", "false", "false"]);
+
+    await triggers[0].trigger("click");
+    await wrapper.get("#routing-cfg-allowed_protocols").setValue("draft");
+    await triggers[1].trigger("click");
+    expect(expanded()).toEqual(["false", "true", "false"]);
+
+    await triggers[0].trigger("click");
+    expect(wrapper.get<HTMLInputElement>("#routing-cfg-allowed_protocols").element.value).toBe("draft");
+    await triggers[0].trigger("click");
+    expect(expanded()).toEqual(["false", "false", "false"]);
+    wrapper.unmount();
   });
 });

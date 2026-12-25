@@ -11,6 +11,7 @@ const props = withDefaults(
     placeholder?: string;
     validateItem?: (value: string) => string | null;
     id?: string;
+    ariaLabel?: string;
     /** Used by ModelListEditor as the add-string input bar. */
     inputOnly?: boolean;
     existing?: string[];
@@ -127,6 +128,7 @@ function removeAt(index: number): void {
     <div class="flex items-center gap-2">
       <Input
         :id="id"
+        :aria-label="ariaLabel"
         :model-value="draft"
         :placeholder="placeholder || t('forms.addTagPlaceholder')"
         :aria-invalid="false"

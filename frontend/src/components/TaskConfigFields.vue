@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import ConfigMenu from "@/components/ConfigMenu.vue";
+import ConfigSection from "@/components/ConfigSection.vue";
+import { CalendarCheckIcon, WalletIcon } from "@lucide/vue";
 import { computed } from "vue";
 import { t } from "../i18n";
 import {
@@ -81,24 +84,25 @@ function selectPlugin(type: TaskType, id: string) {
 </script>
 
 <template>
-  <div class="grid gap-4">
-    <section
+  <ConfigMenu>
+    <ConfigSection
       v-for="item in ACTIONS"
       :key="item.type"
-      class="grid gap-3 rounded-md border p-3"
+      :value="item.type"
+      :icon="item.type === 'checkin' ? CalendarCheckIcon : WalletIcon"
+      :title="t(item.labelKey)"
+      :enabled="action(item.type).enabled"
+      :invalid="Object.keys(errors).some(key => key.startsWith(item.type + '.'))"
     >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <h4 class="text-sm font-medium">{{ t(item.labelKey) }}</h4>
-        <div class="flex items-center gap-2">
-          <Switch
-            :id="`${prefix}-${item.type}-enabled`"
-            v-model="action(item.type).enabled"
-            :disabled="!action(item.type).pluginId && !action(item.type).url"
-          />
-          <Label :for="`${prefix}-${item.type}-enabled`" class="font-normal">
-            {{ t("providers.task.enabled") }}
-          </Label>
-        </div>
+      <div class="flex items-center gap-2">
+        <Switch
+          :id="`${prefix}-${item.type}-enabled`"
+          v-model="action(item.type).enabled"
+          :disabled="!action(item.type).pluginId && !action(item.type).url"
+        />
+        <Label :for="`${prefix}-${item.type}-enabled`" class="font-normal">
+          {{ t("providers.task.enabled") }}
+        </Label>
       </div>
 
       <div class="grid gap-1.5">
@@ -174,6 +178,6 @@ function selectPlugin(type: TaskType, id: string) {
       >
         {{ t(item.type === "checkin" ? "providers.enqueueCheckin" : "providers.enqueueBalance") }}
       </Button>
-    </section>
-  </div>
+    </ConfigSection>
+  </ConfigMenu>
 </template>

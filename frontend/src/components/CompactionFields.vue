@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { inheritPlaceholder } from "../lib/providerDefaults";
+import type { JsonObject } from "../types/api";
 import { t } from "../i18n";
 import {
   COMPACTION_BOOL_KEYS,
@@ -26,6 +28,7 @@ import { Textarea } from "@/components/ui/textarea";
 
 const props = defineProps<{
   form: CompactionForm;
+  inherited?: JsonObject;
   idPrefix?: string;
 }>();
 
@@ -74,7 +77,7 @@ const stringInputKeys: CompactionStringKey[] = [
           min="0"
           max="1"
           step="any"
-          :placeholder="t('providers.inheritPlaceholder')"
+          :placeholder="inheritPlaceholder(inherited?.[key])"
           :aria-invalid="!!errors[key]"
         />
         <p v-if="errors[key]" class="text-xs text-destructive">{{ errors[key] }}</p>
@@ -88,7 +91,7 @@ const stringInputKeys: CompactionStringKey[] = [
           :min="COMPACTION_INT_RANGES[key][0]"
           :max="COMPACTION_INT_RANGES[key][1]"
           step="1"
-          :placeholder="t('providers.inheritPlaceholder')"
+          :placeholder="inheritPlaceholder(inherited?.[key])"
           :aria-invalid="!!errors[key]"
         />
         <p v-if="errors[key]" class="text-xs text-destructive">{{ errors[key] }}</p>
@@ -104,7 +107,7 @@ const stringInputKeys: CompactionStringKey[] = [
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="inherit">{{ t("forms.triStateInherit") }}</SelectItem>
+            <SelectItem value="inherit">{{ inheritPlaceholder(inherited?.[key]) }}</SelectItem>
             <SelectItem value="true">{{ t("forms.triStateOn") }}</SelectItem>
             <SelectItem value="false">{{ t("forms.triStateOff") }}</SelectItem>
           </SelectContent>
@@ -118,7 +121,7 @@ const stringInputKeys: CompactionStringKey[] = [
         <Input
           :id="`${prefix}-${key}`"
           v-model="form[key]"
-          :placeholder="t('providers.inheritPlaceholder')"
+          :placeholder="inheritPlaceholder(inherited?.[key])"
         />
       </div>
     </div>
@@ -131,7 +134,7 @@ const stringInputKeys: CompactionStringKey[] = [
         :id="`${prefix}-summary-prompt`"
         v-model="form.summary_prompt"
         class="min-h-20 font-mono text-xs"
-        :placeholder="t('providers.inheritPlaceholder')"
+        :placeholder="inheritPlaceholder(inherited?.summary_prompt)"
       />
     </div>
   </div>

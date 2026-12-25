@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { inheritPlaceholder } from "../lib/providerDefaults";
+import type { JsonObject } from "../types/api";
 import { t } from "../i18n";
 import {
   TIMEOUT_KEYS,
@@ -11,6 +13,7 @@ import { Label } from "@/components/ui/label";
 
 const props = defineProps<{
   form: TimeoutsForm;
+  inherited?: JsonObject;
   idPrefix?: string;
 }>();
 
@@ -29,7 +32,7 @@ const prefix = computed(() => props.idPrefix || "timeouts");
         min="0"
         max="86400000"
         step="1"
-        :placeholder="t('providers.inheritPlaceholder')"
+        :placeholder="inheritPlaceholder(inherited?.[key])"
         :aria-invalid="!!errors[key]"
       />
       <p v-if="errors[key]" class="text-xs text-destructive">{{ errors[key] }}</p>

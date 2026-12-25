@@ -1,9 +1,12 @@
 <script setup lang="ts">
+import ConfigMenu from "@/components/ConfigMenu.vue";
+import ConfigSection from "@/components/ConfigSection.vue";
 import { onMounted, reactive, ref } from "vue";
-import { RefreshCwIcon } from "@lucide/vue";
+import { ListIcon, RefreshCwIcon, RepeatIcon, ShrinkIcon, TimerIcon } from "@lucide/vue";
 import { api } from "../api";
-import type { ProviderTemplate } from "../types/api";
+import type { ProviderDefaults, ProviderTemplate, ProviderTemplateList } from "../types/api";
 import { t } from "../i18n";
+import { revealConfigError } from "../lib/configMenu";
 import { toast } from "../store";
 import { confirmDialog } from "../lib/confirm";
 import {
@@ -72,6 +75,7 @@ function blankForm(): TemplateForm {
 }
 
 const templates = ref<ProviderTemplate[]>([]);
+const defaults = ref<ProviderDefaults>({});
 const busy = ref(false);
 const tplForm = reactive<TemplateForm>(blankForm());
 
@@ -84,7 +88,8 @@ function summaryText(value: unknown): string {
 
 async function load(): Promise<void> {
   try {
-    const res = await api<{ templates?: ProviderTemplate[] }>("/api/provider-templates");
+    const res = await api<ProviderTemplateList>("/api/provider-templates");
+    defaults.value = res.defaults ?? {};
     templates.value = res.templates || [];
   } catch (e: any) {
     toast(e.message, "error");
@@ -106,7 +111,11 @@ function editTemplate(tpl: ProviderTemplate): void {
   tplForm.retry.load(tpl.retry || {});
 }
 
-async function saveTemplate(): Promise<void> {
+function fieldInvalid(field: JsonFieldController<unknown, unknown>): boolean {
+  return field.mode === "json" ? !!field.error : !!firstError([field.validate()]);
+}
+
+async function saveTemplate(event: Event): Promise<void> {
   const fieldError = firstError([
     validateCompaction(tplForm.compaction),
     tplForm.nonsecret_headers.validate(),
@@ -114,6 +123,7 @@ async function saveTemplate(): Promise<void> {
     tplForm.retry.validate(),
   ]);
   if (fieldError) {
+    void revealConfigError(event);
     toast(fieldError, "error");
     return;
   }
@@ -251,12 +261,16 @@ onMounted(load);
             </div>
           </div>
 
-          <div class="grid gap-4 xl:grid-cols-2">
-            <div class="rounded-lg border p-3">
+          <ConfigMenu>
+            <ConfigSection
+              value="nonsecret_headers"
+              :icon="ListIcon"
+              :title="t('providers.nonsecretHeaders')"
+              :description="t('providers.nonsecretHeadersHint')"
+              :invalid="fieldInvalid(tplForm.nonsecret_headers)"
+            >
               <AdvancedJsonField
                 :controller="tplForm.nonsecret_headers"
-                :label="t('providers.nonsecretHeaders')"
-                :hint="t('providers.nonsecretHeadersHint')"
                 :rows="6"
               >
                 <KeyValueEditor
@@ -270,38 +284,48 @@ onMounted(load);
                   :validate-value="headerValueError"
                 />
               </AdvancedJsonField>
-            </div>
+            </ConfigSection>
 
-            <div class="rounded-lg border p-3">
+            <ConfigSection
+              value="timeouts"
+              :icon="TimerIcon"
+              :title="t('providers.timeoutsLabel')"
+              :description="t('providers.timeoutsHint')"
+              :invalid="fieldInvalid(tplForm.timeouts)"
+            >
               <AdvancedJsonField
                 :controller="tplForm.timeouts"
-                :label="t('providers.timeoutsLabel')"
-                :hint="t('providers.timeoutsHint')"
                 :rows="6"
               >
-                <TimeoutsFields :form="tplForm.timeouts.form" id-prefix="tpl-timeouts" />
+                <TimeoutsFields :inherited="defaults.timeouts" :form="tplForm.timeouts.form" id-prefix="tpl-timeouts" />
               </AdvancedJsonField>
-            </div>
+            </ConfigSection>
 
-            <div class="rounded-lg border p-3">
+            <ConfigSection
+              value="retry"
+              :icon="RepeatIcon"
+              :title="t('providers.retryLabel')"
+              :description="t('providers.retryHint')"
+              :invalid="fieldInvalid(tplForm.retry)"
+            >
               <AdvancedJsonField
                 :controller="tplForm.retry"
-                :label="t('providers.retryLabel')"
-                :hint="t('providers.retryHint')"
                 :rows="6"
               >
-                <RetryFields :form="tplForm.retry.form" id-prefix="tpl-retry" />
+                <RetryFields :inherited="defaults.retry" :form="tplForm.retry.form" id-prefix="tpl-retry" />
               </AdvancedJsonField>
-            </div>
-          </div>
+            </ConfigSection>
 
-          <div class="grid gap-3 rounded-lg border p-4">
-            <div>
-              <h4 class="font-medium">{{ t("providers.compaction") }}</h4>
-              <p class="text-xs text-muted-foreground">{{ t("providers.compactionHint") }}</p>
-            </div>
-            <CompactionFields :form="tplForm.compaction" id-prefix="tpl-compaction" />
-          </div>
+            <ConfigSection
+              value="compaction"
+              :icon="ShrinkIcon"
+              :title="t('providers.compaction')"
+              :description="t('providers.compactionHint')"
+              :invalid="!!firstError([validateCompaction(tplForm.compaction)])"
+            >
+              <CompactionFields :inherited="defaults.compaction" :form="tplForm.compaction" id-prefix="tpl-compaction" />
+            </ConfigSection>
+          </ConfigMenu>
 
           <div class="flex flex-wrap gap-2">
             <Button type="submit" :disabled="busy">

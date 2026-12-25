@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import ConfigMenu from "@/components/ConfigMenu.vue";
+import ConfigSection from "@/components/ConfigSection.vue";
+import { NetworkIcon, UserCheckIcon, UserMinusIcon } from "@lucide/vue";
+import { computed, type Component } from "vue";
 import { t } from "../i18n";
 import {
-  stringListErrors,
   validateRoutingConfig,
   type RoutingConfigForm,
   type RoutingListKey,
 } from "../lib/jsonForms";
-import { Label } from "@/components/ui/label";
 import TagListEditor from "./TagListEditor.vue";
 
 const props = defineProps<{
@@ -18,11 +19,11 @@ const props = defineProps<{
 const errors = computed(() => validateRoutingConfig(props.form));
 const prefix = computed(() => props.idPrefix || "routing-cfg");
 
-const LISTS: Array<{ key: RoutingListKey; labelKey: string }> = [
-  { key: "allowed_protocols", labelKey: "routing.allowedProtocols" },
-  { key: "allowed_accounts", labelKey: "routing.allowedAccounts" },
-  { key: "exclude_accounts", labelKey: "routing.excludeAccounts" },
-];
+const LISTS = [
+  { key: "allowed_protocols", icon: NetworkIcon, labelKey: "routing.allowedProtocols" },
+  { key: "allowed_accounts", icon: UserCheckIcon, labelKey: "routing.allowedAccounts" },
+  { key: "exclude_accounts", icon: UserMinusIcon, labelKey: "routing.excludeAccounts" },
+] as const satisfies readonly { key: RoutingListKey; labelKey: string; icon: Component }[];
 
 function nonEmpty(value: string): string | null {
   return value.trim() === "" ? t("forms.valueRequired") : null;
@@ -30,10 +31,18 @@ function nonEmpty(value: string): string | null {
 </script>
 
 <template>
-  <div class="grid gap-4">
-    <div v-for="item in LISTS" :key="item.key" class="grid gap-2">
-      <Label :for="`${prefix}-${item.key}`">{{ t(item.labelKey) }}</Label>
+  <ConfigMenu>
+    <ConfigSection
+      v-for="item in LISTS"
+      :key="item.key"
+      :value="item.key"
+      :icon="item.icon"
+      :title="t(item.labelKey)"
+      :count="form[item.key].items.length"
+      :invalid="!!errors[item.key]"
+    >
       <TagListEditor
+        :aria-label="t(item.labelKey)"
         :id="`${prefix}-${item.key}`"
         v-model="form[item.key].items"
         :placeholder="t('routing.listPlaceholder')"
@@ -41,6 +50,6 @@ function nonEmpty(value: string): string | null {
       />
       <p class="text-xs text-muted-foreground">{{ t("routing.listHint") }}</p>
       <p v-if="errors[item.key]" class="text-xs text-destructive">{{ errors[item.key] }}</p>
-    </div>
-  </div>
+    </ConfigSection>
+  </ConfigMenu>
 </template>

@@ -1309,8 +1309,14 @@ void registerAdminProviderRoutes() {
         if (!actor) return;
         Json::Value out(Json::objectValue);
         Json::Value arr(Json::arrayValue);
-        for (const auto& t : appState().providers->listTemplates()) arr.append(templateToJson(t));
+        AppState& state = appState();
+        for (const auto& t : state.providers->listTemplates()) arr.append(templateToJson(t));
         out["templates"] = arr;
+        const auto compaction = state.settings->getCompactionConfig(state.cfg.session.compaction);
+        const auto defaults = buildGlobalProviderConfig(state.cfg, compaction);
+        for (const auto* section : {"timeouts", "retry", "compaction"}) {
+          out["defaults"][section] = defaults[section];
+        }
         reply(jsonResponse(200, out));
       },
       {drogon::Get});
