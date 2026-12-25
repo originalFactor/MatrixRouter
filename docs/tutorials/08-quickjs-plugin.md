@@ -14,24 +14,20 @@
     "allow": [
       {
         "id": "magpie-presets",
-        "path": "plugins/builtin/magpie-presets",
-        "net_allowlist": ["provider.example.com"],
-        "granted_capabilities": [
-          "log", "outbound_fetch", "provider_context", "secrets"
-        ]
+        "path": "plugins/builtin/magpie-presets"
       }
     ]
   }
 }
 ```
 
-将 `net_allowlist` 中的主机替换为实际供应商主机，启动网关后打开供应商账户页面。
+启动网关后打开供应商账户页面。插件配置只需要填写 `id` 和 `path`。
 
 ## 2. 选择插件并填写凭据
 
 1. 选择供应商账户，确认首个基础地址。
-2. 在签到任务中选择 `magpie-presets`，填写 `preset` 为 `newapi`，再填写 access token。当前内置签到适配器支持 `newapi`，`generic`/`http` 可执行账户任务中配置的通用 URL。
-3. 在余额任务中选择插件并填写 `preset`。支持 `openai`、`sub2api`、`newapi`、`anyrouter` 和 `generic`/`http`。NewAPI 和 AnyRouter 可选填写 `user_id`。
+2. 在签到任务中选择 `magpie-presets`，使用 `preset` 下拉框选择 `newapi` 或 `generic`，然后在对应 provider API key 的任务凭据中填写 access token。当前内置签到适配器支持 `newapi`，`generic`/`http` 可执行账户任务中配置的通用 URL。
+3. 在余额任务中选择插件并使用 `preset` 下拉框选择类型。支持 `openai`、`sub2api`、`newapi`、`anyrouter` 和 `generic`/`http`。NewAPI 和 AnyRouter 可选填写 `user_id`。签到和余额凭据保存在各个 provider API key 的加密任务配置中。
 4. 按需打开定时任务并填写分钟间隔。保存账户后可在对应任务下手动入队。再次编辑时留空会保留已保存的凭据。更换插件需要重新填写，移除插件并保存会清除该任务的凭据。
 
 旧版 URL 任务可以继续运行。选择插件并保存后，该任务改用插件表单。

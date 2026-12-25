@@ -128,6 +128,8 @@ interface KeyForm {
   protocols: string[];
   models: JsonFieldController<string[], string[]>;
   auth_style: string;
+  taskCredentials: Record<string, Record<string, string>>;
+  configuredTaskCredentials: Record<string, string[]>;
 }
 
 function blankKeyForm(): KeyForm {
@@ -139,6 +141,8 @@ function blankKeyForm(): KeyForm {
     protocols: [],
     models: createJsonField(modelsCodec, []),
     auth_style: "bearer",
+    taskCredentials: { checkin: {}, balance: {} },
+    configuredTaskCredentials: { checkin: [], balance: [] },
   };
 }
 
@@ -192,6 +196,22 @@ function resetKeyForm(): void {
   Object.assign(keyForm, blankKeyForm());
   keyForm.protocols = [];
 }
+
+function keyTaskFields(type: TaskType) {
+  const pluginId = accountForm.task_config.form[type].pluginId;
+  return taskForms.value[type]?.[pluginId]?.fields || [];
+}
+
+function keyTaskEnumOptions(field: { options?: Array<string | { value: string; label?: string }> }) {
+  return (field.options || []).map((option) =>
+    typeof option === "string" ? { value: option, label: option } : {
+      value: option.value,
+      label: option.label || option.value,
+    },
+  );
+}
+
+const KEY_TASK_TYPES: TaskType[] = ["checkin", "balance"];
 
 const taskForms = ref<TaskForms>({});
 
@@ -262,17 +282,6 @@ async function selectAccount(id: string): Promise<void> {
 }
 
 async function saveAccount(event: Event): Promise<void> {
-  for (const type of ["checkin", "balance"] as const) {
-    const action = accountForm.task_config.form[type];
-    const fields = taskForms.value[type]?.[action.pluginId]?.fields || [];
-    for (const field of fields) {
-      if (field.required && !action.configured.includes(field.name) && !action.credentials[field.name]?.trim()) {
-        void revealConfigError(event, type);
-        toast(t("providers.task.required", { label: field.label }), "error");
-        return;
-      }
-    }
-  }
   const fieldError = firstError([
     accountForm.mapping.validate(),
     accountForm.models.validate(),
@@ -362,6 +371,11 @@ function editKey(k: ProviderKey): void {
   keyForm.protocols = [...(k.protocols || [])];
   keyForm.models.load(k.models || []);
   keyForm.auth_style = k.auth_style || "bearer";
+  keyForm.taskCredentials = { checkin: {}, balance: {} };
+  keyForm.configuredTaskCredentials = {
+    checkin: k.configured_task_credentials?.checkin || [],
+    balance: k.configured_task_credentials?.balance || [],
+  };
 }
 
 async function saveKey(): Promise<void> {
@@ -384,6 +398,14 @@ async function saveKey(): Promise<void> {
       ...(detail.value?.models?.length ? {} : { models: keyForm.models.serialize() }),
       auth_style: keyForm.auth_style,
     };
+    const taskConfig: Record<string, unknown> = {};
+    for (const type of ["checkin", "balance"] as const) {
+      const credentials = Object.fromEntries(
+        Object.entries(keyForm.taskCredentials[type] || {}).filter(([, value]) => value !== ""),
+      );
+      if (Object.keys(credentials).length) taskConfig[type] = { credentials };
+    }
+    if (Object.keys(taskConfig).length) payload.task_config = taskConfig;
     if (keyForm.id) {
       await api(`/api/provider-keys/${keyForm.id}`, { method: "PATCH", body: payload });
       toast(t("providers.keyUpdated"), "success");
@@ -1013,6 +1035,42 @@ onMounted(async () => {
               </AdvancedJsonField>
             </div>
           </div>
+          <template v-for="taskType in KEY_TASK_TYPES" :key="taskType">
+          <div v-if="keyTaskFields(taskType).length" class="grid gap-3 rounded-lg border p-3">
+            <div>
+              <h4 class="font-medium">{{ t(taskType === "checkin" ? "providers.task.checkin" : "providers.task.balance") }}</h4>
+              <p class="text-xs text-muted-foreground">{{ t("providers.task.keyHint") }}</p>
+            </div>
+            <div v-for="field in keyTaskFields(taskType)" :key="field.name" class="grid gap-1.5">
+              <Label :for="`key-${taskType}-${field.name}`">
+                {{ field.label }}{{ field.required ? " *" : "" }}
+              </Label>
+              <Select
+                v-if="field.type === 'enum'"
+                :model-value="keyForm.taskCredentials[taskType][field.name] || ''"
+                @update:model-value="keyForm.taskCredentials[taskType][field.name] = String($event ?? '')"
+              >
+                <SelectTrigger :id="`key-${taskType}-${field.name}`">
+                  <SelectValue :placeholder="field.placeholder || t('providers.task.select')" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem v-for="option in keyTaskEnumOptions(field)" :key="option.value" :value="option.value">
+                    {{ option.label }}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <Input
+                v-else
+                :id="`key-${taskType}-${field.name}`"
+                v-model="keyForm.taskCredentials[taskType][field.name]"
+                type="password"
+                autocomplete="new-password"
+                :required="field.required && !keyForm.configuredTaskCredentials[taskType].includes(field.name)"
+                :placeholder="keyForm.configuredTaskCredentials[taskType].includes(field.name) ? t('providers.task.saved') : field.placeholder"
+              />
+            </div>
+          </div>
+          </template>
           <div class="flex flex-wrap gap-2">
             <Button type="submit" :disabled="busy">
               {{ keyForm.id ? t("providers.saveKey") : t("providers.addEncryptedKey") }}

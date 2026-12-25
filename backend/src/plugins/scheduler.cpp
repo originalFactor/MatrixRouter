@@ -34,6 +34,10 @@ std::string credentialContext(const std::string& account, const std::string& typ
   return "provider_task:" + account + ":" + type + ":" + plugin;
 }
 
+std::string providerKeyTaskContext(const std::string& keyId) {
+  return "provider_key_task:" + keyId;
+}
+
 Json::Value readCredentials(AppState& state, const Json::Value& action,
                             const std::string& context) {
   Json::Value values(Json::objectValue);
@@ -57,6 +61,82 @@ void validateCredentials(const Json::Value& fields, const Json::Value& values) {
           return field["name"].asString() == name;
         })) throw ApiError(400, "invalid_credential", "Unknown task credential");
   }
+  for (const auto& field : fields) {
+    if (!field.isObject() || !field["type"].isString() || field["type"].asString() != "enum")
+      continue;
+    const auto name = field["name"].asString();
+    if (!values.isMember(name) || !values[name].isString() || values[name].asString().empty())
+      continue;
+    bool found = false;
+    for (const auto& option : field["options"]) {
+      const auto value = option.isString() ? option.asString() : jsonString(option, "value");
+      if (value == values[name].asString()) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) throw ApiError(400, "invalid_credential", "Invalid enum value: " + name);
+  }
+}
+
+Json::Value readProviderKeyTaskConfig(AppState& state, const ProviderKey& key,
+                                      const std::string& ciphertext) {
+  Json::Value cfg(Json::objectValue);
+  if (!ciphertext.empty() &&
+      (!tryParseJson(state.masterKey->decrypt(ciphertext, providerKeyTaskContext(key.id)), cfg) ||
+       !cfg.isObject())) {
+    throw ApiError(500, "key_task_config_invalid", "Invalid provider key task configuration");
+  }
+  return cfg;
+}
+
+const Json::Value& providerKeyTaskCredentials(const Json::Value& cfg,
+                                              const std::string& type) {
+  static const Json::Value empty(Json::objectValue);
+  if (!cfg[type].isObject() || !cfg[type]["credentials"].isObject()) return empty;
+  return cfg[type]["credentials"];
+}
+
+std::string keyTaskPlugin(AppState& state, const ProviderKey& key, const std::string& type) {
+  auto account = state.providers->getAccount(key.accountId);
+  if (!account) throw ApiError(400, "account_not_found", "Provider account not found");
+  Json::Value cfg;
+  if (!tryParseJson(account->taskConfigJson, cfg) || !cfg.isObject()) return {};
+  return jsonString(taskRoot(cfg)[type], "plugin_id");
+}
+
+std::string buildProviderKeyTaskConfigImpl(AppState& state, const ProviderKey& key,
+                                           const std::string& previousCiphertext,
+                                           const std::string& configJson) {
+  Json::Value input;
+  if (!tryParseJson(configJson, input) || !input.isObject())
+    throw ApiError(400, "invalid_argument", "task_config must be an object");
+  Json::Value cfg = readProviderKeyTaskConfig(state, key, previousCiphertext);
+  const auto forms = state.plugins ? state.plugins->taskForms() : Json::Value(Json::objectValue);
+  for (const char* type : {"checkin", "balance"}) {
+    if (!input.isMember(type)) continue;
+    if (!input[type].isObject())
+      throw ApiError(400, "invalid_argument", std::string(type) + " task_config must be an object");
+    const auto plugin = keyTaskPlugin(state, key, type);
+    if (plugin.empty()) throw ApiError(400, "plugin_id_required", "Select a task plugin first");
+    const auto& fields = forms[type][plugin]["fields"];
+    Json::Value values = providerKeyTaskCredentials(cfg, type);
+    if (input[type].isMember("credentials")) {
+      if (!input[type]["credentials"].isObject())
+        throw ApiError(400, "invalid_credential", "Expected credentials object");
+      for (const auto& name : input[type]["credentials"].getMemberNames()) {
+        const auto& value = input[type]["credentials"][name];
+        if (value.isNull()) values.removeMember(name);
+        else if (!value.isString() || value.asString().find_first_of("\r\n\0", 0, 3) != std::string::npos)
+          throw ApiError(400, "invalid_credential", "Expected single-line credential");
+        else if (!value.asString().empty()) values[name] = value;
+      }
+    }
+    validateCredentials(fields, values);
+    cfg[type]["plugin_id"] = plugin;
+    cfg[type]["credentials"] = values;
+  }
+  return state.masterKey->encrypt(dumpJson(cfg), providerKeyTaskContext(key.id));
 }
 
 // Builds the task payload snapshot from an account's task_config (new model;
@@ -215,6 +295,12 @@ void applyTaskOutcome(AppState& state, const PluginTask& task, const PluginTaskO
 
 } // namespace
 
+std::string buildProviderKeyTaskConfig(AppState& state, const ProviderKey& key,
+                                       const std::string& previousCiphertext,
+                                       const std::string& configJson) {
+  return buildProviderKeyTaskConfigImpl(state, key, previousCiphertext, configJson);
+}
+
 void prepareTaskConfig(AppState& state, ProviderAccount& account,
                        const std::string& previousConfig) {
   Json::Value cfg, old, legacy;
@@ -305,9 +391,46 @@ std::string enqueuePluginTask(AppState& state, const std::string& accountId,
     const auto forms = state.plugins->taskForms();
     if (!forms[type][targetPlugin]["fields"].isArray() || !action["_binding"].isString())
       throw ApiError(400, "plugin_task_unavailable", "Configured task plugin unavailable");
-    snapshot["binding_id"] = action["_binding"];
-    snapshot["template_base_url"] = redactUrlForPlugin(
+    auto keys = state.providers->listKeys(account->id);
+    std::vector<ProviderKey> activeKeys;
+    for (const auto& key : keys) {
+      if (key.status == "active") activeKeys.push_back(key);
+    }
+    if (activeKeys.empty()) throw ApiError(400, "provider_key_required", "Provider account has no active key");
+    auto tpl = state.providers->getTemplate(account->templateId);
+    const std::string defaultAuth = tpl && !tpl->authStyle.empty() ? tpl->authStyle : "bearer";
+    std::string firstTaskId;
+    const std::string baseUrl = redactUrlForPlugin(
         account->baseUrls.empty() ? account->endpoint : account->baseUrls.front());
+    for (const auto& key : activeKeys) {
+      snapshot = Json::Value(Json::objectValue);
+      snapshot["binding_id"] = action["_binding"];
+      snapshot["provider_key_id"] = key.id;
+      snapshot["auth_style"] = key.authStyle.empty() ? defaultAuth : key.authStyle;
+      snapshot["template_base_url"] = baseUrl;
+      const auto keyIdem = type + ":" + accountId + ":" +
+                           (customIdempotencyKey.empty() ? newId() : customIdempotencyKey) +
+                           ":" + key.id;
+      std::string taskId;
+      try {
+        taskId = state.pluginTasks->enqueue(targetPlugin, accountId, type, keyIdem,
+                                            dumpJson(snapshot), nowIso(),
+                                            state.cfg.plugins.max_task_attempts);
+      } catch (const ApiError& error) {
+        if (error.code == "duplicate_task") continue;
+        throw;
+      }
+      if (firstTaskId.empty()) firstTaskId = taskId;
+      Json::Value detail(Json::objectValue);
+      detail["type"] = type;
+      detail["account_id"] = accountId;
+      detail["provider_key_id"] = key.id;
+      detail["plugin_id"] = targetPlugin;
+      state.audit->record(actorId.empty() ? "system" : "admin",
+                          actorId.empty() ? "scheduler" : actorId, "plugin_task_enqueued",
+                          "plugin_task", taskId, dumpJson(detail));
+    }
+    return firstTaskId;
   } else {
     auto tpl = state.providers->getTemplate(account->templateId);
     if (!tpl) throw ApiError(404, "template_not_found", "Provider template not found");
@@ -379,9 +502,22 @@ void runPluginTaskScheduler(AppState& state) {
             action["_binding"] != ctx.requestSnapshot["binding_id"] ||
             redactUrlForPlugin(url) != jsonString(ctx.requestSnapshot, "template_base_url"))
           throw ApiError(400, "task_changed", "Task binding changed");
-        ctx.credentials = readCredentials(state, action,
-            credentialContext(ctx.accountId, ctx.taskType, ctx.pluginId));
         const auto forms = state.plugins->taskForms();
+        if (ctx.providerKeyId.empty()) {
+          ctx.credentials = readCredentials(state, action,
+              credentialContext(ctx.accountId, ctx.taskType, ctx.pluginId));
+        } else {
+          auto key = state.providers->getKey(ctx.providerKeyId);
+          if (!key || key->accountId != ctx.accountId || key->status != "active")
+            throw ApiError(400, "task_changed", "Provider key unavailable");
+          auto keyConfig = readProviderKeyTaskConfig(state, *key, key->pluginTaskConfigCiphertext);
+          if (jsonString(keyConfig[ctx.taskType], "plugin_id") == ctx.pluginId) {
+            ctx.credentials = providerKeyTaskCredentials(keyConfig, ctx.taskType);
+          } else {
+            ctx.credentials = readCredentials(state, action,
+                credentialContext(ctx.accountId, ctx.taskType, ctx.pluginId));
+          }
+        }
         validateCredentials(forms[ctx.taskType][ctx.pluginId]["fields"], ctx.credentials);
       }
       // Executes on the plugin's JS worker thread (blocking wait here).

@@ -69,6 +69,7 @@ struct ProviderKey {
   std::string modelsJson = "[]";
   std::string authStyle;
   std::string configJson = "{}";
+  std::string pluginTaskConfigCiphertext;
   std::string cooldownUntil;
   std::string lastError;
   std::string lastUsedAt;
@@ -142,6 +143,7 @@ class ProviderStore {
   ProviderKey updateKeyMeta(const std::string& id, const std::optional<std::string>& status,
                             const std::optional<int>& weight);
   ProviderKey updateKey(const std::string& id, const ProviderKey& k);
+  void updateKeyPluginTaskConfig(const std::string& id, const std::string& ciphertext);
   void markKeySuccess(const std::string& id);
   void markKeyFailure(const std::string& id, const std::string& error, bool authFailure,
                       int maxConsecutiveFailures, const std::string& cooldownUntil);

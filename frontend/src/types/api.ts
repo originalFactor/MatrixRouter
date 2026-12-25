@@ -167,6 +167,7 @@ export interface ProviderKey {
   models?: string[];
   auth_style?: string | null;
   config?: JsonObject;
+  configured_task_credentials?: Record<string, string[]>;
   protocol_health?: Record<string, string>;
   consecutive_failures: number;
   cooldown_until?: string | null;
@@ -258,6 +259,8 @@ export interface PluginInfo {
   hook_calls: number;
   hook_errors: number;
   slow_calls: number;
+  installed?: boolean;
+  enabled?: boolean;
 }
 
 export interface PluginTask {

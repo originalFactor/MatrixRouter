@@ -7,12 +7,33 @@
   "capabilities": ["outbound_fetch", "provider_context", "secrets", "log"],
   "task_forms": {
     "checkin": [
-      { "name": "preset", "label": "签到 preset", "placeholder": "newapi", "required": true },
-      { "name": "token", "label": "网页或站点令牌 / Cookie" }
+      {
+        "name": "preset",
+        "label": "签到 preset",
+        "type": "enum",
+        "required": true,
+        "options": [
+          { "value": "newapi", "label": "NewAPI" },
+          { "value": "generic", "label": "通用 HTTP" }
+        ]
+      },
+      { "name": "token", "label": "本 API key 的签到凭据" }
     ],
     "balance": [
-      { "name": "preset", "label": "余额 preset", "placeholder": "newapi", "required": true },
-      { "name": "token", "label": "余额令牌" },
+      {
+        "name": "preset",
+        "label": "余额 preset",
+        "type": "enum",
+        "required": true,
+        "options": [
+          { "value": "openai", "label": "OpenAI billing" },
+          { "value": "sub2api", "label": "Sub2API" },
+          { "value": "newapi", "label": "NewAPI" },
+          { "value": "anyrouter", "label": "AnyRouter" },
+          { "value": "generic", "label": "通用 HTTP" }
+        ]
+      },
+      { "name": "token", "label": "本 API key 的余额凭据" },
       { "name": "user_id", "label": "NewAPI 用户 ID" }
     ]
   },

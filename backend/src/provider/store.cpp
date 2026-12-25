@@ -351,6 +351,7 @@ void applyKeySettings(ProviderKey& k, const std::optional<SqlRow>& settings) {
   if (trim(k.modelsJson).empty()) k.modelsJson = "[]";
   k.authStyle = rowText(*settings, "auth_style");
   k.configJson = cleanLayerConfig(rowText(*settings, "config_json", "{}"), false);
+  k.pluginTaskConfigCiphertext = rowText(*settings, "plugin_task_config_ciphertext");
 }
 
 RoutingPolicy policyFromRow(const SqlRow& r) {
@@ -1029,12 +1030,14 @@ ProviderKey ProviderStore::createKey(ProviderKey k) {
        SqlValue::integer(k.weight), SqlValue::text(k.createdAt), SqlValue::text(k.updatedAt)});
   db_.execute(
       "INSERT OR REPLACE INTO provider_key_settings(key_id, protocols_json, models_json, "
-      "base_url, auth_style, config_json, updated_at) VALUES(?,?,?,?,?,?,?)",
+      "base_url, auth_style, config_json, plugin_task_config_ciphertext, updated_at) "
+      "VALUES(?,?,?,?,?,?,?,?)",
       {SqlValue::text(k.id), SqlValue::text(dumpStringArray(k.protocols)),
        SqlValue::text(k.modelsJson),
        SqlValue::null(),
        k.authStyle.empty() ? SqlValue::null() : SqlValue::text(k.authStyle),
-       SqlValue::text(k.configJson), SqlValue::text(k.updatedAt)});
+       SqlValue::text(k.configJson), SqlValue::text(k.pluginTaskConfigCiphertext),
+       SqlValue::text(k.updatedAt)});
   txn.commit();
   invalidateProviderCatalogCache(&db_);
   return k;
@@ -1076,15 +1079,25 @@ ProviderKey ProviderStore::updateKey(const std::string& id, const ProviderKey& k
        SqlValue::text(id)});
   db_.execute(
       "INSERT OR REPLACE INTO provider_key_settings(key_id, protocols_json, models_json, "
-      "base_url, auth_style, config_json, updated_at) VALUES(?,?,?,?,?,?,?)",
+      "base_url, auth_style, config_json, plugin_task_config_ciphertext, updated_at) "
+      "VALUES(?,?,?,?,?,?,?,?)",
       {SqlValue::text(id), SqlValue::text(dumpStringArray(updated.protocols)),
        SqlValue::text(updated.modelsJson),
        SqlValue::null(),
        updated.authStyle.empty() ? SqlValue::null() : SqlValue::text(updated.authStyle),
-       SqlValue::text(updated.configJson), SqlValue::text(updated.updatedAt)});
+       SqlValue::text(updated.configJson),
+       SqlValue::text(updated.pluginTaskConfigCiphertext), SqlValue::text(updated.updatedAt)});
   txn.commit();
   invalidateProviderCatalogCache(&db_);
   return updated;
+}
+
+void ProviderStore::updateKeyPluginTaskConfig(const std::string& id,
+                                              const std::string& ciphertext) {
+  if (!getKey(id)) throw ApiError(404, "not_found", "Provider key not found");
+  db_.execute("UPDATE provider_key_settings SET plugin_task_config_ciphertext = ?, "
+              "updated_at = ? WHERE key_id = ?",
+              {SqlValue::text(ciphertext), SqlValue::text(nowIso()), SqlValue::text(id)});
 }
 
 ProviderKey ProviderStore::updateKeyMeta(const std::string& id,

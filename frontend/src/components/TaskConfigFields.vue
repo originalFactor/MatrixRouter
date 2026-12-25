@@ -42,8 +42,7 @@ function needsSave(type: TaskType) {
   const saved = savedForm.value[type];
   const current = action(type);
   return current.pluginId !== saved.pluginId || current.url !== saved.url ||
-    current.enabled !== saved.enabled || current.interval_minutes !== saved.interval_minutes ||
-    Object.values(current.credentials).some(Boolean);
+    current.enabled !== saved.enabled || current.interval_minutes !== saved.interval_minutes;
 }
 
 const errors = computed(() => validateTaskConfig(props.form));
@@ -81,6 +80,7 @@ function selectPlugin(type: TaskType, id: string) {
   }
   Object.assign(current, next);
 }
+
 </script>
 
 <template>
@@ -139,19 +139,6 @@ function selectPlugin(type: TaskType, id: string) {
         <p v-if="!options(item.type).length" class="text-xs text-muted-foreground">
           {{ t("providers.task.empty") }}
         </p>
-      </div>
-      <div v-for="field in fields(item.type)" :key="field.name" class="grid gap-1.5">
-        <Label :for="`${prefix}-${item.type}-credential-${field.name}`">
-          {{ field.label }}{{ field.required ? " *" : "" }}
-        </Label>
-        <Input
-          :id="`${prefix}-${item.type}-credential-${field.name}`"
-          v-model="action(item.type).credentials[field.name]"
-          type="password"
-          autocomplete="new-password"
-          :required="field.required && !action(item.type).configured.includes(field.name)"
-          :placeholder="action(item.type).configured.includes(field.name) ? t('providers.task.saved') : field.placeholder"
-        />
       </div>
       <div v-if="action(item.type).enabled" class="grid gap-1.5">
         <Label :for="`${prefix}-${item.type}-interval`">{{ t("providers.task.interval") }}</Label>

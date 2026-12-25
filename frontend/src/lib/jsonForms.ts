@@ -999,7 +999,14 @@ export type TaskType = "checkin" | "balance";
 
 export type TaskForms = Partial<Record<TaskType, Record<string, {
   name: string;
-  fields?: Array<{ name: string; label: string; required?: boolean; placeholder?: string }>;
+  fields?: Array<{
+    name: string;
+    label: string;
+    type?: "string" | "enum";
+    required?: boolean;
+    placeholder?: string;
+    options?: Array<string | { value: string; label?: string }>;
+  }>;
 }>>>;
 
 export interface TaskActionForm {

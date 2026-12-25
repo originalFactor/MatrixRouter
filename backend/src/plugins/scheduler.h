@@ -6,9 +6,14 @@ namespace mr {
 
 struct AppState;
 struct ProviderAccount;
+struct ProviderKey;
 
 void prepareTaskConfig(AppState& state, ProviderAccount& account,
                        const std::string& previousConfig);
+
+std::string buildProviderKeyTaskConfig(AppState& state, const ProviderKey& key,
+                                       const std::string& previousCiphertext,
+                                       const std::string& configJson);
 
 // Runs due plugin tasks (plugin_task table) through the plugin manager and
 // reports outcomes back to provider accounts / audit.
