@@ -1,10 +1,18 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
-import { api, fmtTime, parseJsonText } from "../api";
+import { api, fmtTime } from "../api";
 import type { RoutingPolicy } from "../types/api";
 import { enumLabel, t, yesNo } from "../i18n";
 import { toast } from "../store";
 import { confirmDialog } from "../lib/confirm";
+import {
+  createJsonField,
+  firstError,
+  routingConfigCodec,
+  type JsonObject,
+  type JsonFieldController,
+  type RoutingConfigForm,
+} from "../lib/jsonForms";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -33,7 +41,8 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Textarea } from "@/components/ui/textarea";
+import AdvancedJsonField from "../components/AdvancedJsonField.vue";
+import RoutingConfigFields from "../components/RoutingConfigFields.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 
 const policies = ref<RoutingPolicy[]>([]);
@@ -46,7 +55,10 @@ const form = reactive({
   model_pattern: "*",
   strategy: "priority_weighted",
   max_attempts: 3,
-  config: "{}",
+  config: createJsonField(routingConfigCodec, {}) as JsonFieldController<
+    RoutingConfigForm,
+    JsonObject
+  >,
   enabled: true,
 });
 
@@ -68,7 +80,7 @@ function reset(): void {
     model_pattern: "*",
     strategy: "priority_weighted",
     max_attempts: 3,
-    config: "{}",
+    config: createJsonField(routingConfigCodec, {}),
     enabled: true,
   });
 }
@@ -82,12 +94,17 @@ function edit(p: RoutingPolicy): void {
     model_pattern: p.model_pattern || "*",
     strategy: p.strategy,
     max_attempts: p.max_attempts,
-    config: JSON.stringify(p.config || {}, null, 2),
     enabled: p.enabled,
   });
+  form.config.load(p.config || {});
 }
 
 async function save(): Promise<void> {
+  const fieldError = firstError([form.config.validate()]);
+  if (fieldError) {
+    toast(fieldError, "error");
+    return;
+  }
   busy.value = true;
   try {
     const body = {
@@ -97,7 +114,7 @@ async function save(): Promise<void> {
       model_pattern: form.scope === "model" || form.scope === "user_model" ? form.model_pattern.trim() : "*",
       strategy: form.strategy,
       max_attempts: Number(form.max_attempts),
-      config: parseJsonText(form.config, {}),
+      config: form.config.serialize(),
       enabled: Boolean(form.enabled),
     };
     if (!body.name) throw new Error(t("routing.nameRequired"));
@@ -265,9 +282,15 @@ onMounted(load);
               />
             </div>
           </div>
-          <div class="grid gap-2">
-            <Label for="routing-config">{{ t("routing.configLabel") }}</Label>
-            <Textarea id="routing-config" v-model="form.config" rows="4" class="font-mono text-xs" />
+          <div class="rounded-lg border p-3">
+            <AdvancedJsonField
+              :controller="form.config"
+              :label="t('routing.configLabel')"
+              :hint="t('routing.configHint')"
+              :rows="8"
+            >
+              <RoutingConfigFields :form="form.config.form" id-prefix="routing-cfg" />
+            </AdvancedJsonField>
           </div>
           <div class="flex items-center gap-2">
             <Switch id="routing-enabled" v-model="form.enabled" />

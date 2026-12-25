@@ -17,7 +17,6 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import DataPagination from "@/components/ui/pagination/DataPagination.vue";
 import {
   Table,
@@ -28,6 +27,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import TagListEditor from "../components/TagListEditor.vue";
 
 const PAGE_SIZE = 20;
 
@@ -50,25 +50,18 @@ type PriceFormField = "input_usd" | "output_usd" | "cache_read_usd" | "cache_wri
 interface PriceForm {
   id: string;
   model_pattern: string;
-  crons_text: string;
+  crons: string[];
   input_usd: string;
   output_usd: string;
   cache_read_usd: string;
   cache_write_usd: string;
 }
 
-function parseCronText(text: string): string[] {
-  return String(text || "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-}
-
 function emptyForm(): PriceForm {
   return {
     id: "",
     model_pattern: "",
-    crons_text: "",
+    crons: [],
     input_usd: "0",
     output_usd: "0",
     cache_read_usd: "0",
@@ -115,7 +108,7 @@ function reset(): void {
 function edit(p: PriceVersion): void {
   Object.assign(form, emptyForm(), {
     ...p,
-    crons_text: (p.effective_crons || []).join("\n"),
+    crons: [...(p.effective_crons || [])],
     input_usd: fmtUsdRateFromMicros(p.input_per_million_micros),
     output_usd: fmtUsdRateFromMicros(p.output_per_million_micros),
     cache_read_usd: fmtUsdRateFromMicros(p.cache_read_per_million_micros),
@@ -128,7 +121,7 @@ async function save(): Promise<void> {
   try {
     const body = {
       model_pattern: form.model_pattern.trim(),
-      effective_crons: parseCronText(form.crons_text),
+      effective_crons: form.crons.map((cron) => cron.trim()).filter(Boolean),
       input_per_million_micros: parseUsdRateToMicros(form.input_usd),
       output_per_million_micros: parseUsdRateToMicros(form.output_usd),
       cache_read_per_million_micros: parseUsdRateToMicros(form.cache_read_usd),
@@ -277,12 +270,13 @@ onMounted(load);
             </div>
             <div class="grid gap-2">
               <Label for="price-crons">{{ t("pricing.effectiveCronLabel") }}</Label>
-              <Textarea
+              <TagListEditor
                 id="price-crons"
-                v-model="form.crons_text"
-                rows="3"
+                v-model="form.crons"
+                :allow-comma="false"
                 :placeholder="t('pricing.effectiveCronPlaceholder')"
               />
+              <p class="text-xs text-muted-foreground">{{ t("pricing.effectiveCronHint") }}</p>
             </div>
           </div>
           <div class="grid grid-cols-2 gap-3 md:grid-cols-4">

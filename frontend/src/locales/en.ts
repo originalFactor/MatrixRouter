@@ -440,7 +440,7 @@ const messages: Record<string, string> = {
   "pricing.cacheRead": "Cache read",
   "pricing.cacheWrite": "Cache write",
   "pricing.effectiveCron": "Effective cron",
-  "pricing.effectiveCronLabel": "Effective cron (5-field UTC, one per line; empty = always active)",
+  "pricing.effectiveCronLabel": "Effective cron (5-field UTC; empty = always active)",
   "pricing.effectiveCronPlaceholder": "0 0 * * *",
   "pricing.alwaysActive": "always",
   "pricing.empty": "No price versions configured; requests will be rejected as unpriced.",

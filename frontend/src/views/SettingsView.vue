@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import TagListEditor from "../components/TagListEditor.vue";
 
 interface SmtpConfigView {
   enabled: boolean;
@@ -109,7 +110,7 @@ const testForm = reactive({ to: "" });
 
 const reg = reactive({
   enabled: false,
-  domainsText: "",
+  domains: [] as string[],
   code_ttl_seconds: 600,
   resend_cooldown_seconds: 60,
   email_hourly_limit: 5,
@@ -161,7 +162,7 @@ async function loadSmtp(): Promise<void> {
 async function loadRegistration(): Promise<void> {
   const res = await api<RegistrationConfigView>("/api/registration-config");
   reg.enabled = Boolean(res.enabled);
-  reg.domainsText = (res.allowed_email_domains || []).join(", ");
+  reg.domains = [...(res.allowed_email_domains || [])];
   reg.code_ttl_seconds = res.code_ttl_seconds || 600;
   reg.resend_cooldown_seconds = res.resend_cooldown_seconds ?? 60;
   reg.email_hourly_limit = res.email_hourly_limit || 5;
@@ -270,10 +271,7 @@ async function saveRegistration(): Promise<void> {
   savingReg.value = true;
   error.value = "";
   try {
-    const domains = reg.domainsText
-      .split(/[\n,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const domains = reg.domains.map((domain) => domain.trim()).filter(Boolean);
     await api("/api/registration-config", {
       method: "PUT",
       body: {
@@ -512,10 +510,10 @@ onMounted(loadAll);
           <div class="grid gap-4 md:grid-cols-2">
             <div class="grid gap-2 md:col-span-2">
               <Label for="reg-domains">{{ t("settings.regDomains") }}</Label>
-              <Textarea
+              <TagListEditor
                 id="reg-domains"
-                v-model="reg.domainsText"
-                :placeholder="t('settings.regDomainsPlaceholder')"
+                v-model="reg.domains"
+                :placeholder="t('settings.regDomainsListPlaceholder')"
               />
               <p class="text-xs text-muted-foreground">{{ t("settings.regDomainsHint") }}</p>
             </div>

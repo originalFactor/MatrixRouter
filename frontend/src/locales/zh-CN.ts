@@ -439,7 +439,7 @@ const messages: Record<string, string> = {
   "pricing.cacheRead": "缓存读取",
   "pricing.cacheWrite": "缓存写入",
   "pricing.effectiveCron": "生效 CRON",
-  "pricing.effectiveCronLabel": "生效 CRON（5 段 UTC，每行一条；留空表示长期有效）",
+  "pricing.effectiveCronLabel": "生效 CRON（5 段 UTC；留空表示长期有效）",
   "pricing.effectiveCronPlaceholder": "0 0 * * *",
   "pricing.alwaysActive": "长期有效",
   "pricing.empty": "尚未配置价格版本；未定价的请求将被拒绝。",
