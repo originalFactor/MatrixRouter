@@ -42,17 +42,22 @@ class SessionStore {
                                                  const std::string& userId);
   std::vector<SessionMessageRecord> activeMessages(const std::string& sessionId);
   std::vector<SessionMessageRecord> listAllMessages(const std::string& sessionId);
+  // Active session history as lossless IR items (fallback decodes legacy rows).
+  std::vector<IRItem> activeItems(const std::string& sessionId);
 
   // Must be called inside an active transaction during admission.
   void ensureSessionRowInTx(const std::string& sessionId, const std::string& userId,
                             const std::string& protocol, const std::string& model, int ttlHours);
 
   // Called inside the settlement transaction only for successful requests.
-  void commitTurnInTx(const std::string& sessionId, const std::string& userId,
-                      const std::string& protocol, const std::string& model,
-                      const std::string& title, const CompactionPlan& plan,
-                      const std::vector<Message>& currentMessages,
-                      const Message& assistantMessage, int ttlHours);
+  // Appends currentItems + assistantItems, or when replaceActive is true
+  // rewrites the active history to effectiveContextItems + assistantItems
+  // (compaction item first, then retained messages, then assistant).
+  void commitTurnItemsInTx(const std::string& sessionId, const std::string& userId,
+                           const std::string& protocol, const std::string& model,
+                           const std::string& title, const std::vector<IRItem>& currentItems,
+                           const std::vector<IRItem>& assistantItems, bool replaceActive,
+                           const std::vector<IRItem>& effectiveContextItems, int ttlHours);
 
   std::vector<SessionRecord> listSessions(const std::string& userId, int limit, int offset);
   int deleteSession(const std::string& sessionId, const std::string& ownerUserId);

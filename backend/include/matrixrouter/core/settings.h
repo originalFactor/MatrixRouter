@@ -61,6 +61,13 @@ class SettingsStore {
   RegistrationConfig saveRegistrationConfig(const Json::Value& input);
   static Json::Value registrationConfigToJson(const RegistrationConfig& cfg);
 
+  // Runtime auto-compaction overrides (system_settings key "compaction_config").
+  // When no row exists the supplied config-file defaults are returned.
+  CompactionConfig getCompactionConfig(const CompactionConfig& defaults);
+  CompactionConfig saveCompactionConfig(const Json::Value& input,
+                                        const CompactionConfig& defaults);
+  static Json::Value compactionConfigToJson(const CompactionConfig& cfg);
+
   static void validateSmtpConfig(const SmtpConfig& cfg);
   static void validateRegistrationConfig(const RegistrationConfig& cfg);
   static std::string normalizeDomainWhitelistEntry(const std::string& raw);

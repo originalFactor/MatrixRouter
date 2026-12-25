@@ -31,13 +31,39 @@ struct GatewayConfig {
   int max_sse_queue_chunks = 1024;
 };
 
+// Auto-compaction settings. Triggering is based exclusively on the number of
+// IR context items (see countContextItems); token thresholds are retired.
+struct CompactionConfig {
+  int max_items = 80;
+  int keep_recent_items = 20;
+  bool native_trigger_enabled = true;
+  bool compact_endpoint_enabled = true;
+  std::string compact_endpoint_path = "/responses/compact";
+  // Optional provider (account id / template id / template name) for the
+  // compact endpoint. Empty keeps the current request provider.
+  std::string compact_endpoint_provider;
+  bool summary_enabled = true;
+  std::string summary_model;
+  // Optional provider selector for the summary call (cross-provider).
+  std::string summary_provider;
+  std::string summary_prompt =
+      "Summarize the following conversation concisely for continued context. "
+      "Keep key facts, decisions, tool results and open tasks.\n\n{conversation}";
+  int summary_max_chars = 2000;
+  bool pack_enabled = true;
+  int pack_item_max_chars = 400;
+  int pack_total_max_chars = 8000;
+  int cache_ttl_hours = 24;
+  int summary_timeout_ms = 15000;
+  int compact_timeout_ms = 15000;
+  int max_rounds = 16;
+};
+
 struct SessionConfig {
   bool enabled = true;
   int ttl_hours = 24;
   int cleanup_interval_seconds = 300;
-  int compaction_threshold_tokens = 6000;
-  int keep_recent_tokens = 2000;
-  int summary_snippet_chars = 400;
+  CompactionConfig compaction;
 };
 
 struct AccountingConfig {
@@ -126,6 +152,8 @@ struct Config {
   // Dotted paths of config JSON keys not recognised by the loader. Unknown keys
   // are ignored; callers surface them so typos do not fail silently.
   std::vector<std::string> unknown_keys;
+  // Retired keys that were recognised but intentionally ignored.
+  std::vector<std::string> deprecated_keys;
 
   GatewayConfig gateway;
   SessionConfig session;
@@ -137,5 +165,7 @@ struct Config {
   static Config load(const std::string& path);
   Json::Value toJson() const;
 };
+
+void validateCompactionConfig(const CompactionConfig& cfg);
 
 } // namespace mr

@@ -313,6 +313,7 @@ async function setupProvider(base, adminToken, mockBase) {
     websocket: true,
     tools: true,
     vision: false,
+    native_compaction: true,
     models: ["resp-model"],
   });
   await adminReq(base, adminToken, "POST", `/api/provider-accounts/${resp.acct.id}/keys`, {
@@ -872,6 +873,451 @@ async function main() {
     ok(crossStream.text.includes("message_stop"), "cross stream message_stop");
     ok(crossStream.text.includes("Hello "), "cross stream text delta");
     console.log("[e2e] protocols and streaming ok");
+
+    // 6b. Auto-compaction: item-count trigger, stateless cache hit/rebuild,
+    //     four-level degradation chain, cross-provider summary, fail-open and
+    //     manual compaction with seq ordering.
+    {
+      const cmpDefaults = await adminReq(base, adminToken, "GET", "/api/compaction-config");
+      eq(cmpDefaults.max_items, 80, "compaction default max_items");
+      eq(cmpDefaults.keep_recent_items, 20, "compaction default keep_recent_items");
+      ok(cmpDefaults.summary_prompt.includes("{conversation}"), "compaction default summary prompt template");
+      const cmpBad = await apiFetch(base, "/api/compaction-config", {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: { max_items: 4, keep_recent_items: 4 },
+      });
+      eq(cmpBad.status, 400, "compaction config rejects keep_recent_items >= max_items");
+      eq(cmpBad.json?.error?.code, "invalid_argument", "compaction config validation error code");
+      const setCompaction = async (patch) => {
+        const res = await apiFetch(base, "/api/compaction-config", {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: { ...cmpDefaults, ...patch },
+        });
+        eq(res.status, 200, `compaction config update (${res.text})`);
+        return res.json;
+      };
+
+      const cmpSummaryTpl = await adminReq(base, adminToken, "POST", "/api/provider-templates", {
+        name: "summary-provider",
+        protocol: "openai_chat",
+        base_url: `${mockBase}/v1`,
+        auth_style: "bearer",
+        capabilities: { stream: true, tools: false, json_mode: false, models: ["summary-model"] },
+        model_mapping: {},
+      });
+      const cmpSummaryAcct = await adminReq(base, adminToken, "POST", "/api/provider-accounts", {
+        template_id: cmpSummaryTpl.id,
+        name: "summary-acct",
+        priority: 10,
+        weight: 1,
+      });
+      await adminReq(base, adminToken, "POST", `/api/provider-accounts/${cmpSummaryAcct.id}/keys`, {
+        name: "k1",
+        secret: "sk-e2e-key",
+      });
+
+      try {
+        // 6b-1. Stateless chat multi-turn cache: turn1 builds pack cache,
+        // turn2 hits it, turn3 rewrites a prefix item and rebuilds + overwrites.
+        await setCompaction({
+          max_items: 4,
+          keep_recent_items: 1,
+          native_trigger_enabled: true,
+          compact_endpoint_enabled: true,
+          summary_enabled: false,
+          summary_model: "",
+          summary_provider: "",
+          pack_enabled: true,
+          pack_item_max_chars: 120,
+          pack_total_max_chars: 600,
+          cache_ttl_hours: 24,
+          max_rounds: 16,
+        });
+        mock.state.failNativeTrigger = false;
+        mock.state.failCompactEndpoint = false;
+        mock.state.failSummary = false;
+
+        const cmpHistory = ["m0", "m1", "m2", "m3", "m4"];
+        let cmpIdx = mock.state.requests.length;
+        const cmpTurn1 = await apiFetch(base, "/v1/chat/completions", {
+          method: "POST",
+          headers: bobAuth,
+          body: {
+            model: "chat-model",
+            messages: cmpHistory.map((content) => ({ role: "user", content })),
+          },
+        });
+        eq(cmpTurn1.status, 200, `stateless compaction turn1 (${cmpTurn1.text})`);
+        const cmpStSession = cmpTurn1.headers.get("x-matrixrouter-session-id");
+        ok(cmpStSession && cmpStSession.startsWith("st_"), "stateless session id derived as st_<sha256>");
+        const cmpTurn1Up = mock.state.requests.slice(cmpIdx);
+        eq(cmpTurn1Up.length, 1, "non-Responses skips native trigger and compact endpoint");
+        eq(cmpTurn1Up[0].path, "/v1/chat/completions", "chat compaction uses main upstream only");
+        eq(cmpTurn1Up[0].body.messages.length, 2, "chat compaction sends compressed prefix + retained suffix");
+        ok(
+          JSON.stringify(cmpTurn1Up[0].body.messages[0]).includes("Gateway compacted summary"),
+          "pack fallback text sent upstream",
+        );
+        const cmpDetail1 = await adminReq(base, adminToken, "GET", `/api/sessions/${cmpStSession}`);
+        ok(cmpDetail1.compaction_cache, "stateless session persists compaction cache");
+        eq(cmpDetail1.compaction_cache.level, "pack", "turn1 cache level pack");
+        eq(cmpDetail1.compaction_cache.replaced_count, 4, "turn1 cache replaced_count");
+        const cmpPrefix1 = cmpDetail1.compaction_cache.prefix_hash;
+        const cmpActive1 = cmpDetail1.messages.filter((m) => m.active);
+        eq(cmpActive1.length, 3, "stateless active rows = compacted + retained + assistant");
+        eq(cmpActive1[0].source, "gateway_summary", "compacted item stored first");
+        ok(
+          cmpActive1[0].seq < cmpActive1[1].seq && cmpActive1[1].seq < cmpActive1[2].seq,
+          "active session seq strictly increasing with compacted item first",
+        );
+
+        cmpIdx = mock.state.requests.length;
+        const cmpTurn2 = await apiFetch(base, "/v1/chat/completions", {
+          method: "POST",
+          headers: bobAuth,
+          body: {
+            model: "chat-model",
+            messages: [
+              ...cmpHistory.map((content) => ({ role: "user", content })),
+              { role: "assistant", content: "Hello from mock" },
+              { role: "user", content: "turn2" },
+            ],
+          },
+        });
+        eq(cmpTurn2.status, 200, `stateless compaction turn2 (${cmpTurn2.text})`);
+        eq(cmpTurn2.headers.get("x-matrixrouter-session-id"), cmpStSession, "stateless session id stable across turns");
+        const cmpTurn2Up = mock.state.requests.slice(cmpIdx);
+        eq(cmpTurn2Up.length, 1, "cache hit makes no extra compaction upstream calls");
+        eq(cmpTurn2Up[0].body.messages.length, 4, "cache hit sends cached compressed item + new suffix");
+        const cmpDetail2 = await adminReq(base, adminToken, "GET", `/api/sessions/${cmpStSession}`);
+        eq(cmpDetail2.compaction_cache.replaced_count, 4, "cache hit keeps replaced_count");
+        eq(cmpDetail2.compaction_cache.prefix_hash, cmpPrefix1, "cache hit keeps prefix hash");
+        eq(cmpDetail2.messages.filter((m) => m.active).length, 5, "cache hit rewrites active context + assistant");
+
+        cmpIdx = mock.state.requests.length;
+        const cmpTurn3 = await apiFetch(base, "/v1/chat/completions", {
+          method: "POST",
+          headers: bobAuth,
+          body: {
+            model: "chat-model",
+            messages: [
+              { role: "user", content: "m0" },
+              { role: "user", content: "m1-rewritten" },
+              { role: "user", content: "m2" },
+              { role: "user", content: "m3" },
+              { role: "user", content: "m4" },
+              { role: "assistant", content: "Hello from mock" },
+              { role: "user", content: "turn2" },
+              { role: "assistant", content: "Hello from mock" },
+              { role: "user", content: "turn3" },
+            ],
+          },
+        });
+        eq(cmpTurn3.status, 200, `stateless compaction turn3 (${cmpTurn3.text})`);
+        eq(cmpTurn3.headers.get("x-matrixrouter-session-id"), cmpStSession, "first-item session derivation survives prefix rewrite");
+        const cmpTurn3Up = mock.state.requests.slice(cmpIdx);
+        eq(cmpTurn3Up.length, 1, "prefix rewrite rebuild runs locally and makes one upstream call");
+        eq(cmpTurn3Up[0].body.messages.length, 3, "sliding-window rebuild compresses enough to fit max_items");
+        const cmpDetail3 = await adminReq(base, adminToken, "GET", `/api/sessions/${cmpStSession}`);
+        ok(cmpDetail3.compaction_cache, "rebuilt cache present");
+        eq(cmpDetail3.compaction_cache.level, "pack", "rebuilt cache level pack");
+        eq(cmpDetail3.compaction_cache.replaced_count, 7, "sliding-window rebuild expands replaced_count");
+        ok(cmpDetail3.compaction_cache.prefix_hash !== cmpPrefix1, "prefix rewrite overwrites cache with new prefix hash");
+        const cmpActive3 = cmpDetail3.messages.filter((m) => m.active);
+        eq(cmpActive3.length, 4, "rebuilt active context + assistant rows");
+        eq(cmpActive3[0].source, "gateway_summary", "rebuilt compacted item remains first");
+        ok(
+          cmpActive3.every((m, i) => i === 0 || m.seq > cmpActive3[i - 1].seq),
+          "rebuilt active seq order ascending",
+        );
+
+        // 6b-2. Responses levels a/b/c/d + fail-open.
+        await setCompaction({
+          max_items: 4,
+          keep_recent_items: 1,
+          native_trigger_enabled: true,
+          compact_endpoint_enabled: true,
+          summary_enabled: true,
+          summary_model: "summary-model",
+          summary_provider: cmpSummaryAcct.id,
+          summary_prompt: cmpDefaults.summary_prompt,
+          summary_max_chars: 500,
+          pack_enabled: true,
+          pack_item_max_chars: 120,
+          pack_total_max_chars: 600,
+          cache_ttl_hours: 24,
+          max_rounds: 16,
+        });
+        const cmpRespInput = (tag) => [0, 1, 2, 3, 4].map((i) => `${tag}-${i}`);
+
+        // Level a: native compaction trigger succeeds.
+        mock.state.failNativeTrigger = false;
+        mock.state.failCompactEndpoint = false;
+        mock.state.failSummary = false;
+        cmpIdx = mock.state.requests.length;
+        const cmpNative = await apiFetch(base, "/v1/responses", {
+          method: "POST",
+          headers: bobAuth,
+          body: { model: "resp-model", input: cmpRespInput("native") },
+        });
+        eq(cmpNative.status, 200, `native compaction request (${cmpNative.text})`);
+        const cmpNativeSession = cmpNative.headers.get("x-matrixrouter-session-id");
+        const cmpNativeUp = mock.state.requests.slice(cmpIdx);
+        eq(cmpNativeUp.length, 2, "level a uses trigger request + main request");
+        eq(cmpNativeUp[0].path, "/v1/responses", "level a trigger path");
+        const cmpTriggerInput = cmpNativeUp[0].body.input;
+        ok(
+          Array.isArray(cmpTriggerInput) &&
+            cmpTriggerInput[cmpTriggerInput.length - 1]?.type === "compaction_trigger",
+          "level a appends compaction_trigger as last input item",
+        );
+        eq(cmpNativeUp[1].path, "/v1/responses", "level a main request path");
+        eq(cmpNativeUp[1].body.input.length, 2, "level a main request has compaction item + retained");
+        eq(cmpNativeUp[1].body.input[0].type, "compaction", "level a keeps compaction item for Responses upstream");
+        eq(cmpNativeUp[1].body.input[0].encrypted_content, "enc_trigger_mock", "level a preserves encrypted_content");
+        const cmpNativeDetail = await adminReq(base, adminToken, "GET", `/api/sessions/${cmpNativeSession}`);
+        eq(cmpNativeDetail.compaction_cache.level, "native_trigger", "level a cache level");
+        eq(cmpNativeDetail.compaction_cache.replaced_count, 4, "level a cache replaced_count");
+        eq(cmpNativeDetail.messages.filter((m) => m.active)[0].source, "gateway_summary", "level a active order");
+
+        // Level b: native trigger fails, compact endpoint succeeds.
+        mock.state.failNativeTrigger = true;
+        mock.state.failCompactEndpoint = false;
+        cmpIdx = mock.state.requests.length;
+        const cmpEndpoint = await apiFetch(base, "/v1/responses", {
+          method: "POST",
+          headers: bobAuth,
+          body: { model: "resp-model", input: cmpRespInput("compact") },
+        });
+        eq(cmpEndpoint.status, 200, `compact endpoint request (${cmpEndpoint.text})`);
+        const cmpEndpointSession = cmpEndpoint.headers.get("x-matrixrouter-session-id");
+        const cmpEndpointUp = mock.state.requests.slice(cmpIdx);
+        eq(cmpEndpointUp.length, 3, "level b uses failed trigger + compact endpoint + main");
+        eq(cmpEndpointUp[0].path, "/v1/responses", "level b tried trigger first");
+        eq(cmpEndpointUp[1].path, "/v1/responses/compact", "level b calls /responses/compact");
+        ok(
+          !cmpEndpointUp[1].body.input.some((i) => i && i.type === "compaction_trigger"),
+          "level b body has no compaction_trigger",
+        );
+        eq(cmpEndpointUp[2].body.input.length, 2, "level b main request has compacted item + retained");
+        eq(cmpEndpointUp[2].body.input[0].type, "compaction", "level b returns compaction item");
+        eq(cmpEndpointUp[2].body.input[0].encrypted_content, "enc_endpoint_mock", "level b encrypted_content preserved");
+        const cmpEndpointDetail = await adminReq(base, adminToken, "GET", `/api/sessions/${cmpEndpointSession}`);
+        eq(cmpEndpointDetail.compaction_cache.level, "compact_endpoint", "level b cache level");
+
+        // Level c: a + b fail, summary model succeeds on a separate provider.
+        mock.state.failNativeTrigger = true;
+        mock.state.failCompactEndpoint = true;
+        mock.state.failSummary = false;
+        cmpIdx = mock.state.requests.length;
+        const cmpSummary = await apiFetch(base, "/v1/responses", {
+          method: "POST",
+          headers: bobAuth,
+          body: { model: "resp-model", input: cmpRespInput("summary") },
+        });
+        eq(cmpSummary.status, 200, `summary compaction request (${cmpSummary.text})`);
+        const cmpSummarySession = cmpSummary.headers.get("x-matrixrouter-session-id");
+        const cmpSummaryUp = mock.state.requests.slice(cmpIdx);
+        eq(cmpSummaryUp.length, 4, "level c uses failed a + failed b + summary + main");
+        eq(cmpSummaryUp[0].path, "/v1/responses", "level c order a");
+        eq(cmpSummaryUp[1].path, "/v1/responses/compact", "level c order b");
+        eq(cmpSummaryUp[2].path, "/v1/chat/completions", "level c summary uses chat completions");
+        eq(cmpSummaryUp[2].body.model, "summary-model", "level c summary model");
+        ok(
+          String(cmpSummaryUp[2].body.messages?.[0]?.content || "").includes("summary-0"),
+          "level c summary prompt contains transcript",
+        );
+        eq(cmpSummaryUp[3].path, "/v1/responses", "level c main request last");
+        eq(cmpSummaryUp[3].body.input.length, 2, "level c main input compacted + retained");
+        ok(
+          JSON.stringify(cmpSummaryUp[3].body.input[0]).includes("SUMMARY_OK"),
+          "level c summary text sent to upstream",
+        );
+        const cmpSummaryDetail = await adminReq(base, adminToken, "GET", `/api/sessions/${cmpSummarySession}`);
+        eq(cmpSummaryDetail.compaction_cache.level, "summary", "level c cache level");
+        const cmpSummaryActive = cmpSummaryDetail.messages.filter((m) => m.active);
+        eq(cmpSummaryActive[0].source, "gateway_summary", "level c active order");
+        ok(JSON.stringify(cmpSummaryActive[0].content).includes("SUMMARY_OK"), "level c summary persisted in session");
+        // Summary call went through normal executor accounting against the
+        // configured cross-provider account (not the primary chat provider).
+        const cmpReqList = await adminReq(base, adminToken, "GET", `/api/requests?limit=100&user_id=${bob.userId}`);
+        const cmpSummaryReqs = cmpReqList.requests.filter((r) => r.model === "summary-model" && r.status === "succeeded");
+        eq(cmpSummaryReqs.length, 1, "one summary model request recorded");
+        const cmpSummaryReq = cmpSummaryReqs[0];
+        eq(cmpSummaryReq.provider_account_id, cmpSummaryAcct.id, "summary routed to configured account");
+        eq(cmpSummaryReq.provider_template_id, cmpSummaryTpl.id, "summary routed to configured template");
+        eq(cmpSummaryReq.session_id, null, "summary call is not recorded as a user session turn");
+        const cmpSummaryReqDetail = await adminReq(base, adminToken, "GET", `/api/requests/${cmpSummaryReq.id}`);
+        eq(cmpSummaryReqDetail.usage.total_tokens, 15, "summary call usage recorded");
+        ok(cmpSummaryReqDetail.billing.amount_micros > 0, "summary call billed through wallet");
+        eq(cmpSummaryReqDetail.billing.status, "settled", "summary call billing settled");
+
+        // Level d: a + b + c fail, local pack fallback succeeds.
+        mock.state.failNativeTrigger = true;
+        mock.state.failCompactEndpoint = true;
+        mock.state.failSummary = true;
+        cmpIdx = mock.state.requests.length;
+        const cmpPack = await apiFetch(base, "/v1/responses", {
+          method: "POST",
+          headers: bobAuth,
+          body: { model: "resp-model", input: cmpRespInput("pack") },
+        });
+        eq(cmpPack.status, 200, `pack fallback request (${cmpPack.text})`);
+        const cmpPackSession = cmpPack.headers.get("x-matrixrouter-session-id");
+        const cmpPackUp = mock.state.requests.slice(cmpIdx);
+        eq(
+          cmpPackUp.map((r) => r.path).join(","),
+          "/v1/responses,/v1/responses/compact,/v1/chat/completions,/v1/responses",
+          "fixed degradation order a -> b -> c -> d",
+        );
+        eq(cmpPackUp[3].body.input.length, 2, "pack fallback main input compacted + retained");
+        ok(
+          JSON.stringify(cmpPackUp[3].body.input[0]).includes("Gateway compacted summary"),
+          "pack fallback text sent upstream",
+        );
+        const cmpPackDetail = await adminReq(base, adminToken, "GET", `/api/sessions/${cmpPackSession}`);
+        eq(cmpPackDetail.compaction_cache.level, "pack", "level d cache level");
+
+        // Fail-open: all levels fail and pack disabled => original context is
+        // sent uncompressed, request succeeds and no cache entry is written.
+        await setCompaction({
+          max_items: 4,
+          keep_recent_items: 1,
+          native_trigger_enabled: true,
+          compact_endpoint_enabled: true,
+          summary_enabled: true,
+          summary_model: "summary-model",
+          summary_provider: cmpSummaryAcct.id,
+          pack_enabled: false,
+          cache_ttl_hours: 24,
+          max_rounds: 16,
+        });
+        mock.state.failNativeTrigger = true;
+        mock.state.failCompactEndpoint = true;
+        mock.state.failSummary = true;
+        cmpIdx = mock.state.requests.length;
+        const cmpFailOpen = await apiFetch(base, "/v1/responses", {
+          method: "POST",
+          headers: bobAuth,
+          body: { model: "resp-model", input: cmpRespInput("failopen") },
+        });
+        eq(cmpFailOpen.status, 200, `fail-open request still succeeds (${cmpFailOpen.text})`);
+        const cmpFailSession = cmpFailOpen.headers.get("x-matrixrouter-session-id");
+        const cmpFailUp = mock.state.requests.slice(cmpIdx);
+        eq(
+          cmpFailUp.map((r) => r.path).join(","),
+          "/v1/responses,/v1/responses/compact,/v1/chat/completions,/v1/responses",
+          "fail-open attempts a -> b -> c then sends main request",
+        );
+        eq(cmpFailUp[3].body.input.length, 5, "fail-open sends original uncompressed context");
+        const cmpFailDetail = await adminReq(base, adminToken, "GET", `/api/sessions/${cmpFailSession}`);
+        ok(!cmpFailDetail.compaction_cache, "fail-open writes no compaction cache");
+        await waitFor(
+          async () => fs.readFileSync(gw.logPath, "utf8").includes("compaction fail-open"),
+          3000,
+        );
+        ok(true, "fail-open warning logged");
+        mock.state.failNativeTrigger = false;
+        mock.state.failCompactEndpoint = false;
+        mock.state.failSummary = false;
+
+        // 6b-3. Manual compaction API (admin "Compact now"): rewrites active
+        // rows with compacted item first and persists cache/audit.
+        await setCompaction({
+          max_items: 100,
+          keep_recent_items: 2,
+          native_trigger_enabled: false,
+          compact_endpoint_enabled: false,
+          summary_enabled: false,
+          summary_model: "",
+          summary_provider: "",
+          pack_enabled: true,
+          pack_item_max_chars: 100,
+          pack_total_max_chars: 600,
+          cache_ttl_hours: 24,
+          max_rounds: 16,
+        });
+        const cmpManualFirst = await apiFetch(base, "/v1/chat/completions", {
+          method: "POST",
+          headers: bobAuth,
+          body: {
+            model: "chat-model",
+            messages: ["manual-0", "manual-1", "manual-2", "manual-3", "manual-4"].map((content) => ({
+              role: "user",
+              content,
+            })),
+          },
+        });
+        eq(cmpManualFirst.status, 200, `manual compaction seed request (${cmpManualFirst.text})`);
+        const cmpManualSession = cmpManualFirst.headers.get("x-matrixrouter-session-id");
+        const cmpManualSecond = await apiFetch(base, "/v1/chat/completions", {
+          method: "POST",
+          headers: { ...bobAuth, "X-MatrixRouter-Session-Id": cmpManualSession },
+          body: { model: "chat-model", messages: [{ role: "user", content: "manual-5" }] },
+        });
+        eq(cmpManualSecond.status, 200, `manual compaction second turn (${cmpManualSecond.text})`);
+        const cmpManualBefore = await adminReq(base, adminToken, "GET", `/api/sessions/${cmpManualSession}`);
+        eq(cmpManualBefore.messages.filter((m) => m.active).length, 8, "manual session has 8 active items");
+        const cmpMissing = await apiFetch(base, "/api/sessions/does-not-exist/compact", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        });
+        eq(cmpMissing.status, 404, "manual compaction missing session returns 404");
+        const cmpManual = await apiFetch(base, `/api/sessions/${cmpManualSession}/compact`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        });
+        eq(cmpManual.status, 200, `manual compaction API (${cmpManual.text})`);
+        eq(cmpManual.json.ok, true, "manual compaction ok");
+        eq(cmpManual.json.level, "pack", "manual compaction level");
+        eq(cmpManual.json.before_items, 8, "manual compaction before items");
+        eq(cmpManual.json.after_items, 3, "manual compaction after items");
+        eq(cmpManual.json.replaced_count, 6, "manual compaction replaced_count");
+        eq(cmpManual.json.fail_open, false, "manual compaction not fail-open");
+        const cmpManualAfter = await adminReq(base, adminToken, "GET", `/api/sessions/${cmpManualSession}`);
+        const cmpManualActive = cmpManualAfter.messages.filter((m) => m.active);
+        eq(cmpManualActive.length, 3, "manual compaction rewrote active rows");
+        eq(cmpManualActive[0].source, "gateway_summary", "manual compacted item first");
+        ok(
+          JSON.stringify(cmpManualActive[0].content).includes("Gateway compacted summary"),
+          "manual compacted content stored",
+        );
+        ok(
+          JSON.stringify(cmpManualActive[1].content).includes("manual-5"),
+          "manual compaction keeps recent user message",
+        );
+        ok(
+          JSON.stringify(cmpManualActive[2].content).includes("Hello from mock"),
+          "manual compaction keeps recent assistant message",
+        );
+        ok(
+          cmpManualActive[0].seq < cmpManualActive[1].seq && cmpManualActive[1].seq < cmpManualActive[2].seq,
+          "manual compaction active seq order ascending",
+        );
+        eq(cmpManualAfter.compaction_cache.level, "pack", "manual compaction cache level");
+        eq(cmpManualAfter.compaction_cache.replaced_count, 6, "manual compaction cache replaced_count");
+        const cmpAudit = await adminReq(base, adminToken, "GET", "/api/audit?action=session_compacted");
+        ok(
+          cmpAudit.events.some((e) => e.object_id === cmpManualSession),
+          "manual compaction audit event recorded",
+        );
+      } finally {
+        mock.state.failNativeTrigger = false;
+        mock.state.failCompactEndpoint = false;
+        mock.state.failSummary = false;
+        await apiFetch(base, "/api/compaction-config", {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: cmpDefaults,
+        });
+      }
+      const cmpRestored = await adminReq(base, adminToken, "GET", "/api/compaction-config");
+      eq(cmpRestored.max_items, 80, "compaction config restored max_items");
+      eq(cmpRestored.keep_recent_items, 20, "compaction config restored keep_recent_items");
+      console.log("[e2e] compaction ok");
+    }
 
     // 7. Responses WebSocket (ingress + upstream WS egress) ----------------
     const oldWs = await apiFetch(base, "/v1/ws/chat/completions");

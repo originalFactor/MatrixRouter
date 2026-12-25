@@ -4,6 +4,7 @@
 #include <cctype>
 #include <set>
 
+#include "matrixrouter/core/config.h"
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/mail/mime.h"
 
@@ -372,6 +373,112 @@ Json::Value SettingsStore::registrationConfigToJson(const RegistrationConfig& cf
   j["max_code_attempts"] = cfg.maxCodeAttempts;
   j["product_name"] = cfg.productName;
   return j;
+}
+
+Json::Value SettingsStore::compactionConfigToJson(const CompactionConfig& cfg) {
+  Json::Value j(Json::objectValue);
+  j["max_items"] = cfg.max_items;
+  j["keep_recent_items"] = cfg.keep_recent_items;
+  j["native_trigger_enabled"] = cfg.native_trigger_enabled;
+  j["compact_endpoint_enabled"] = cfg.compact_endpoint_enabled;
+  j["compact_endpoint_path"] = cfg.compact_endpoint_path;
+  j["compact_endpoint_provider"] = cfg.compact_endpoint_provider;
+  j["summary_enabled"] = cfg.summary_enabled;
+  j["summary_model"] = cfg.summary_model;
+  j["summary_provider"] = cfg.summary_provider;
+  j["summary_prompt"] = cfg.summary_prompt;
+  j["summary_max_chars"] = cfg.summary_max_chars;
+  j["pack_enabled"] = cfg.pack_enabled;
+  j["pack_item_max_chars"] = cfg.pack_item_max_chars;
+  j["pack_total_max_chars"] = cfg.pack_total_max_chars;
+  j["cache_ttl_hours"] = cfg.cache_ttl_hours;
+  j["summary_timeout_ms"] = cfg.summary_timeout_ms;
+  j["compact_timeout_ms"] = cfg.compact_timeout_ms;
+  j["max_rounds"] = cfg.max_rounds;
+  return j;
+}
+
+CompactionConfig SettingsStore::getCompactionConfig(const CompactionConfig& defaults) {
+  Json::Value j = getJson("compaction_config");
+  if (!j.isObject() || j.empty()) return defaults;
+  try {
+    CompactionConfig cfg;
+    cfg.max_items = jsonIntField(j, "max_items", defaults.max_items);
+    cfg.keep_recent_items = jsonIntField(j, "keep_recent_items", defaults.keep_recent_items);
+    cfg.native_trigger_enabled =
+        jsonBoolField(j, "native_trigger_enabled", defaults.native_trigger_enabled);
+    cfg.compact_endpoint_enabled =
+        jsonBoolField(j, "compact_endpoint_enabled", defaults.compact_endpoint_enabled);
+    cfg.compact_endpoint_path =
+        jsonStringField(j, "compact_endpoint_path", defaults.compact_endpoint_path);
+    cfg.compact_endpoint_provider =
+        jsonStringField(j, "compact_endpoint_provider", defaults.compact_endpoint_provider);
+    cfg.summary_enabled = jsonBoolField(j, "summary_enabled", defaults.summary_enabled);
+    cfg.summary_model = jsonStringField(j, "summary_model", defaults.summary_model);
+    cfg.summary_provider = jsonStringField(j, "summary_provider", defaults.summary_provider);
+    cfg.summary_prompt = jsonStringField(j, "summary_prompt", defaults.summary_prompt);
+    cfg.summary_max_chars = jsonIntField(j, "summary_max_chars", defaults.summary_max_chars);
+    cfg.pack_enabled = jsonBoolField(j, "pack_enabled", defaults.pack_enabled);
+    cfg.pack_item_max_chars =
+        jsonIntField(j, "pack_item_max_chars", defaults.pack_item_max_chars);
+    cfg.pack_total_max_chars =
+        jsonIntField(j, "pack_total_max_chars", defaults.pack_total_max_chars);
+    cfg.cache_ttl_hours = jsonIntField(j, "cache_ttl_hours", defaults.cache_ttl_hours);
+    cfg.summary_timeout_ms = jsonIntField(j, "summary_timeout_ms", defaults.summary_timeout_ms);
+    cfg.compact_timeout_ms = jsonIntField(j, "compact_timeout_ms", defaults.compact_timeout_ms);
+    cfg.max_rounds = jsonIntField(j, "max_rounds", defaults.max_rounds);
+    validateCompactionConfig(cfg);
+    return cfg;
+  } catch (...) {
+    return defaults;
+  }
+}
+
+CompactionConfig SettingsStore::saveCompactionConfig(const Json::Value& input,
+                                                     const CompactionConfig& defaults) {
+  if (!input.isObject()) {
+    throw ApiError(400, "invalid_argument", "Request body must be a JSON object");
+  }
+  CompactionConfig existing = getCompactionConfig(defaults);
+  CompactionConfig cfg;
+  cfg.max_items = jsonIntField(input, "max_items", existing.max_items);
+  cfg.keep_recent_items = jsonIntField(input, "keep_recent_items", existing.keep_recent_items);
+  cfg.native_trigger_enabled =
+      jsonBoolField(input, "native_trigger_enabled", existing.native_trigger_enabled);
+  cfg.compact_endpoint_enabled =
+      jsonBoolField(input, "compact_endpoint_enabled", existing.compact_endpoint_enabled);
+  cfg.compact_endpoint_path =
+      jsonStringField(input, "compact_endpoint_path", existing.compact_endpoint_path);
+  cfg.compact_endpoint_provider =
+      jsonStringField(input, "compact_endpoint_provider", existing.compact_endpoint_provider);
+  cfg.summary_enabled = jsonBoolField(input, "summary_enabled", existing.summary_enabled);
+  cfg.summary_model = jsonStringField(input, "summary_model", existing.summary_model);
+  cfg.summary_provider = jsonStringField(input, "summary_provider", existing.summary_provider);
+  cfg.summary_prompt = jsonStringField(input, "summary_prompt", existing.summary_prompt);
+  cfg.summary_max_chars = jsonIntField(input, "summary_max_chars", existing.summary_max_chars);
+  cfg.pack_enabled = jsonBoolField(input, "pack_enabled", existing.pack_enabled);
+  cfg.pack_item_max_chars =
+      jsonIntField(input, "pack_item_max_chars", existing.pack_item_max_chars);
+  cfg.pack_total_max_chars =
+      jsonIntField(input, "pack_total_max_chars", existing.pack_total_max_chars);
+  cfg.cache_ttl_hours = jsonIntField(input, "cache_ttl_hours", existing.cache_ttl_hours);
+  cfg.summary_timeout_ms = jsonIntField(input, "summary_timeout_ms", existing.summary_timeout_ms);
+  cfg.compact_timeout_ms = jsonIntField(input, "compact_timeout_ms", existing.compact_timeout_ms);
+  cfg.max_rounds = jsonIntField(input, "max_rounds", existing.max_rounds);
+  if (cfg.compact_endpoint_path.size() > 2048) {
+    throw ApiError(400, "invalid_argument", "compact_endpoint_path is too long");
+  }
+  if (cfg.compact_endpoint_provider.size() > 256 || cfg.summary_provider.size() > 256 ||
+      cfg.summary_model.size() > 256) {
+    throw ApiError(400, "invalid_argument", "provider/model selector is too long");
+  }
+  try {
+    validateCompactionConfig(cfg);
+  } catch (const ConfigError& e) {
+    throw ApiError(400, "invalid_argument", e.what());
+  }
+  setJson("compaction_config", compactionConfigToJson(cfg));
+  return cfg;
 }
 
 } // namespace mr

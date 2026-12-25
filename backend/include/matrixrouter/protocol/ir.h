@@ -253,6 +253,15 @@ struct IREvent {
 
 std::string irEventDeltaType(const IREvent& ev);
 
+std::string irItemTypeName(IRItemType type);
+bool tryParseIRItemTypeName(const std::string& name, IRItemType& out);
+
+// Full lossless JSON round-trip for an IR item (used by session persistence
+// and the compaction cache; keeps raw protocol payloads such as compaction
+// encrypted_content).
+Json::Value irItemToJson(const IRItem& item);
+IRItem irItemFromJson(const Json::Value& json);
+
 // Accumulates a stream of IR events into a complete IRResponse. Non-streaming
 // ingress and session/billing consumers use the same aggregation path.
 class IRStreamAccumulator {

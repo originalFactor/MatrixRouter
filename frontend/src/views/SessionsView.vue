@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
-import { RefreshCwIcon } from "@lucide/vue";
+import { Loader2Icon, RefreshCwIcon } from "@lucide/vue";
 import { api, fmtTime, protocolLabel } from "../api";
 import type { SessionDetail, SessionRecord } from "../types/api";
 import { enumLabel, t, yesNo } from "../i18n";
@@ -34,6 +34,7 @@ const filters = reactive({ user_id: "", limit: 100 });
 const selected = ref("");
 const detail = ref<SessionDetail | null>(null);
 const loading = ref(false);
+const compacting = ref(false);
 
 async function load(): Promise<void> {
   loading.value = true;
@@ -55,6 +56,43 @@ async function open(id: string): Promise<void> {
     detail.value = await api<SessionDetail>(`/api/sessions/${id}`);
   } catch (e: any) {
     toast(e.message, "error");
+  }
+}
+
+async function compactNow(): Promise<void> {
+  if (!detail.value || compacting.value) return;
+  const id = detail.value.session.id;
+  compacting.value = true;
+  try {
+    const res = await api<{
+      ok: boolean;
+      level?: string;
+      before_items?: number;
+      after_items?: number;
+      warning?: string;
+      error_message?: string;
+    }>(`/api/sessions/${id}/compact`, { method: "POST" });
+    if (res.ok) {
+      toast(
+        t("sessions.compactDone", {
+          level: res.level || "-",
+          before: res.before_items ?? "-",
+          after: res.after_items ?? "-",
+        }),
+        "success",
+      );
+    } else {
+      toast(
+        t("sessions.compactFailed", { message: res.error_message || res.warning || "-" }),
+        "error",
+      );
+    }
+    await open(id);
+    await load();
+  } catch (e: any) {
+    toast(t("sessions.compactFailed", { message: e.message }), "error");
+  } finally {
+    compacting.value = false;
   }
 }
 
@@ -159,9 +197,15 @@ onMounted(load);
         <CardTitle>{{ t("sessions.messagesTitle") }}</CardTitle>
         <CardDescription class="font-mono text-xs">{{ detail.session.id }}</CardDescription>
         <CardAction>
-          <Button variant="destructive" size="sm" @click="remove(detail.session)">
-            {{ t("sessions.deleteSession") }}
-          </Button>
+          <div class="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" :disabled="compacting" @click="compactNow">
+              <Loader2Icon v-if="compacting" class="animate-spin" />
+              {{ compacting ? t("sessions.compacting") : t("sessions.compactNow") }}
+            </Button>
+            <Button variant="destructive" size="sm" @click="remove(detail.session)">
+              {{ t("sessions.deleteSession") }}
+            </Button>
+          </div>
         </CardAction>
       </CardHeader>
       <CardContent class="grid gap-4">
@@ -176,6 +220,14 @@ onMounted(load);
           <dd>{{ fmtTime(detail.session.created_at) }} → {{ fmtTime(detail.session.updated_at) }}</dd>
           <dt class="text-muted-foreground">{{ t("common.expires") }}</dt>
           <dd>{{ fmtTime(detail.session.expires_at) }}</dd>
+          <template v-if="detail.compaction_cache">
+            <dt class="text-muted-foreground">{{ t("sessions.compactionCache") }}</dt>
+            <dd class="font-mono text-xs break-all">
+              {{ detail.compaction_cache.level }} · {{ detail.compaction_cache.replaced_count }}
+              items · {{ detail.compaction_cache.prefix_hash.slice(0, 16) }} ·
+              {{ t("sessions.cacheExpires") }} {{ fmtTime(detail.compaction_cache.expires_at) }}
+            </dd>
+          </template>
         </dl>
 
         <div class="rounded-lg border">

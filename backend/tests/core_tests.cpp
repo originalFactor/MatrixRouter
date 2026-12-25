@@ -1107,7 +1107,7 @@ void testStoresAndRouter() {
   CHECK_EQ(accounting.listLedger(alice.id).size(), static_cast<size_t>(4)); // adjust, reserve, release, charge
   CHECK(accounting.findBillingByRequest(reqId)->amountMicros == 20);
 
-  // Sessions + compaction plan.
+  // Sessions.
   SessionStore sessions(f.db);
   {
     Transaction txn(f.db);
@@ -1131,14 +1131,11 @@ void testStoresAndRouter() {
   ap.type = PartType::Text;
   ap.text = "hello back";
   assistantMsg.parts.push_back(ap);
-  CompactionConfig ccfg;
-  CompactionPlan plan = planCompaction({}, current, ccfg);
-  CHECK_EQ(plan.summarizeCount, 0);
-  CHECK_EQ(plan.effectiveHistory.size(), static_cast<size_t>(1));
   {
     Transaction txn(f.db);
-    sessions.commitTurnInTx("sess-1", alice.id, "openai_chat", "m1", "First chat", plan, current,
-                           assistantMsg, 24);
+    sessions.commitTurnItemsInTx("sess-1", alice.id, "openai_chat", "m1", "First chat",
+                                 irItemsFromMessages(current),
+                                 irItemsFromMessages({assistantMsg}), false, {}, 24);
     txn.commit();
   }
   CHECK_EQ(sessions.activeMessages("sess-1").size(), static_cast<size_t>(2));
@@ -1146,26 +1143,6 @@ void testStoresAndRouter() {
   CHECK_API_ERROR(sessions.deleteSession("sess-1", "wrong-owner"), "session_not_found");
   CHECK_EQ(sessions.deleteSession("sess-1", alice.id), 1);
   CHECK(!sessions.getSessionById("sess-1").has_value());
-
-  // Long stored history produces a compaction plan that keeps current messages.
-  std::vector<Message> longHistory;
-  for (int i = 0; i < 8; i++) {
-    Message m;
-    m.role = (i % 2 == 0) ? Role::User : Role::Assistant;
-    Part p;
-    p.type = PartType::Text;
-    p.text = std::string(400, 'x') + std::to_string(i);
-    m.parts.push_back(p);
-    longHistory.push_back(m);
-  }
-  CompactionConfig compactCfg;
-  compactCfg.thresholdTokens = 50;
-  compactCfg.keepRecentTokens = 40;
-  compactCfg.snippetChars = 30;
-  CompactionPlan compacted = planCompaction(longHistory, current, compactCfg);
-  CHECK(compacted.summarizeCount > 0);
-  CHECK(!compacted.summaryText.empty());
-  CHECK(compacted.effectiveHistory.size() >= current.size());
 
   // Plugin task store lifecycle.
   PluginTaskStore tasks(f.db);
@@ -5546,6 +5523,647 @@ void testRegistrationFlowAndSecurity() {
   CHECK(!codes.findLatest("expired@example.com").has_value());
 }
 
+IRItem testMessageItem(const std::string& text, const std::string& role = "user",
+                       const std::string& id = "") {
+  IRItem item;
+  item.type = IRItemType::Message;
+  item.role = role;
+  item.id = id;
+  IRPart p;
+  p.type = "text";
+  p.text = text;
+  item.parts.push_back(std::move(p));
+  return item;
+}
+
+size_t testUtf8Chars(const std::string& s) {
+  size_t n = 0;
+  for (unsigned char c : s) {
+    if ((c & 0xC0) != 0x80) ++n;
+  }
+  return n;
+}
+
+CompactionConfig testPackOnlyConfig(int maxItems, int keepRecent) {
+  CompactionConfig cfg;
+  cfg.max_items = maxItems;
+  cfg.keep_recent_items = keepRecent;
+  cfg.native_trigger_enabled = false;
+  cfg.compact_endpoint_enabled = false;
+  cfg.summary_enabled = false;
+  cfg.pack_enabled = true;
+  cfg.pack_item_max_chars = 200;
+  cfg.pack_total_max_chars = 2000;
+  cfg.max_rounds = 16;
+  return cfg;
+}
+
+void testCompaction() {
+  // 1. Item-count trigger definition: every IR item counts as one regardless
+  // of type (message, reasoning, tool call, tool result, builtin, compaction).
+  {
+    std::vector<IRItem> mixed;
+    mixed.push_back(testMessageItem("hi"));
+    IRItem reasoning;
+    reasoning.type = IRItemType::Reasoning;
+    reasoning.text = "thinking";
+    mixed.push_back(reasoning);
+    IRItem call;
+    call.type = IRItemType::FunctionCall;
+    call.callId = "c1";
+    call.name = "lookup";
+    call.arguments = "{}";
+    mixed.push_back(call);
+    IRItem out;
+    out.type = IRItemType::FunctionCallOutput;
+    out.callId = "c1";
+    out.output = "result";
+    mixed.push_back(out);
+    IRItem builtin;
+    builtin.type = IRItemType::BuiltinToolCall;
+    builtin.toolType = "web_search";
+    mixed.push_back(builtin);
+    IRItem comp;
+    comp.type = IRItemType::Compaction;
+    comp.encryptedContent = "enc";
+    mixed.push_back(comp);
+    CHECK_EQ(countContextItems(mixed), 6);
+    CompactionConfig cfg;
+    cfg.max_items = 5;
+    cfg.keep_recent_items = 2;
+    CHECK(shouldCompactContext(mixed, cfg));
+    cfg.max_items = 6;
+    CHECK(!shouldCompactContext(mixed, cfg));
+  }
+
+  // 2. Canonical hash: ids / timestamps / call ids ignored; content changes.
+  {
+    IRItem a = testMessageItem("hello", "user", "msg_1");
+    IRItem b = testMessageItem("hello", "user", "msg_2");
+    CHECK_EQ(canonicalItemJson(a), canonicalItemJson(b));
+    CHECK_EQ(hashItemPrefix({a}, 1), hashItemPrefix({b}, 1));
+    IRItem c = testMessageItem("hello!", "user", "msg_1");
+    CHECK(canonicalItemJson(a) != canonicalItemJson(c));
+    CHECK(hashItemPrefix({a}, 1) != hashItemPrefix({c}, 1));
+
+    IRItem callA;
+    callA.type = IRItemType::FunctionCall;
+    callA.id = "fc_1";
+    callA.callId = "call_a";
+    callA.name = "f";
+    callA.arguments = "{}";
+    callA.raw = parseJson(R"({"id":"x","timestamp":111,"foo":"bar"})");
+    IRItem callB = callA;
+    callB.id = "fc_2";
+    callB.callId = "call_b";
+    callB.raw = parseJson(R"({"id":"y","timestamp":999,"foo":"bar"})");
+    CHECK_EQ(canonicalItemJson(callA), canonicalItemJson(callB));
+
+    std::vector<IRItem> prefix = {a, testMessageItem("second")};
+    std::vector<IRItem> withSuffix = {a, testMessageItem("second"),
+                                      testMessageItem("third")};
+    CHECK_EQ(hashItemPrefix(prefix, 2), hashItemPrefix(withSuffix, 2));
+    CHECK(hashItemPrefix(withSuffix, 2) != hashItemPrefix(withSuffix, 3));
+
+    IRItem def;
+    def.type = IRItemType::Compaction;
+    def.id = "comp_1";
+    def.encryptedContent = "enc_payload";
+    def.raw = parseJson(R"({"type":"compaction","id":"comp_1","encrypted_content":"enc_payload"})");
+    IRItem comp2 = def;
+    comp2.id = "comp_2";
+    comp2.raw = parseJson(R"({"type":"compaction","id":"comp_2","encrypted_content":"enc_payload"})");
+    CHECK_EQ(canonicalItemJson(def), canonicalItemJson(comp2));
+  }
+
+  // 3. Cache hit / miss (prefix rewrite) and hit still over limit.
+  {
+    CompactionConfig cfg = testPackOnlyConfig(4, 1);
+    std::vector<IRItem> originals;
+    for (int i = 0; i < 6; ++i) {
+      originals.push_back(testMessageItem("m" + std::to_string(i)));
+    }
+    CompactionCacheEntry cache;
+    cache.userId = "u";
+    cache.sessionId = "s";
+    cache.replacedCount = 3;
+    cache.prefixHash = hashItemPrefix(originals, 3);
+    cache.compressedItem = makeCompactedTextItem("compressed-0-2");
+    cache.level = "pack";
+    CompactionOperators emptyOps;
+    auto hit = planAndApplyCompaction(originals, cache, cfg, false, emptyOps);
+    CHECK(hit.cacheHit);
+    CHECK(!hit.rebuilt);
+    CHECK(!hit.failOpen);
+    CHECK_EQ(hit.beforeItems, 6);
+    CHECK_EQ(hit.afterItems, 4);
+    CHECK_EQ(hit.items.size(), static_cast<size_t>(4));
+    CHECK(isCompactedItem(hit.items[0]));
+    CHECK(hit.items[0].parts[0].text.find("compressed-0-2") != std::string::npos);
+    CHECK(hit.items[1].parts[0].text == "m3");
+
+    // Prefix rewrite => miss + sliding rebuild + cache overwrite.
+    std::vector<IRItem> rewritten = originals;
+    rewritten[0] = testMessageItem("rewritten-m0");
+    auto miss = planAndApplyCompaction(rewritten, cache, cfg, false, emptyOps);
+    CHECK(!miss.cacheHit);
+    CHECK(miss.rebuilt);
+    CHECK(!miss.failOpen);
+    CHECK(miss.afterItems <= cfg.max_items);
+    CHECK(miss.cacheUpdate.has_value());
+    if (miss.cacheUpdate) {
+      CHECK_EQ(miss.cacheUpdate->compressedItem.type, IRItemType::Message);
+      CHECK(miss.cacheUpdate->replacedCount > 0);
+      CHECK(static_cast<size_t>(miss.cacheUpdate->replacedCount) < rewritten.size());
+      CHECK_EQ(miss.cacheUpdate->prefixHash,
+               hashItemPrefix(rewritten, static_cast<size_t>(miss.cacheUpdate->replacedCount)));
+      CHECK_EQ(miss.cacheUpdate->level, std::string("pack"));
+    }
+
+    // Cache hit but replaced context still above maxItems => recompress and
+    // expand replacedCount over original items.
+    std::vector<IRItem> eight;
+    for (int i = 0; i < 8; ++i) {
+      eight.push_back(testMessageItem("e" + std::to_string(i)));
+    }
+    CompactionCacheEntry smallCover;
+    smallCover.replacedCount = 3;
+    smallCover.prefixHash = hashItemPrefix(eight, 3);
+    smallCover.compressedItem = makeCompactedTextItem("c0-2");
+    smallCover.level = "pack";
+    auto hitAgain = planAndApplyCompaction(eight, smallCover, cfg, false, emptyOps);
+    CHECK(hitAgain.cacheHit);
+    CHECK(hitAgain.rebuilt);
+    CHECK(hitAgain.afterItems <= cfg.max_items);
+    CHECK(hitAgain.cacheUpdate.has_value());
+    if (hitAgain.cacheUpdate) {
+      CHECK(hitAgain.cacheUpdate->replacedCount > 3);
+      CHECK_EQ(hitAgain.cacheUpdate->prefixHash,
+               hashItemPrefix(eight,
+                              static_cast<size_t>(hitAgain.cacheUpdate->replacedCount)));
+    }
+
+    // Hit requires new message count strictly > replacedCount.
+    std::vector<IRItem> three = {originals[0], originals[1], originals[2]};
+    CompactionCacheEntry exact;
+    exact.replacedCount = 3;
+    exact.prefixHash = hashItemPrefix(three, 3);
+    exact.compressedItem = makeCompactedTextItem("all3");
+    exact.level = "pack";
+    auto exactPlan = planAndApplyCompaction(three, exact, cfg, false, emptyOps);
+    CHECK(!exactPlan.cacheHit);
+  }
+
+  // 4. Sliding-window termination: strictly decreasing working size, bounded
+  // rounds, adaptive chunking, cache covers the compressed prefix.
+  {
+    CompactionConfig cfg = testPackOnlyConfig(4, 1);
+    cfg.max_rounds = 8;
+    cfg.summary_enabled = true;
+    std::vector<IRItem> items;
+    for (int i = 0; i < 100; ++i) {
+      items.push_back(testMessageItem("item-" + std::to_string(i)));
+    }
+    int calls = 0;
+    size_t lastSegment = 0;
+    CompactionOperators ops;
+    ops.summary = [&](const std::vector<IRItem>& seg) -> std::optional<IRItem> {
+      ++calls;
+      lastSegment = seg.size();
+      CHECK(seg.size() >= 2);
+      return makeCompactedTextItem("summary-" + std::to_string(calls));
+    };
+    auto plan = planAndApplyCompaction(items, std::nullopt, cfg, false, ops);
+    CHECK(!plan.failOpen);
+    CHECK(plan.rebuilt);
+    CHECK(plan.afterItems <= cfg.max_items);
+    CHECK(plan.rounds <= cfg.max_rounds);
+    CHECK_EQ(calls, plan.rounds);
+    CHECK(plan.rounds >= 1);
+    CHECK(lastSegment >= 2);
+    CHECK_EQ(plan.lastLevel, CompactionLevel::Summary);
+    CHECK(plan.cacheUpdate.has_value());
+    if (plan.cacheUpdate) {
+      CHECK_EQ(plan.cacheUpdate->prefixHash,
+               hashItemPrefix(items, static_cast<size_t>(plan.cacheUpdate->replacedCount)));
+      CHECK_EQ(plan.afterItems, 1 + (100 - plan.cacheUpdate->replacedCount));
+    }
+  }
+
+  // 5. Four-level degradation order a -> b -> c -> d and protocol gating.
+  {
+    CompactionConfig cfg;
+    cfg.max_items = 2;
+    cfg.keep_recent_items = 0;
+    cfg.native_trigger_enabled = true;
+    cfg.compact_endpoint_enabled = true;
+    cfg.summary_enabled = true;
+    cfg.pack_enabled = true;
+    cfg.max_rounds = 4;
+    cfg.pack_item_max_chars = 80;
+    cfg.pack_total_max_chars = 400;
+    std::vector<IRItem> items = {testMessageItem("a"), testMessageItem("b"),
+                                 testMessageItem("c")};
+    std::vector<std::string> calls;
+    CompactionOperators failAll;
+    failAll.nativeTrigger = [&](const std::vector<IRItem>&) -> std::optional<IRItem> {
+      calls.push_back("a");
+      return std::nullopt;
+    };
+    failAll.compactEndpoint = [&](const std::vector<IRItem>&) -> std::optional<IRItem> {
+      calls.push_back("b");
+      return std::nullopt;
+    };
+    failAll.summary = [&](const std::vector<IRItem>&) -> std::optional<IRItem> {
+      calls.push_back("c");
+      return std::nullopt;
+    };
+    auto packed = planAndApplyCompaction(items, std::nullopt, cfg, true, failAll);
+    CHECK(packed.rebuilt);
+    CHECK_EQ(packed.lastLevel, CompactionLevel::Pack);
+    CHECK_EQ(calls.size(), static_cast<size_t>(3));
+    if (calls.size() == 3) {
+      CHECK_EQ(calls[0], std::string("a"));
+      CHECK_EQ(calls[1], std::string("b"));
+      CHECK_EQ(calls[2], std::string("c"));
+    }
+
+    // Non-Responses upstream skips a/b and starts at summary.
+    calls.clear();
+    auto chatOnly = planAndApplyCompaction(items, std::nullopt, cfg, false, failAll);
+    CHECK(chatOnly.rebuilt);
+    CHECK_EQ(chatOnly.lastLevel, CompactionLevel::Pack);
+    CHECK_EQ(calls.size(), static_cast<size_t>(1));
+    if (!calls.empty()) CHECK_EQ(calls[0], std::string("c"));
+
+    // Native success stops immediately.
+    calls.clear();
+    CompactionOperators nativeOk;
+    nativeOk.nativeTrigger = [&](const std::vector<IRItem>&) -> std::optional<IRItem> {
+      calls.push_back("a");
+      IRItem comp;
+      comp.type = IRItemType::Compaction;
+      comp.id = "comp_1";
+      comp.encryptedContent = "enc_ok";
+      comp.raw = parseJson(R"({"type":"compaction","id":"comp_1","encrypted_content":"enc_ok"})");
+      comp.rawProtocol = "openai_responses";
+      return comp;
+    };
+    nativeOk.compactEndpoint = [&](const std::vector<IRItem>&) -> std::optional<IRItem> {
+      calls.push_back("b");
+      return std::nullopt;
+    };
+    nativeOk.summary = [&](const std::vector<IRItem>&) -> std::optional<IRItem> {
+      calls.push_back("c");
+      return std::nullopt;
+    };
+    auto nativePlan = planAndApplyCompaction(items, std::nullopt, cfg, true, nativeOk);
+    CHECK(nativePlan.rebuilt);
+    CHECK_EQ(nativePlan.lastLevel, CompactionLevel::NativeTrigger);
+    CHECK_EQ(calls.size(), static_cast<size_t>(1));
+    if (!calls.empty()) CHECK_EQ(calls[0], std::string("a"));
+    CHECK(nativePlan.cacheUpdate.has_value());
+    if (nativePlan.cacheUpdate) {
+      CHECK_EQ(nativePlan.cacheUpdate->compressedItem.type, IRItemType::Compaction);
+      CHECK_EQ(nativePlan.cacheUpdate->compressedItem.encryptedContent,
+               std::string("enc_ok"));
+    }
+
+    // fallback b then c success order.
+    calls.clear();
+    CompactionOperators compactOk;
+    compactOk.nativeTrigger = [&](const std::vector<IRItem>&) -> std::optional<IRItem> {
+      calls.push_back("a");
+      return std::nullopt;
+    };
+    compactOk.compactEndpoint = [&](const std::vector<IRItem>&) -> std::optional<IRItem> {
+      calls.push_back("b");
+      return makeCompactedTextItem("endpoint-ok");
+    };
+    auto compactPlan = planAndApplyCompaction(items, std::nullopt, cfg, true, compactOk);
+    CHECK_EQ(compactPlan.lastLevel, CompactionLevel::CompactEndpoint);
+    CHECK_EQ(calls.size(), static_cast<size_t>(2));
+
+    calls.clear();
+    CompactionOperators summaryOk;
+    summaryOk.nativeTrigger = [&](const std::vector<IRItem>&) -> std::optional<IRItem> {
+      calls.push_back("a");
+      return std::nullopt;
+    };
+    summaryOk.compactEndpoint = [&](const std::vector<IRItem>&) -> std::optional<IRItem> {
+      calls.push_back("b");
+      return std::nullopt;
+    };
+    summaryOk.summary = [&](const std::vector<IRItem>&) -> std::optional<IRItem> {
+      calls.push_back("c");
+      return makeCompactedTextItem("summary-ok");
+    };
+    auto summaryPlan = planAndApplyCompaction(items, std::nullopt, cfg, true, summaryOk);
+    CHECK_EQ(summaryPlan.lastLevel, CompactionLevel::Summary);
+    CHECK_EQ(calls.size(), static_cast<size_t>(3));
+
+    // All levels fail and pack disabled => fail-open original items.
+    CompactionConfig noPack = cfg;
+    noPack.pack_enabled = false;
+    calls.clear();
+    auto failOpen = planAndApplyCompaction(items, std::nullopt, noPack, true, failAll);
+    CHECK(failOpen.failOpen);
+    CHECK(!failOpen.rebuilt);
+    CHECK(!failOpen.cacheUpdate.has_value());
+    CHECK_EQ(failOpen.items.size(), items.size());
+    CHECK(failOpen.items[0].parts[0].text == "a");
+    CHECK(!failOpen.warning.empty());
+    CHECK_EQ(calls.size(), static_cast<size_t>(3));
+  }
+
+  // 6. Pack fallback: tool call/result pair never split, per-item cap,
+  // total cap respected.
+  {
+    CompactionConfig cfg = testPackOnlyConfig(10, 2);
+    cfg.pack_item_max_chars = 40;
+    cfg.pack_total_max_chars = 160;
+    std::vector<IRItem> items;
+    items.push_back(testMessageItem("intro"));
+    IRItem call;
+    call.type = IRItemType::FunctionCall;
+    call.callId = "pair1";
+    call.name = "lookup";
+    call.arguments = "{\"q\":\"long-argument-value\"}";
+    items.push_back(call);
+    IRItem out;
+    out.type = IRItemType::FunctionCallOutput;
+    out.callId = "pair1";
+    out.output = "tool-result-output-text";
+    items.push_back(out);
+    items.push_back(testMessageItem("later"));
+    auto packed = packItems(items, cfg);
+    CHECK(packed.has_value());
+    if (packed) {
+      CHECK_EQ(packed->type, IRItemType::Message);
+      std::string text = packed->parts[0].text;
+      CHECK(testUtf8Chars(text) <= static_cast<size_t>(cfg.pack_total_max_chars));
+      bool hasCall = text.find("lookup") != std::string::npos;
+      bool hasResult = text.find("tool-result-output-text") != std::string::npos ||
+                       text.find("pair1") != std::string::npos;
+      CHECK(hasCall == hasResult);
+      bool first = true;
+      for (const auto& line : split(text, '\n')) {
+        if (first) {
+          first = false;
+          continue; // transcript header, not an item line
+        }
+        CHECK(testUtf8Chars(line) <= static_cast<size_t>(cfg.pack_item_max_chars));
+      }
+    }
+
+    // Tight total budget: pair unit does not fit, so both call and result are
+    // omitted together while the newest small message is retained.
+    CompactionConfig tight = cfg;
+    tight.pack_total_max_chars = static_cast<int>(
+        testUtf8Chars("[Gateway compacted summary of earlier conversation]") + 1 +
+        testUtf8Chars("[user] later") + 2);
+    auto packedTight = packItems(items, tight);
+    CHECK(packedTight.has_value());
+    if (packedTight) {
+      std::string text = packedTight->parts[0].text;
+      CHECK(testUtf8Chars(text) <= static_cast<size_t>(tight.pack_total_max_chars));
+      CHECK(text.find("lookup") == std::string::npos);
+      CHECK(text.find("pair1") == std::string::npos);
+      CHECK(text.find("later") != std::string::npos);
+    }
+
+    // Wrong-oriented boundary never splits a pair.
+    std::vector<IRItem> pairTail = {testMessageItem("x"), call, out};
+    int cut = chooseCompactionCut(pairTail, 1);
+    CHECK(cut == 1 || cut == 2 || cut == 3);
+    CHECK(!(cut == 2)); // cut between call and output would split the pair
+  }
+
+  // 7. Seq ordering: compaction item is written before retained messages and
+  // assistant output; cache table is single-row and user-isolated.
+  {
+    Fixture f;
+    IdentityStore identity(f.db);
+    User alice = identity.createUser("calice", "user", "active", "", "", "");
+    User bob = identity.createUser("cbob", "user", "active", "", "", "");
+    SessionStore sessions(f.db);
+    {
+      Transaction txn(f.db);
+      sessions.ensureSessionRowInTx("seq-sess", alice.id, "openai_chat", "m1", 24);
+      sessions.ensureSessionRowInTx("cache-alice", alice.id, "openai_chat", "m1", 24);
+      sessions.ensureSessionRowInTx("cache-bob", bob.id, "openai_chat", "m1", 24);
+      txn.commit();
+    }
+    std::vector<IRItem> initial;
+    for (int i = 0; i < 5; ++i) {
+      initial.push_back(testMessageItem("old-" + std::to_string(i)));
+    }
+    {
+      Transaction txn(f.db);
+      sessions.commitTurnItemsInTx("seq-sess", alice.id, "openai_chat", "m1", "t", {}, {},
+                                   true, initial, 24);
+      txn.commit();
+    }
+    CHECK_EQ(sessions.activeItems("seq-sess").size(), static_cast<size_t>(5));
+    IRItem compressed = makeCompactedTextItem("summary-prefix");
+    std::vector<IRItem> kept = {compressed, initial[3], initial[4]};
+    std::vector<IRItem> assistant = {testMessageItem("assistant-final", "assistant")};
+    {
+      Transaction txn(f.db);
+      sessions.commitTurnItemsInTx("seq-sess", alice.id, "openai_chat", "m1", "t", {}, assistant,
+                                   true, kept, 24);
+      txn.commit();
+    }
+    auto activeRows = sessions.activeMessages("seq-sess");
+    CHECK_EQ(activeRows.size(), static_cast<size_t>(4));
+    CHECK_EQ(activeRows[0].source, std::string("gateway_summary"));
+    CHECK(activeRows[0].seq < activeRows[1].seq);
+    CHECK(activeRows[1].seq < activeRows[2].seq);
+    CHECK(activeRows[2].seq < activeRows[3].seq);
+    auto active = sessions.activeItems("seq-sess");
+    CHECK_EQ(active.size(), static_cast<size_t>(4));
+    CHECK(isCompactedItem(active[0]));
+    CHECK(active[0].parts[0].text.find("summary-prefix") != std::string::npos);
+    CHECK(active[1].parts[0].text == "old-3");
+    CHECK(active[2].parts[0].text == "old-4");
+    CHECK(active[3].parts[0].text == "assistant-final");
+
+    CompactionCacheStore cache(f.db);
+    IRItem compItem;
+    compItem.type = IRItemType::Compaction;
+    compItem.id = "comp_a";
+    compItem.encryptedContent = "enc_cache";
+    compItem.raw = parseJson(R"({"type":"compaction","id":"comp_a","encrypted_content":"enc_cache"})");
+    compItem.rawProtocol = "openai_responses";
+    CHECK(cache.upsert(alice.id, "cache-alice", 2, "hash1", compItem, "native_trigger", 24));
+    CHECK(cache.upsert(alice.id, "cache-alice", 4, "hash2", makeCompactedTextItem("newer"),
+                       "pack", 24));
+    auto loaded = cache.get(alice.id, "cache-alice", nowIso());
+    CHECK(loaded.has_value());
+    if (loaded) {
+      CHECK_EQ(loaded->replacedCount, 4);
+      CHECK_EQ(loaded->prefixHash, std::string("hash2"));
+      CHECK_EQ(loaded->level, std::string("pack"));
+      CHECK(loaded->compressedItem.parts[0].text == "newer");
+    }
+    auto countRow = f.db.queryOne(
+        "SELECT COUNT(*) AS c FROM session_compaction_cache WHERE session_id = ?",
+        {SqlValue::text("cache-alice")});
+    CHECK_EQ(rowInt(*countRow, "c"), static_cast<int64_t>(1));
+    // Cross-user reads/writes are isolated.
+    CHECK(!cache.get(bob.id, "cache-alice", nowIso()).has_value());
+    CHECK(!cache.upsert(bob.id, "cache-alice", 1, "h", compItem, "pack", 24));
+    CHECK(!cache.get(alice.id, "cache-bob", nowIso()).has_value());
+    // Raw compaction item round-trips through the cache.
+    CHECK(cache.upsert(alice.id, "cache-alice", 2, "hash3", compItem, "native_trigger", 24));
+    auto compLoaded = cache.get(alice.id, "cache-alice", nowIso());
+    CHECK(compLoaded.has_value());
+    if (compLoaded) {
+      CHECK_EQ(compLoaded->compressedItem.encryptedContent, std::string("enc_cache"));
+      CHECK(compLoaded->compressedItem.raw.isObject());
+      CHECK_EQ(jsonString(compLoaded->compressedItem.raw, "encrypted_content"),
+               std::string("enc_cache"));
+    }
+    // Expiry + cleanup.
+    f.db.execute("UPDATE session_compaction_cache SET expires_at = ? WHERE session_id = ?",
+                 {SqlValue::text(isoFromMs(nowMs() - 1000)), SqlValue::text("cache-alice")});
+    CHECK(!cache.get(alice.id, "cache-alice", nowIso()).has_value());
+    CHECK(cache.cleanupExpired(nowIso()) >= 1);
+    // Migration idempotent.
+    applyMigrations(f.db, "");
+    auto table = f.db.queryOne(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='session_compaction_cache'");
+    CHECK(table.has_value());
+  }
+
+  // 8. Protocol adaptation: compaction item preserved for Responses and
+  // degraded to summary text for Chat/Anthropic upstreams.
+  {
+    Json::Value compJson =
+        parseJson(R"({"type":"compaction","id":"comp_1","encrypted_content":"enc_payload"})");
+    IRItem comp = parseResponsesItemJson(compJson);
+    CHECK_EQ(comp.type, IRItemType::Compaction);
+    CHECK_EQ(comp.encryptedContent, std::string("enc_payload"));
+    CHECK(comp.raw.isObject());
+    IRItem summary = makeCompactedTextItem("summary fallback text");
+    IRRequest req;
+    req.model = "m";
+    req.input = {comp, summary};
+    Json::Value respEncoded = encodeRequest(Protocol::OpenAIResponses, req, "m", false);
+    CHECK(respEncoded["input"].isArray());
+    CHECK(respEncoded["input"][0]["type"].isString());
+    CHECK_EQ(respEncoded["input"][0]["type"].asString(), std::string("compaction"));
+    CHECK_EQ(respEncoded["input"][0]["encrypted_content"].asString(),
+             std::string("enc_payload"));
+    Json::Value chatEncoded = encodeRequest(Protocol::OpenAIChat, req, "m", false);
+    CHECK(chatEncoded["messages"].isArray());
+    CHECK(chatEncoded["messages"][0]["content"].isString());
+    CHECK(chatEncoded["messages"][0]["content"].asString().find("compacted") !=
+              std::string::npos ||
+          chatEncoded["messages"][0]["content"].asString().find("summary") !=
+              std::string::npos);
+    Json::Value anthEncoded = encodeRequest(Protocol::AnthropicMessages, req, "m", false);
+    CHECK(anthEncoded["messages"].isArray());
+    CHECK(anthEncoded["messages"][0]["content"].isArray());
+
+    IRItem parsedTrigger = parseResponsesItemJson(parseJson(R"({"type":"compaction_trigger"})"));
+    CHECK(parsedTrigger.type == IRItemType::Unknown);
+    CHECK_EQ(parsedTrigger.toolType, std::string("compaction_trigger"));
+  }
+
+  // 9. Config migration: old token-threshold keys are ignored with warnings;
+  // new keys parse and validate; runtime settings can override.
+  {
+    std::string path =
+        (std::filesystem::temp_directory_path() / ("mr_compact_" + randomHex(4) + ".json"))
+            .string();
+    {
+      std::ofstream out(path);
+      out << R"({"session":{"compaction_threshold_tokens":6000,"keep_recent_tokens":2000,)"
+          << R"("summary_snippet_chars":400,"max_items":12,"keep_recent_items":3,)"
+          << R"("summary_model":"summary-model","cache_ttl_hours":6}})";
+    }
+    Config cfg = Config::load(path);
+    CHECK_EQ(cfg.deprecated_keys.size(), static_cast<size_t>(3));
+    CHECK_EQ(cfg.session.compaction.max_items, 12);
+    CHECK_EQ(cfg.session.compaction.keep_recent_items, 3);
+    CHECK_EQ(cfg.session.compaction.summary_model, std::string("summary-model"));
+    CHECK_EQ(cfg.session.compaction.cache_ttl_hours, 6);
+    CHECK(cfg.unknown_keys.empty());
+    Json::Value tj = cfg.toJson();
+    CHECK(tj["session"].isMember("max_items"));
+    CHECK(!tj["session"].isMember("compaction_threshold_tokens"));
+    std::filesystem::remove(path);
+
+    // Account/template overrides: account wins over template.
+    CompactionConfig base;
+    Json::Value tpl = parseJson(R"({"compaction":{"max_items":30,"keep_recent_items":5}})");
+    Json::Value acct = parseJson(R"({"compaction":{"max_items":20,"keep_recent_items":4}})");
+    applyCompactionOverrides(base, tpl, acct);
+    CHECK_EQ(base.max_items, 20);
+    CHECK_EQ(base.keep_recent_items, 4);
+
+    // Stateless session id derivation includes user id and header priority.
+    std::vector<IRItem> one = {testMessageItem("hello")};
+    std::string kind;
+    std::string idA = deriveStatelessSessionId("userA", "m", one, {}, &kind);
+    std::string idB = deriveStatelessSessionId("userB", "m", one, {}, &kind);
+    CHECK(startsWith(idA, "st_"));
+    CHECK(idA != idB);
+    CHECK_EQ(kind, std::string("first_message"));
+    CHECK_EQ(idA, deriveStatelessSessionId("userA", "m", one, {}, nullptr));
+    std::map<std::string, std::string> hdr = {{"x-thread-id", "thread-1"}};
+    std::string h1 = deriveStatelessSessionId("userA", "m", one, hdr, &kind);
+    CHECK_EQ(kind, std::string("header"));
+    CHECK(h1 != idA);
+    std::map<std::string, std::string> hdr2 = {{"x-thread-id", "thread-1"},
+                                               {"x-session-id", "sess-1"}};
+    std::string h2 = deriveStatelessSessionId("userA", "m", one, hdr2, &kind);
+    CHECK_EQ(kind, std::string("header"));
+    CHECK(h2 != h1);
+    CHECK_EQ(h2, deriveStatelessSessionId("userA", "m", one, hdr2, nullptr));
+
+    Fixture f;
+    SettingsStore settings(f.db);
+    CompactionConfig defaults;
+    CompactionConfig loadedDefault = settings.getCompactionConfig(defaults);
+    CHECK_EQ(loadedDefault.max_items, defaults.max_items);
+    Json::Value input(Json::objectValue);
+    input["max_items"] = 16;
+    input["keep_recent_items"] = 5;
+    input["summary_model"] = "sum-m";
+    input["cache_ttl_hours"] = 2;
+    CompactionConfig saved = settings.saveCompactionConfig(input, defaults);
+    CHECK_EQ(saved.max_items, 16);
+    CHECK_EQ(saved.keep_recent_items, 5);
+    CHECK_EQ(saved.summary_model, std::string("sum-m"));
+    CompactionConfig reloaded = settings.getCompactionConfig(defaults);
+    CHECK_EQ(reloaded.max_items, 16);
+    CHECK_EQ(reloaded.cache_ttl_hours, 2);
+    Json::Value bad(Json::objectValue);
+    bad["max_items"] = 4;
+    bad["keep_recent_items"] = 4;
+    CHECK_API_ERROR(settings.saveCompactionConfig(bad, defaults), "invalid_argument");
+  }
+
+  // 10. Chat string content / assistant message round-trip keeps text (the
+  // prompt and upstream payload must not degrade to empty raw objects).
+  {
+    Json::Value body = parseJson(
+        R"({"model":"m","messages":[{"role":"user","content":"hello"},)"
+        R"({"role":"assistant","content":"hi there"}]})");
+    IRRequest parsed = parseRequest(Protocol::OpenAIChat, body);
+    CHECK_EQ(parsed.input.size(), static_cast<size_t>(2));
+    Json::Value encoded = encodeRequest(Protocol::OpenAIChat, parsed, "m", false);
+    CHECK(encoded["messages"].isArray());
+    CHECK_EQ(encoded["messages"].size(), static_cast<size_t>(2));
+    CHECK(encoded["messages"][0]["content"].isString());
+    CHECK_EQ(encoded["messages"][0]["content"].asString(), std::string("hello"));
+    CHECK(encoded["messages"][1]["content"].isString());
+    CHECK_EQ(encoded["messages"][1]["content"].asString(), std::string("hi there"));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -5557,6 +6175,7 @@ int main() {
     testSseAndStreams();
     testProtocolConversions();
     testStoresAndRouter();
+    testCompaction();
     testPlugins();
     testNativePluginIdBinding();
     testQuickJsPlugins();

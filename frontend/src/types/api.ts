@@ -125,6 +125,14 @@ export interface SessionMessage {
 export interface SessionDetail {
   session: SessionRecord;
   messages?: SessionMessage[];
+  compaction_cache?: {
+    replaced_count: number;
+    prefix_hash: string;
+    level: string;
+    created_at: string;
+    updated_at: string;
+    expires_at: string;
+  };
 }
 
 export interface ProviderTemplate {

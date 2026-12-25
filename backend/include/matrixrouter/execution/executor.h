@@ -15,6 +15,8 @@
 #include "matrixrouter/persistence/db.h"
 #include "matrixrouter/plugins/manager.h"
 #include "matrixrouter/protocol/normalized.h"
+#include "matrixrouter/routing/router.h"
+#include "matrixrouter/session/compaction.h"
 
 namespace mr {
 
@@ -35,6 +37,16 @@ struct GatewayRequest {
   std::string authCredentialId;
   // Optional client liveness probe (used for non-stream HTTP cancellation).
   std::function<bool()> clientAlive;
+  // Internal compaction helper calls (summary model). They still traverse the
+  // normal executor path (pricing, accounting, rate limit) but must not
+  // recurse into compaction, record a session turn, or consume a concurrency
+  // slot already held by the outer request.
+  bool skipCompaction = false;
+  bool skipSession = false;
+  bool skipConcurrency = false;
+  int timeoutMs = 0; // overrides gateway.request_timeout_ms when > 0
+  std::string forceAccountId;
+  std::string forceTemplateId;
 };
 
 struct HttpResult {
@@ -85,6 +97,21 @@ class GatewayExecutor {
   // connection (store=false cache lifetime).
   void dropConnectionResponses(const std::string& connectionId);
 
+  // Admin manual compaction for one session (runs on a worker thread).
+  struct ManualCompactionResult {
+    bool ok = false;
+    bool found = true;
+    std::string error;
+    std::string level;
+    int beforeItems = 0;
+    int afterItems = 0;
+    int replacedCount = 0;
+    bool cacheHit = false;
+    bool failOpen = false;
+    std::string warning;
+  };
+  ManualCompactionResult compactSessionManually(const std::string& sessionId);
+
  private:
   struct StoredResponseState {
     std::vector<IRItem> items; // full conversation context (input + output)
@@ -98,6 +125,12 @@ class GatewayExecutor {
   bool acquireSlot(const std::string& userId, int maxConcurrent);
   void releaseSlot(const std::string& userId);
   bool checkRateLimit(const std::string& userId, int limitPerMinute);
+
+  CompactionOperators buildCompactionOperators(const CompactionConfig& cfg,
+                                               const std::string& userId,
+                                               const std::string& credentialId,
+                                               const IRRequest& requestTemplate,
+                                               const std::optional<Candidate>& primary);
 
   SqliteDb& db_;
   const Config& cfg_;

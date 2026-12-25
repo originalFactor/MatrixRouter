@@ -103,6 +103,9 @@ int main(int argc, char** argv) {
     for (const auto& key : cfg.unknown_keys) {
       logWarn("unknown config key ignored: " + sanitizeForLog(key, 128));
     }
+    for (const auto& key : cfg.deprecated_keys) {
+      logWarn("deprecated config key ignored: " + sanitizeForLog(key, 128));
+    }
 
     ensureParentDir(cfg.database);
     if (!cfg.master_key_file.empty()) ensureParentDir(cfg.master_key_file);

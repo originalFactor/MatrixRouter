@@ -71,7 +71,7 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - **跨协议转换** — 以 Responses item 模型为骨架的统一 IR（定义见 `backend/include/matrixrouter/protocol/ir.h`）；入口支持 Chat Completions（非流式/SSE）、Responses（非流式/SSE/WebSocket）、Anthropic Messages（非流式/SSE），出口支持 Chat（SSE）、Responses（SSE/WebSocket）、Anthropic（SSE）；对不支持的语义字段显式拒绝，并按能力门控。
 - **流式传输** — Chat/Responses/Anthropic SSE 与 Responses WebSocket（`/v1/responses`，多 `stream_id` lane）；网关出口始终以流式调用上游，非流式入口由 IR 事件聚合后一次性序列化；有界队列、字节/分块上限以及基于客户端存活的取消机制。
 - **预付钱包计费** — 整数微单位金额、只追加账本和幂等的终态结算。
-- **持久会话** — 会话轮次与压缩；会话提交在 SQLite SAVEPOINT 中执行，因此不会丢失计费。
+- **持久会话与自动压缩** — 有状态/无状态请求均记录会话；压缩仅按 IR item 数量触发，支持四级降级链（Responses compaction trigger、`/responses/compact`、跨供应商摘要模型、pack 兜底）、持久化缓存与手动压缩；会话提交在 SQLite SAVEPOINT 中执行，因此不会丢失计费。
 - **供应商密钥池** — AES-256-GCM 加密密钥、健康状态追踪、路由、冷却与提交前重试。
 - **QuickJS 插件** — 内嵌 quickjs-ng 二级插件运行时（签到头示例 `plugins/examples/checkin-demo`），与原生 ABI v1 插件共享统一扩展接口与能力授权；Node sidecar 进程已删除。
 - **原生插件** — 进程内 C ABI v1 插件，支持能力位、allowlist/SHA-256 校验与同步钩子。

@@ -146,7 +146,9 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/sessions` | 全局会话列表 |
-| GET/DELETE | `/api/sessions/{id}` | 查看/删除会话（删除仅移除会话与消息，不动账务） |
+| GET/DELETE | `/api/sessions/{id}` | 查看（含 `compaction_cache` 元数据）/删除会话（删除仅移除会话、消息与压缩缓存，不动账务） |
+| POST | `/api/sessions/{id}/compact` | 立即压缩会话（worker 线程执行；返回级别与前后 item 数，写审计 `session_compacted`） |
+| GET/PUT | `/api/compaction-config` | 获取/更新自动压缩运行时配置（写审计 `compaction_config_updated`） |
 | GET | `/api/plugin-tasks?status=&plugin_id=&limit=` | 插件任务列表 |
 | POST | `/api/plugin-tasks/{id}/cancel` | 取消 pending/running 任务 |
 

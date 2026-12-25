@@ -35,6 +35,7 @@
 ```
 
 - 缺省 `streaming=true, tools=true, json_mode=true`，其余 false；`models` 为空表示模板接受任意模型。
+- `native_compaction=true`（仅 `openai_responses` 上游有效）启用自动压缩的 a/b 两级（Responses `compaction_trigger` 与 `/responses/compact`）；未声明时跳过 a/b 直接进入摘要/pack，且跨协议编码时 `compaction` item 降级为摘要文本 item。
 - `model_mapping_json`：`{"client-model": "upstream-model"}`；未命中时原样传给上游。
 - 候选过滤：流式请求要求 `streaming`；含 tools/tool 结果要求 `tools`；`json_object` 要求
   `json_mode`；`json_schema` 要求 `json_schema`；图片要求 `vision`；带 reasoning 控制参数要求

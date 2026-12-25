@@ -66,7 +66,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 | `ca_bundle_path` / `insecure_skip_tls_verify` | 空 / `false` | 上游 HTTPS CA 与校验开关（后者仅测试用）；Windows 未配置时自动载入系统 `ROOT`/`CA` 证书库 |
 | `log_level` | `info` | `trace|debug|info|warn|error|fatal` |
 | `gateway.*` | 见示例 | 请求体/缓冲/上游 chunk 上限、连接/TTFT/空闲/总超时、worker 线程、并发上限、默认重试次数、预留下限、key 冷却与失败阈值、WS 回退、SSE 队列上限 |
-| `session.*` | `enabled=true, ttl_hours=24` | 会话开关、TTL、清理周期、压缩阈值与保留 token 数 |
+| `session.*` | `enabled=true, ttl_hours=24, max_items=80, keep_recent_items=20` | 会话开关、TTL、清理周期；压缩仅按 IR item 数量触发，含四级降级链、摘要/compact 供应商选择、pack 上限、缓存 TTL、超时与最大轮数（详见 `docs/features/sessions.md`） |
 | `admin.*` | 见示例 | 管理会话 TTL、邀请 TTL、首次管理员用户名/密码环境变量名、登录与 API 限流 |
 | `accounting.catalog_url` | `https://pi.dev/api/models` | 价格目录来源；`POST /api/price-versions/sync-catalog` 从此 URL 拉取并按最长匹配去重写入价格版本 |
 | `plugins.*` | `enabled=false` | 插件总开关、超时/熔断/JS 运行时上限、KV 配额、路由限额、`allow[]` 白名单；详见 `docs/features/plugins-quickjs.md` |
@@ -77,11 +77,12 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 
 ### 运行时系统设置（SQLite `system_settings`）
 
-SMTP 与开放注册配置保存在 SQLite `system_settings` 表中，通过管理员界面 **系统设置** 或 API（`GET/PUT /api/smtp-config`、`POST /api/smtp-config/test`、`GET/PUT /api/registration-config`）修改；旧部署升级后默认保持关闭。
+SMTP、开放注册与自动压缩配置保存在 SQLite `system_settings` 表中，通过管理员界面 **系统设置** 或 API（`GET/PUT /api/smtp-config`、`POST /api/smtp-config/test`、`GET/PUT /api/registration-config`、`GET/PUT /api/compaction-config`）修改；SMTP 与开放注册旧部署升级后默认保持关闭，自动压缩默认使用 `session.*` 配置值。
 
 - **SMTP**：`enabled`、`host`、`port`、`security`（`none|starttls|ssl`，默认 `starttls`）、`username`、`password`、`from_address`、`from_display_name`、`reply_to`、`connect_timeout_ms`、`send_timeout_ms`、`ca_certificate_pem`（可选自定义 CA 证书，保持证书校验开启）、`insecure_tls_skip_verify`（默认 `false`，仅管理员显式开启并在界面警示）。密码使用主密钥 AES-256-GCM 加密（上下文 `smtp_password`），API 与审计只返回 `password_configured` 布尔值；遇到 `self-signed certificate in certificate chain` 时请粘贴对应 CA 证书到 `ca_certificate_pem`，不建议跳过校验。AUTH 由 libcurl 自动协商 PLAIN/LOGIN。发件走独立有界队列与工作线程（满时拒绝并告警，失败指数退避重试最多 3 次，退出时限额排空/中止），不阻塞请求线程。
 - **开放注册**：`enabled`（默认 `false`）、`allowed_email_domains`（空=不限）、`code_ttl_seconds`（默认 `600`）、`resend_cooldown_seconds`（默认 `60`）、`email_hourly_limit`、`ip_hourly_limit`、`max_code_attempts`、`product_name`。验证码为 6 位数字（OpenSSL `RAND_bytes`），数据库只存主密钥 HMAC-SHA256 哈希；一次性、过期/尝试超限失效、新码覆盖旧码；发送限流与登录限流复用现有设施，已注册邮箱与未注册邮箱的发送接口响应一致。
-- **审计**：`smtp_config_updated`、`smtp_test_sent`、`registration_config_updated`、`register_code_sent`、`register_code_failed`、`register_code_rate_limited`、`user_registered` 等事件写入现有审计表，不记录验证码明文与 SMTP 密码。
+- **审计**：`smtp_config_updated`、`smtp_test_sent`、`registration_config_updated`、`compaction_config_updated`、`register_code_sent`、`register_code_failed`、`register_code_rate_limited`、`user_registered` 等事件写入现有审计表，不记录验证码明文与 SMTP 密码。
+- **自动压缩**：`max_items`（触发 item 上限）、`keep_recent_items`、`native_trigger_enabled`、`compact_endpoint_enabled`/`compact_endpoint_path`/`compact_endpoint_provider`、`summary_enabled`/`summary_model`/`summary_provider`/`summary_prompt`/`summary_max_chars`、`pack_enabled`/`pack_item_max_chars`/`pack_total_max_chars`、`cache_ttl_hours`、`summary_timeout_ms`、`compact_timeout_ms`、`max_rounds`。旧键 `compaction_threshold_tokens`、`keep_recent_tokens`、`summary_snippet_chars` 会被忽略并告警。
 
 ## 5. 主密钥管理、轮换与备份恢复
 

@@ -1,6 +1,7 @@
 #include "matrixrouter/session/store.h"
 
 #include "matrixrouter/core/util.h"
+#include "matrixrouter/protocol/normalized.h"
 
 namespace mr {
 namespace {
@@ -33,16 +34,141 @@ SessionMessageRecord messageFromRow(const SqlRow& r) {
   return m;
 }
 
-std::string roleToString(Role r) {
-  switch (r) {
-    case Role::User:
-      return "user";
-    case Role::Assistant:
+std::string itemRoleString(const IRItem& item) {
+  switch (item.type) {
+    case IRItemType::Message:
+      return item.role.empty() ? "user" : item.role;
+    case IRItemType::FunctionCall:
+    case IRItemType::Reasoning:
+    case IRItemType::BuiltinToolCall:
       return "assistant";
-    case Role::Tool:
+    case IRItemType::FunctionCallOutput:
+    case IRItemType::BuiltinToolOutput:
       return "tool";
+    case IRItemType::Compaction:
+    case IRItemType::Unknown:
+      return "user";
   }
   return "user";
+}
+
+std::string joinItemPartsText(const std::vector<IRPart>& parts) {
+  std::string text;
+  for (const auto& p : parts) {
+    std::string piece = p.type == "text" || p.type == "refusal"
+                            ? (p.text.empty() ? p.data : p.text)
+                            : (p.type == "image" ? "[image]" : "[" + p.type + "]");
+    if (piece.empty()) continue;
+    if (!text.empty()) text += "\n";
+    text += piece;
+  }
+  return text;
+}
+
+Message legacyMessageForItem(const IRItem& item) {
+  Message m;
+  switch (item.type) {
+    case IRItemType::Message: {
+      m.role = item.role == "assistant" ? Role::Assistant : Role::User;
+      for (const auto& p : item.parts) {
+        Part lp;
+        if (p.type == "image") {
+          lp.type = PartType::Image;
+          lp.imageUrl = p.url;
+          lp.mediaType = p.mediaType;
+          lp.imageData = p.data;
+        } else {
+          lp.type = PartType::Text;
+          lp.text = p.text.empty() ? p.data : p.text;
+        }
+        m.parts.push_back(std::move(lp));
+      }
+      if (m.parts.empty()) {
+        Part lp;
+        lp.type = PartType::Text;
+        m.parts.push_back(std::move(lp));
+      }
+      break;
+    }
+    case IRItemType::Reasoning: {
+      m.role = Role::Assistant;
+      Part p;
+      p.type = PartType::Thinking;
+      p.signature = item.signature;
+      p.redactedData = item.redactedData;
+      if (!item.text.empty()) {
+        p.text = item.text;
+      } else {
+        for (size_t i = 0; i < item.summary.size(); ++i) {
+          if (i) p.text += "\n";
+          p.text += item.summary[i];
+        }
+      }
+      m.parts.push_back(std::move(p));
+      break;
+    }
+    case IRItemType::FunctionCall: {
+      m.role = Role::Assistant;
+      Part p;
+      p.type = PartType::ToolUse;
+      p.toolUseId = item.callId.empty() ? item.id : item.callId;
+      p.toolName = item.name;
+      p.toolInputRaw = item.arguments;
+      Json::Value parsed;
+      if (tryParseJson(item.arguments, parsed) && parsed.isObject()) p.toolInput = parsed;
+      m.parts.push_back(std::move(p));
+      break;
+    }
+    case IRItemType::FunctionCallOutput:
+    case IRItemType::BuiltinToolOutput: {
+      m.role = Role::Tool;
+      Part p;
+      p.type = PartType::ToolResult;
+      p.toolUseId = item.callId.empty() ? item.id : item.callId;
+      p.isError = item.isError;
+      p.toolResultText = !item.output.empty() ? item.output : joinItemPartsText(item.parts);
+      m.parts.push_back(std::move(p));
+      break;
+    }
+    case IRItemType::BuiltinToolCall:
+    case IRItemType::Compaction:
+    case IRItemType::Unknown: {
+      m.role = item.type == IRItemType::BuiltinToolCall ? Role::Assistant : Role::User;
+      Part p;
+      p.type = PartType::Text;
+      if (item.type == IRItemType::Compaction) {
+        p.text = item.text.empty() ? "[compaction item]" : item.text;
+      } else {
+        p.text = !item.text.empty() ? item.text : joinItemPartsText(item.parts);
+      }
+      m.parts.push_back(std::move(p));
+      break;
+    }
+  }
+  return m;
+}
+
+std::string contentJsonForItem(const IRItem& item) {
+  Json::Value v = messageToJson(legacyMessageForItem(item));
+  v["_ir_item"] = irItemToJson(item);
+  return dumpJson(v);
+}
+
+bool itemsFromContentJson(const std::string& contentJson, std::vector<IRItem>& out) {
+  Json::Value v;
+  if (!tryParseJson(contentJson, v) || !v.isObject()) return false;
+  if (v["_ir_item"].isObject()) {
+    out.push_back(irItemFromJson(v["_ir_item"]));
+    return true;
+  }
+  try {
+    Message m = messageFromJson(v);
+    auto items = irItemsFromMessages({m});
+    for (auto& item : items) out.push_back(std::move(item));
+    return true;
+  } catch (...) {
+    return false;
+  }
 }
 
 } // namespace
@@ -81,6 +207,18 @@ std::vector<SessionMessageRecord> SessionStore::listAllMessages(const std::strin
   return out;
 }
 
+std::vector<IRItem> SessionStore::activeItems(const std::string& sessionId) {
+  auto rows = db_.query(
+      "SELECT content_json FROM session_messages WHERE session_id = ? AND active = 1 "
+      "ORDER BY seq ASC",
+      {SqlValue::text(sessionId)});
+  std::vector<IRItem> out;
+  for (const auto& r : rows) {
+    itemsFromContentJson(rowText(r, "content_json", "{}"), out);
+  }
+  return out;
+}
+
 void SessionStore::ensureSessionRowInTx(const std::string& sessionId, const std::string& userId,
                                         const std::string& protocol, const std::string& model,
                                         int ttlHours) {
@@ -103,13 +241,16 @@ void SessionStore::ensureSessionRowInTx(const std::string& sessionId, const std:
        SqlValue::text(model), SqlValue::text(now), SqlValue::text(now), SqlValue::text(expires)});
 }
 
-void SessionStore::commitTurnInTx(const std::string& sessionId, const std::string& userId,
-                                  const std::string& protocol, const std::string& model,
-                                  const std::string& title, const CompactionPlan& plan,
-                                  const std::vector<Message>& currentMessages,
-                                  const Message& assistantMessage, int ttlHours) {
+void SessionStore::commitTurnItemsInTx(const std::string& sessionId, const std::string& userId,
+                                       const std::string& protocol, const std::string& model,
+                                       const std::string& title,
+                                       const std::vector<IRItem>& currentItems,
+                                       const std::vector<IRItem>& assistantItems,
+                                       bool replaceActive,
+                                       const std::vector<IRItem>& effectiveContextItems,
+                                       int ttlHours) {
   if (db_.transactionDepth() == 0) {
-    throw std::logic_error("commitTurnInTx requires an active transaction");
+    throw std::logic_error("commitTurnItemsInTx requires an active transaction");
   }
   auto session = getSessionById(sessionId);
   if (!session) {
@@ -120,51 +261,41 @@ void SessionStore::commitTurnInTx(const std::string& sessionId, const std::strin
   }
   std::string now = nowIso();
   std::string expires = isoAfterHours(ttlHours);
-
-  auto active = activeMessages(sessionId);
-  auto seqRow = db_.queryOne("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM session_messages "
-                             "WHERE session_id = ?",
-                             {SqlValue::text(sessionId)});
+  auto seqRow = db_.queryOne(
+      "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM session_messages WHERE session_id = ?",
+      {SqlValue::text(sessionId)});
   int64_t nextSeq = (seqRow ? rowInt(*seqRow, "max_seq") : 0) + 1;
 
-  if (plan.summarizeCount > 0) {
-    int count = std::min<int>(plan.summarizeCount, static_cast<int>(active.size()));
-    for (int i = 0; i < count; ++i) {
-      db_.execute(
-          "UPDATE session_messages SET active = 0, content_json = '{}' WHERE id = ? AND active = 1",
-          {SqlValue::text(active[static_cast<size_t>(i)].id)});
-    }
-    if (!plan.summaryText.empty()) {
-      Message summaryMsg;
-      summaryMsg.role = Role::User;
-      Part p;
-      p.type = PartType::Text;
-      p.text = plan.summaryText;
-      summaryMsg.parts.push_back(std::move(p));
-      db_.execute(
-          "INSERT INTO session_messages(id, session_id, seq, role, content_json, source, active, "
-          "created_at) VALUES(?,?,?,?,?,?,1,?)",
-          {SqlValue::text(newId()), SqlValue::text(sessionId), SqlValue::integer(nextSeq++),
-           SqlValue::text("user"), SqlValue::text(dumpJson(messageToJson(summaryMsg))),
-           SqlValue::text("gateway_summary"), SqlValue::text(now)});
-    }
-  }
-
-  for (const auto& m : currentMessages) {
+  auto insertItem = [&](const IRItem& item, const std::string& source) {
     db_.execute(
         "INSERT INTO session_messages(id, session_id, seq, role, content_json, source, active, "
         "created_at) VALUES(?,?,?,?,?,?,1,?)",
         {SqlValue::text(newId()), SqlValue::text(sessionId), SqlValue::integer(nextSeq++),
-         SqlValue::text(roleToString(m.role)), SqlValue::text(dumpJson(messageToJson(m))),
-         SqlValue::text("client"), SqlValue::text(now)});
+         SqlValue::text(itemRoleString(item)), SqlValue::text(contentJsonForItem(item)),
+         SqlValue::text(source), SqlValue::text(now)});
+  };
+
+  if (replaceActive) {
+    // Rewrite the active history in one coherent order: compaction/summary
+    // item(s) first, then retained context, then the assistant output.
+    db_.execute(
+        "UPDATE session_messages SET active = 0, content_json = '{}' "
+        "WHERE session_id = ? AND active = 1",
+        {SqlValue::text(sessionId)});
+    for (const auto& item : effectiveContextItems) {
+      insertItem(item, isCompactedItem(item) ? "gateway_summary" : "client");
+    }
+    for (const auto& item : assistantItems) {
+      insertItem(item, isCompactedItem(item) ? "gateway_summary" : "client");
+    }
+  } else {
+    for (const auto& item : currentItems) {
+      insertItem(item, isCompactedItem(item) ? "gateway_summary" : "client");
+    }
+    for (const auto& item : assistantItems) {
+      insertItem(item, isCompactedItem(item) ? "gateway_summary" : "client");
+    }
   }
-  db_.execute(
-      "INSERT INTO session_messages(id, session_id, seq, role, content_json, source, active, "
-      "created_at) VALUES(?,?,?,?,?,?,1,?)",
-      {SqlValue::text(newId()), SqlValue::text(sessionId), SqlValue::integer(nextSeq++),
-       SqlValue::text("assistant"),
-       SqlValue::text(dumpJson(messageToJson(assistantMessage))), SqlValue::text("client"),
-       SqlValue::text(now)});
 
   db_.execute(
       "UPDATE sessions SET protocol = ?, model = ?, title = COALESCE(NULLIF(?, ''), title), "

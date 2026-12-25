@@ -123,6 +123,165 @@ std::string irEventDeltaType(const IREvent& ev) {
   }
 }
 
+std::string irItemTypeName(IRItemType type) {
+  switch (type) {
+    case IRItemType::Message:
+      return "message";
+    case IRItemType::Reasoning:
+      return "reasoning";
+    case IRItemType::FunctionCall:
+      return "function_call";
+    case IRItemType::FunctionCallOutput:
+      return "function_call_output";
+    case IRItemType::BuiltinToolCall:
+      return "builtin_tool_call";
+    case IRItemType::BuiltinToolOutput:
+      return "builtin_tool_output";
+    case IRItemType::Compaction:
+      return "compaction";
+    case IRItemType::Unknown:
+      return "unknown";
+  }
+  return "unknown";
+}
+
+bool tryParseIRItemTypeName(const std::string& name, IRItemType& out) {
+  if (name == "message") out = IRItemType::Message;
+  else if (name == "reasoning") out = IRItemType::Reasoning;
+  else if (name == "function_call" || name == "custom_tool_call") {
+    out = IRItemType::FunctionCall;
+  } else if (name == "function_call_output" || name == "custom_tool_call_output") {
+    out = IRItemType::FunctionCallOutput;
+  } else if (name == "builtin_tool_call") out = IRItemType::BuiltinToolCall;
+  else if (name == "builtin_tool_output") out = IRItemType::BuiltinToolOutput;
+  else if (name == "compaction") out = IRItemType::Compaction;
+  else if (name == "unknown") out = IRItemType::Unknown;
+  else return false;
+  return true;
+}
+
+namespace {
+
+Json::Value extToJson(const Extensions& ext) {
+  Json::Value out(Json::objectValue);
+  for (const auto& kv : ext) out[kv.first] = kv.second;
+  return out;
+}
+
+Extensions extFromJson(const Json::Value& v) {
+  Extensions out;
+  if (!v.isObject()) return out;
+  for (const auto& name : v.getMemberNames()) out[name] = v[name];
+  return out;
+}
+
+Json::Value irPartToJsonFull(const IRPart& p) {
+  Json::Value v(Json::objectValue);
+  v["type"] = p.type;
+  if (!p.text.empty()) v["text"] = p.text;
+  if (!p.url.empty()) v["url"] = p.url;
+  if (!p.mediaType.empty()) v["media_type"] = p.mediaType;
+  if (!p.data.empty()) v["data"] = p.data;
+  if (!p.detail.empty()) v["detail"] = p.detail;
+  if (!p.fileName.empty()) v["file_name"] = p.fileName;
+  if (!p.fileId.empty()) v["file_id"] = p.fileId;
+  if (!p.audioFormat.empty()) v["audio_format"] = p.audioFormat;
+  if (p.cacheControl.isObject() && !p.cacheControl.empty()) {
+    v["cache_control"] = p.cacheControl;
+  }
+  if (p.raw.isObject() && !p.raw.empty()) v["raw"] = p.raw;
+  else if (!p.raw.isNull() && !p.raw.empty()) v["raw"] = p.raw;
+  if (!p.rawProtocol.empty()) v["raw_protocol"] = p.rawProtocol;
+  if (!p.ext.empty()) v["ext"] = extToJson(p.ext);
+  return v;
+}
+
+IRPart irPartFromJsonFull(const Json::Value& v) {
+  IRPart p;
+  if (!v.isObject()) return p;
+  p.type = jsonString(v, "type", "text");
+  p.text = jsonString(v, "text");
+  p.url = jsonString(v, "url");
+  p.mediaType = jsonString(v, "media_type");
+  p.data = jsonString(v, "data");
+  p.detail = jsonString(v, "detail");
+  p.fileName = jsonString(v, "file_name");
+  p.fileId = jsonString(v, "file_id");
+  p.audioFormat = jsonString(v, "audio_format");
+  p.cacheControl = jsonObjectOrEmpty(v, "cache_control");
+  if (v.isMember("raw")) p.raw = v["raw"];
+  p.rawProtocol = jsonString(v, "raw_protocol");
+  p.ext = extFromJson(v["ext"]);
+  return p;
+}
+
+} // namespace
+
+Json::Value irItemToJson(const IRItem& item) {
+  Json::Value v(Json::objectValue);
+  v["type"] = irItemTypeName(item.type);
+  if (!item.id.empty()) v["id"] = item.id;
+  if (!item.role.empty()) v["role"] = item.role;
+  if (!item.parts.empty()) {
+    Json::Value parts(Json::arrayValue);
+    for (const auto& p : item.parts) parts.append(irPartToJsonFull(p));
+    v["parts"] = parts;
+  }
+  if (!item.text.empty()) v["text"] = item.text;
+  if (!item.signature.empty()) v["signature"] = item.signature;
+  if (!item.redactedData.empty()) v["redacted_data"] = item.redactedData;
+  if (!item.encryptedContent.empty()) v["encrypted_content"] = item.encryptedContent;
+  if (!item.summary.empty()) {
+    Json::Value summary(Json::arrayValue);
+    for (const auto& s : item.summary) summary.append(s);
+    v["summary"] = summary;
+  }
+  if (!item.callId.empty()) v["call_id"] = item.callId;
+  if (!item.name.empty()) v["name"] = item.name;
+  if (!item.toolType.empty()) v["tool_type"] = item.toolType;
+  if (!item.arguments.empty()) v["arguments"] = item.arguments;
+  if (!item.output.empty()) v["output"] = item.output;
+  if (item.isError) v["is_error"] = true;
+  if (!item.status.empty()) v["status"] = item.status;
+  if (!item.raw.isNull() && !item.raw.empty()) v["raw"] = item.raw;
+  if (!item.rawProtocol.empty()) v["raw_protocol"] = item.rawProtocol;
+  if (!item.ext.empty()) v["ext"] = extToJson(item.ext);
+  return v;
+}
+
+IRItem irItemFromJson(const Json::Value& v) {
+  IRItem item;
+  if (!v.isObject()) return item;
+  std::string type = jsonString(v, "type", "message");
+  IRItemType parsedType = IRItemType::Message;
+  if (tryParseIRItemTypeName(type, parsedType)) item.type = parsedType;
+  item.id = jsonString(v, "id");
+  item.role = jsonString(v, "role");
+  if (v["parts"].isArray()) {
+    for (const auto& p : v["parts"]) item.parts.push_back(irPartFromJsonFull(p));
+  }
+  item.text = jsonString(v, "text");
+  item.signature = jsonString(v, "signature");
+  item.redactedData = jsonString(v, "redacted_data");
+  item.encryptedContent = jsonString(v, "encrypted_content");
+  if (v["summary"].isArray()) {
+    for (const auto& s : v["summary"]) {
+      if (s.isString()) item.summary.push_back(s.asString());
+    }
+  }
+  item.callId = jsonString(v, "call_id");
+  item.name = jsonString(v, "name");
+  item.toolType = jsonString(v, "tool_type");
+  item.arguments = jsonString(v, "arguments");
+  item.output = jsonString(v, "output");
+  item.isError = jsonBool(v, "is_error", false);
+  item.status = jsonString(v, "status");
+  if (v.isMember("raw")) item.raw = v["raw"];
+  item.rawProtocol = jsonString(v, "raw_protocol");
+  item.ext = extFromJson(v["ext"]);
+  return item;
+}
+
 // ============================== IRStreamAccumulator ==============================
 
 void IRStreamAccumulator::onEvent(const IREvent& ev) {

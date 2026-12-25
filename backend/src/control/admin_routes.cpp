@@ -2116,9 +2116,79 @@ void registerAdminInspectionRoutes() {
           arr.append(mj);
         }
         out["messages"] = arr;
+        {
+          CompactionCacheStore cacheStore(*state.db);
+          if (auto ce = cacheStore.get(s->userId, sessionId, nowIso())) {
+            Json::Value cj(Json::objectValue);
+            cj["replaced_count"] = ce->replacedCount;
+            cj["prefix_hash"] = ce->prefixHash;
+            cj["level"] = ce->level;
+            cj["created_at"] = ce->createdAt;
+            cj["updated_at"] = ce->updatedAt;
+            cj["expires_at"] = ce->expiresAt;
+            out["compaction_cache"] = cj;
+          }
+        }
         reply(jsonResponse(200, out));
       },
       {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/api/sessions/{1}/compact",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& sessionId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        AppState& state = appState();
+        std::string actorId = actor->id;
+        auto loop = drogon::app().getLoop();
+        auto sharedReply = std::make_shared<HttpCallback>(std::move(reply));
+        bool submitted = state.pool->submit([loop, sharedReply, actorId, sessionId]() {
+          Json::Value out(Json::objectValue);
+          int status = 200;
+          try {
+            AppState& st = appState();
+            auto res = st.executor->compactSessionManually(sessionId);
+            if (!res.found) {
+              status = 404;
+              out["error"] = [&]() {
+                Json::Value e(Json::objectValue);
+                e["code"] = "not_found";
+                e["message"] = res.error.empty() ? "Session not found" : res.error;
+                return e;
+              }();
+            } else {
+              out["ok"] = res.ok;
+              out["session_id"] = sessionId;
+              out["level"] = res.level;
+              out["before_items"] = res.beforeItems;
+              out["after_items"] = res.afterItems;
+              out["replaced_count"] = res.replacedCount;
+              out["cache_hit"] = res.cacheHit;
+              out["fail_open"] = res.failOpen;
+              if (!res.warning.empty()) out["warning"] = res.warning;
+              if (!res.error.empty()) out["error_message"] = res.error;
+              st.audit->record("admin", actorId, "session_compacted", "session", sessionId,
+                               dumpJson(out));
+            }
+          } catch (const std::exception&) {
+            status = 500;
+            out = Json::Value(Json::objectValue);
+            Json::Value e(Json::objectValue);
+            e["code"] = "internal_error";
+            e["message"] = "Internal error";
+            out["error"] = e;
+          }
+          loop->queueInLoop([sharedReply, status, out]() mutable {
+            (*sharedReply)(jsonResponse(status, out));
+          });
+        });
+        if (!submitted) {
+          reply(errorResponse(503, "busy", "Worker pool is shutting down"));
+        }
+      },
+      {drogon::Post});
 
   drogon::app().registerHandler(
       "/api/sessions/{1}",
@@ -2516,6 +2586,51 @@ void registerAdminSettingsRoutes() {
           Json::Value snapshot = SettingsStore::registrationConfigToJson(saved);
           state.audit->record("admin", actor->id, "registration_config_updated",
                               "system_setting", "registration_config", dumpJson(snapshot));
+          reply(jsonResponse(200, snapshot));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Put});
+
+  drogon::app().registerHandler(
+      "/api/compaction-config",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          CompactionConfig cfg =
+              state.settings->getCompactionConfig(state.cfg.session.compaction);
+          reply(jsonResponse(200, SettingsStore::compactionConfigToJson(cfg)));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/api/compaction-config",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Json::Value body = bodyJson(req);
+          CompactionConfig saved = state.settings->saveCompactionConfig(
+              body, state.cfg.session.compaction);
+          Json::Value snapshot = SettingsStore::compactionConfigToJson(saved);
+          state.audit->record("admin", actor->id, "compaction_config_updated",
+                              "system_setting", "compaction_config", dumpJson(snapshot));
+          logInfo("compaction configuration updated (max_items=" +
+                  std::to_string(saved.max_items) + ", keep_recent_items=" +
+                  std::to_string(saved.keep_recent_items) + ")");
           reply(jsonResponse(200, snapshot));
         } catch (const ApiError& e) {
           reply(errorResponse(e.status, e.code, e.what()));

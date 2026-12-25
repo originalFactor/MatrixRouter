@@ -6,9 +6,11 @@
 #include <optional>
 #include <sstream>
 
+#include "app/log.h"
 #include "matrixrouter/accounting/pricing.h"
 #include "matrixrouter/accounting/store.h"
 #include "matrixrouter/audit/store.h"
+#include "matrixrouter/core/settings.h"
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/execution/store.h"
 #include "matrixrouter/identity/store.h"
@@ -312,6 +314,240 @@ std::string buildUpstreamUrl(const Candidate& cand, bool webSocket) {
   return url;
 }
 
+std::string joinEndpointUrl(const std::string& baseIn, const std::string& pathIn) {
+  std::string base = trim(baseIn);
+  std::string path = trim(pathIn);
+  if (startsWith(path, "http://") || startsWith(path, "https://")) return path;
+  while (!base.empty() && base.back() == '/') base.pop_back();
+  if (path.empty()) return base;
+  if (path[0] != '/') path = "/" + path;
+  if (endsWith(base, path)) return base;
+  if (endsWith(base, "/v1") && startsWith(path, "/v1/")) return base + path.substr(3);
+  return base + path;
+}
+
+std::optional<Candidate> resolveProviderCandidate(SqliteDb& db, const MasterKey& masterKey,
+                                                  const std::string& selectorRaw,
+                                                  const std::string& requestedModel,
+                                                  const std::string& now) {
+  std::string selector = trim(selectorRaw);
+  if (selector.empty()) return std::nullopt;
+  bool accountOnly = false;
+  bool templateOnly = false;
+  std::string value = selector;
+  if (startsWith(selector, "account:")) {
+    accountOnly = true;
+    value = trim(selector.substr(8));
+  } else if (startsWith(selector, "template:")) {
+    templateOnly = true;
+    value = trim(selector.substr(9));
+  }
+  if (value.empty()) return std::nullopt;
+
+  ProviderStore store(db);
+  auto accounts = store.listAccounts();
+  auto templates = store.listTemplates();
+  std::map<std::string, ProviderTemplate> byId;
+  for (const auto& t : templates) byId[t.id] = t;
+  const ProviderTemplate* defaultTpl = nullptr;
+  if (auto dit = byId.find("default"); dit != byId.end()) defaultTpl = &dit->second;
+
+  for (const auto& account : accounts) {
+    if (account.status != "active") continue;
+    auto tit = byId.find(account.templateId);
+    if (tit == byId.end()) continue;
+    ProviderTemplate resolved = Router::resolveTemplate(tit->second, defaultTpl);
+    bool match = false;
+    if (accountOnly) {
+      match = account.id == value;
+    } else if (templateOnly) {
+      match = resolved.id == value || resolved.name == value;
+    } else {
+      match = account.id == value || resolved.id == value || resolved.name == value ||
+              account.name == value;
+    }
+    if (!match) continue;
+    Protocol proto;
+    if (!tryParseProtocolName(resolved.protocol, proto)) continue;
+    ProviderKey chosenKey;
+    bool foundKey = false;
+    for (const auto& k : store.listKeys(account.id)) {
+      if (k.status != "active") continue;
+      if (!k.cooldownUntil.empty() && k.cooldownUntil > now) continue;
+      chosenKey = k;
+      foundKey = true;
+      break;
+    }
+    if (!foundKey) continue;
+    try {
+      (void)masterKey.decrypt(chosenKey.keyCiphertext);
+    } catch (...) {
+      continue;
+    }
+    Json::Value mapping;
+    if (!tryParseJson(resolved.modelMappingJson, mapping) || !mapping.isObject()) {
+      mapping = Json::Value(Json::objectValue);
+    }
+    Candidate c;
+    c.tpl = resolved;
+    c.account = account;
+    c.key = chosenKey;
+    c.upstreamModel = mapModelForTemplate(mapping, requestedModel);
+    c.protocol = proto;
+    c.useWebSocket = false;
+    return c;
+  }
+  return std::nullopt;
+}
+
+bool resolveProviderSelector(SqliteDb& db, const std::string& selectorRaw,
+                             std::string& accountId, std::string& templateId) {
+  accountId.clear();
+  templateId.clear();
+  std::string selector = trim(selectorRaw);
+  if (selector.empty()) return true;
+  if (startsWith(selector, "account:")) {
+    accountId = trim(selector.substr(8));
+    return !accountId.empty();
+  }
+  if (startsWith(selector, "template:")) {
+    templateId = trim(selector.substr(9));
+    return !templateId.empty();
+  }
+  ProviderStore store(db);
+  for (const auto& account : store.listAccounts()) {
+    if (account.id == selector || account.name == selector) {
+      accountId = account.id;
+      return true;
+    }
+  }
+  auto templates = store.listTemplates();
+  std::map<std::string, ProviderTemplate> byId;
+  for (const auto& t : templates) byId[t.id] = t;
+  const ProviderTemplate* defaultTpl = nullptr;
+  if (auto dit = byId.find("default"); dit != byId.end()) defaultTpl = &dit->second;
+  for (const auto& t : templates) {
+    ProviderTemplate resolved = Router::resolveTemplate(t, defaultTpl);
+    if (resolved.id == selector || resolved.name == selector) {
+      templateId = resolved.id;
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<Json::Value> postJsonUpstream(const Config& cfg, const Candidate& cand,
+                                            const std::string& secret, const std::string& url,
+                                            const Json::Value& body, int timeoutMs) {
+  TransportOptions opts;
+  int timeout = std::max(100, timeoutMs);
+  opts.connectTimeoutMs = std::min(cfg.gateway.connect_timeout_ms, timeout);
+  opts.idleTimeoutMs = timeout;
+  opts.maxChunkBytes = static_cast<int>(cfg.gateway.max_upstream_chunk_bytes);
+  opts.caBundlePath = cfg.ca_bundle_path.value_or("");
+  opts.insecureSkipTlsVerify = cfg.insecure_skip_tls_verify;
+
+  std::map<std::string, std::string> headers;
+  headers["Content-Type"] = "application/json";
+  headers["Accept"] = "application/json";
+  if (cand.tpl.authStyle == "x-api-key") {
+    headers["x-api-key"] = secret;
+  } else {
+    headers["Authorization"] = "Bearer " + secret;
+  }
+  {
+    Json::Value hdrs;
+    if (tryParseJson(cand.tpl.nonsecretHeadersJson, hdrs) && hdrs.isObject()) {
+      for (const auto& name : hdrs.getMemberNames()) {
+        if (!hdrs[name].isString()) continue;
+        std::string ln = toLower(name);
+        if (ln == "host" || ln == "connection" || ln == "content-length" ||
+            ln == "transfer-encoding" || ln == "authorization" || ln == "x-api-key" ||
+            ln == "cookie" || ln == "proxy-authorization") {
+          continue;
+        }
+        setHeaderCaseInsensitive(headers, name, hdrs[name].asString());
+      }
+    }
+  }
+
+  UpstreamConnection conn(opts);
+  UpstreamRequest ureq;
+  ureq.method = "POST";
+  ureq.url = url;
+  ureq.headers = headers;
+  ureq.body = dumpJson(body);
+  std::string ec, em;
+  bool sentBody = false;
+  int64_t deadline = steadyNowMs() + timeout;
+  if (!conn.openHttp(ureq, ec, em, sentBody, timeout, deadline)) return std::nullopt;
+  int status = conn.statusCode();
+  if (status < 200 || status >= 300) return std::nullopt;
+  std::string responseBody;
+  std::string rerr;
+  ReadResult rr = conn.readAll(responseBody, cfg.gateway.max_upstream_response_bytes, timeout, rerr);
+  if (rr != ReadResult::Eof) return std::nullopt;
+  Json::Value parsed;
+  if (!tryParseJson(responseBody, parsed)) return std::nullopt;
+  return parsed;
+}
+
+Json::Value buildResponsesCompactionBody(const IRRequest& requestTemplate,
+                                         const std::vector<IRItem>& segment,
+                                         const std::string& upstreamModel, bool withTrigger) {
+  IRRequest sub = requestTemplate;
+  sub.input = segment;
+  sub.previousResponseId.reset();
+  sub.stream = false;
+  Json::Value encoded = encodeRequest(Protocol::OpenAIResponses, sub, upstreamModel, false);
+  Json::Value body(Json::objectValue);
+  body["model"] = upstreamModel;
+  Json::Value input = encoded.isMember("input") && encoded["input"].isArray()
+                          ? encoded["input"]
+                          : Json::Value(Json::arrayValue);
+  if (withTrigger) {
+    Json::Value trigger(Json::objectValue);
+    trigger["type"] = "compaction_trigger";
+    input.append(trigger);
+  }
+  body["input"] = input;
+  for (const char* key : {"instructions", "tools", "tool_choice", "parallel_tool_calls",
+                          "reasoning"}) {
+    if (encoded.isMember(key)) body[key] = encoded[key];
+  }
+  return body;
+}
+
+std::optional<IRItem> parseCompactionResponseOutput(const Json::Value& body,
+                                                    bool requireCompactionItem) {
+  if (!body.isObject() || !body["output"].isArray()) return std::nullopt;
+  std::vector<IRItem> items;
+  for (const auto& rawItem : body["output"]) {
+    if (!rawItem.isObject()) continue;
+    try {
+      items.push_back(parseResponsesItemJson(rawItem));
+    } catch (...) {
+    }
+  }
+  if (items.empty()) return std::nullopt;
+  for (const auto& item : items) {
+    if (item.type == IRItemType::Compaction) return item;
+  }
+  if (requireCompactionItem) return std::nullopt;
+  if (items.size() == 1) return items.front();
+  std::string combined;
+  for (const auto& item : items) {
+    if (item.type != IRItemType::Message) continue;
+    for (const auto& p : item.parts) {
+      if (p.type != "text" && p.type != "refusal") continue;
+      if (!combined.empty()) combined += "\n";
+      combined += p.text.empty() ? p.data : p.text;
+    }
+  }
+  if (!combined.empty()) return makeCompactedTextItem(combined);
+  return items.front();
+}
+
 std::string redactSecret(std::string text, const std::string& secret) {
   if (secret.empty()) return text;
   size_t pos = 0;
@@ -581,6 +817,8 @@ int GatewayExecutor::recoverOnStartup() {
 void GatewayExecutor::runRetentionCleanup() {
   SessionStore sessions(db_);
   sessions.cleanupExpired(nowIso());
+  CompactionCacheStore cacheStore(db_);
+  cacheStore.cleanupExpired(nowIso());
   auto cutoffFor = [](int days) -> std::string {
     return isoFromMs(nowMs() - static_cast<int64_t>(days) * 86400000LL);
   };
@@ -645,6 +883,162 @@ void GatewayExecutor::storeResponseState(const std::string& id, StoredResponseSt
     if (!oldestKey.empty()) responseStates_.erase(oldestKey);
   }
   responseStates_[id] = std::move(state);
+}
+
+CompactionOperators GatewayExecutor::buildCompactionOperators(
+    const CompactionConfig& ccfg, const std::string& userId, const std::string& credentialId,
+    const IRRequest& requestTemplate, const std::optional<Candidate>& primary) {
+  CompactionOperators ops;
+
+  // Level a: Responses-native compaction trigger. Only available when the
+  // current upstream is Responses and its template declares native_compaction.
+  if (primary && primary->protocol == Protocol::OpenAIResponses) {
+    CapabilitySet caps = Router::capabilitiesFromJson(
+        Router::parseCapabilitiesJson(primary->tpl.capabilitiesJson));
+    if (caps.nativeCompaction) {
+      Candidate pc = *primary;
+      ops.nativeTrigger = [this, pc, requestTemplate, ccfg](
+                              const std::vector<IRItem>& segment)
+          -> std::optional<IRItem> {
+        try {
+          std::string secret = masterKey_.decrypt(pc.key.keyCiphertext);
+          Json::Value body =
+              buildResponsesCompactionBody(requestTemplate, segment, pc.upstreamModel, true);
+          std::string url = buildUpstreamUrl(pc, false);
+          auto resp =
+              postJsonUpstream(cfg_, pc, secret, url, body, ccfg.compact_timeout_ms);
+          if (!resp) return std::nullopt;
+          return parseCompactionResponseOutput(*resp, true);
+        } catch (...) {
+          return std::nullopt;
+        }
+      };
+    }
+  }
+
+  // Level b: Responses compact endpoint. Provider can be overridden
+  // independently of the current request provider.
+  ops.compactEndpoint = [this, ccfg, requestTemplate, primary](
+                            const std::vector<IRItem>& segment) -> std::optional<IRItem> {
+    try {
+      std::optional<Candidate> target;
+      if (!trim(ccfg.compact_endpoint_provider).empty()) {
+        target = resolveProviderCandidate(db_, masterKey_, ccfg.compact_endpoint_provider,
+                                          requestTemplate.model, nowIso());
+      } else if (primary) {
+        target = *primary;
+      }
+      if (!target || target->protocol != Protocol::OpenAIResponses) return std::nullopt;
+      std::string secret = masterKey_.decrypt(target->key.keyCiphertext);
+      std::string base = trim(target->account.endpoint.empty() ? target->tpl.baseUrl
+                                                               : target->account.endpoint);
+      std::string url = joinEndpointUrl(base, ccfg.compact_endpoint_path);
+      Json::Value body =
+          buildResponsesCompactionBody(requestTemplate, segment, target->upstreamModel, false);
+      auto resp =
+          postJsonUpstream(cfg_, *target, secret, url, body, ccfg.compact_timeout_ms);
+      if (!resp) return std::nullopt;
+      return parseCompactionResponseOutput(*resp, false);
+    } catch (...) {
+      return std::nullopt;
+    }
+  };
+
+  // Level c: summary model through the normal executor path (pricing, wallet
+  // accounting, rate limit, retries). skipCompaction prevents recursion.
+  ops.summary = [this, ccfg, userId, credentialId, requestTemplate](
+                    const std::vector<IRItem>& segment) -> std::optional<IRItem> {
+    if (trim(ccfg.summary_model).empty()) return std::nullopt;
+    std::string forceAccountId;
+    std::string forceTemplateId;
+    if (!trim(ccfg.summary_provider).empty()) {
+      if (!resolveProviderSelector(db_, ccfg.summary_provider, forceAccountId,
+                                   forceTemplateId)) {
+        return std::nullopt;
+      }
+    }
+    int transcriptBudget = std::max(
+        4000, std::min(200000, std::max(1, ccfg.pack_total_max_chars) * 8));
+    int perItem = std::max(64, ccfg.pack_item_max_chars * 4);
+    std::string transcript = renderItemsTranscript(segment, perItem, transcriptBudget);
+    if (transcript.empty()) transcript = "(empty conversation segment)";
+    std::string prompt = ccfg.summary_prompt.empty()
+                             ? "Summarize the following conversation concisely:\n\n{conversation}"
+                             : ccfg.summary_prompt;
+    auto replaceAll = [](std::string& s, const std::string& from, const std::string& to) {
+      size_t pos = 0;
+      while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+      }
+    };
+    bool hadPlaceholder = prompt.find("{conversation}") != std::string::npos ||
+                          prompt.find("{{conversation}}") != std::string::npos ||
+                          prompt.find("{transcript}") != std::string::npos;
+    replaceAll(prompt, "{{conversation}}", transcript);
+    replaceAll(prompt, "{conversation}", transcript);
+    replaceAll(prompt, "{transcript}", transcript);
+    if (!hadPlaceholder) prompt += "\n\n" + transcript;
+
+    Json::Value msg(Json::objectValue);
+    msg["role"] = "user";
+    msg["content"] = prompt;
+    Json::Value messages(Json::arrayValue);
+    messages.append(msg);
+    Json::Value body(Json::objectValue);
+    body["model"] = ccfg.summary_model;
+    body["stream"] = false;
+    body["messages"] = messages;
+    body["max_tokens"] =
+        std::max(64, std::min(4096, std::max(16, ccfg.summary_max_chars) / 3));
+
+    GatewayRequest summaryReq;
+    summaryReq.protocol = Protocol::OpenAIChat;
+    summaryReq.body = dumpJson(body);
+    summaryReq.authUserId = userId;
+    summaryReq.authCredentialId = credentialId;
+    summaryReq.skipCompaction = true;
+    summaryReq.skipSession = true;
+    summaryReq.skipConcurrency = true;
+    summaryReq.timeoutMs = ccfg.summary_timeout_ms;
+    summaryReq.forceAccountId = forceAccountId;
+    summaryReq.forceTemplateId = forceTemplateId;
+
+    bool got = false;
+    HttpResult captured;
+    StartStreamFn unusedStream = [](int, const std::map<std::string, std::string>&)
+        -> std::shared_ptr<StreamSink> { return nullptr; };
+    FinishHttpFn capture = [&got, &captured](HttpResult&& result) {
+      captured = std::move(result);
+      got = true;
+    };
+    execute(summaryReq, unusedStream, capture);
+    if (!got || captured.status != 200) return std::nullopt;
+    Json::Value parsed;
+    if (!tryParseJson(captured.body, parsed) || !parsed.isObject()) return std::nullopt;
+    std::string content;
+    if (parsed["choices"].isArray() && parsed["choices"][0].isObject()) {
+      const auto& m = parsed["choices"][0]["message"];
+      if (m.isObject()) {
+        if (m["content"].isString()) {
+          content = m["content"].asString();
+        } else if (m["content"].isArray()) {
+          for (const auto& p : m["content"]) {
+            if (p.isObject() && p["text"].isString()) content += p["text"].asString();
+          }
+        }
+      }
+    }
+    if (content.empty() && parsed["output_text"].isString()) {
+      content = parsed["output_text"].asString();
+    }
+    content = trim(content);
+    if (content.empty()) return std::nullopt;
+    content = utf8Truncate(content, static_cast<size_t>(std::max(1, ccfg.summary_max_chars)));
+    return makeCompactedTextItem(content);
+  };
+
+  return ops;
 }
 
 // ============================== execute ==============================
@@ -736,27 +1130,26 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
   }
 
   // 3. Session + history.
-  const bool sessionsEnabled = cfg_.session.enabled;
+  // Every request is recorded in a session: stateful requests use the
+  // X-MatrixRouter-Session-Id header, stateless requests derive a stable id
+  // from client headers or user+model+first item (user id is mixed in).
+  const bool sessionsEnabled = cfg_.session.enabled && !req.skipSession;
   SessionStore sessionStore(db_);
   std::string sessionId = headerValue(req.headers, "x-matrixrouter-session-id");
-  std::vector<Message> storedHistory;
+  const bool statefulSession = !sessionId.empty();
+  std::vector<IRItem> storedItems;
   if (sessionsEnabled) {
-    std::string now = nowIso();
-    if (!sessionId.empty()) {
+    std::string nowCheck = nowIso();
+    if (statefulSession) {
       auto sess = sessionStore.getSessionForUser(sessionId, auth.userId);
-      if (!sess || sess->expiresAt <= now) {
+      if (!sess || sess->expiresAt <= nowCheck) {
         sendHttpError(404, "session_not_found", "Session not found or expired");
         return;
       }
-      for (const auto& m : sessionStore.activeMessages(sessionId)) {
-        try {
-          Json::Value mj = parseJson(m.contentJson);
-          storedHistory.push_back(messageFromJson(mj));
-        } catch (...) {
-        }
-      }
+      storedItems = sessionStore.activeItems(sessionId);
     } else {
-      sessionId = newId();
+      sessionId = deriveStatelessSessionId(auth.userId, nreq.model, nreq.input, req.headers,
+                                           nullptr);
     }
   } else {
     sessionId.clear();
@@ -846,30 +1239,42 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
   }
   PriceVersion price = *priceOpt;
 
-  int64_t promptEst = estimatePromptTokens(nreq) + estimateMessagesTokens(storedHistory);
+  IRRequest estimateReq = nreq;
+  if (!storedItems.empty()) {
+    std::vector<IRItem> estimateItems = storedItems;
+    estimateItems.insert(estimateItems.end(), nreq.input.begin(), nreq.input.end());
+    estimateReq.input = std::move(estimateItems);
+  }
+  int64_t promptEst = estimatePromptTokens(estimateReq);
   int64_t maxOutEst =
       nreq.maxOutputTokens.value_or(std::max<int64_t>(cfg_.gateway.default_output_tokens, 4096));
   int64_t reserveMicros =
       estimateReserveMicros(price, promptEst, maxOutEst, cfg_.gateway.reserve_floor_micros);
 
-  // 5. Concurrency slot.
+  // 5. Concurrency slot. Internal summary calls run while the outer request
+  // already holds a user slot, so they skip slot admission to avoid deadlock.
   int maxUserConcurrent = cfg_.gateway.max_concurrent_per_user;
   if (auto q = providerStore.getQuotaPolicyForUser(auth.userId)) {
     maxUserConcurrent = q->maxConcurrent;
   }
-  if (!acquireSlot(auth.userId, maxUserConcurrent)) {
-    sendHttpError(429, "concurrency_limit_exceeded", "Too many concurrent requests for user",
-                  {{"Retry-After", "1"}});
-    return;
+  bool slotHeld = false;
+  if (!req.skipConcurrency) {
+    if (!acquireSlot(auth.userId, maxUserConcurrent)) {
+      sendHttpError(429, "concurrency_limit_exceeded", "Too many concurrent requests for user",
+                    {{"Retry-After", "1"}});
+      return;
+    }
+    slotHeld = true;
   }
-  bool slotHeld = true;
 
   RequestStore requestStore(db_);
 
   // 6. Atomic reservation + request record + session row.
   bool admitted = false;
-  int64_t requestDeadlineMs = nowMs() + cfg_.gateway.request_timeout_ms;
-  int64_t ttftDeadlineMs = nowMs() + cfg_.gateway.ttft_timeout_ms;
+  const int requestTimeoutMs =
+      req.timeoutMs > 0 ? req.timeoutMs : cfg_.gateway.request_timeout_ms;
+  int64_t requestDeadlineMs = nowMs() + requestTimeoutMs;
+  int64_t ttftDeadlineMs = nowMs() + std::min(cfg_.gateway.ttft_timeout_ms, requestTimeoutMs);
   try {
     Transaction txn(db_);
     Json::Value meta(Json::objectValue);
@@ -956,36 +1361,14 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
 
   const bool clientStreaming = nreq.stream || req.wsFrames;
 
-  // 7. Compaction plan (only committed on terminal success).
-  std::vector<Message> currentMessages = irItemsToMessages(nreq.input);
-  CompactionConfig ccfg;
-  ccfg.thresholdTokens = cfg_.session.compaction_threshold_tokens;
-  ccfg.keepRecentTokens = cfg_.session.keep_recent_tokens;
-  ccfg.snippetChars = cfg_.session.summary_snippet_chars;
-  CompactionPlan compactionPlan =
-      planCompaction(sessionsEnabled ? storedHistory : std::vector<Message>{}, currentMessages,
-                     ccfg);
+  // Compaction state filled after candidate selection (needs upstream protocol
+  // and template capabilities) and captured by the success session commit.
   IRRequest effectiveReq = nreq;
-  if (sessionsEnabled && !storedHistory.empty() && !compactionPlan.effectiveHistory.empty()) {
-    size_t currentCount = currentMessages.size();
-    size_t prefixCount = compactionPlan.effectiveHistory.size() >= currentCount
-                             ? compactionPlan.effectiveHistory.size() - currentCount
-                             : 0;
-    if (prefixCount > 0) {
-      std::vector<Message> prefix(compactionPlan.effectiveHistory.begin(),
-                                  compactionPlan.effectiveHistory.begin() +
-                                      static_cast<std::ptrdiff_t>(prefixCount));
-      auto prefixItems = irItemsFromMessages(prefix);
-      std::vector<IRItem> combined;
-      combined.reserve(prefixItems.size() + effectiveReq.input.size());
-      combined.insert(combined.end(), prefixItems.begin(), prefixItems.end());
-      combined.insert(combined.end(), effectiveReq.input.begin(), effectiveReq.input.end());
-      effectiveReq.input = std::move(combined);
-    }
-  }
+  std::vector<IRItem> effectiveContextForCommit = nreq.input;
+  bool replaceSessionActive = !statefulSession;
 
+  // 7. Plugin on_request hook.
   try {
-    // 8. Plugin on_request hook.
     auto pstate = std::make_shared<PluginRequestState>();
     PluginRequestMeta pmeta;
     pmeta.requestId = requestId;
@@ -1052,6 +1435,15 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       return false;
     });
     RouteSelection selection = router.selectCandidates(auth.userId, nreq, req.wsFrames);
+    if (!req.forceAccountId.empty() || !req.forceTemplateId.empty()) {
+      std::vector<Candidate> filtered;
+      for (auto& c : selection.candidates) {
+        if (!req.forceAccountId.empty() && c.account.id != req.forceAccountId) continue;
+        if (!req.forceTemplateId.empty() && c.tpl.id != req.forceTemplateId) continue;
+        filtered.push_back(std::move(c));
+      }
+      selection.candidates = std::move(filtered);
+    }
     if (selection.candidates.empty()) {
       bool anyAccount = false;
       for (const auto& a : providerStore.listAccounts()) {
@@ -1075,9 +1467,82 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
                         static_cast<uint32_t>(std::max(0, selection.policy.configVersion)),
                         dumpJson(routingPolicyToJson(selection.policy)));
 
+    // 9b. Automatic compaction (IR item-count trigger, four-level fallback).
+    if (!req.skipCompaction) {
+      SettingsStore settingsStore(db_);
+      CompactionConfig ccfg =
+          settingsStore.getCompactionConfig(cfg_.session.compaction);
+      const Candidate& primaryCand = selection.candidates.front();
+      Json::Value tplCaps = Router::parseCapabilitiesJson(primaryCand.tpl.capabilitiesJson);
+      Json::Value acctCfg(Json::objectValue);
+      if (!tryParseJson(primaryCand.account.nonsecretConfigJson, acctCfg) ||
+          !acctCfg.isObject()) {
+        acctCfg = Json::Value(Json::objectValue);
+      }
+      applyCompactionOverrides(ccfg, tplCaps, acctCfg);
+      CapabilitySet primaryCaps = Router::capabilitiesFromJson(tplCaps);
+      // Levels a/b are only enabled when the current upstream is Responses and
+      // the template explicitly declares native_compaction support.
+      bool responsesLevelsAllowed =
+          primaryCand.protocol == Protocol::OpenAIResponses && primaryCaps.nativeCompaction;
+
+      std::vector<IRItem> contextItems;
+      contextItems.reserve(storedItems.size() + nreq.input.size());
+      if (statefulSession) {
+        contextItems.insert(contextItems.end(), storedItems.begin(), storedItems.end());
+      }
+      contextItems.insert(contextItems.end(), nreq.input.begin(), nreq.input.end());
+
+      std::optional<CompactionCacheEntry> cache;
+      if (sessionsEnabled && !sessionId.empty()) {
+        CompactionCacheStore cacheStore(db_);
+        cache = cacheStore.get(auth.userId, sessionId, nowIso());
+      }
+      CompactionOperators ops =
+          buildCompactionOperators(ccfg, auth.userId, auth.credentialId, nreq, primaryCand);
+      CompactionPlanResult compaction =
+          planAndApplyCompaction(contextItems, cache, ccfg, responsesLevelsAllowed, ops);
+
+      if (compaction.failOpen) {
+        logWarn("compaction fail-open request=" + requestId + " user=" + auth.userId +
+                " session=" + sessionId + " before=" + std::to_string(compaction.beforeItems) +
+                " after=" + std::to_string(compaction.afterItems) +
+                " warning=" + sanitizeForLog(compaction.warning, 160));
+      } else if (compaction.rebuilt || compaction.cacheHit) {
+        logInfo("compaction request=" + requestId + " user=" + auth.userId + " session=" +
+                sessionId + " cache_hit=" + (compaction.cacheHit ? "true" : "false") +
+                " rebuilt=" + (compaction.rebuilt ? "true" : "false") + " level=" +
+                compactionLevelName(compaction.lastLevel) + " before=" +
+                std::to_string(compaction.beforeItems) + " after=" +
+                std::to_string(compaction.afterItems) + " rounds=" +
+                std::to_string(compaction.rounds));
+      }
+      if (compaction.cacheUpdate && sessionsEnabled && !sessionId.empty()) {
+        CompactionCacheEntry entry = *compaction.cacheUpdate;
+        CompactionCacheStore cacheStore(db_);
+        bool saved = cacheStore.upsert(auth.userId, sessionId, entry.replacedCount,
+                                       entry.prefixHash, entry.compressedItem, entry.level,
+                                       ccfg.cache_ttl_hours);
+        (void)saved;
+      }
+      effectiveReq = nreq;
+      effectiveReq.input = compaction.items;
+      effectiveContextForCommit = compaction.items;
+      if (!statefulSession) {
+        replaceSessionActive = true;
+      } else {
+        replaceSessionActive = compaction.cacheHit || compaction.rebuilt;
+      }
+    } else {
+      effectiveContextForCommit = nreq.input;
+      replaceSessionActive = !statefulSession;
+    }
+
     TransportOptions topts;
     topts.connectTimeoutMs = cfg_.gateway.connect_timeout_ms;
-    topts.idleTimeoutMs = cfg_.gateway.idle_timeout_ms;
+    topts.idleTimeoutMs = req.timeoutMs > 0
+                              ? std::min(cfg_.gateway.idle_timeout_ms, requestTimeoutMs)
+                              : cfg_.gateway.idle_timeout_ms;
     topts.maxChunkBytes = static_cast<int>(cfg_.gateway.max_upstream_chunk_bytes);
     topts.caBundlePath = cfg_.ca_bundle_path.value_or("");
     topts.insecureSkipTlsVerify = cfg_.insecure_skip_tls_verify;
@@ -1947,7 +2412,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         std::string rerr;
         int64_t remainingMs = std::max<int64_t>(1, requestDeadlineMs - nowMs());
         int readTimeout = static_cast<int>(
-            std::min<int64_t>(cfg_.gateway.request_timeout_ms, remainingMs));
+            std::min<int64_t>(requestTimeoutMs, remainingMs));
         ReadResult rr = conn->readAll(fullBody, cfg_.gateway.max_upstream_response_bytes,
                                       std::max(1000, readTimeout), rerr);
         if (rr == ReadResult::Error || rr == ReadResult::Timeout ||
@@ -2166,11 +2631,14 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
                                           irResp.finishReason));
         std::function<void()> sessionCommit;
         if (sessionsEnabled && !sessionId.empty()) {
-          Message assistantMsg = irResponseToAssistantMessage(irResp);
-          sessionCommit = [&, assistantMsg]() {
-            sessionStore.commitTurnInTx(sessionId, auth.userId, protoName, nreq.model,
-                                        sessionTitle(nreq), compactionPlan, currentMessages,
-                                        assistantMsg, cfg_.session.ttl_hours);
+          std::vector<IRItem> assistantItems = irResp.output;
+          sessionCommit = [&, assistantItems, replaceActive = replaceSessionActive,
+                           effectiveItems = effectiveContextForCommit,
+                           currentItems = nreq.input]() {
+            sessionStore.commitTurnItemsInTx(sessionId, auth.userId, protoName, nreq.model,
+                                             sessionTitle(nreq), currentItems, assistantItems,
+                                             replaceActive, effectiveItems,
+                                             cfg_.session.ttl_hours);
           };
         }
         finalize(si, sessionCommit);
@@ -2217,7 +2685,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         }
         if (req.protocol == Protocol::OpenAIResponses) {
           StoredResponseState st;
-          st.items = conversationInput;
+          st.items = effectiveContextForCommit;
           for (const auto& item : irResp.output) st.items.push_back(item);
           st.store = nreq.store;
           st.connectionId = req.wsConnectionId;
@@ -2333,6 +2801,114 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
     }
     return;
   }
+}
+
+GatewayExecutor::ManualCompactionResult GatewayExecutor::compactSessionManually(
+    const std::string& sessionId) {
+  ManualCompactionResult result;
+  SessionStore sessions(db_);
+  auto session = sessions.getSessionById(sessionId);
+  if (!session) {
+    result.found = false;
+    result.error = "Session not found";
+    return result;
+  }
+  std::vector<IRItem> items = sessions.activeItems(sessionId);
+  result.beforeItems = countContextItems(items);
+  result.afterItems = result.beforeItems;
+  if (items.size() < 2) {
+    result.ok = true;
+    result.level = "none";
+    return result;
+  }
+
+  SettingsStore settingsStore(db_);
+  CompactionConfig ccfg = settingsStore.getCompactionConfig(cfg_.session.compaction);
+
+  IRRequest requestTemplate;
+  requestTemplate.sourceProtocol = Protocol::OpenAIChat;
+  Protocol sessionProto = Protocol::OpenAIChat;
+  if (tryParseProtocolName(session->protocol, sessionProto)) {
+    requestTemplate.sourceProtocol = sessionProto;
+  }
+  requestTemplate.model = session->model;
+  std::optional<Candidate> primary;
+  if (!session->model.empty()) {
+    Router router(db_, cfg_);
+    RouteSelection selection = router.selectCandidates(session->userId, requestTemplate, false);
+    if (!selection.candidates.empty()) primary = selection.candidates.front();
+  }
+  bool responsesLevelsAllowed = false;
+  if (primary) {
+    Json::Value tplCaps = Router::parseCapabilitiesJson(primary->tpl.capabilitiesJson);
+    Json::Value acctCfg(Json::objectValue);
+    if (!tryParseJson(primary->account.nonsecretConfigJson, acctCfg) || !acctCfg.isObject()) {
+      acctCfg = Json::Value(Json::objectValue);
+    }
+    applyCompactionOverrides(ccfg, tplCaps, acctCfg);
+    CapabilitySet caps = Router::capabilitiesFromJson(tplCaps);
+    responsesLevelsAllowed =
+        primary->protocol == Protocol::OpenAIResponses && caps.nativeCompaction;
+  }
+
+  std::string credentialId;
+  {
+    IdentityStore identity(db_);
+    for (const auto& c : identity.listCredentials(session->userId)) {
+      if (c.status == "active") {
+        credentialId = c.id;
+        break;
+      }
+    }
+  }
+
+  CompactionOperators ops = buildCompactionOperators(
+      ccfg, session->userId, credentialId, requestTemplate, primary);
+  int cut = chooseCompactionCut(items, ccfg.keep_recent_items);
+  if (cut < 2) cut = std::min<int>(2, static_cast<int>(items.size()));
+  std::vector<IRItem> segment(items.begin(), items.begin() + cut);
+  SegmentCompressionResult seg =
+      compressSegment(segment, ccfg, responsesLevelsAllowed, ops);
+  if (!seg.ok) {
+    result.ok = false;
+    result.failOpen = true;
+    result.warning = seg.warning;
+    result.error = seg.warning.empty() ? "compaction failed" : seg.warning;
+    return result;
+  }
+
+  std::vector<IRItem> newItems;
+  newItems.reserve(items.size() - static_cast<size_t>(cut) + 1);
+  newItems.push_back(seg.item);
+  for (size_t i = static_cast<size_t>(cut); i < items.size(); ++i) {
+    newItems.push_back(items[i]);
+  }
+  std::string prefixHash = hashItemPrefix(items, static_cast<size_t>(cut));
+
+  try {
+    Transaction txn(db_);
+    sessions.commitTurnItemsInTx(sessionId, session->userId, session->protocol, session->model,
+                                 session->title, {}, {}, true, newItems,
+                                 cfg_.session.ttl_hours);
+    txn.commit();
+  } catch (const std::exception& e) {
+    result.ok = false;
+    result.error = std::string("failed to persist compacted session: ") + e.what();
+    return result;
+  }
+  if (cfg_.session.enabled) {
+    CompactionCacheStore cacheStore(db_);
+    cacheStore.upsert(session->userId, sessionId, cut, prefixHash, seg.item,
+                      compactionLevelName(seg.level), ccfg.cache_ttl_hours);
+  }
+  result.ok = true;
+  result.level = compactionLevelName(seg.level);
+  result.afterItems = countContextItems(newItems);
+  result.replacedCount = cut;
+  logInfo("compaction manual session=" + sessionId + " user=" + session->userId + " level=" +
+          result.level + " before=" + std::to_string(result.beforeItems) + " after=" +
+          std::to_string(result.afterItems));
+  return result;
 }
 
 } // namespace mr

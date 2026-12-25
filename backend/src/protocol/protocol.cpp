@@ -33,6 +33,21 @@ std::string requireStringField(const Json::Value& obj, const char* key,
 
 bool isNumeric(const Json::Value& v) { return v.isNumeric() && !v.isBool(); }
 
+// Text used when a Responses-native compaction item has to be degraded to a
+// text item for Chat Completions / Anthropic upstreams.
+std::string compactionFallbackText(const IRItem& item) {
+  if (!item.text.empty()) return item.text;
+  if (!item.summary.empty()) {
+    std::string text;
+    for (size_t i = 0; i < item.summary.size(); ++i) {
+      if (i) text += "\n";
+      text += item.summary[i];
+    }
+    if (!text.empty()) return text;
+  }
+  return "[Earlier conversation was compacted by the gateway]";
+}
+
 // Token counters from upstream usage objects: clamp to [0, 100M] and never
 // trust a huge double cast (asInt64 on out-of-range doubles is UB).
 constexpr int64_t kUsageCounterMax = 100000000LL;
@@ -279,6 +294,12 @@ std::vector<IRPart> parseChatContent(const Json::Value& content, const std::stri
   if (content.isString()) {
     IRPart p = makeTextPart(content.asString());
     p.rawProtocol = "openai_chat";
+    // A non-empty raw object marks an explicit protocol part. Without this
+    // the default-constructed empty raw object would be emitted as `{}` and
+    // lose the text content on the same-protocol round trip.
+    p.raw = Json::Value(Json::objectValue);
+    p.raw["type"] = "text";
+    p.raw["text"] = content.asString();
     parts.push_back(std::move(p));
     return parts;
   }
@@ -450,7 +471,8 @@ IRRequest parseChatRequest(const Json::Value& body) {
         p.text = m["refusal"].asString();
         parts.push_back(std::move(p));
       }
-      if (!parts.empty()) {
+      const bool hasContentParts = !parts.empty();
+      if (hasContentParts) {
         IRItem item;
         item.type = IRItemType::Message;
         item.role = "assistant";
@@ -504,8 +526,8 @@ IRRequest parseChatRequest(const Json::Value& body) {
         item.rawProtocol = "openai_chat";
         req.input.push_back(std::move(item));
       }
-      if (parts.empty() && !(m.isMember("tool_calls") && m["tool_calls"].isArray() &&
-                             !m["tool_calls"].empty()) &&
+      if (!hasContentParts && !(m.isMember("tool_calls") && m["tool_calls"].isArray() &&
+                                !m["tool_calls"].empty()) &&
           !(m.isMember("function_call") && !m["function_call"].isNull())) {
         badRequest("assistant message must contain content or tool_calls");
       }
@@ -794,6 +816,18 @@ IRItem parseResponsesItem(const Json::Value& item) {
     out.type = IRItemType::Compaction;
     out.toolType = "compaction";
     out.id = item["id"].isString() ? item["id"].asString() : std::string();
+    out.encryptedContent =
+        item["encrypted_content"].isString() ? item["encrypted_content"].asString() : "";
+    out.raw = item;
+    out.rawProtocol = "openai_responses";
+    return out;
+  }
+  if (type == "compaction_trigger") {
+    out.type = IRItemType::Unknown;
+    out.toolType = "compaction_trigger";
+    out.id = item["id"].isString() ? item["id"].asString() : std::string();
+    out.raw = item;
+    out.rawProtocol = "openai_responses";
     return out;
   }
   if (type == "item_reference") {
@@ -1680,9 +1714,23 @@ Json::Value encodeChatRequest(const IRRequest& req, const std::string& upstreamM
         }
         break;
       }
-      case IRItemType::BuiltinToolCall:
-      case IRItemType::BuiltinToolOutput:
       case IRItemType::Compaction: {
+        flushChatAssistant(msgs, pending);
+        if (item.rawProtocol == "openai_chat" && item.raw.isObject() &&
+            item.raw["role"].isString()) {
+          msgs.append(item.raw);
+        } else {
+          // Non-Responses upstreams cannot express compaction items; degrade
+          // to a summary text message instead of failing the request.
+          Json::Value msg(Json::objectValue);
+          msg["role"] = "user";
+          msg["content"] = compactionFallbackText(item);
+          msgs.append(msg);
+        }
+        break;
+      }
+      case IRItemType::BuiltinToolCall:
+      case IRItemType::BuiltinToolOutput: {
         flushChatAssistant(msgs, pending);
         if (item.rawProtocol == "openai_chat" && item.raw.isObject() && item.raw["role"].isString()) {
           msgs.append(item.raw);
@@ -2004,15 +2052,33 @@ Json::Value encodeResponsesRequest(const IRRequest& req, const std::string& upst
         input.append(fo);
         break;
       }
-      case IRItemType::BuiltinToolCall:
-      case IRItemType::BuiltinToolOutput:
       case IRItemType::Compaction: {
         if (item.rawProtocol == "openai_responses" && item.raw.isObject() &&
             item.raw["type"].isString()) {
           input.append(item.raw);
         } else {
+          Json::Value comp(Json::objectValue);
+          comp["type"] = "compaction";
+          if (!item.id.empty()) comp["id"] = item.id;
+          if (!item.encryptedContent.empty()) {
+            comp["encrypted_content"] = item.encryptedContent;
+          } else if (item.raw.isObject() && item.raw["encrypted_content"].isString()) {
+            comp["encrypted_content"] = item.raw["encrypted_content"].asString();
+          } else {
+            comp["encrypted_content"] = item.text;
+          }
+          input.append(comp);
+        }
+        break;
+      }
+      case IRItemType::BuiltinToolCall:
+      case IRItemType::BuiltinToolOutput: {
+        if (item.rawProtocol == "openai_responses" && item.raw.isObject() &&
+            item.raw["type"].isString()) {
+          input.append(item.raw);
+        } else {
           throw ApiError(400, "unsupported_input_item",
-                         "Responses upstream cannot express this builtin/compaction item");
+                         "Responses upstream cannot express this builtin tool item");
         }
         break;
       }
@@ -2413,14 +2479,23 @@ Json::Value encodeAnthropicRequest(const IRRequest& req, const std::string& upst
         }
         break;
       }
-      case IRItemType::Compaction:
+      case IRItemType::Compaction: {
+        if (item.rawProtocol == "anthropic_messages" && item.raw.isObject() &&
+            item.raw["type"].isString()) {
+          appendBlock("assistant", item.raw);
+        } else {
+          // Degrade Responses compaction items to summary text for Anthropic.
+          Json::Value block(Json::objectValue);
+          block["type"] = "text";
+          block["text"] = compactionFallbackText(item);
+          appendBlock("user", block);
+        }
+        break;
+      }
       case IRItemType::Unknown: {
         if (item.rawProtocol == "anthropic_messages" && item.raw.isObject() &&
             item.raw["type"].isString()) {
           appendBlock("assistant", item.raw);
-        } else if (item.type == IRItemType::Compaction) {
-          throw ApiError(400, "unsupported_input_item",
-                         "Anthropic Messages upstream cannot express compaction items");
         }
         break;
       }

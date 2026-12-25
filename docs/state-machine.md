@@ -36,15 +36,16 @@ stateDiagram-v2
 3. 同步 `on_request` 插件 hooks（在 worker 线程执行，不在 Drogon event loop）；鉴权/策略类插件失败 fail-closed。插件可通过 `GW_CAP_REQUEST_HEADER_MODIFY` 追加/删除上游请求头，宿主拒绝修改 `authorization`、`x-api-key`、`host`、`content-length`、`cookie`。
 4. 生成候选：按用户路由策略（作用域最具体优先）→ 能力/模型过滤 → 账户优先级 → 同优先级按权重随机 → key 池（active、未冷却；同 key 权重随机）。候选只含账户/模板/key ID，不含明文 key。
 5. 同步 `on_upstream_select`（仅 `GW_CAP_CANDIDATE_SELECT` 可修改选择；索引必须 `< candidate_count`，否则按插件错误处理）。宿主验证插件不能扩大候选集或绕过策略。
-6. 解密 key（AES-256-GCM），编码上游请求，创建 attempt；上游传输在 worker 线程执行。
-7. 上游返回 2xx 响应头：
+6. 自动压缩（按 IR context input item 数量 > `max_items` 触发，保留最近 `keep_recent_items`）：读取持久化压缩缓存，命中时复用 `[compressedItem] + 后缀`；未命中/仍超限时按安全边界执行四级降级链（a Responses `compaction_trigger` → b `/responses/compact` → c 摘要模型（内部走正常 executor 计费/限流/记录，禁止递归压缩）→ d 本地 pack），全部失败 fail-open 发送原始上下文。压缩结果覆盖写 `session_compaction_cache` 并记录级别/前后 item 数/命中或重建日志（不含明文）。
+7. 解密 key（AES-256-GCM），编码上游请求，创建 attempt；上游传输在 worker 线程执行。
+8. 上游返回 2xx 响应头：
    - 非流式：读取完整响应体（有上限），解析 usage，转换为客户端协议响应；记录 committed。
    - 流式：开始向客户端交付响应（提交边界），增量解码事件 → 归一化事件 → 客户端协议事件 → 有界队列；队列满时暂停读取上游（背压）。
-8. 终态：`ExecutionFinalizer` 在互斥保护下只执行一次结算事务：
+9. 终态：`ExecutionFinalizer` 在互斥保护下只执行一次结算事务：
    - 释放预留（`release` +reserve）并按实际费用扣款（`charge` -actual，允许余额为负）；
    - 写 `usage_records`（供应商 usage JSON、网关估算 JSON、`usage_source`、绑定的 `price_version_id`）；
    - 写 `billing_records`（用户扣费）；
-   - 成功时在同一事务提交会话状态（追加消息/压缩结果）；
+   - 成功时在同一事务提交会话状态：按 `replaceActive` 重写活跃消息（压缩/摘要 item 置前 + 保留消息 + assistant）或追加本轮输入 + assistant；
    - 更新 `request_records` 终态、释放并发槽位。
 
 ## 3. 重试与提交边界
@@ -65,9 +66,10 @@ stateDiagram-v2
 
 ## 5. 会话提交边界
 
-- 只有终态为 `succeeded` 的请求才能追加/压缩并提交 `sessions`/`session_messages`；失败、取消、部分失败不提交任何会话状态。
-- 历史规划在请求开始时读取该用户活跃会话消息；若估算 token 超过压缩阈值，则按安全边界生成摘要：
-  - 不拆散 assistant `tool_use` 与紧随其后的 `tool_result` 对（边界向前扩展）；
-  - 含图片/thinking 等不透明内容的消息不进入摘要，整体保留在近期窗口；
-  - 摘要以 `source=gateway_summary` 的 user 消息写回，被摘要的旧消息置 `active=0` 并清空内容（减少敏感数据面）。
-- 会话过期清理只删 `sessions`（级联 `session_messages`），不级联删除 usage/billing/audit（这些表不使用会话外键级联）。
+- 只有终态为 `succeeded` 的请求才能提交 `sessions`/`session_messages`；失败、取消、部分失败不提交任何会话消息（准入阶段仅创建空会话行）。压缩/缓存与请求执行交互见 `docs/features/sessions.md`。
+- 无状态请求按客户端标识头或 `user_id + model + 首条消息` 派生 `st_<sha256>` 作为会话 ID，同样记录会话并可使用持久化压缩缓存。
+- 压缩触发只看 IR context input item 数量（`item_count > max_items`），保留最近 `keep_recent_items` 条；四级降级链为 a Responses 原生 trigger（仅 Responses 上游且模板 `native_compaction=true`）→ b `/responses/compact`（同前提）→ c 摘要模型 → d 本地 pack，全部失败 fail-open 发送原始上下文：
+  - 切割边界不拆散工具调用/结果对（边界向后扩展），pack 也不拆散配对；
+  - 摘要/压缩 item 以 `source=gateway_summary` 写回，且**必须位于保留消息之前**（按新 seq 顺序重写活跃消息）；
+  - 旧活跃消息置 `active=0` 并清空内容（减少敏感数据面）；压缩缓存位于 `session_compaction_cache`（每用户每会话一条、带 TTL），会话过期/删除时级联清理。
+- 会话过期清理只删 `sessions`（级联 `session_messages`、`session_compaction_cache`），不级联删除 usage/billing/audit（这些表不使用会话外键级联）。

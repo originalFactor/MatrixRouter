@@ -37,6 +37,7 @@
 | 22 | Windows TLS 系统证书（2026-12-24） | Windows 下 OpenSSL `set_default_verify_paths()` 不读取系统证书库，导致未配置 `ca_bundle_path` 时公开 CA 的 HTTPS（含目录同步）握手失败。修复：`TransportOptions` 未指定 `ca_bundle_path` 时，用 Win32 CryptoAPI 枚举 `ROOT`/`CA` 系统证书库并把证书加入 SSL 上下文信任库（`X509_STORE_add_cert`），与 POSIX 默认路径行为对齐。 |
 
 | 23 | 价格分页与十进制显示（2026-12-24） | `GET /api/price-versions` 增加 `limit`（默认 20，最大 500）/`offset` 分页并返回 `total`；后台价格表使用通用 `DataPagination` 组件（每页 20）。价格单价在 UI 中以普通十进制 USD/百万 token 显示和录入（`fmtUsdRateFromMicros`/`parseUsdRateToMicros`），存储与 API 仍为整数微单位（1 USD = 1e6 micros），不改变计费语义。 |
+| 24 | 自动压缩重构（2026-12-25） | 压缩触发只按 IR context input item 数量（`max_items` 全局默认 80，模板/账号覆盖，保留最近 `keep_recent_items` 默认 20），移除 token 阈值与旧配置键（忽略并告警）。四级固定降级链：a Responses `compaction_trigger`（仅 Responses 上游且模板 `native_compaction=true`）→ b `/responses/compact`（同前提，可独立 provider）→ c 摘要模型（经正常 executor 计费/限流/请求记录，跨 provider，可配置超时，禁止递归压缩）→ d 本地 pack（保留角色与工具配对、单条/总长上限复检）；全部失败 fail-open 发送原始上下文。非 Responses 上游跳过 a/b 并把 compaction item 降级为文本摘要。新增 `0007_session_compaction_cache` 持久化缓存（`(user_id,session_id)` 唯一、TTL、prefix hash 基于忽略易变字段的规范化 IR JSON SHA-256、命中需 `newCount > replacedCount` 且 hash 一致、未命中滑动窗口重建覆盖、每轮严格递减且受 `max_rounds` 限制）。无状态请求也记录会话并按请求头优先级或 `user_id+model+首条消息` 派生 `st_<sha256>`。修复会话写回 seq 顺序：`commitTurnItemsInTx` 将压缩/摘要 item 置于保留消息与 assistant 之前。新增管理员 `GET/PUT /api/compaction-config`、`POST /api/sessions/{id}/compact`（worker 线程执行）与后台立即压缩按钮，日志记录级别与前后 item 数/缓存命中但不记录明文。 |
 
 
 ## 额外实现约定
@@ -45,5 +46,5 @@
 - 时间戳统一 UTC ISO-8601 毫秒精度 `YYYY-MM-DDTHH:MM:SS.sssZ`。
 - ID 使用随机 UUIDv4；trace ID 为 32 位十六进制随机串。
 - 网关 API key 格式 `mr_<12 hex>_<40 hex>`，存储 SHA-256 hash 与前 12 位展示 prefix。
-- 会话跨请求使用请求头 `X-MatrixRouter-Session-Id`（可选）；响应头返回 `X-MatrixRouter-Session-Id`。首次请求可不带，成功后响应头给出服务端生成的 session ID；后续请求带上即可续接历史。请求失败不创建/更新会话消息。
+- 会话跨请求使用请求头 `X-MatrixRouter-Session-Id`（可选）；响应头返回 `X-MatrixRouter-Session-Id`。无状态请求也记录会话，按 `x-session-id`/`session-id`/`x-thread-id`/`thread-id`/`x-conversation-id`/`conversation-id` 优先级或 `user_id + model + 首条消息` 规范化 hash 派生 `st_<sha256>`。请求失败不写入会话消息（准入阶段仅创建空会话行）。
 - 管理 API 位于 `/api/*`，网关 API 位于 `/v1/*`，管理 UI 位于 `/dashboard`。

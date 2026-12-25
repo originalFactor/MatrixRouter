@@ -68,7 +68,13 @@ function sseEvent(res, name, obj) {
 export function createMockUpstream(options = {}) {
   const chatKey = options.chatKey || "sk-e2e-key";
   const anthropicKey = options.anthropicKey || "sk-e2e-anthropic";
-  const state = { requests: [] };
+  const state = {
+    requests: [],
+    // Mutable failure switches used by compaction e2e scenarios.
+    failNativeTrigger: false,
+    failCompactEndpoint: false,
+    failSummary: false,
+  };
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
@@ -127,6 +133,29 @@ export function createMockUpstream(options = {}) {
           error: { message: "bad bearer key", type: "authentication_error", code: "invalid_api_key" },
         });
       }
+      if (model === "summary-model") {
+        if (state.failSummary) {
+          // 400 is non-retryable and does not trigger provider-key cooldown,
+          // keeping the level-c failure observable across e2e scenarios.
+          return sendJson(res, 400, {
+            error: { message: "mock summary failure", type: "invalid_request_error", code: "mock_summary_failure" },
+          });
+        }
+        return sendJson(res, 200, {
+          id: "chatcmpl-summary",
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model,
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "SUMMARY_OK" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        });
+      }
       const created = Math.floor(Date.now() / 1000);
       if (body.stream) {
         startSse(res);
@@ -172,11 +201,61 @@ export function createMockUpstream(options = {}) {
       });
     }
 
+    // OpenAI Responses compact endpoint -------------------------------------
+    if (url.pathname === "/v1/responses/compact" && req.method === "POST") {
+      if (req.headers.authorization !== `Bearer ${chatKey}`) {
+        return sendJson(res, 401, {
+          error: { message: "bad bearer key", type: "authentication_error", code: "invalid_api_key" },
+        });
+      }
+      if (state.failCompactEndpoint) {
+        return sendJson(res, 500, {
+          error: { message: "mock compact endpoint failure", type: "server_error", code: "mock_compact_failure" },
+        });
+      }
+      return sendJson(res, 200, {
+        id: "cmp_resp_mock",
+        object: "response.compaction",
+        model,
+        output: [
+          {
+            type: "compaction",
+            id: "cmp_endpoint_mock",
+            encrypted_content: "enc_endpoint_mock",
+          },
+        ],
+        usage: { input_tokens: 20, output_tokens: 2, total_tokens: 22 },
+      });
+    }
+
     // OpenAI Responses ------------------------------------------------------
     if (url.pathname === "/v1/responses" && req.method === "POST") {
       if (req.headers.authorization !== `Bearer ${chatKey}`) {
         return sendJson(res, 401, {
           error: { message: "bad bearer key", type: "authentication_error", code: "invalid_api_key" },
+        });
+      }
+      const inputArr = Array.isArray(body?.input) ? body.input : [];
+      const lastInput = inputArr.length ? inputArr[inputArr.length - 1] : null;
+      if (lastInput && typeof lastInput === "object" && lastInput.type === "compaction_trigger") {
+        if (state.failNativeTrigger) {
+          return sendJson(res, 500, {
+            error: { message: "mock native trigger failure", type: "server_error", code: "mock_trigger_failure" },
+          });
+        }
+        return sendJson(res, 200, {
+          id: "resp_trigger_mock",
+          object: "response",
+          status: "completed",
+          model,
+          output: [
+            {
+              type: "compaction",
+              id: "cmp_trigger_mock",
+              encrypted_content: "enc_trigger_mock",
+            },
+          ],
+          usage: { input_tokens: 18, output_tokens: 2, total_tokens: 20 },
         });
       }
       const responseObj = {
