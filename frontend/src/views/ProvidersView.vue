@@ -1,11 +1,24 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
-import { api, fmtMicros, fmtTime, parseJsonText, protocolLabel } from "../api";
+import { api, fmtMicros, fmtTime, protocolLabel } from "../api";
 import type { ProviderAccount, ProviderKey, ProviderTemplate } from "../types/api";
 import { enumLabel, t } from "../i18n";
 import { toast } from "../store";
 import { confirmDialog } from "../lib/confirm";
+import {
+  createJsonField,
+  firstError,
+  layerConfigCodec,
+  modelsCodec,
+  taskConfigCodec,
+  validateUrlValue,
+  type JsonFieldController,
+  type JsonObject,
+  type LayerConfigForm,
+  type ModelEntryState,
+  type TaskConfigForm,
+} from "../lib/jsonForms";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -35,8 +48,12 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Textarea } from "@/components/ui/textarea";
+import AdvancedJsonField from "../components/AdvancedJsonField.vue";
+import LayerConfigFields from "../components/LayerConfigFields.vue";
+import ModelListEditor from "../components/ModelListEditor.vue";
 import StatusBadge from "../components/StatusBadge.vue";
+import TagListEditor from "../components/TagListEditor.vue";
+import TaskConfigFields from "../components/TaskConfigFields.vue";
 
 const PROTOCOL_CHOICES: string[] = ["chat", "responses", "messages"];
 
@@ -50,12 +67,12 @@ interface AccountForm {
   id: string;
   template_ids: string[];
   name: string;
-  base_urls_text: string;
+  base_urls: string[];
   auth_style: string;
   protocols: string[];
-  models: string;
-  task_config: string;
-  config: string;
+  models: JsonFieldController<ModelEntryState[], unknown[]>;
+  task_config: JsonFieldController<TaskConfigForm, JsonObject>;
+  config: JsonFieldController<LayerConfigForm, JsonObject>;
   priority: number;
   weight: number;
   status: string;
@@ -66,12 +83,12 @@ function blankAccountForm(): AccountForm {
     id: "",
     template_ids: [],
     name: "",
-    base_urls_text: "",
+    base_urls: [],
     auth_style: "bearer",
     protocols: [],
-    models: "[]",
-    task_config: "{}",
-    config: "{}",
+    models: createJsonField(modelsCodec, []),
+    task_config: createJsonField(taskConfigCodec, {}),
+    config: createJsonField(layerConfigCodec, {}),
     priority: 100,
     weight: 1,
     status: "active",
@@ -86,7 +103,7 @@ interface KeyForm {
   secret: string;
   weight: number;
   protocols: string[];
-  models: string;
+  models: JsonFieldController<ModelEntryState[], unknown[]>;
   base_url: string;
   auth_style: string;
 }
@@ -98,7 +115,7 @@ function blankKeyForm(): KeyForm {
     secret: "",
     weight: 1,
     protocols: [],
-    models: "[]",
+    models: createJsonField(modelsCodec, []),
     base_url: "",
     auth_style: "inherit",
   };
@@ -119,12 +136,16 @@ function moveOrdered(list: string[], index: number, delta: number): string[] {
   return next;
 }
 
-function parseJsonObjectText(text: string, field: string): Record<string, unknown> {
-  const value = parseJsonText(text, {});
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(t("providers.mustBeJsonObject", { field }));
+function baseUrlError(value: string): string | null {
+  return validateUrlValue(value, true);
+}
+
+function validateBaseUrls(urls: string[]): string | null {
+  for (const url of urls) {
+    const err = validateUrlValue(url, true);
+    if (err) return err;
   }
-  return value as Record<string, unknown>;
+  return null;
 }
 
 function protocolsText(list: string[] | undefined): string {
@@ -200,12 +221,12 @@ async function selectAccount(id: string): Promise<void> {
   accountForm.id = a.id;
   accountForm.template_ids = templateIds;
   accountForm.name = a.name;
-  accountForm.base_urls_text = baseUrls.join("\n");
+  accountForm.base_urls = [...baseUrls];
   accountForm.auth_style = a.auth_style || "bearer";
   accountForm.protocols = [...(a.protocols || [])];
-  accountForm.models = JSON.stringify(a.models || [], null, 2);
-  accountForm.task_config = JSON.stringify(a.task_config || a.nonsecret_config || {}, null, 2);
-  accountForm.config = JSON.stringify(a.config || {}, null, 2);
+  accountForm.models.load(a.models || []);
+  accountForm.task_config.load(a.task_config || a.nonsecret_config || {});
+  accountForm.config.load(a.config || {});
   accountForm.priority = a.priority;
   accountForm.weight = a.weight;
   accountForm.status = a.status;
@@ -213,20 +234,34 @@ async function selectAccount(id: string): Promise<void> {
 }
 
 async function saveAccount(): Promise<void> {
+  const fieldError = firstError([
+    accountForm.models.validate(),
+    accountForm.task_config.validate(),
+    accountForm.config.validate(),
+  ]);
+  if (fieldError) {
+    toast(fieldError, "error");
+    return;
+  }
+  const trimmedUrls = accountForm.base_urls.map((u) => u.trim());
+  if (!accountForm.name.trim() || !trimmedUrls.length) {
+    toast(t("providers.baseUrlsRequired"), "error");
+    return;
+  }
+  const urlError = validateBaseUrls(trimmedUrls);
+  if (urlError) {
+    toast(urlError, "error");
+    return;
+  }
   busy.value = true;
   try {
-    const baseUrls = accountForm.base_urls_text
-      .split(/\r?\n/)
-      .map((u) => u.trim())
-      .filter(Boolean);
-    const models = parseJsonText(accountForm.models, []);
-    if (!Array.isArray(models)) throw new Error(t("providers.modelsArrayRequired"));
-    const taskConfig = parseJsonObjectText(accountForm.task_config, t("providers.taskConfig"));
-    const config = parseJsonObjectText(accountForm.config, t("providers.layerConfig"));
+    const models = accountForm.models.serialize();
+    const taskConfig = accountForm.task_config.serialize();
+    const config = accountForm.config.serialize();
     const body = {
       template_ids: [...accountForm.template_ids],
       name: accountForm.name.trim(),
-      base_urls: baseUrls,
+      base_urls: trimmedUrls,
       auth_style: accountForm.auth_style,
       protocols: [...accountForm.protocols],
       models,
@@ -236,9 +271,6 @@ async function saveAccount(): Promise<void> {
       weight: Number(accountForm.weight),
       status: accountForm.status,
     };
-    if (!body.name || !body.base_urls.length) {
-      throw new Error(t("providers.baseUrlsRequired"));
-    }
     let res: { id: string };
     if (accountForm.id) {
       res = await api<{ id: string }>(`/api/provider-accounts/${accountForm.id}`, {
@@ -288,7 +320,7 @@ function editKey(k: ProviderKey): void {
   keyForm.secret = "";
   keyForm.weight = k.weight;
   keyForm.protocols = [...(k.protocols || [])];
-  keyForm.models = JSON.stringify(k.models || [], null, 2);
+  keyForm.models.load(k.models || []);
   keyForm.base_url = k.base_url || "";
   keyForm.auth_style = k.auth_style || "inherit";
 }
@@ -299,10 +331,21 @@ async function saveKey(): Promise<void> {
     toast(t("providers.secretRequired"), "error");
     return;
   }
+  const fieldError = firstError([keyForm.models.validate()]);
+  if (fieldError) {
+    toast(fieldError, "error");
+    return;
+  }
+  if (keyForm.base_url.trim()) {
+    const baseUrlErr = validateUrlValue(keyForm.base_url.trim(), true);
+    if (baseUrlErr) {
+      toast(baseUrlErr, "error");
+      return;
+    }
+  }
   busy.value = true;
   try {
-    const models = parseJsonText(keyForm.models || "[]", []);
-    if (!Array.isArray(models)) throw new Error(t("providers.modelsArrayRequired"));
+    const models = keyForm.models.serialize();
     const payload: Record<string, unknown> = {
       name: keyForm.name.trim() || "default",
       weight: Number(keyForm.weight),
@@ -646,41 +689,52 @@ onMounted(async () => {
           <div class="grid gap-3 lg:grid-cols-2">
             <div class="grid gap-2">
               <Label for="acct-base-urls">{{ t("providers.baseUrlsOrdered") }}</Label>
-              <Textarea
+              <TagListEditor
                 id="acct-base-urls"
-                v-model="accountForm.base_urls_text"
-                rows="3"
-                class="font-mono text-xs"
+                v-model="accountForm.base_urls"
                 :placeholder="t('providers.baseUrlPlaceholder')"
+                :validate-item="baseUrlError"
               />
+              <p class="text-xs text-muted-foreground">{{ t("providers.baseUrlsHint") }}</p>
             </div>
             <div class="grid gap-2">
-              <Label for="acct-models">{{ t("providers.modelsLabel") }}</Label>
-              <Textarea
-                id="acct-models"
-                v-model="accountForm.models"
-                rows="3"
-                class="font-mono text-xs"
-              />
-              <p class="text-xs text-muted-foreground">{{ t("providers.modelsHint") }}</p>
+              <AdvancedJsonField
+                :controller="accountForm.models"
+                :label="t('providers.modelsLabel')"
+                :hint="t('providers.modelsHint')"
+                :rows="8"
+              >
+                <ModelListEditor v-model="accountForm.models.form" />
+              </AdvancedJsonField>
             </div>
-            <div class="grid gap-2">
-              <Label for="acct-task-config">{{ t("providers.taskConfigLabel") }}</Label>
-              <Textarea
-                id="acct-task-config"
-                v-model="accountForm.task_config"
-                rows="4"
-                class="font-mono text-xs"
-              />
+          </div>
+
+          <div class="grid gap-4">
+            <div class="rounded-lg border p-3">
+              <AdvancedJsonField
+                :controller="accountForm.task_config"
+                :label="t('providers.taskConfigLabel')"
+                :hint="t('providers.taskConfigHint')"
+                :rows="10"
+              >
+                <TaskConfigFields
+                  :form="accountForm.task_config.form"
+                  id-prefix="acct-task"
+                />
+              </AdvancedJsonField>
             </div>
-            <div class="grid gap-2">
-              <Label for="acct-config">{{ t("providers.layerConfigLabel") }}</Label>
-              <Textarea
-                id="acct-config"
-                v-model="accountForm.config"
-                rows="4"
-                class="font-mono text-xs"
-              />
+            <div class="rounded-lg border p-3">
+              <AdvancedJsonField
+                :controller="accountForm.config"
+                :label="t('providers.layerConfigLabel')"
+                :hint="t('providers.layerConfigHint')"
+                :rows="12"
+              >
+                <LayerConfigFields
+                  :form="accountForm.config.form"
+                  id-prefix="acct-config"
+                />
+              </AdvancedJsonField>
             </div>
           </div>
 
@@ -919,13 +973,14 @@ onMounted(async () => {
               </div>
             </div>
             <div class="grid gap-2">
-              <Label for="key-models">{{ t("providers.keyModels") }}</Label>
-              <Textarea
-                id="key-models"
-                v-model="keyForm.models"
-                rows="4"
-                class="font-mono text-xs"
-              />
+              <AdvancedJsonField
+                :controller="keyForm.models"
+                :label="t('providers.keyModels')"
+                :hint="t('providers.modelsHint')"
+                :rows="8"
+              >
+                <ModelListEditor v-model="keyForm.models.form" />
+              </AdvancedJsonField>
             </div>
           </div>
           <div class="flex flex-wrap gap-2">
