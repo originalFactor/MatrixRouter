@@ -69,7 +69,7 @@
 
 ## 6. 配置
 
-全局配置位于 `session.*`（见 `config.example.json`），也可在管理员 **系统设置** 或 `GET/PUT /api/compaction-config` 做运行时覆盖（保存在 `system_settings.compaction_config`）：
+全局配置位于 `session.*`（见 `config.example.json`），也可通过 `GET/PUT /api/compaction-config` 做运行时覆盖（保存在 `system_settings.compaction_config`）：
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
@@ -103,7 +103,7 @@
 - 管理员：`GET /api/sessions`、`GET/DELETE /api/sessions/{id}`；`GET /api/sessions/{id}` 返回消息列表，并在存在未过期缓存时返回 `compaction_cache`（`replaced_count`、`prefix_hash`、`level`、创建/更新/过期时间）。
 - 管理员可在会话详情点击「立即压缩」调用 `POST /api/sessions/{id}/compact`，按同一比例与安全边界选择前缀，保存压缩缓存并更新活跃消息。
 - 配置更新写入审计 `compaction_config_updated`。
-- 压缩日志记录级别、压缩前后 item 数、缓存命中/重建，以及 `native_compaction` 标记命中/探测/降级（`capability_marker_*`、`fallback_trigger`），**不记录消息明文**。管理员可在 **系统设置 → 已学习不可用** 或 `GET /api/capability-markers` 查看并清除标记。
+- 压缩日志记录级别、压缩前后 item 数、缓存命中/重建，以及 `native_compaction` 标记命中/探测/降级（`capability_marker_*`、`fallback_trigger`），**不记录消息明文**。管理员可在 **供应商 → 对应供应商 → 上游不可用能力标记** 或 `GET /api/capability-markers` 查看并清除标记。
 - 会话与压缩缓存内容以明文存储在 SQLite 数据目录（`sessions`、`session_messages`、`session_compaction_cache`），依赖操作系统文件权限，不承诺静态加密。备份介质按敏感数据管理。
 - 过期清理与手动删除只删除 `sessions` 及级联的 `session_messages`、`session_compaction_cache`，**不**级联删除 `usage` / `billing` / `audit`。
 

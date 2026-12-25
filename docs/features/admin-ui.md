@@ -22,7 +22,7 @@
 | `/plugins` | 插件 | 插件列表（原生/QuickJS）、钩子、熔断、重载/卸载/重置熔断、插件任务列表与取消 |
 | `/plugin/<id>` | 插件前端 | 以 iframe（sandbox + CSP）托管插件 `index.html`，侧边栏入口由 `/api/plugin-frontends` 动态加载 |
 | `/audit` | 审计与统计 | 24 小时汇总图表（96 个 15 分钟桶，每 30 秒轮询）、审计日志、配置版本 |
-| `/settings` | 系统设置 | SMTP、开放注册、自动压缩与「已学习不可用」能力标记列表（provider/脱敏密钥前缀/model/protocol/feature/标记与到期时间/清除按钮） |
+| `/settings` | 系统设置 | SMTP 和开放注册。能力标记在供应商详情页按账户展示，并可清除 |
 | `/playground` | Playground | 在线试调 `/v1/*` 接口 |
 
 侧边栏菜单分为「用户」（仪表盘、我的账户）与「管理」（用户与钱包、供应商、模板、路由策略、计费定价、请求记录、会话、插件、审计与配置）两个部分；实际菜单以运行时构建为准（`frontend/src/store.ts` 的 `NAV_ITEMS`、`NAV_GROUPS` 与 `App.vue` 的 `VIEWS`）。

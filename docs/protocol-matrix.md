@@ -56,7 +56,7 @@
 - 粒度：`provider_account + key + model + protocol + feature`（可学习 feature：`streaming`、`websocket`、`native_compaction`）；持久化于 SQLite 表 `capability_markers`（迁移 `0009_capability_markers.sql`）。
 - TTL：`gateway.capability_marker_ttl_seconds` 默认 `86400`（范围 1..2592000）。到期后允许一次真实请求探测（`probe_until` 窗口默认 60s，并发请求看到 Active 走 fallback）：探测成功清除标记，失败续期 TTL。
 - 配置指纹：标记绑定 `base_urls` + 协议选项 + 密钥密文 + `auth_style` 的 SHA-256 指纹；地址/协议/密钥/鉴权变更时旧标记自动失效（懒删除）。
-- 管理：`GET /api/capability-markers` 查看（provider 名称、密钥前缀脱敏、model、protocol、feature、标记/到期时间、最近拒绝信息），`DELETE /api/capability-markers/{id}` 手动清除；后台 **系统设置 → 已学习不可用** 提供同样操作。
+- 管理：`GET /api/capability-markers` 查看（provider 名称、密钥前缀脱敏、model、protocol、feature、标记/到期时间、最近拒绝信息），`DELETE /api/capability-markers/{id}` 手动清除；后台 **供应商 → 对应供应商 → 上游不可用能力标记** 提供查看和清除操作。
 - 防滥用：单请求同类 fallback 最多触发一次；总尝试次数仍受策略 `max_attempts` 约束；探测复用真实请求，不额外放大流量。
 - 可观测：日志记录 `upstream_error class=...`、`fallback_trigger ...`、`capability_marker_*` 与 `request_path transport=... streaming_mode=...`（不记录请求正文与密钥）。ResponseComplete 插件快照保留历史键名 `capabilities`，值改为实际路径信息：`{"outbound_transport":"ws|http","streaming_mode":"native|synthesized|aggregated"}`。
 

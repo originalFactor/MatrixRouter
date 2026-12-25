@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { inheritedConfig } from "../lib/providerDefaults";
 import { computed, onMounted, reactive, ref } from "vue";
-import { RefreshCwIcon } from "@lucide/vue";
+import { Loader2Icon, RadioTowerIcon, RefreshCwIcon } from "@lucide/vue";
 import { api, fmtMicros, fmtTime, protocolLabel } from "../api";
 import type { ProviderAccount, ProviderKey, ProviderDefaults, ProviderTemplate, ProviderTemplateList } from "../types/api";
 import { enumLabel, t } from "../i18n";
@@ -67,6 +67,23 @@ const accounts = ref<ProviderAccount[]>([]);
 const selectedId = ref("");
 const detail = ref<ProviderAccount | null>(null);
 const busy = ref(false);
+const markers = ref<CapabilityMarker[]>([]);
+const clearingMarker = ref("");
+
+interface CapabilityMarker {
+  id: string;
+  provider_account_id: string;
+  provider_name: string;
+  key_prefix: string;
+  model: string;
+  protocol: string;
+  feature: string;
+  marked_at: string;
+  expires_at: string;
+  probe_until: string | null;
+  last_error: string;
+  expired: boolean;
+}
 
 interface AccountForm {
   id: string;
@@ -180,17 +197,33 @@ const taskForms = ref<TaskForms>({});
 
 async function load(): Promise<void> {
   try {
-    const [tplRes, acctRes] = await Promise.all([
+    const [tplRes, acctRes, markerRes] = await Promise.all([
       api<ProviderTemplateList>("/api/provider-templates"),
       api<{ accounts?: ProviderAccount[]; task_forms?: TaskForms }>("/api/provider-accounts"),
+      api<{ markers?: CapabilityMarker[] }>("/api/capability-markers"),
     ]);
     defaults.value = tplRes.defaults ?? {};
     templates.value = (tplRes.templates || []).filter((tpl) => tpl.id !== "default");
     accounts.value = acctRes.accounts || [];
     taskForms.value = acctRes.task_forms || {};
+    markers.value = markerRes.markers || [];
     if (selectedId.value) await loadDetail();
   } catch (e: any) {
     toast(e.message, "error");
+  }
+}
+
+async function clearMarker(id: string): Promise<void> {
+  clearingMarker.value = id;
+  try {
+    await api(`/api/capability-markers/${encodeURIComponent(id)}`, { method: "DELETE" });
+    toast(t("settings.markersCleared"), "success");
+    const res = await api<{ markers?: CapabilityMarker[] }>("/api/capability-markers");
+    markers.value = res.markers || [];
+  } catch (e: any) {
+    toast(e.message, "error");
+  } finally {
+    clearingMarker.value = "";
   }
 }
 
@@ -705,6 +738,65 @@ onMounted(async () => {
             </Button>
           </div>
         </form>
+      </CardContent>
+    </Card>
+
+    <Card v-if="detail">
+      <CardHeader>
+        <CardTitle class="flex items-center gap-2">
+          <RadioTowerIcon class="size-4" />
+          {{ t("settings.markersTitle") }}
+        </CardTitle>
+        <CardDescription>{{ t("settings.markersSubtitle") }}</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <div class="rounded-lg border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{{ t("settings.markersKey") }}</TableHead>
+                <TableHead>{{ t("settings.markersModel") }}</TableHead>
+                <TableHead>{{ t("settings.markersProtocol") }}</TableHead>
+                <TableHead>{{ t("settings.markersFeature") }}</TableHead>
+                <TableHead>{{ t("settings.markersMarkedAt") }}</TableHead>
+                <TableHead>{{ t("settings.markersExpiresAt") }}</TableHead>
+                <TableHead class="text-right"></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow
+                v-for="marker in markers.filter((item) => item.provider_account_id === detail?.id)"
+                :key="marker.id"
+              >
+                <TableCell class="font-mono text-xs">{{ marker.key_prefix || "-" }}</TableCell>
+                <TableCell class="font-mono text-xs">{{ marker.model }}</TableCell>
+                <TableCell class="font-mono text-xs">{{ marker.protocol }}</TableCell>
+                <TableCell class="font-mono text-xs">{{ marker.feature }}</TableCell>
+                <TableCell class="text-xs tabular-nums">{{ marker.marked_at }}</TableCell>
+                <TableCell class="text-xs tabular-nums">
+                  <span>{{ marker.expires_at }}</span>
+                  <span v-if="marker.expired" class="ml-1 text-destructive">
+                    ({{ t("settings.markersExpired") }})
+                  </span>
+                </TableCell>
+                <TableCell class="text-right">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    :disabled="clearingMarker === marker.id"
+                    @click="clearMarker(marker.id)"
+                  >
+                    <Loader2Icon v-if="clearingMarker === marker.id" class="animate-spin" />
+                    {{ t("settings.markersClear") }}
+                  </Button>
+                </TableCell>
+              </TableRow>
+              <TableEmpty v-if="!markers.some((item) => item.provider_account_id === detail?.id)" :colspan="7">
+                {{ t("settings.markersEmpty") }}
+              </TableEmpty>
+            </TableBody>
+          </Table>
+        </div>
       </CardContent>
     </Card>
 

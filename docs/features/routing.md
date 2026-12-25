@@ -44,7 +44,7 @@
 - **TTL 与探测**：`gateway.capability_marker_ttl_seconds` 默认 `86400`（1..2592000）。标记到期后允许一次真实请求探测（`probe_until` 默认 60s 防止并发重复探测）：成功清除标记；失败续期 TTL。命中 Active 标记时直接使用 fallback 路径，不消耗额外上游尝试。
 - **配置指纹失效**：标记记录 `base_urls` + 协议选项 + 密钥密文 + `auth_style` 的 SHA-256 指纹；地址/协议/密钥/鉴权变更时旧标记懒删除并视为无标记。
 - **防滥用**：单请求同类 fallback 最多触发一次；总尝试次数上限仍由 `max_attempts` 控制；探测复用真实请求，不额外放大流量。
-- **可观测与管理**：日志记录 `upstream_error class=...`、`fallback_trigger ...`、`capability_marker_*`、`request_path transport=... streaming_mode=...`（不记录请求正文与密钥）；管理 API `GET /api/capability-markers` 与 `DELETE /api/capability-markers/{id}`，后台 **系统设置 → 已学习不可用** 展示 provider/脱敏密钥前缀/model/protocol/feature/标记与到期时间并可手动清除。
+- **可观测与管理**：日志记录 `upstream_error class=...`、`fallback_trigger ...`、`capability_marker_*`、`request_path transport=... streaming_mode=...`（不记录请求正文与密钥）；管理 API `GET /api/capability-markers` 与 `DELETE /api/capability-markers/{id}`，后台 **供应商 → 对应供应商 → 上游不可用能力标记** 展示脱敏密钥前缀/model/protocol/feature/标记与到期时间并可手动清除。
 - **ResponseComplete 快照**：插件快照保留 `capabilities` 键名，值改为实际路径信息 `{"outbound_transport":"ws|http","streaming_mode":"native|synthesized|aggregated"}`。
 
 - **地址回退**：候选按生效 `base_urls` 顺序依次尝试；地址回退仅发生在未发送请求体的连接类失败。

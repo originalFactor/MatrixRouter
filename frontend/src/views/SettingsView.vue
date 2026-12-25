@@ -6,10 +6,8 @@ import {
   CircleAlertIcon,
   Loader2Icon,
   MailIcon,
-  RadioTowerIcon,
   RefreshCwIcon,
   SendIcon,
-  ShrinkIcon,
   UserPlusIcon,
 } from "@lucide/vue";
 import { api } from "../api";
@@ -27,15 +25,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableEmpty,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import TagListEditor from "../components/TagListEditor.vue";
 
@@ -66,23 +55,6 @@ interface RegistrationConfigView {
   product_name: string;
 }
 
-interface CompactionConfigView {
-  max_items: number;
-  target_ratio: number;
-  max_ratio: number | null;
-  native_trigger_enabled: boolean;
-  compact_endpoint_enabled: boolean;
-  compact_endpoint_path: string;
-  summary_enabled: boolean;
-  summary_model: string;
-  summary_provider: string;
-  summary_prompt: string;
-  pack_enabled: boolean;
-  cache_ttl_hours: number;
-  timeout_ms: number;
-  max_requests: number;
-}
-
 interface SmtpTestResult {
   ok: boolean;
   category: string;
@@ -90,30 +62,12 @@ interface SmtpTestResult {
   curl_code?: number;
 }
 
-interface CapabilityMarker {
-  id: string;
-  provider_account_id: string;
-  provider_name: string;
-  key_prefix: string;
-  model: string;
-  protocol: string;
-  feature: string;
-  marked_at: string;
-  expires_at: string;
-  probe_until: string | null;
-  last_error: string;
-  expired: boolean;
-}
-
 const loading = ref(true);
 const savingSmtp = ref(false);
 const savingReg = ref(false);
-const savingCompaction = ref(false);
 const testing = ref(false);
-const clearingMarker = ref("");
 const error = ref("");
 const testResult = ref<SmtpTestResult | null>(null);
-const markers = ref<CapabilityMarker[]>([]);
 
 const smtp = reactive({
   enabled: false,
@@ -143,24 +97,6 @@ const reg = reactive({
   ip_hourly_limit: 20,
   max_code_attempts: 5,
   product_name: "MatrixRouter",
-});
-
-const compaction = reactive({
-  max_items: 80,
-  target_ratio: 0.5,
-  max_ratio: "" as number | string,
-  native_trigger_enabled: true,
-  compact_endpoint_enabled: true,
-  compact_endpoint_path: "/responses/compact",
-  summary_enabled: true,
-  summary_model: "",
-  summary_provider: "",
-  summary_prompt:
-    "Summarize the following conversation concisely for continued context. Keep key facts, decisions, tool results and open tasks.\n\n{conversation}",
-  pack_enabled: true,
-  cache_ttl_hours: 24,
-  timeout_ms: 15000,
-  max_requests: 0,
 });
 
 async function loadSmtp(): Promise<void> {
@@ -193,54 +129,16 @@ async function loadRegistration(): Promise<void> {
   reg.product_name = res.product_name || "MatrixRouter";
 }
 
-async function loadCompaction(): Promise<void> {
-  const res = await api<CompactionConfigView>("/api/compaction-config");
-  compaction.max_items = res.max_items ?? 80;
-  compaction.target_ratio = res.target_ratio ?? 0.5;
-  compaction.max_ratio = res.max_ratio ?? "";
-  compaction.native_trigger_enabled = Boolean(res.native_trigger_enabled);
-  compaction.compact_endpoint_enabled = Boolean(res.compact_endpoint_enabled);
-  compaction.compact_endpoint_path = res.compact_endpoint_path || "/responses/compact";
-  compaction.summary_enabled = Boolean(res.summary_enabled);
-  compaction.summary_model = res.summary_model || "";
-  compaction.summary_provider = res.summary_provider || "";
-  compaction.summary_prompt = res.summary_prompt || "";
-  compaction.pack_enabled = Boolean(res.pack_enabled);
-  compaction.cache_ttl_hours = res.cache_ttl_hours ?? 24;
-  compaction.timeout_ms = res.timeout_ms ?? 15000;
-  compaction.max_requests = res.max_requests ?? 0;
-}
-
-async function loadMarkers(): Promise<void> {
-  const res = await api<{ markers: CapabilityMarker[] }>("/api/capability-markers");
-  markers.value = res.markers || [];
-}
-
 async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = "";
   try {
-    await Promise.all([loadSmtp(), loadRegistration(), loadCompaction(), loadMarkers()]);
+    await Promise.all([loadSmtp(), loadRegistration()]);
   } catch (e: any) {
     error.value = e.message;
     toast(e.message, "error");
   } finally {
     loading.value = false;
-  }
-}
-
-async function clearMarker(id: string): Promise<void> {
-  clearingMarker.value = id;
-  error.value = "";
-  try {
-    await api(`/api/capability-markers/${encodeURIComponent(id)}`, { method: "DELETE" });
-    toast(t("settings.markersCleared"), "success");
-    await loadMarkers();
-  } catch (e: any) {
-    error.value = e.message;
-    toast(e.message, "error");
-  } finally {
-    clearingMarker.value = "";
   }
 }
 
@@ -329,38 +227,6 @@ async function saveRegistration(): Promise<void> {
     toast(e.message, "error");
   } finally {
     savingReg.value = false;
-  }
-}
-
-async function saveCompaction(): Promise<void> {
-  savingCompaction.value = true;
-  error.value = "";
-  try {
-    await api("/api/compaction-config", {
-      method: "PUT",
-      body: {
-        max_items: Number(compaction.max_items),
-        target_ratio: Number(compaction.target_ratio),
-        max_ratio: compaction.max_ratio === "" ? null : Number(compaction.max_ratio),
-        native_trigger_enabled: compaction.native_trigger_enabled,
-        compact_endpoint_enabled: compaction.compact_endpoint_enabled,
-        compact_endpoint_path: compaction.compact_endpoint_path.trim(),
-        summary_enabled: compaction.summary_enabled,
-        summary_model: compaction.summary_model.trim(),
-        summary_provider: compaction.summary_provider.trim(),
-        summary_prompt: compaction.summary_prompt,
-        pack_enabled: compaction.pack_enabled,
-        cache_ttl_hours: Number(compaction.cache_ttl_hours),
-        timeout_ms: Number(compaction.timeout_ms),
-        max_requests: Number(compaction.max_requests),
-      },
-    });
-    toast(t("settings.compactionSaved"), "success");
-  } catch (e: any) {
-    error.value = e.message;
-    toast(e.message, "error");
-  } finally {
-    savingCompaction.value = false;
   }
 }
 
@@ -581,153 +447,6 @@ onMounted(loadAll);
         </div>
       </ConfigSection>
 
-      <ConfigSection
-        value="compaction"
-        :icon="ShrinkIcon"
-        :title="t('settings.compactionTitle')"
-        :description="t('settings.compactionSubtitle')"
-      >
-        <div class="grid gap-4 md:grid-cols-2">
-          <div class="grid gap-2">
-            <Label for="comp-max-items">{{ t("settings.compactionMaxItems") }}</Label>
-            <Input id="comp-max-items" v-model.number="compaction.max_items" type="number" min="2" />
-          </div>
-          <div class="grid gap-2">
-            <Label for="comp-target-ratio">{{ t("providers.targetRatio") }}</Label>
-            <Input id="comp-target-ratio" v-model.number="compaction.target_ratio" type="number" min="0" max="1" step="any" />
-          </div>
-          <div class="grid gap-2">
-            <Label for="comp-max-ratio">{{ t("providers.maxRatio") }}</Label>
-            <Input id="comp-max-ratio" v-model.number="compaction.max_ratio" type="number" min="0" max="1" step="any" :placeholder="t('providers.noThreshold')" />
-          </div>
-          <div class="grid gap-2">
-            <Label for="comp-max-requests">{{ t("providers.maxRequests") }}</Label>
-            <Input id="comp-max-requests" v-model.number="compaction.max_requests" type="number" min="0" />
-          </div>
-        </div>
-        <p class="text-xs text-muted-foreground">{{ t("providers.ratioHint") }}</p>
-        <div class="grid gap-3">
-          <div class="flex items-center gap-3">
-            <Switch id="comp-native" v-model="compaction.native_trigger_enabled" />
-            <Label for="comp-native">{{ t("settings.compactionNative") }}</Label>
-          </div>
-          <div class="flex items-center gap-3">
-            <Switch id="comp-endpoint" v-model="compaction.compact_endpoint_enabled" />
-            <Label for="comp-endpoint">{{ t("settings.compactionCompactEndpoint") }}</Label>
-          </div>
-          <div class="grid gap-4 md:grid-cols-2">
-            <div class="grid gap-2">
-              <Label for="comp-endpoint-path">{{ t("settings.compactionCompactPath") }}</Label>
-              <Input id="comp-endpoint-path" v-model="compaction.compact_endpoint_path" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="comp-compact-timeout">{{ t("providers.compactionTimeout") }}</Label>
-              <Input id="comp-compact-timeout" v-model.number="compaction.timeout_ms" type="number" min="100" max="600000" />
-            </div>
-          </div>
-          <div class="flex items-center gap-3">
-            <Switch id="comp-summary" v-model="compaction.summary_enabled" />
-            <Label for="comp-summary">{{ t("settings.compactionSummary") }}</Label>
-          </div>
-          <div class="grid gap-4 md:grid-cols-2">
-            <div class="grid gap-2">
-              <Label for="comp-summary-model">{{ t("settings.compactionSummaryModel") }}</Label>
-              <Input id="comp-summary-model" v-model="compaction.summary_model" />
-            </div>
-            <div class="grid gap-2">
-              <Label for="comp-summary-provider">{{ t("settings.compactionSummaryProvider") }}</Label>
-              <Input id="comp-summary-provider" v-model="compaction.summary_provider" />
-            </div>
-            <p class="text-xs text-muted-foreground md:col-span-2">{{ t("settings.compactionProviderHint") }}</p>
-            <div class="grid gap-2 md:col-span-2">
-              <Label for="comp-summary-prompt">{{ t("settings.compactionSummaryPrompt") }}</Label>
-              <Textarea id="comp-summary-prompt" v-model="compaction.summary_prompt" class="font-mono text-xs min-h-24" />
-            </div>
-          </div>
-          <div class="flex items-center gap-3">
-            <Switch id="comp-pack" v-model="compaction.pack_enabled" />
-            <Label for="comp-pack">{{ t("settings.compactionPack") }}</Label>
-          </div>
-          <div class="grid gap-4 md:grid-cols-2">
-            <div class="grid gap-2">
-              <Label for="comp-cache-ttl">{{ t("settings.compactionCacheTtl") }}</Label>
-              <Input id="comp-cache-ttl" v-model.number="compaction.cache_ttl_hours" type="number" min="1" />
-            </div>
-          </div>
-        </div>
-        <div class="flex flex-wrap items-center gap-3">
-          <Button :disabled="savingCompaction" @click="saveCompaction">
-            <Loader2Icon v-if="savingCompaction" class="animate-spin" />
-            {{ t("settings.compactionSave") }}
-          </Button>
-        </div>
-      </ConfigSection>
-
-      <ConfigSection
-        value="markers"
-        :icon="RadioTowerIcon"
-        :title="t('settings.markersTitle')"
-        :description="t('settings.markersSubtitle')"
-        :count="markers.length"
-      >
-        <div class="rounded-lg border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{{ t("settings.markersProvider") }}</TableHead>
-                <TableHead>{{ t("settings.markersKey") }}</TableHead>
-                <TableHead>{{ t("settings.markersModel") }}</TableHead>
-                <TableHead>{{ t("settings.markersProtocol") }}</TableHead>
-                <TableHead>{{ t("settings.markersFeature") }}</TableHead>
-                <TableHead>{{ t("settings.markersMarkedAt") }}</TableHead>
-                <TableHead>{{ t("settings.markersExpiresAt") }}</TableHead>
-                <TableHead class="text-right"></TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              <TableRow v-for="marker in markers" :key="marker.id">
-                <TableCell class="font-medium">
-                  {{ marker.provider_name || marker.provider_account_id }}
-                </TableCell>
-                <TableCell class="font-mono text-xs">{{ marker.key_prefix || "-" }}</TableCell>
-                <TableCell class="font-mono text-xs">{{ marker.model }}</TableCell>
-                <TableCell class="font-mono text-xs">{{ marker.protocol }}</TableCell>
-                <TableCell class="font-mono text-xs">{{ marker.feature }}</TableCell>
-                <TableCell class="text-xs tabular-nums">{{ marker.marked_at }}</TableCell>
-                <TableCell class="text-xs tabular-nums">
-                  <span>{{ marker.expires_at }}</span>
-                  <span v-if="marker.expired" class="ml-1 text-destructive">
-                    ({{ t("settings.markersExpired") }})
-                  </span>
-                </TableCell>
-                <TableCell class="text-right">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    :disabled="clearingMarker === marker.id"
-                    @click="clearMarker(marker.id)"
-                  >
-                    <Loader2Icon
-                      v-if="clearingMarker === marker.id"
-                      class="animate-spin"
-                    />
-                    {{ t("settings.markersClear") }}
-                  </Button>
-                </TableCell>
-              </TableRow>
-              <TableEmpty v-if="!markers.length" :colspan="8">
-                {{ t("settings.markersEmpty") }}
-              </TableEmpty>
-            </TableBody>
-          </Table>
-        </div>
-        <p v-if="markers.some((m) => m.last_error)" class="text-xs text-muted-foreground">
-          {{ t("settings.markersLastError") }}:
-          <span v-for="marker in markers.filter((m) => m.last_error)" :key="`err-${marker.id}`" class="mr-3 font-mono">
-            {{ marker.model }}/{{ marker.feature }}: {{ marker.last_error }}
-          </span>
-        </p>
-      </ConfigSection>
     </ConfigMenu>
   </div>
 </template>
