@@ -1045,6 +1045,9 @@ async function main() {
     //     manual compaction with seq ordering.
     {
       const cmpDefaults = await adminReq(base, adminToken, "GET", "/api/compaction-config");
+      eq(cmpDefaults.max_requests, 0, "rotation disabled by default");
+      eq(cmpDefaults.max_ratio, null, "forced compression disabled by default");
+      eq(cmpDefaults.timeout_ms, 15000, "shared compaction timeout");
       eq(cmpDefaults.max_items, 80, "compaction default max_items");
       eq(cmpDefaults.target_ratio, 0.5, "compaction default target_ratio");
       ok(cmpDefaults.summary_prompt.includes("{conversation}"), "compaction default summary prompt template");
@@ -1055,6 +1058,19 @@ async function main() {
       });
       eq(cmpBad.status, 400, "compaction config rejects target_ratio > 1");
       eq(cmpBad.json?.error?.code, "invalid_argument", "compaction config validation error code");
+      for (const patch of [
+        { max_ratio: 0 },
+        { max_requests: -1 },
+        { timeout_ms: 99 },
+        { compact_endpoint_path: "https://another.example/compact" },
+      ]) {
+        const invalid = await apiFetch(base, "/api/compaction-config", {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: patch,
+        });
+        eq(invalid.status, 400, `reject invalid compaction field ${Object.keys(patch)[0]}`);
+      }
       const setCompaction = async (patch) => {
         const res = await apiFetch(base, "/api/compaction-config", {
           method: "PUT",
@@ -1082,6 +1098,59 @@ async function main() {
       });
 
       try {
+        await setCompaction({ max_requests: 2, max_items: 80 });
+        const rotate = async (thread) => {
+          const result = await apiFetch(base, "/v1/chat/completions", {
+            method: "POST",
+            headers: { ...bobAuth, "session-id": "rotation-test", "thread-id": thread },
+            body: {
+              model: "chat-model",
+              messages: [{ role: "user", content: "rotate" }],
+              metadata: { session_id: "rotation-test" },
+            },
+          });
+          eq(result.status, 200, "rotation inference");
+          return result.headers.get("x-matrixrouter-session-id");
+        };
+        const rotationStart = mock.state.requests.length;
+        const clientId = await rotate("a");
+        await rotate("b");
+        eq(await rotate("c"), clientId, "rotation preserves gateway ID");
+        await rotate("d");
+        const calls = mock.state.requests.slice(rotationStart);
+        eq(calls.length, 4, "rotation independent of compression");
+        eq(calls[0].headers["session-id"], "rotation-test", "initial session");
+        eq(calls[1].headers["session-id"], "rotation-test", "same generation across threads");
+        const nextId = calls[2].headers["session-id"];
+        ok(nextId && nextId !== "rotation-test", "rotate before third request");
+        eq(calls[2].headers["thread-id"], nextId, "thread header follows rotation");
+        eq(calls[2].headers.session_id, nextId, "session header alias updated");
+        eq(calls[2].body.metadata.session_id, nextId, "body session updated");
+        eq(calls[3].headers["session-id"], nextId, "new session reused");
+
+        await Promise.all([rotate("e"), rotate("f"), rotate("g")]);
+        const concurrent = mock.state.requests.slice(rotationStart + 4);
+        eq(concurrent.length, 3, "all concurrent calls reached the upstream");
+        eq(concurrent[0].headers["session-id"], concurrent[1].headers["session-id"], "share a fresh generation");
+        ok(concurrent[1].headers["session-id"] !== concurrent[2].headers["session-id"], "concurrent calls honor cap");
+
+        await setCompaction({ max_items: 4, max_requests: 1, summary_model: "chat-model" });
+        const summaryStart = mock.state.requests.length;
+        const sameProvider = await apiFetch(base, "/v1/chat/completions", {
+          method: "POST",
+          headers: { ...bobAuth, "session-id": "same-provider-summary" },
+          body: {
+            model: "chat-model",
+            messages: ["first", "second", "third", "fourth", "current"].map((content) => ({ role: "user", content })),
+          },
+        });
+        eq(sameProvider.status, 200, "same-provider summary");
+        const summarized = mock.state.requests.slice(summaryStart);
+        eq(summarized.length, 2, "one summary plus one inference");
+        eq(summarized[0].headers["session-id"], "same-provider-summary", "summary uses original session");
+        ok(summarized[1].headers["session-id"] !== "same-provider-summary", "summary consumes the last request");
+        eq(summarized[1].body.messages.at(-1).content, "current", "preserve current user instruction");
+
         // 6b-1. Stateless chat multi-turn cache: turn1 builds pack cache,
         // turn2 hits it, turn3 rewrites a prefix item and rebuilds + overwrites.
         await setCompaction({
@@ -1206,7 +1275,7 @@ async function main() {
           summary_prompt: cmpDefaults.summary_prompt,
           pack_enabled: true,
           cache_ttl_hours: 24,
-          max_requests: 0,
+          max_requests: 1,
         });
         const cmpRespInput = (tag) => [0, 1, 2, 3, 4].map((i) => `${tag}-${i}`);
 
@@ -1223,6 +1292,9 @@ async function main() {
         eq(cmpNative.status, 200, `native compaction request (${cmpNative.text})`);
         const cmpNativeSession = cmpNative.headers.get("x-matrixrouter-session-id");
         const cmpNativeUp = mock.state.requests.slice(cmpIdx);
+        ok(cmpNativeUp[0].headers["session-id"] &&
+          cmpNativeUp[0].headers["session-id"] !== cmpNativeUp[1].headers["session-id"],
+          "native compaction consumes a request before inference");
         eq(cmpNativeUp.length, 2, "level a uses trigger request + main request");
         eq(cmpNativeUp[0].path, "/v1/responses", "level a trigger path");
         const cmpTriggerInput = cmpNativeUp[0].body.input;
@@ -1252,6 +1324,10 @@ async function main() {
         eq(cmpEndpoint.status, 200, `compact endpoint request (${cmpEndpoint.text})`);
         const cmpEndpointSession = cmpEndpoint.headers.get("x-matrixrouter-session-id");
         const cmpEndpointUp = mock.state.requests.slice(cmpIdx);
+        eq(cmpEndpointUp[0].headers["session-id"], cmpEndpointUp[1].headers["session-id"],
+          "failed native trigger does not consume a request");
+        ok(cmpEndpointUp[1].headers["session-id"] !== cmpEndpointUp[2].headers["session-id"],
+          "compact endpoint consumes a request");
         eq(cmpEndpointUp.length, 3, "level b uses failed trigger + compact endpoint + main");
         eq(cmpEndpointUp[0].path, "/v1/responses", "level b tried trigger first");
         eq(cmpEndpointUp[1].path, "/v1/responses/compact", "level b calls /responses/compact");
@@ -1278,6 +1354,9 @@ async function main() {
         eq(cmpSummary.status, 200, `summary compaction request (${cmpSummary.text})`);
         const cmpSummarySession = cmpSummary.headers.get("x-matrixrouter-session-id");
         const cmpSummaryUp = mock.state.requests.slice(cmpIdx);
+        eq(cmpSummaryUp[2].headers["session-id"], undefined, "external summary receives no session binding");
+        eq(cmpSummaryUp[0].headers["session-id"], cmpSummaryUp[3].headers["session-id"],
+          "external summary does not consume a request");
         eq(cmpSummaryUp.length, 4, "level c uses failed a + failed b + summary + main");
         eq(cmpSummaryUp[0].path, "/v1/responses", "level c order a");
         eq(cmpSummaryUp[1].path, "/v1/responses/compact", "level c order b");
@@ -1668,6 +1747,7 @@ async function main() {
       8000,
     );
     const warmResp = JSON.parse(warmDone);
+    const afterWarmup = ws.messages.length;
     ok(warmResp.response.output.length === 0, "warmup response has empty output");
     ws.sendText(
       JSON.stringify({
@@ -1679,7 +1759,8 @@ async function main() {
       }),
     );
     await ws.waitFor(
-      (m) => {
+      (m, index) => {
+        if (index < afterWarmup) return false;
         const j = parseFrame(m);
         return (
           j &&

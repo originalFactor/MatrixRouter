@@ -23,6 +23,14 @@ namespace mr {
 class UpstreamConnection;
 class PluginManager;
 
+struct RotationContext {
+  std::string identity;
+  std::string clientId;
+  std::string accountId;
+  std::string model;
+  int limit = 0;
+};
+
 struct GatewayRequest {
   Protocol protocol = Protocol::OpenAIChat;
   std::string body;
@@ -47,6 +55,7 @@ struct GatewayRequest {
   int timeoutMs = 0; // overrides gateway.request_timeout_ms when > 0
   std::string forceAccountId;
   std::string forceTemplateId;
+  RotationContext summaryRotation;
 };
 
 struct HttpResult {
@@ -130,7 +139,8 @@ class GatewayExecutor {
                                                const std::string& userId,
                                                const std::string& credentialId,
                                                const IRRequest& requestTemplate,
-                                               const std::optional<Candidate>& primary);
+                                               const std::optional<Candidate>& primary,
+                                               const RotationContext& rotation);
 
   SqliteDb& db_;
   const Config& cfg_;

@@ -347,6 +347,7 @@ int SessionStore::deleteSessionsForUser(const std::string& userId) {
 
 int SessionStore::cleanupExpired(const std::string& now) {
   Transaction txn(db_);
+  db_.execute("DELETE FROM upstream_sessions WHERE expires_at <= ?", {SqlValue::text(now)});
   int changes = static_cast<int>(
       db_.execute("DELETE FROM sessions WHERE expires_at <= ?", {SqlValue::text(now)}));
   txn.commit();

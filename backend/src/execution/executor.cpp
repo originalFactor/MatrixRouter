@@ -368,6 +368,126 @@ bool resolveProviderSelector(SqliteDb& db, const std::string& selectorRaw,
   return false;
 }
 
+constexpr const char* kSessionHeaders[] = {"session-id", "session_id", "x-session-id"};
+constexpr const char* kThreadHeaders[] = {
+    "thread-id", "thread_id", "x-thread-id", "conversation-id", "conversation_id", "x-conversation-id"};
+
+RotationContext rotationContext(const GatewayRequest& req, const IRRequest& input,
+                                const std::string& gatewayId) {
+  if (req.skipSession) return req.summaryRotation;
+  RotationContext ctx;
+  for (auto name : kSessionHeaders) {
+    ctx.clientId = trim(headerValue(req.headers, name));
+    if (!ctx.clientId.empty()) break;
+  }
+  if (ctx.clientId.empty()) ctx.clientId = trim(jsonString(input.raw, "session_id"));
+  if (ctx.clientId.empty()) ctx.clientId = trim(jsonString(input.metadata, "session_id"));
+  if (ctx.clientId.empty()) {
+    for (auto name : kThreadHeaders) {
+      ctx.clientId = trim(headerValue(req.headers, name));
+      if (!ctx.clientId.empty()) break;
+    }
+  }
+  if (ctx.clientId.empty()) ctx.clientId = trim(jsonString(input.raw, "conversation_id"));
+  if (ctx.clientId.empty()) ctx.clientId = trim(jsonString(input.raw, "prompt_cache_key"));
+  if (ctx.clientId.empty()) ctx.clientId = gatewayId;
+  // Use the persisted gateway identity for later explicit continuations.
+  ctx.identity = ctx.clientId;
+  if (!gatewayId.empty() && (ctx.clientId == gatewayId ||
+      headerValue(req.headers, "session-id") == ctx.clientId ||
+      headerValue(req.headers, "x-session-id") == ctx.clientId)) {
+    ctx.identity = gatewayId;
+  }
+  return ctx;
+}
+
+// Serialize calls only within a single rotation budget. No SQLite lock is
+// held across network I/O. Failed attempts release the slot without publishing.
+class UpstreamSessionCall {
+ public:
+  bool begin(SqliteDb& db, const std::string& user, const RotationContext& ctx,
+             int64_t deadline, const std::function<bool()>& alive = {}) {
+    if (!ctx.limit || ctx.identity.empty()) return true;
+    Json::Value scope(Json::arrayValue);
+    for (const auto& part : {user, ctx.accountId, ctx.model, ctx.identity}) scope.append(part);
+    scope_ = sha256Hex(dumpJson(scope));
+    {
+      static std::mutex guard;
+      static std::map<std::string, std::weak_ptr<std::timed_mutex>> active;
+      std::lock_guard lock(guard);
+      std::erase_if(active, [](const auto& entry) { return entry.second.expired(); });
+      auto& weak = active[scope_];
+      mutex_ = weak.lock();
+      if (!mutex_) {
+        mutex_ = std::make_shared<std::timed_mutex>();
+        weak = mutex_;
+      }
+    }
+    lock_ = std::unique_lock(*mutex_, std::defer_lock);
+    while (!lock_.try_lock_for(std::chrono::milliseconds(25))) {
+      if (nowMs() >= deadline || (alive && !alive())) return false;
+    }
+    if (nowMs() >= deadline || (alive && !alive())) return false;
+    auto row = db.queryOne("SELECT upstream_id, requests FROM upstream_sessions "
+                           "WHERE scope=? AND expires_at>?",
+                           {SqlValue::text(scope_), SqlValue::text(nowIso())});
+    if (row) {
+      count_ = static_cast<int>(rowInt(*row, "requests"));
+      mapped_ = rowText(*row, "upstream_id");
+    }
+    if (count_ >= ctx.limit) {
+      count_ = 0;
+      mapped_ = newId();
+    }
+    id_ = mapped_.empty() ? ctx.clientId : mapped_;
+    return true;
+  }
+
+  bool remapped() const { return !mapped_.empty(); }
+
+  void apply(std::map<std::string, std::string>& headers, Json::Value& body) const {
+    if (id_.empty()) return;
+    setHeaderCaseInsensitive(headers, "session-id", id_);
+    setHeaderCaseInsensitive(headers, "session_id", id_);
+    if (mapped_.empty()) return;
+    removeHeaderCaseInsensitive(headers, "x-codex-turn-state");
+    for (auto& [name, value] : headers) {
+      auto lower = toLower(name);
+      for (auto alias : kSessionHeaders) if (lower == alias) value = id_;
+      for (auto alias : kThreadHeaders) if (lower == alias) value = id_;
+    }
+    if (!body.isObject()) return;
+    for (auto field : {"session_id", "conversation_id", "prompt_cache_key"}) {
+      if (!jsonString(body, field).empty()) body[field] = id_;
+    }
+    if (body.isMember("metadata") && body["metadata"].isObject() &&
+        !jsonString(body["metadata"], "session_id").empty())
+      body["metadata"]["session_id"] = id_;
+  }
+
+  void success(SqliteDb& db, int ttlHours) {
+    if (!lock_.owns_lock()) return;
+    try {
+      db.execute("INSERT OR REPLACE INTO upstream_sessions(scope, upstream_id, requests, expires_at) "
+                 "VALUES(?,?,?,?)",
+                 {SqlValue::text(scope_), SqlValue::text(mapped_), SqlValue::integer(count_ + 1),
+                  SqlValue::text(isoAfterHours(ttlHours))});
+    } catch (const SqliteError&) {
+      // A completed inference must still settle if recording the mapping fails.
+      logWarn("Unable to persist upstream session count");
+    }
+    lock_.unlock();
+  }
+
+ private:
+  std::shared_ptr<std::timed_mutex> mutex_;
+  std::unique_lock<std::timed_mutex> lock_;
+  std::string scope_;
+  std::string mapped_;
+  std::string id_;
+  int count_ = 0;
+};
+
 struct UpstreamJsonResult {
   bool transportOk = false;
   int status = 0;
@@ -376,8 +496,9 @@ struct UpstreamJsonResult {
 };
 
 UpstreamJsonResult requestJsonUpstream(const Config& cfg, const Candidate& cand,
-                                const std::string& secret, const std::string& url,
-                                const Json::Value& body, int timeoutMs) {
+                                       const std::string& secret, const std::string& url,
+                                       Json::Value body, int timeoutMs,
+                                       const UpstreamSessionCall* session = nullptr) {
   UpstreamJsonResult result;
   TransportOptions opts;
   int timeout = std::max(100, timeoutMs);
@@ -412,6 +533,7 @@ UpstreamJsonResult requestJsonUpstream(const Config& cfg, const Candidate& cand,
     }
   }
 
+  if (session) session->apply(headers, body);
   UpstreamConnection conn(opts);
   UpstreamRequest ureq;
   ureq.method = body.isNull() ? "GET" : "POST";
@@ -859,14 +981,15 @@ void GatewayExecutor::storeResponseState(const std::string& id, StoredResponseSt
 
 CompactionOperators GatewayExecutor::buildCompactionOperators(
     const CompactionConfig& ccfg, const std::string& userId, const std::string& credentialId,
-    const IRRequest& requestTemplate, const std::optional<Candidate>& primary) {
+    const IRRequest& requestTemplate, const std::optional<Candidate>& primary,
+    const RotationContext& rotation) {
   CompactionOperators ops;
 
   // Level a: Responses-native compaction trigger. Available for Responses
   // upstreams; config/learned markers decide whether it is attempted.
   if (primary && primary->protocol == Protocol::OpenAIResponses) {
     Candidate pc = *primary;
-    ops.nativeTrigger = [this, pc, requestTemplate, ccfg](
+    ops.nativeTrigger = [this, pc, requestTemplate, ccfg, rotation, userId](
                             const std::vector<IRItem>& segment)
         -> std::optional<IRItem> {
       try {
@@ -895,8 +1018,10 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
         Json::Value body =
             buildResponsesCompactionBody(requestTemplate, segment, pc.upstreamModel, true);
         std::string url = buildUpstreamUrl(pc);
-        UpstreamJsonResult resp =
-            requestJsonUpstream(cfg_, pc, secret, url, body, ccfg.timeout_ms);
+        UpstreamSessionCall call;
+        if (!call.begin(db_, userId, rotation, nowMs() + ccfg.timeout_ms)) return std::nullopt;
+        auto resp = requestJsonUpstream(cfg_, pc, secret, url, body, ccfg.timeout_ms, &call);
+        if (resp.status >= 200 && resp.status < 300) call.success(db_, cfg_.session.ttl_hours);
         if (!resp.transportOk) {
           if (probe) {
             markers.mark(pc.account.id, pc.key.id, pc.upstreamModel, pc.protocolId,
@@ -959,7 +1084,7 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
   }
 
   // Level b uses the selected Responses provider and its current key.
-  ops.compactEndpoint = [this, ccfg, requestTemplate, target = primary](
+  ops.compactEndpoint = [this, ccfg, requestTemplate, target = primary, rotation, userId](
                             const std::vector<IRItem>& segment) -> std::optional<IRItem> {
     try {
       if (!target || target->protocol != Protocol::OpenAIResponses) return std::nullopt;
@@ -968,8 +1093,10 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
       std::string url = joinEndpointUrl(base, ccfg.compact_endpoint_path);
       Json::Value body =
           buildResponsesCompactionBody(requestTemplate, segment, target->upstreamModel, false);
-      UpstreamJsonResult resp =
-          requestJsonUpstream(cfg_, *target, secret, url, body, ccfg.timeout_ms);
+      UpstreamSessionCall call;
+      if (!call.begin(db_, userId, rotation, nowMs() + ccfg.timeout_ms)) return std::nullopt;
+      auto resp = requestJsonUpstream(cfg_, *target, secret, url, body, ccfg.timeout_ms, &call);
+      if (resp.status >= 200 && resp.status < 300) call.success(db_, cfg_.session.ttl_hours);
       if (!resp.transportOk || resp.status < 200 || resp.status >= 300) return std::nullopt;
       return parseCompactionResponseOutput(resp.body, false);
     } catch (...) {
@@ -979,7 +1106,7 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
 
   // Level c: summary model through the normal executor path (pricing, wallet
   // accounting, rate limit, retries). skipCompaction prevents recursion.
-  ops.summary = [this, ccfg, userId, credentialId, requestTemplate](
+  ops.summary = [this, ccfg, userId, credentialId, rotation](
                     const std::vector<IRItem>& segment) -> std::optional<IRItem> {
     if (trim(ccfg.summary_model).empty()) return std::nullopt;
     std::string forceAccountId;
@@ -1029,6 +1156,7 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
     summaryReq.skipSession = true;
     summaryReq.skipConcurrency = true;
     summaryReq.timeoutMs = ccfg.timeout_ms;
+    summaryReq.summaryRotation = rotation;
     summaryReq.forceAccountId = forceAccountId;
     summaryReq.forceTemplateId = forceTemplateId;
 
@@ -1498,6 +1626,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
                         static_cast<uint32_t>(std::max(0, selection.policy.configVersion)),
                         dumpJson(routingPolicyToJson(selection.policy)));
 
+    auto rotation = rotationContext(req, nreq, sessionId);
     // 9b. Automatic compaction (IR item-count trigger, four-level fallback).
     if (!req.skipCompaction) {
       SettingsStore settingsStore(db_);
@@ -1509,6 +1638,9 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         effCfg = Json::Value(Json::objectValue);
       }
       applyEffectiveCompactionConfig(ccfg, effCfg);
+      rotation.accountId = primaryCand.account.id;
+      rotation.model = primaryCand.upstreamModel;
+      rotation.limit = ccfg.max_requests;
       // Levels a/b are available for Responses upstreams; each level's config
       // switch and learned fallback markers decide what is attempted.
       bool responsesLevelsAllowed = primaryCand.protocol == Protocol::OpenAIResponses;
@@ -1526,7 +1658,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         cache = cacheStore.get(auth.userId, sessionId, nowIso());
       }
       CompactionOperators ops =
-          buildCompactionOperators(ccfg, auth.userId, auth.credentialId, nreq, primaryCand);
+          buildCompactionOperators(ccfg, auth.userId, auth.credentialId, nreq, primaryCand, rotation);
       CompactionPlanResult compaction =
           planAndApplyCompaction(contextItems, cache, ccfg, responsesLevelsAllowed, ops);
 
@@ -1686,6 +1818,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       }
       // Apply effective per-candidate timeouts (global < templates < provider <
       // key) without extending the request-wide deadline.
+      int candidateMaxRequests = 0;
       int candConnectMs = cfg_.gateway.connect_timeout_ms;
       int candTtftMs = cfg_.gateway.ttft_timeout_ms;
       int candIdleMs = cfg_.gateway.idle_timeout_ms;
@@ -1693,6 +1826,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         Json::Value effCfg;
         if (tryParseJson(cand.tpl.configJson, effCfg) && effCfg.isObject() &&
             effCfg["timeouts"].isObject()) {
+          candidateMaxRequests = static_cast<int>(jsonInt64(effCfg["compaction"], "max_requests", 0));
           const auto& t = effCfg["timeouts"];
           if (t["connect_ms"].isIntegral() && t["connect_ms"].asInt64() > 0)
             candConnectMs = static_cast<int>(t["connect_ms"].asInt64());
@@ -2174,6 +2308,42 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         }
         return isoAfterSeconds(std::max(1, cooldownSeconds));
       };
+
+      auto budget = rotation;
+      if (!req.skipSession) {
+        budget.accountId = cand.account.id;
+        budget.model = cand.upstreamModel;
+        budget.limit = candidateMaxRequests;
+      } else if (budget.accountId != cand.account.id) {
+        budget.limit = 0;
+      }
+      UpstreamSessionCall sessionCall;
+      if (!sessionCall.begin(db_, auth.userId, budget, requestDeadlineMs, req.clientAlive)) {
+        if (req.clientAlive && !req.clientAlive())
+          completeFailure(499, "client_closed", "Client disconnected", "cancelled");
+        else
+          completeFailure(504, "timeout", "Upstream session wait timed out", "timeout");
+        return;
+      }
+      if (budget.limit && !req.skipSession) {
+        for (auto name : kThreadHeaders) {
+          const auto value = headerValue(req.headers, name);
+          if (!value.empty()) setHeaderCaseInsensitive(upHeaders, name, value);
+        }
+        const auto alias = headerValue(req.headers, "x-session-id");
+        if (!alias.empty()) setHeaderCaseInsensitive(upHeaders, "x-session-id", alias);
+      }
+      if (hasBodyOverride && sessionCall.remapped()) {
+        Json::Value parsed;
+        if (tryParseJson(upstreamBodyOverride, parsed) && parsed.isObject()) {
+          sessionCall.apply(upHeaders, parsed);
+          upstreamBodyOverride = dumpJson(parsed);
+        } else {
+          sessionCall.apply(upHeaders, upBody);
+        }
+      } else {
+        sessionCall.apply(upHeaders, upBody);
+      }
 
       // ================= UPSTREAM STREAM CONNECT =================
       // Transport deadlines use a monotonic clock; translate the wall-clock
@@ -2950,6 +3120,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
                 " streaming_mode=" + streamingMode +
                 " client_stream=" + (clientStreaming ? "true" : "false") + " " +
                 markerLogFields(cand));
+        sessionCall.success(db_, cfg_.session.ttl_hours);
         requestStore.finishAttempt(attemptId, "succeeded", httpStatus, "", "", true);
         {
           ProviderStore ps(db_);
@@ -3226,8 +3397,14 @@ GatewayExecutor::ManualCompactionResult GatewayExecutor::compactSessionManually(
     }
   }
 
+  RotationContext rotation{sessionId, sessionId};
+  if (primary) {
+    rotation.accountId = primary->account.id;
+    rotation.model = primary->upstreamModel;
+    rotation.limit = ccfg.max_requests;
+  }
   CompactionOperators ops = buildCompactionOperators(
-      ccfg, session->userId, credentialId, requestTemplate, primary);
+      ccfg, session->userId, credentialId, requestTemplate, primary, rotation);
   int cut = chooseCompactionCut(items, ccfg);
   if (cut < 2) {
     result.ok = true;
