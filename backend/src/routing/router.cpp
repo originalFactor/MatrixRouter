@@ -54,28 +54,8 @@ ProviderTemplate Router::resolveTemplate(const ProviderTemplate& t,
   if (r.baseUrl.empty() || r.baseUrl == "http://localhost") r.baseUrl = defaultTpl->baseUrl;
   if (r.authStyle.empty()) r.authStyle = defaultTpl->authStyle;
 
-  // Capabilities (models/max_context_tokens) are never inherited from the
-  // default template; a template that does not declare them must not silently
-  // gain the default seed's values.
-  {
-    Json::Value caps;
-    if (tryParseJson(t.capabilitiesJson, caps) && caps.isObject()) {
-      r.capabilitiesJson = dumpJson(caps);
-    } else {
-      r.capabilitiesJson = "{}";
-    }
-  }
-
-  Json::Value mergedMapping(Json::objectValue);
-  if (tryParseJson(defaultTpl->modelMappingJson, mergedMapping) && !mergedMapping.isObject()) {
-    mergedMapping = Json::Value(Json::objectValue);
-  }
-  Json::Value mapping;
-  if (tryParseJson(t.modelMappingJson, mapping) && mapping.isObject()) {
-    for (const auto& name : mapping.getMemberNames()) mergedMapping[name] = mapping[name];
-  }
-  r.modelMappingJson = dumpJson(mergedMapping);
-
+  r.capabilitiesJson = "{}";
+  r.modelMappingJson = "{}";
   Json::Value mergedHeaders(Json::objectValue);
   if (tryParseJson(defaultTpl->nonsecretHeadersJson, mergedHeaders) &&
       !mergedHeaders.isObject()) {
@@ -95,45 +75,17 @@ Json::Value Router::parseCapabilitiesJson(const std::string& json) {
   return v;
 }
 
-CapabilitySet Router::capabilitiesFromJson(const Json::Value& caps) {
-  CapabilitySet c;
-  if (!caps.isObject()) return c;
-  // Legacy feature switches (streaming/stream/tools/json_mode/json_schema/
-  // reasoning/vision/websocket/native_compaction) are read as inert unknown
-  // keys: they no longer gate routing and produce no validation error.
-  c.maxContextTokens = jsonInt64(caps, "max_context_tokens", 0);
-  if (caps["models"].isArray()) {
-    for (const auto& m : caps["models"]) {
-      if (m.isString() && !m.asString().empty()) c.models.push_back(m.asString());
-    }
-  }
-  return c;
-}
-
 bool Router::templateSupports(const Json::Value& capsJson, const IRRequest& req,
                               Protocol targetProto, bool wsClient, bool allowWsHttpFallback,
                               std::string* reason, const Json::Value* modelMapping) {
   (void)wsClient;
   (void)allowWsHttpFallback;
-  CapabilitySet caps = capabilitiesFromJson(capsJson);
+  (void)capsJson;
+  (void)modelMapping;
   CapabilityRequirements needs = capabilityRequirements(req);
   if (!protocolSupportsRequirements(targetProto, needs)) {
     if (reason) *reason = "protocol cannot express requested parameters";
     return false;
-  }
-  // Model whitelist matching is the only capability-like filter kept in
-  // routing; upstream feature support is discovered from actual responses.
-  if (!caps.models.empty()) {
-    std::string upstream;
-    Json::Value emptyMapping(Json::objectValue);
-    const Json::Value& mapping = modelMapping ? *modelMapping : emptyMapping;
-    std::vector<ModelEntry> entries;
-    entries.reserve(caps.models.size());
-    for (const auto& m : caps.models) entries.push_back(ModelEntry{m, ""});
-    if (!modelListAllows(entries, req.model, mapping, upstream)) {
-      if (reason) *reason = "model not allowed by capabilities.models";
-      return false;
-    }
   }
   return true;
 }
@@ -222,7 +174,7 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
   struct CandidateEntry {
     Candidate cand;
     uint64_t weight = 1;
-    int priority = 100;
+    int providerWeight = 1;
     bool direct = false;
     int healthFailures = 0;
     std::string createdAt;
@@ -300,7 +252,7 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
         if (!eff.models.empty()) {
           allowed = modelListAllows(eff.models, req.model, eff.modelMapping, upstream);
         }
-        if (!allowed && !pluginModels.empty()) {
+        if (eff.models.empty() && !pluginModels.empty()) {
           std::vector<ModelEntry> pm;
           pm.reserve(pluginModels.size());
           for (const auto& m : pluginModels) pm.push_back(ModelEntry{m, ""});
@@ -363,9 +315,8 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
       c.useWebSocket = primary.websocket;
 
       CandidateEntry entry;
-      entry.weight = static_cast<uint64_t>(std::max(1, account.weight)) *
-                     static_cast<uint64_t>(std::max(1, freshKey.weight));
-      entry.priority = account.priority;
+      entry.weight = static_cast<uint64_t>(std::max(1, freshKey.weight));
+      entry.providerWeight = account.weight;
       entry.direct = c.directProtocol;
       entry.healthFailures = std::max(0, freshKey.consecutiveFailures);
       entry.createdAt = account.createdAt;
@@ -374,15 +325,9 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
     }
   }
 
-  // 3. Sort key order:
-  //    (1) priority ascending (explicit intent; protocol preference never
-  //        overrides priority),
-  //    (2) direct outbound == inbound first,
-  //    (3) lower consecutive-failure health count first,
-  //    (4) weighted shuffle inside equal (priority, direct, health) groups by
-  //        account.weight * key.weight.
+  // Prefer higher provider weights, then direct protocols and healthier keys.
   std::sort(entries.begin(), entries.end(), [](const CandidateEntry& a, const CandidateEntry& b) {
-    if (a.priority != b.priority) return a.priority < b.priority;
+    if (a.providerWeight != b.providerWeight) return a.providerWeight > b.providerWeight;
     if (a.direct != b.direct) return a.direct > b.direct;
     if (a.healthFailures != b.healthFailures) return a.healthFailures < b.healthFailures;
     return a.createdAt < b.createdAt;
@@ -391,7 +336,7 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
   size_t i = 0;
   while (i < entries.size()) {
     size_t j = i;
-    while (j < entries.size() && entries[j].priority == entries[i].priority &&
+    while (j < entries.size() && entries[j].providerWeight == entries[i].providerWeight &&
            entries[j].direct == entries[i].direct &&
            entries[j].healthFailures == entries[i].healthFailures) {
       ++j;

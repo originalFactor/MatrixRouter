@@ -879,7 +879,8 @@ void testStoresAndRouter() {
   ProviderAccount account;
   account.templateId = tpl.id;
   account.name = "acct";
-  account.status = "active";
+  account.modelsJson = R"(["m1"])";
+  account.configJson = R"({"model_mapping":{"alias":"m1"}})";
   account = providers.createAccount(account);
   ProviderKey key;
   key.accountId = account.id;
@@ -1517,8 +1518,6 @@ void testReview2Fixes() {
   }
 
   // 10. Template capabilities are not inherited from the default template.
-  // Only models/max_context_tokens are modeled; legacy feature switches are
-  // accepted but ignored.
   {
     ProviderTemplate def;
     def.id = "default";
@@ -1532,8 +1531,7 @@ void testReview2Fixes() {
     ProviderTemplate resolved = Router::resolveTemplate(t, &def);
     Json::Value caps = Router::parseCapabilitiesJson(resolved.capabilitiesJson);
     CHECK(!caps.isMember("max_context_tokens"));
-    CHECK_EQ(caps["models"].size(), static_cast<Json::UInt>(1));
-    CHECK_EQ(caps["models"][0].asString(), std::string("t1-model"));
+    CHECK(!caps.isMember("models"));
   }
 }
 
@@ -6203,14 +6201,6 @@ void testProviderDeepMergeAndCapabilities() {
   CHECK_EQ(merged["nested"]["k"].asInt(), 9);
   CHECK_EQ(merged["nested"]["keep"].asInt(), 2);
 
-  // Legacy feature switches are accepted but inert: only models and
-  // max_context_tokens are parsed, and they never gate streaming/tools/etc.
-  CapabilitySet legacy = Router::capabilitiesFromJson(parseJson(
-      R"({"stream":false,"streaming":false,"tools":false,"json_mode":false,"json_schema":false,"reasoning":false,"vision":false,"websocket":false,"native_compaction":false,"max_context_tokens":128000,"models":["m1"]})"));
-  CHECK_EQ(legacy.maxContextTokens, static_cast<int64_t>(128000));
-  CHECK_EQ(legacy.models.size(), static_cast<size_t>(1));
-  CHECK_EQ(legacy.models[0], std::string("m1"));
-
   IRRequest req;
   req.model = "m";
   req.stream = true;
@@ -6219,11 +6209,11 @@ void testProviderDeepMergeAndCapabilities() {
   IRRequest toolReq = req;
   toolReq.tools.push_back(IRTool{});
   CHECK(Router::templateSupports(caps, toolReq, Protocol::OpenAIChat, false, true));
-  // Model whitelist is still enforced.
+  // Legacy capability whitelists are inert.
   Json::Value modelCaps = parseJson(R"({"models":["allowed"]})");
   IRRequest otherReq = req;
   otherReq.model = "other";
-  CHECK(!Router::templateSupports(modelCaps, otherReq, Protocol::OpenAIChat, false, true));
+  CHECK(Router::templateSupports(modelCaps, otherReq, Protocol::OpenAIChat, false, true));
   IRRequest allowedReq = req;
   allowedReq.model = "allowed";
   CHECK(Router::templateSupports(modelCaps, allowedReq, Protocol::OpenAIChat, false, true));
@@ -6274,13 +6264,10 @@ void testProviderLayeringAndRouting() {
   prov.name = "provider-1";
   prov.templateIds = {tplA.id, tplB.id};
   prov.baseUrls = {"https://p1.example/v1", "https://p2.example/v1"};
-  prov.authStyle = "bearer";
-  prov.protocols = {"responses", "chat"};
-  prov.modelsJson = R"(["inherited-model","shared","vision-only","aliasB"])";
-  prov.configJson = R"({"headers":{"X-Order":"provider"},"compaction":{"max_items":24}})";
+  prov.modelsJson = R"(["inherited-model","tplB","vision-only","up-b"])";
+  prov.configJson = R"({"headers":{"X-Order":"provider"},"compaction":{"max_items":24},"model_mapping":{"shared":{"upstream":"tplB","mode":"replace"},"aliasB":"up-b"}})";
   prov.taskConfigJson =
       R"({"checkin":{"enabled":true,"url":"https://p.example/checkin"}})";
-  prov.priority = 10;
   prov.weight = 2;
   prov = providers.createAccount(prov);
   CHECK_EQ(prov.templateIds.size(), static_cast<size_t>(2));
@@ -6291,8 +6278,7 @@ void testProviderLayeringAndRouting() {
   keyChat.keyCiphertext = "cipher";
   keyChat.keyPrefix = "sk-1...";
   keyChat.protocols = {"chat"};
-  keyChat.modelsJson = R"([{"name":"key-a-model","upstream":"real-a"}])";
-  keyChat.baseUrl = "https://key.example/v1";
+  keyChat.modelsJson = R"(["key-a-model"])";
   keyChat.authStyle = "x-api-key";
   keyChat = providers.createKey(keyChat);
 
@@ -6308,32 +6294,26 @@ void testProviderLayeringAndRouting() {
   CHECK(resolveEffectiveProviderConfig(f.db, cfg, prov.id, keyChat.id, effChat));
   CHECK_EQ(effChat.protocols.size(), static_cast<size_t>(1));
   if (!effChat.protocols.empty()) CHECK_EQ(effChat.protocols[0], std::string("chat"));
-  CHECK_EQ(effChat.baseUrls.size(), static_cast<size_t>(1));
-  if (!effChat.baseUrls.empty()) CHECK_EQ(effChat.baseUrls[0], std::string("https://key.example/v1"));
+  CHECK(effChat.baseUrls == prov.baseUrls);
   CHECK_EQ(effChat.authStyle, std::string("x-api-key"));
   CHECK(effChat.config["headers"]["X-Base"].isString());
   CHECK_EQ(effChat.config["headers"]["X-Base"].asString(), std::string("a"));
   CHECK_EQ(effChat.config["headers"]["X-Order"].asString(), std::string("provider"));
   CHECK_EQ(effChat.config["headers"]["X-B"].asString(), std::string("b"));
   CHECK_EQ(effChat.modelMapping["shared"].asString(), std::string("tplB"));
-  CHECK_EQ(effChat.modelMapping["aliasA"].asString(), std::string("up-a"));
-  CHECK_EQ(effChat.modelMapping["key-a-model"].asString(), std::string("real-a"));
+  CHECK(!effChat.modelMapping.isMember("aliasA"));
+  CHECK(!effChat.modelMapping.isMember("key-a-model"));
   CompactionConfig cc;
   applyEffectiveCompactionConfig(cc, effChat.config);
   CHECK_EQ(cc.max_items, 24);
   CHECK_EQ(cc.keep_recent_items, 5);
   CHECK_EQ(effChat.config["timeouts"]["connect_ms"].asInt(), 111);
   CHECK_EQ(effChat.config["retry"]["backoff_ms"].asInt(), 5);
-  CHECK_EQ(effChat.models.size(), static_cast<size_t>(1));
-  if (!effChat.models.empty()) CHECK_EQ(effChat.models[0].upstream, std::string("real-a"));
+  CHECK_EQ(effChat.models.size(), static_cast<size_t>(4));
 
   EffectiveProviderConfig effInherit;
   CHECK(resolveEffectiveProviderConfig(f.db, cfg, prov.id, keyInherit.id, effInherit));
-  CHECK_EQ(effInherit.protocols.size(), static_cast<size_t>(2));
-  if (effInherit.protocols.size() == 2) {
-    CHECK_EQ(effInherit.protocols[0], std::string("responses"));
-    CHECK_EQ(effInherit.protocols[1], std::string("chat"));
-  }
+  CHECK_EQ(effInherit.protocols.size(), static_cast<size_t>(3));
   CHECK_EQ(effInherit.baseUrls.size(), static_cast<size_t>(2));
   if (effInherit.baseUrls.size() == 2) {
     CHECK_EQ(effInherit.baseUrls[0], std::string("https://p1.example/v1"));
@@ -6350,40 +6330,29 @@ void testProviderLayeringAndRouting() {
   req.input.push_back(testProviderMessage("hello"));
 
   RouteSelection sel = router.selectCandidates("user-1", req, false);
-  CHECK_EQ(sel.candidates.size(), static_cast<size_t>(1));
-  if (!sel.candidates.empty()) {
-    CHECK_EQ(sel.candidates[0].key.id, keyChat.id);
-    CHECK(sel.candidates[0].protocol == Protocol::OpenAIChat);
-    CHECK(sel.candidates[0].directProtocol);
-    CHECK_EQ(sel.candidates[0].protocolId, std::string("chat"));
-    CHECK_EQ(sel.candidates[0].upstreamModel, std::string("real-a"));
-    CHECK_EQ(sel.candidates[0].baseUrls.size(), static_cast<size_t>(1));
-    CHECK_EQ(sel.candidates[0].authStyle, std::string("x-api-key"));
-  }
-
-  // Model supported only by the inheriting key routes only to that key.
+  CHECK(sel.candidates.empty());
   IRRequest inheritReq = req;
   inheritReq.model = "inherited-model";
   inheritReq.sourceProtocol = Protocol::OpenAIResponses;
   RouteSelection inheritSel = router.selectCandidates("user-1", inheritReq, false);
-  CHECK_EQ(inheritSel.candidates.size(), static_cast<size_t>(1));
+  CHECK_EQ(inheritSel.candidates.size(), static_cast<size_t>(2));
   if (!inheritSel.candidates.empty()) {
     CHECK_EQ(inheritSel.candidates[0].key.id, keyInherit.id);
     CHECK(inheritSel.candidates[0].protocol == Protocol::OpenAIResponses);
     CHECK(inheritSel.candidates[0].directProtocol);
   }
 
-  // Alias mapping from layered templates resolves and matches provider models.
+  // Both keys share the provider mappings.
   IRRequest sharedReq = req;
   sharedReq.model = "shared";
   RouteSelection sharedSel = router.selectCandidates("user-1", sharedReq, false);
-  CHECK_EQ(sharedSel.candidates.size(), static_cast<size_t>(1));
+  CHECK_EQ(sharedSel.candidates.size(), static_cast<size_t>(2));
   if (!sharedSel.candidates.empty())
     CHECK_EQ(sharedSel.candidates[0].upstreamModel, std::string("tplB"));
   IRRequest aliasReq = req;
   aliasReq.model = "aliasB";
   RouteSelection aliasSel = router.selectCandidates("user-1", aliasReq, false);
-  CHECK_EQ(aliasSel.candidates.size(), static_cast<size_t>(1));
+  CHECK_EQ(aliasSel.candidates.size(), static_cast<size_t>(2));
   if (!aliasSel.candidates.empty())
     CHECK_EQ(aliasSel.candidates[0].upstreamModel, std::string("up-b"));
 
@@ -6397,23 +6366,22 @@ void testProviderLayeringAndRouting() {
   inheritPatch.protocols = {"chat", "responses"};
   providers.updateKey(keyInherit.id, inheritPatch);
   RouteSelection respSel = router.selectCandidates("user-1", respInbound, false);
-  CHECK_EQ(respSel.candidates.size(), static_cast<size_t>(1));
+  CHECK_EQ(respSel.candidates.size(), static_cast<size_t>(2));
   if (!respSel.candidates.empty()) {
     CHECK(respSel.candidates[0].protocol == Protocol::OpenAIResponses);
     CHECK(respSel.candidates[0].directProtocol);
   }
 
-  // Sort keys: priority first (explicit intent), then direct protocol, then
-  // health, then weighted shuffle. Protocol preference never beats priority.
+  // Higher provider weight precedes protocol preference.
   ProviderAccount sortP1;
   sortP1.name = "sort-low-priority-converted";
   sortP1.templateIds = {tplA.id};
   sortP1.baseUrls = {"https://sort1.example/v1"};
-  sortP1.protocols = {"chat"};
   sortP1.modelsJson = R"(["sort-model"])";
-  sortP1.priority = 1;
+  sortP1.weight = 2;
   sortP1 = providers.createAccount(sortP1);
   ProviderKey sk1;
+  sk1.protocols = {"chat"};
   sk1.accountId = sortP1.id;
   sk1.keyCiphertext = "cipher";
   sk1.keyPrefix = "sk-s1";
@@ -6423,9 +6391,8 @@ void testProviderLayeringAndRouting() {
   sortP2.name = "sort-same-priority-direct";
   sortP2.templateIds = {tplA.id};
   sortP2.baseUrls = {"https://sort2.example/v1"};
-  sortP2.protocols = {"responses"};
   sortP2.modelsJson = R"(["sort-model"])";
-  sortP2.priority = 1;
+  sortP2.weight = 2;
   sortP2 = providers.createAccount(sortP2);
   ProviderKey sk2;
   sk2.accountId = sortP2.id;
@@ -6437,9 +6404,8 @@ void testProviderLayeringAndRouting() {
   sortP3.name = "sort-higher-priority-direct";
   sortP3.templateIds = {tplA.id};
   sortP3.baseUrls = {"https://sort3.example/v1"};
-  sortP3.protocols = {"responses"};
   sortP3.modelsJson = R"(["sort-model"])";
-  sortP3.priority = 2;
+  sortP3.weight = 1;
   sortP3 = providers.createAccount(sortP3);
   ProviderKey sk3;
   sk3.accountId = sortP3.id;
@@ -6467,11 +6433,10 @@ void testProviderLayeringAndRouting() {
   msgProv.name = "messages-only";
   msgProv.templateIds = {tplA.id};
   msgProv.baseUrls = {"https://msg.example/v1"};
-  msgProv.protocols = {"messages"};
   msgProv.modelsJson = R"(["msg-model"])";
-  msgProv.priority = 100;
   msgProv = providers.createAccount(msgProv);
   ProviderKey msgKey;
+  msgKey.protocols = {"messages"};
   msgKey.accountId = msgProv.id;
   msgKey.keyCiphertext = "cipher";
   msgKey.keyPrefix = "sk-msg";
@@ -6498,7 +6463,6 @@ void testProviderLayeringAndRouting() {
   noStreamProv.name = "no-stream-prov";
   noStreamProv.templateIds = {noStreamTpl.id};
   noStreamProv.baseUrls = {"https://nostream.example/v1"};
-  noStreamProv.protocols = {"chat"};
   noStreamProv.modelsJson = R"(["no-stream-model"])";
   noStreamProv = providers.createAccount(noStreamProv);
   ProviderKey noStreamKey;
@@ -6530,20 +6494,22 @@ void testProviderLayeringAndRouting() {
   }
   CHECK(providers.listUnavailableProtocols(isoAfterSeconds(120)).empty());
   RouteSelection degraded = router.selectCandidates("user-1", respInbound, false);
-  CHECK_EQ(degraded.candidates.size(), static_cast<size_t>(1));
+  CHECK_EQ(degraded.candidates.size(), static_cast<size_t>(2));
   if (!degraded.candidates.empty()) {
     CHECK(degraded.candidates[0].protocol == Protocol::OpenAIChat);
     CHECK(!degraded.candidates[0].directProtocol);
   }
   providers.markKeyProtocolSuccess(keyInherit.id, "responses");
   RouteSelection recovered = router.selectCandidates("user-1", respInbound, false);
-  CHECK_EQ(recovered.candidates.size(), static_cast<size_t>(1));
+  CHECK_EQ(recovered.candidates.size(), static_cast<size_t>(2));
   if (!recovered.candidates.empty())
     CHECK(recovered.candidates[0].protocol == Protocol::OpenAIResponses);
 
   // /v1/models aggregates effective models across active keys, deduped/sorted.
   std::vector<std::string> models = listVisibleProviderModels(f.db, cfg);
-  CHECK(std::find(models.begin(), models.end(), "key-a-model") != models.end());
+  CHECK(std::find(models.begin(), models.end(), "key-a-model") == models.end());
+  CHECK(std::find(models.begin(), models.end(), "tplB") == models.end());
+  CHECK(std::find(models.begin(), models.end(), "up-b") != models.end());
   CHECK(std::find(models.begin(), models.end(), "inherited-model") != models.end());
   CHECK(std::find(models.begin(), models.end(), "shared") != models.end());
   CHECK(std::find(models.begin(), models.end(), "msg-model") != models.end());
@@ -6672,8 +6638,7 @@ void testProviderMigrationIdempotentAndBackup() {
       CHECK(!caps.isMember("models"));
       Json::Value headers = parseJson(t1->nonsecretHeadersJson);
       CHECK_EQ(headers["X-T"].asString(), std::string("1"));
-      Json::Value mm = parseJson(t1->modelMappingJson);
-      CHECK_EQ(mm["alias"].asString(), std::string("m1"));
+      CHECK_EQ(t1->modelMappingJson, std::string("{}"));
     }
     auto a1 = store.getAccount("a1");
     auto a2 = store.getAccount("a2");
@@ -6685,9 +6650,6 @@ void testProviderMigrationIdempotentAndBackup() {
       CHECK_EQ(a1->baseUrls.size(), static_cast<size_t>(1));
       if (!a1->baseUrls.empty())
         CHECK_EQ(a1->baseUrls[0], std::string("http://override.example/v1"));
-      CHECK_EQ(a1->protocols.size(), static_cast<size_t>(1));
-      if (!a1->protocols.empty()) CHECK_EQ(a1->protocols[0], std::string("chat"));
-      CHECK_EQ(a1->authStyle, std::string("bearer"));
       std::vector<ModelEntry> models =
           parseModelEntriesJson(parseJson(a1->modelsJson));
       CHECK_EQ(models.size(), static_cast<size_t>(2));
@@ -6699,16 +6661,11 @@ void testProviderMigrationIdempotentAndBackup() {
       if (!a2->baseUrls.empty())
         CHECK_EQ(a2->baseUrls[0], std::string("http://template.example/v1"));
     }
-    if (a3) {
-      CHECK_EQ(a3->protocols.size(), static_cast<size_t>(1));
-      if (!a3->protocols.empty()) CHECK_EQ(a3->protocols[0], std::string("responses"));
-    }
     auto keys = store.listKeys("a1");
     CHECK_EQ(keys.size(), static_cast<size_t>(1));
     if (!keys.empty()) {
-      CHECK(keys[0].protocols.empty());
-      CHECK(keys[0].baseUrl.empty());
-      CHECK(keys[0].authStyle.empty());
+      CHECK(keys[0].protocols == std::vector<std::string>{"chat"});
+      CHECK_EQ(keys[0].authStyle, std::string("bearer"));
     }
 
     Config cfg;
@@ -6819,7 +6776,6 @@ void testCapabilityMarkers() {
   acct.name = "marker-acct";
   acct.templateId = tpl.id;
   acct.baseUrls = {"http://example/v1"};
-  acct.protocols = {"chat"};
   acct = providers.createAccount(acct);
   ProviderKey key1;
   key1.accountId = acct.id;

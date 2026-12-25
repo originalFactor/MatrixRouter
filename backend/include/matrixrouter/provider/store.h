@@ -37,15 +37,12 @@ struct ProviderAccount {
   std::string templateId;
   std::string name;
   std::string endpoint;
-  int priority = 100;
   int weight = 1;
   std::string status = "active";
   std::string nonsecretConfigJson = "{}";
   // New layered provider fields.
   std::vector<std::string> templateIds; // ordered, later overrides earlier
   std::vector<std::string> baseUrls;    // ordered fallback URLs
-  std::string authStyle;                // empty = inherit/default bearer
-  std::vector<std::string> protocols; // default protocol set
   std::string modelsJson = "[]";
   std::string taskConfigJson = "{}"; // checkin/balance task config
   std::string configJson = "{}";
@@ -69,7 +66,6 @@ struct ProviderKey {
   // New per-key overrides (empty = inherit provider).
   std::vector<std::string> protocols;
   std::string modelsJson = "[]";
-  std::string baseUrl;
   std::string authStyle;
   std::string configJson = "{}";
   std::string cooldownUntil;

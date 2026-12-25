@@ -56,15 +56,13 @@ ProviderTemplate templateConfigView(const ProviderTemplate& t) {
     cfg["headers"] = parseObjectOrEmpty(t.nonsecretHeadersJson);
   if (!cfg.isMember("capabilities") || !cfg["capabilities"].isObject())
     cfg["capabilities"] = parseObjectOrEmpty(t.capabilitiesJson);
-  if (!cfg.isMember("model_mapping") || !cfg["model_mapping"].isObject())
-    cfg["model_mapping"] = parseObjectOrEmpty(t.modelMappingJson);
   ensureObjectMember(cfg, "headers");
   ensureObjectMember(cfg, "capabilities");
-  ensureObjectMember(cfg, "model_mapping");
+  cfg.removeMember("model_mapping");
   r.configJson = dumpJson(cfg);
   r.nonsecretHeadersJson = dumpJson(cfg["headers"]);
   r.capabilitiesJson = dumpJson(cfg["capabilities"]);
-  r.modelMappingJson = dumpJson(cfg["model_mapping"]);
+  r.modelMappingJson = "{}";
   return r;
 }
 
@@ -98,55 +96,41 @@ EffectiveProviderConfig materializeConfig(
   merged = deepMergeJson(merged, parseObjectOrEmpty(key.configJson));
   ensureObjectMember(merged, "headers");
   ensureObjectMember(merged, "capabilities");
-  ensureObjectMember(merged, "model_mapping");
+  merged["capabilities"].removeMember("models");
+  merged["capabilities"].removeMember("max_context_tokens");
+  merged.removeMember("model_mapping");
   eff.config = merged;
-
-  // Effective ordered protocol set: key override > provider default > global.
+  // Keys select protocols independently of the provider.
   std::vector<std::string> rawProtocols;
   if (!key.protocols.empty()) rawProtocols = key.protocols;
-  else if (!account.protocols.empty()) rawProtocols = account.protocols;
   else rawProtocols = stringArrayFromJson(globalConfig["protocols"]);
   for (const auto& p : rawProtocols) {
     std::string c = canonicalProtocolChoice(p);
     if (!c.empty()) eff.protocols.push_back(c);
   }
 
-  // Effective model list: key override > provider model list. An empty key
-  // list inherits the provider (and never turns into "allow all" when the
-  // provider itself lists models).
-  Json::Value keyModelsJson;
-  if (!tryParseJson(key.modelsJson, keyModelsJson)) keyModelsJson = Json::Value(Json::arrayValue);
-  std::vector<ModelEntry> keyModels = parseModelEntriesJson(keyModelsJson);
-  if (!keyModels.empty()) {
-    eff.models = keyModels;
-  } else {
-    Json::Value acctModelsJson;
-    if (!tryParseJson(account.modelsJson, acctModelsJson))
-      acctModelsJson = Json::Value(Json::arrayValue);
-    eff.models = parseModelEntriesJson(acctModelsJson);
+  eff.models = parseModelEntriesJson(parseJson(account.modelsJson));
+  if (eff.models.empty()) eff.models = parseModelEntriesJson(parseJson(key.modelsJson));
+
+  const auto provider = parseObjectOrEmpty(account.configJson);
+  const auto& rules = provider["model_mapping"];
+  if (rules.isObject()) {
+    for (const auto& name : rules.getMemberNames()) {
+      const auto& rule = rules[name];
+      if (rule.isString()) {
+        eff.modelMapping[name] = trim(rule.asString());
+      } else if (rule.isObject() && rule["upstream"].isString()) {
+        auto target = trim(rule["upstream"].asString());
+        eff.modelMapping[name] = target;
+        if (rule["mode"] == "replace") eff.hiddenModels.insert(target);
+      }
+    }
   }
 
-  // Effective model mapping: layered config mapping plus explicit model-entry
-  // upstream overrides from the effective model list.
-  eff.modelMapping = merged["model_mapping"].isObject() ? merged["model_mapping"]
-                                                        : Json::Value(Json::objectValue);
-  for (const auto& m : eff.models) {
-    if (!m.name.empty() && !m.upstream.empty()) eff.modelMapping[m.name] = m.upstream;
-  }
-
-  // Effective base URLs: key override > provider URL list/legacy endpoint.
-  if (!trim(key.baseUrl).empty()) {
-    eff.baseUrls.push_back(trim(key.baseUrl));
-  } else {
-    eff.baseUrls = account.baseUrls;
-    if (eff.baseUrls.empty() && !trim(account.endpoint).empty())
-      eff.baseUrls.push_back(trim(account.endpoint));
-  }
-
-  // Effective auth style: key override > provider auth style.
+  eff.baseUrls = account.baseUrls;
+  if (eff.baseUrls.empty() && !trim(account.endpoint).empty())
+    eff.baseUrls.push_back(trim(account.endpoint));
   if (!trim(key.authStyle).empty()) eff.authStyle = trim(key.authStyle);
-  else if (!trim(account.authStyle).empty()) eff.authStyle = trim(account.authStyle);
-  else eff.authStyle = "bearer";
 
   // Materialized template view consumed by existing executor/plugin contexts.
   ProviderTemplate mat;
@@ -335,7 +319,7 @@ std::string normalizeModelsJson(const Json::Value& j, bool* ok) {
     return "[]";
   }
   for (const auto& item : j) {
-    if (!item.isString() && !item.isObject()) {
+    if (!item.isString() || trim(item.asString()).empty()) {
       if (ok) *ok = false;
       return "[]";
     }
@@ -352,7 +336,7 @@ bool modelListAllows(const std::vector<ModelEntry>& models, const std::string& r
   }
   if (models.empty()) return true;
   for (const auto& m : models) {
-    if (m.name == requested || m.name == upstreamOut) return true;
+    if (m.name == upstreamOut) return true;
     if (!m.upstream.empty() && (m.upstream == requested || m.upstream == upstreamOut)) return true;
   }
   return false;
@@ -362,7 +346,6 @@ Json::Value buildGlobalProviderConfig(const Config& cfg, const CompactionConfig&
   Json::Value g(Json::objectValue);
   g["headers"] = Json::Value(Json::objectValue);
   g["capabilities"] = Json::Value(Json::objectValue);
-  g["model_mapping"] = Json::Value(Json::objectValue);
   Json::Value timeouts(Json::objectValue);
   timeouts["connect_ms"] = cfg.gateway.connect_timeout_ms;
   timeouts["ttft_ms"] = cfg.gateway.ttft_timeout_ms;
@@ -496,19 +479,13 @@ std::vector<std::string> listVisibleProviderModels(SqliteDb& db, const Config& c
       auto effIt = catalog->keys.find(key.id);
       if (effIt == catalog->keys.end()) continue;
       const EffectiveProviderConfig& eff = effIt->second;
-      if (!eff.models.empty()) {
-        for (const auto& m : eff.models) addModel(m.name);
-        if (eff.modelMapping.isObject()) {
-          for (const auto& alias : eff.modelMapping.getMemberNames()) {
-            std::string upstream;
-            if (modelListAllows(eff.models, alias, eff.modelMapping, upstream)) addModel(alias);
-          }
-        }
-      } else if (eff.modelMapping.isObject()) {
-        for (const auto& name : eff.modelMapping.getMemberNames()) {
-          addModel(name);
-          if (eff.modelMapping[name].isString()) addModel(eff.modelMapping[name].asString());
-        }
+      for (const auto& m : eff.models) {
+        if (!eff.hiddenModels.count(m.name) && !eff.modelMapping.isMember(m.name))
+          addModel(m.name);
+      }
+      for (const auto& alias : eff.modelMapping.getMemberNames()) {
+        std::string upstream;
+        if (modelListAllows(eff.models, alias, eff.modelMapping, upstream)) addModel(alias);
       }
     }
   }
@@ -526,25 +503,7 @@ bool resolveEffectiveProviderConfig(SqliteDb& db, const Config& cfg,
   auto key = store.getKey(keyId);
   if (!key || key->accountId != accountId) return false;
   std::map<std::string, ProviderTemplate> templates;
-  for (const auto& t : store.listTemplates()) {
-    Json::Value parsed;
-    ProviderTemplate tv = t;
-    Json::Value c = parseObjectOrEmpty(t.configJson);
-    if (t.capabilitiesJson != "{}" || !c.isMember("capabilities"))
-      c["capabilities"] = parseObjectOrEmpty(t.capabilitiesJson);
-    if (t.modelMappingJson != "{}" || !c.isMember("model_mapping"))
-      c["model_mapping"] = parseObjectOrEmpty(t.modelMappingJson);
-    if (t.nonsecretHeadersJson != "{}" || !c.isMember("headers"))
-      c["headers"] = parseObjectOrEmpty(t.nonsecretHeadersJson);
-    ensureObjectMember(c, "headers");
-    ensureObjectMember(c, "capabilities");
-    ensureObjectMember(c, "model_mapping");
-    tv.configJson = dumpJson(c);
-    tv.nonsecretHeadersJson = dumpJson(c["headers"]);
-    tv.capabilitiesJson = dumpJson(c["capabilities"]);
-    tv.modelMappingJson = dumpJson(c["model_mapping"]);
-    templates[t.id] = tv;
-  }
+  for (const auto& t : store.listTemplates()) templates[t.id] = templateConfigView(t);
   SettingsStore settings(db);
   CompactionConfig compaction;
   try {

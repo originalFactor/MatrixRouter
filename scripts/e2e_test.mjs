@@ -281,38 +281,36 @@ async function startGateway({ port, dbPath, keyPath, plugins, logName }) {
 }
 
 async function setupProvider(base, adminToken, mockBase) {
-  const mk = async (name, protocol, baseUrl, authStyle, caps) => {
+  const mk = async (name, baseUrl, caps) => {
     const tpl = await adminReq(base, adminToken, "POST", "/api/provider-templates", {
       name,
-      protocol,
-      base_url: baseUrl,
-      auth_style: authStyle,
-      capabilities: caps,
-      model_mapping: {},
     });
     const acct = await adminReq(base, adminToken, "POST", "/api/provider-accounts", {
       template_id: tpl.id,
       name: `${name}-acct`,
-      priority: 10,
+      base_urls: [baseUrl],
+      models: caps.models,
       weight: 1,
     });
     return { tpl, acct };
   };
-  const chat = await mk("chat", "openai_chat", `${mockBase}/v1`, "bearer", {
+  const chat = await mk("chat", `${mockBase}/v1`, {
     models: ["chat-model", "chat-model-mini", "cron-only-model", "always-on-model", "slow-chat-model", "fail-model"],
   });
   await adminReq(base, adminToken, "POST", `/api/provider-accounts/${chat.acct.id}/keys`, {
     name: "k1",
+    protocols: ["chat"],
     secret: "sk-e2e-key",
   });
-  const resp = await mk("resp", "openai_responses", `${mockBase}/v1`, "bearer", {
+  const resp = await mk("resp", `${mockBase}/v1`, {
     models: ["resp-model"],
   });
   await adminReq(base, adminToken, "POST", `/api/provider-accounts/${resp.acct.id}/keys`, {
     name: "k1",
+    protocols: ["responses"],
     secret: "sk-e2e-key",
   });
-  const anth = await mk("anth", "anthropic_messages", `${mockBase}/v1`, "x-api-key", {
+  const anth = await mk("anth", `${mockBase}/v1`, {
     stream: true,
     tools: true,
     vision: false,
@@ -320,6 +318,8 @@ async function setupProvider(base, adminToken, mockBase) {
   });
   await adminReq(base, adminToken, "POST", `/api/provider-accounts/${anth.acct.id}/keys`, {
     name: "k1",
+    protocols: ["messages"],
+    auth_style: "x-api-key",
     secret: "sk-e2e-anthropic",
   });
   return { chat, resp, anth };
@@ -886,18 +886,15 @@ async function main() {
         name: "layered-provider",
         template_ids: [layerTpl.id],
         base_urls: [`${mockBase}/v1`],
-        auth_style: "bearer",
-        protocols: ["chat", "responses", "messages"],
-        models: ["layer-provider-model"],
+        models: [],
         task_config: { custom: { enabled: false } },
         config: { headers: { "X-Layer-Provider": "1" } },
-        priority: 5,
         weight: 1,
         status: "active",
       });
       eq(layerProv.base_urls?.[0], `${mockBase}/v1`, "provider base_urls persisted");
       eq(layerProv.template_ids?.[0], layerTpl.id, "provider template_ids persisted");
-      eq(layerProv.models?.[0], "layer-provider-model", "provider default models persisted");
+      eq(layerProv.models.length, 0, "provider uses per-key models");
       eq(layerProv.task_config?.custom?.enabled, false, "provider task_config persisted");
 
       const layerKeyChat = await adminReq(
@@ -914,7 +911,7 @@ async function main() {
       );
       eq(layerKeyChat.protocols?.[0], "chat", "chat key protocols persisted");
       eq(layerKeyChat.models?.[0], "layer-chat-model", "chat key models persisted");
-      ok(layerKeyChat.auth_style === null, "chat key auth style inherits provider");
+      ok(layerKeyChat.auth_style === null, "chat key uses default bearer");
 
       const layerKeyMsg = await adminReq(
         base,
@@ -986,14 +983,13 @@ async function main() {
       ok(layerResp.text.includes("Hello from anthropic"), "layered responses -> messages content");
       eq(mock.state.requests[beforeCount]?.path, "/v1/messages", "responses inbound uses messages upstream");
 
-      // /v1/models aggregates only effective per-key model lists: both key
-      // models are visible, the provider default overridden by both keys is not.
+      // Empty provider list enables per-key models.
       const layerModels = await apiFetch(base, "/v1/models", { headers: layeredAuth });
       eq(layerModels.status, 200, "layered GET /v1/models");
       const layerModelIds = (layerModels.json.data || []).map((m) => m.id);
       ok(layerModelIds.includes("layer-chat-model"), "/v1/models includes chat key model");
       ok(layerModelIds.includes("layer-claude-model"), "/v1/models includes messages key model");
-      ok(!layerModelIds.includes("layer-provider-model"), "/v1/models excludes provider model overridden by all keys");
+      ok(!layerModelIds.includes("layer-provider-model"), "unconfigured model excluded");
       eq(new Set(layerModelIds).size, layerModelIds.length, "/v1/models ids are deduplicated");
 
       // Key model filters are enforced on routing: provider default model has
@@ -1037,20 +1033,17 @@ async function main() {
 
       const cmpSummaryTpl = await adminReq(base, adminToken, "POST", "/api/provider-templates", {
         name: "summary-provider",
-        protocol: "openai_chat",
-        base_url: `${mockBase}/v1`,
-        auth_style: "bearer",
-        capabilities: { models: ["summary-model"] },
-        model_mapping: {},
       });
       const cmpSummaryAcct = await adminReq(base, adminToken, "POST", "/api/provider-accounts", {
         template_id: cmpSummaryTpl.id,
         name: "summary-acct",
-        priority: 10,
+        base_urls: [`${mockBase}/v1`],
+        models: ["summary-model"],
         weight: 1,
       });
       await adminReq(base, adminToken, "POST", `/api/provider-accounts/${cmpSummaryAcct.id}/keys`, {
         name: "k1",
+        protocols: ["chat"],
         secret: "sk-e2e-key",
       });
 
@@ -1767,25 +1760,22 @@ async function main() {
 
     // 7c. Passthrough + adaptive streaming/tool capability fallback + markers.
     {
-      const mkCap = async (name, models, priority, secrets) => {
+      const mkCap = async (name, models, weight, secrets) => {
         const tpl = await adminReq(base, adminToken, "POST", "/api/provider-templates", {
           name,
-          protocol: "openai_chat",
-          base_url: `${mockBase}/v1`,
-          auth_style: "bearer",
-          capabilities: { models },
-          model_mapping: {},
         });
         const acct = await adminReq(base, adminToken, "POST", "/api/provider-accounts", {
           template_id: tpl.id,
           name: `${name}-acct`,
-          priority,
-          weight: 1,
+          base_urls: [`${mockBase}/v1`],
+          models,
+          weight,
         });
         for (let i = 0; i < secrets.length; i++) {
           await adminReq(base, adminToken, "POST", `/api/provider-accounts/${acct.id}/keys`, {
             name: `k${i + 1}`,
             secret: secrets[i],
+            protocols: ["chat"],
           });
         }
         return { tpl, acct };
@@ -1934,7 +1924,7 @@ async function main() {
       eq(soUp[0].body.stream, true, "gateway still requests upstream streaming");
 
       // Tools rejection switches to the next candidate without a marker.
-      await mkCap("cap-tools-reject", ["tools-switch-model"], 1, ["sk-reject-tools"]);
+      await mkCap("cap-tools-reject", ["tools-switch-model"], 3, ["sk-reject-tools"]);
       await mkCap("cap-tools-ok", ["tools-switch-model"], 2, ["sk-e2e-key"]);
       capIdx = mock.state.requests.length;
       const ts = await apiFetch(base, "/v1/chat/completions", {
@@ -2156,7 +2146,6 @@ async function main() {
     const bound = await adminReq(base, adminToken, "POST", "/api/provider-accounts", {
       name: "task-only",
       base_urls: [mockBase],
-      protocols: ["chat"],
       task_config: {
         checkin: {
           plugin_id: "checkin-demo",
@@ -2546,18 +2535,16 @@ async function main() {
       const mkProvider = async (name, protocol, models) => {
         const tpl = await adminReq(gw2.base, adminToken2, "POST", "/api/provider-templates", {
           name,
-          protocol,
-          base_url: `${mockBase}`,
-          auth_style: "bearer",
-          capabilities: { models },
-          model_mapping: {},
         });
         const acct = await adminReq(gw2.base, adminToken2, "POST", "/api/provider-accounts", {
           template_id: tpl.id,
           name: `${name}-acct`,
+          base_urls: [mockBase],
+          models,
         });
         await adminReq(gw2.base, adminToken2, "POST", `/api/provider-accounts/${acct.id}/keys`, {
           name: "k1",
+          protocols: [protocol],
           secret: "sk-e2e-key",
         });
         return { tpl, acct };

@@ -58,6 +58,16 @@ void validateHeaders(const Json::Value& headers) {
   }
 }
 
+std::string cleanLayerConfig(const std::string& json, bool provider) {
+  auto cfg = parseJsonOrObject(json, "config");
+  if (!provider) cfg.removeMember("model_mapping");
+  if (cfg.isMember("capabilities") && cfg["capabilities"].isObject()) {
+    cfg["capabilities"].removeMember("models");
+    cfg["capabilities"].removeMember("max_context_tokens");
+  }
+  return dumpJson(cfg);
+}
+
 void validateLayerConfig(const Json::Value& cfg) {
   if (!cfg.isObject()) throw ApiError(400, "invalid_argument", "config must be a JSON object");
   if (cfg.isMember("headers")) validateHeaders(cfg["headers"]);
@@ -69,10 +79,14 @@ void validateLayerConfig(const Json::Value& cfg) {
       throw ApiError(400, "invalid_argument", "model_mapping must be a JSON object");
     }
     for (const auto& name : cfg["model_mapping"].getMemberNames()) {
-      if (!cfg["model_mapping"][name].isString() ||
-          cfg["model_mapping"][name].asString().empty()) {
-        throw ApiError(400, "invalid_argument",
-                       "model_mapping values must be non-empty strings");
+      const auto& rule = cfg["model_mapping"][name];
+      bool valid = rule.isString() && !trim(rule.asString()).empty();
+      if (rule.isObject() && rule["upstream"].isString() && rule["mode"].isString()) {
+        const auto mode = rule["mode"].asString();
+        valid = !trim(rule["upstream"].asString()).empty() && (mode == "alias" || mode == "replace");
+      }
+      if (trim(name).empty() || !valid) {
+        throw ApiError(400, "invalid_argument", "Expected an upstream model and alias or replace mode");
       }
     }
   }
@@ -170,8 +184,7 @@ std::vector<std::string> normalizeProtocols(const std::vector<std::string>& raw,
 }
 
 Json::Value configFromTemplateColumns(const std::string& headersJson,
-                                      const std::string& capabilitiesJson,
-                                      const std::string& modelMappingJson) {
+                                      const std::string& capabilitiesJson) {
   Json::Value cfg(Json::objectValue);
   Json::Value headers;
   if (tryParseJson(headersJson, headers) && headers.isObject()) cfg["headers"] = headers;
@@ -182,12 +195,6 @@ Json::Value configFromTemplateColumns(const std::string& headersJson,
     cfg["capabilities"] = caps;
   } else {
     cfg["capabilities"] = Json::Value(Json::objectValue);
-  }
-  Json::Value mapping;
-  if (tryParseJson(modelMappingJson, mapping) && mapping.isObject()) {
-    cfg["model_mapping"] = mapping;
-  } else {
-    cfg["model_mapping"] = Json::Value(Json::objectValue);
   }
   return cfg;
 }
@@ -218,17 +225,11 @@ Json::Value canonicalTemplateConfig(ProviderTemplate t) {
   } else if (cfg["capabilities"].isObject()) {
     cfg["capabilities"].removeMember("models");
   }
-  if (!cfg.isMember("model_mapping") || !cfg["model_mapping"].isObject()) {
-    Json::Value mapping;
-    if (tryParseJson(t.modelMappingJson, mapping) && mapping.isObject())
-      cfg["model_mapping"] = mapping;
-    else cfg["model_mapping"] = Json::Value(Json::objectValue);
-  }
+  cfg.removeMember("model_mapping");
+  cfg["capabilities"].removeMember("max_context_tokens");
   cfg["headers"] = cfg["headers"].isObject() ? cfg["headers"] : Json::Value(Json::objectValue);
   cfg["capabilities"] =
       cfg["capabilities"].isObject() ? cfg["capabilities"] : Json::Value(Json::objectValue);
-  cfg["model_mapping"] =
-      cfg["model_mapping"].isObject() ? cfg["model_mapping"] : Json::Value(Json::objectValue);
   validateLayerConfig(cfg);
   return cfg;
 }
@@ -255,44 +256,19 @@ void applyTemplateConfig(ProviderTemplate& t, const std::optional<SqlRow>& cfgRo
     if (!tryParseJson(rowText(*cfgRow, "config_json", "{}"), cfg) || !cfg.isObject())
       cfg = Json::Value(Json::objectValue);
   } else {
-    cfg = configFromTemplateColumns(t.nonsecretHeadersJson, t.capabilitiesJson,
-                                    t.modelMappingJson);
+    cfg = configFromTemplateColumns(t.nonsecretHeadersJson, t.capabilitiesJson);
   }
   if (!cfg.isMember("headers") || !cfg["headers"].isObject())
     cfg["headers"] = Json::Value(Json::objectValue);
   if (!cfg.isMember("capabilities") || !cfg["capabilities"].isObject())
     cfg["capabilities"] = Json::Value(Json::objectValue);
   else if (cfg["capabilities"].isObject()) cfg["capabilities"].removeMember("models");
-  if (!cfg.isMember("model_mapping") || !cfg["model_mapping"].isObject())
-    cfg["model_mapping"] = Json::Value(Json::objectValue);
+  cfg.removeMember("model_mapping");
+  cfg["capabilities"].removeMember("max_context_tokens");
   t.configJson = dumpJson(cfg);
   t.nonsecretHeadersJson = dumpJson(cfg["headers"]);
   t.capabilitiesJson = dumpJson(cfg["capabilities"]);
-  t.modelMappingJson = dumpJson(cfg["model_mapping"]);
-}
-
-struct LegacyTemplateFields {
-  std::string protocol;
-  std::string baseUrl;
-  std::string authStyle;
-  std::string modelMappingJson;
-  std::string capabilitiesJson;
-};
-
-std::optional<LegacyTemplateFields> loadLegacyTemplateFields(SqliteDb& db,
-                                                             const std::string& id) {
-  auto row = db.queryOne(
-      "SELECT protocol, base_url, auth_style, model_mapping_json, capabilities_json "
-      "FROM provider_templates WHERE id = ?",
-      {SqlValue::text(id)});
-  if (!row) return std::nullopt;
-  LegacyTemplateFields f;
-  f.protocol = rowText(*row, "protocol");
-  f.baseUrl = rowText(*row, "base_url");
-  f.authStyle = rowText(*row, "auth_style", "bearer");
-  f.modelMappingJson = rowText(*row, "model_mapping_json", "{}");
-  f.capabilitiesJson = rowText(*row, "capabilities_json", "{}");
-  return f;
+  t.modelMappingJson = "{}";
 }
 
 ProviderAccount accountBaseFromRow(const SqlRow& r) {
@@ -301,7 +277,6 @@ ProviderAccount accountBaseFromRow(const SqlRow& r) {
   a.templateId = rowText(r, "template_id");
   a.name = rowText(r, "name");
   a.endpoint = rowText(r, "endpoint");
-  a.priority = static_cast<int>(rowInt(r, "priority", 100));
   a.weight = static_cast<int>(rowInt(r, "weight", 1));
   a.status = rowText(r, "status", "active");
   a.nonsecretConfigJson = rowText(r, "nonsecret_config_json", "{}");
@@ -321,21 +296,10 @@ void applyAccountSettings(ProviderAccount& a, const std::optional<SqlRow>& setti
                                           "template_ids");
     a.baseUrls =
         parseStringArrayField(rowText(*settings, "base_urls_json", "[]"), "base_urls");
-    a.authStyle = rowText(*settings, "auth_style", "bearer");
-    if (a.authStyle.empty()) a.authStyle = "bearer";
-    std::vector<std::string> protoRaw =
-        parseStringArrayField(rowText(*settings, "protocols_json", "[]"), "protocols");
-    a.protocols.clear();
-    for (const auto& p : protoRaw) {
-      std::string c = canonicalProtocolChoice(p);
-      if (!c.empty() && std::find(a.protocols.begin(), a.protocols.end(), c) ==
-                            a.protocols.end())
-        a.protocols.push_back(c);
-    }
     a.modelsJson = rowText(*settings, "models_json", "[]");
     if (trim(a.modelsJson).empty()) a.modelsJson = "[]";
     a.taskConfigJson = rowText(*settings, "task_config_json", "{}");
-    a.configJson = rowText(*settings, "config_json", "{}");
+    a.configJson = cleanLayerConfig(rowText(*settings, "config_json", "{}"), true);
     a.templateId = a.templateIds.empty() ? std::string() : a.templateIds.front();
   } else {
     // Dual-read fallback for rows without side settings.
@@ -343,8 +307,6 @@ void applyAccountSettings(ProviderAccount& a, const std::optional<SqlRow>& setti
     if (!a.templateId.empty()) a.templateIds.push_back(a.templateId);
     a.baseUrls.clear();
     if (!trim(a.endpoint).empty()) a.baseUrls.push_back(trim(a.endpoint));
-    a.authStyle = "bearer";
-    a.protocols.clear();
     a.modelsJson = "[]";
     a.taskConfigJson =
         trim(a.nonsecretConfigJson).empty() ? "{}" : a.nonsecretConfigJson;
@@ -382,9 +344,8 @@ void applyKeySettings(ProviderKey& k, const std::optional<SqlRow>& settings) {
   }
   k.modelsJson = rowText(*settings, "models_json", "[]");
   if (trim(k.modelsJson).empty()) k.modelsJson = "[]";
-  k.baseUrl = rowText(*settings, "base_url");
   k.authStyle = rowText(*settings, "auth_style");
-  k.configJson = rowText(*settings, "config_json", "{}");
+  k.configJson = cleanLayerConfig(rowText(*settings, "config_json", "{}"), false);
 }
 
 RoutingPolicy policyFromRow(const SqlRow& r) {
@@ -432,8 +393,7 @@ void validateTemplate(const ProviderTemplate& t,
   canonicalTemplateConfig(t);
 }
 
-void validateAccount(const ProviderAccount& a,
-                     const std::function<bool(const std::string&)>& pluginValidator) {
+void validateAccount(const ProviderAccount& a) {
   if (trim(a.name).empty()) throw ApiError(400, "invalid_argument", "Account name is required");
   if (a.weight < 1) throw ApiError(400, "invalid_argument", "weight must be >= 1");
   if (a.status != "active" && a.status != "disabled") {
@@ -447,13 +407,11 @@ void validateAccount(const ProviderAccount& a,
     if (trim(u).empty()) throw ApiError(400, "invalid_argument", "base_urls contains an empty URL");
     validateUrl(trim(u), "base_urls");
   }
-  validateAuthStyle(a.authStyle.empty() ? "bearer" : a.authStyle, false);
-  normalizeProtocols(a.protocols, pluginValidator);
   bool ok = false;
   normalizeModelsJson(parseJson(trim(a.modelsJson).empty() ? "[]" : a.modelsJson), &ok);
   if (!ok) {
     throw ApiError(400, "invalid_argument",
-                   "models must be an array of strings or {name, upstream} objects");
+                   "models must be an array of non-empty strings");
   }
   parseJsonOrObject(a.taskConfigJson, "task_config");
   Json::Value cfg = parseJsonOrObject(a.configJson, "config");
@@ -466,14 +424,13 @@ void validateKey(const ProviderKey& k,
   if (k.status != "active" && k.status != "disabled" && k.status != "invalid") {
     throw ApiError(400, "invalid_argument", "Invalid key status");
   }
-  if (!k.baseUrl.empty()) validateUrl(k.baseUrl, "base_url");
   validateAuthStyle(k.authStyle, true);
   normalizeProtocols(k.protocols, pluginValidator);
   bool ok = false;
   normalizeModelsJson(parseJson(trim(k.modelsJson).empty() ? "[]" : k.modelsJson), &ok);
   if (!ok) {
     throw ApiError(400, "invalid_argument",
-                   "models must be an array of strings or {name, upstream} objects");
+                   "models must be an array of non-empty strings");
   }
   Json::Value cfg = parseJsonOrObject(k.configJson, "config");
   validateLayerConfig(cfg);
@@ -509,9 +466,6 @@ Json::Value templateToJson(const ProviderTemplate& t) {
   j["protocol"] = t.protocol;
   j["base_url"] = t.baseUrl;
   j["auth_style"] = t.authStyle;
-  Json::Value mm;
-  if (!tryParseJson(t.modelMappingJson, mm)) mm = Json::Value(Json::objectValue);
-  j["model_mapping"] = mm;
   Json::Value caps;
   if (!tryParseJson(t.capabilitiesJson, caps)) caps = Json::Value(Json::objectValue);
   j["capabilities"] = caps;
@@ -548,10 +502,6 @@ Json::Value accountToJson(const ProviderAccount& a) {
   Json::Value urls(Json::arrayValue);
   for (const auto& u : a.baseUrls) urls.append(u);
   j["base_urls"] = urls;
-  j["auth_style"] = a.authStyle;
-  Json::Value protos(Json::arrayValue);
-  for (const auto& p : a.protocols) protos.append(p);
-  j["protocols"] = protos;
   Json::Value models;
   if (!tryParseJson(a.modelsJson, models) || !models.isArray())
     models = Json::Value(Json::arrayValue);
@@ -572,7 +522,8 @@ Json::Value accountToJson(const ProviderAccount& a) {
   j["config"] =
       tryParseJson(a.configJson, taskCfg) && taskCfg.isObject() ? taskCfg
                                                                 : Json::Value(Json::objectValue);
-  j["priority"] = a.priority;
+  j["model_mapping"] = j["config"].get("model_mapping", Json::Value(Json::objectValue));
+  j["config"].removeMember("model_mapping");
   j["weight"] = a.weight;
   j["status"] = a.status;
   Json::Value cfg;
@@ -604,7 +555,6 @@ Json::Value keyToPublicJson(const ProviderKey& k) {
   if (!tryParseJson(k.modelsJson, models) || !models.isArray())
     models = Json::Value(Json::arrayValue);
   j["models"] = models;
-  j["base_url"] = k.baseUrl.empty() ? Json::Value(Json::nullValue) : Json::Value(k.baseUrl);
   j["auth_style"] = k.authStyle.empty() ? Json::Value(Json::nullValue)
                                         : Json::Value(k.authStyle);
   Json::Value cfg;
@@ -685,9 +635,6 @@ std::optional<ProviderTemplate> ProviderStore::getTemplate(const std::string& id
 
 ProviderTemplate ProviderStore::createTemplate(ProviderTemplate t) {
   if (t.id == "default") t.id = newId();
-  // Preserve raw legacy capabilities (including models) in the legacy column
-  // for old-shape account hydration during the dual-read release.
-  std::string legacyCapabilitiesInput = t.capabilitiesJson;
   validateTemplate(t, protocolValidator);
   if (t.id.empty()) t.id = newId();
   if (t.authStyle.empty()) t.authStyle = "bearer";
@@ -695,18 +642,10 @@ ProviderTemplate ProviderStore::createTemplate(ProviderTemplate t) {
   t.configJson = dumpJson(cfg);
   t.nonsecretHeadersJson = dumpJson(cfg["headers"]);
   t.capabilitiesJson = dumpJson(cfg["capabilities"]);
-  t.modelMappingJson = dumpJson(cfg["model_mapping"]);
+  t.modelMappingJson = "{}";
   t.configVersion = 1;
   t.createdAt = nowIso();
   t.updatedAt = t.createdAt;
-  std::string legacyCaps = t.capabilitiesJson;
-  {
-    Json::Value rawCaps;
-    if (tryParseJson(legacyCapabilitiesInput, rawCaps) && rawCaps.isObject() &&
-        rawCaps.isMember("models")) {
-      legacyCaps = dumpJson(rawCaps);
-    }
-  }
   try {
     Transaction txn(db_);
     db_.execute(
@@ -715,7 +654,7 @@ ProviderTemplate ProviderStore::createTemplate(ProviderTemplate t) {
         "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         {SqlValue::text(t.id), SqlValue::text(t.name), SqlValue::text(t.protocol),
          SqlValue::text(t.baseUrl), SqlValue::text(t.authStyle),
-         SqlValue::text(t.modelMappingJson), SqlValue::text(legacyCaps),
+         SqlValue::text(t.modelMappingJson), SqlValue::text(t.capabilitiesJson),
          SqlValue::text(t.nonsecretHeadersJson), SqlValue::integer(t.configVersion),
          SqlValue::text(t.createdAt), SqlValue::text(t.updatedAt)});
     db_.execute(
@@ -743,20 +682,11 @@ ProviderTemplate ProviderStore::updateTemplate(const std::string& id, ProviderTe
   if (!existing) throw ApiError(404, "not_found", "Provider template not found");
   t.id = id;
   if (t.authStyle.empty()) t.authStyle = existing->authStyle.empty() ? "bearer" : existing->authStyle;
-  std::string legacyCapabilitiesInput = t.capabilitiesJson;
   Json::Value cfg = canonicalTemplateConfig(t);
   t.configJson = dumpJson(cfg);
   t.nonsecretHeadersJson = dumpJson(cfg["headers"]);
   t.capabilitiesJson = dumpJson(cfg["capabilities"]);
-  t.modelMappingJson = dumpJson(cfg["model_mapping"]);
-  std::string legacyCaps = t.capabilitiesJson;
-  {
-    Json::Value rawCaps;
-    if (tryParseJson(legacyCapabilitiesInput, rawCaps) && rawCaps.isObject() &&
-        rawCaps.isMember("models")) {
-      legacyCaps = dumpJson(rawCaps);
-    }
-  }
+  t.modelMappingJson = "{}";
   t.configVersion = existing->configVersion + 1;
   t.createdAt = existing->createdAt;
   t.updatedAt = nowIso();
@@ -768,7 +698,7 @@ ProviderTemplate ProviderStore::updateTemplate(const std::string& id, ProviderTe
       "updated_at=? WHERE id=?",
       {SqlValue::text(t.name), SqlValue::text(t.protocol), SqlValue::text(t.baseUrl),
        SqlValue::text(t.authStyle), SqlValue::text(t.modelMappingJson),
-       SqlValue::text(legacyCaps), SqlValue::text(t.nonsecretHeadersJson),
+       SqlValue::text(t.capabilitiesJson), SqlValue::text(t.nonsecretHeadersJson),
        SqlValue::integer(t.configVersion), SqlValue::text(t.updatedAt), SqlValue::text(id)});
   db_.execute(
       "INSERT OR REPLACE INTO provider_template_configs(template_id, config_json, updated_at) "
@@ -811,7 +741,7 @@ void ProviderStore::deleteTemplate(const std::string& id) {
 // ---------- Accounts ----------
 
 std::vector<ProviderAccount> ProviderStore::listAccounts(const std::string& templateId) {
-  auto rows = db_.query("SELECT * FROM provider_accounts ORDER BY priority ASC, created_at ASC");
+  auto rows = db_.query("SELECT * FROM provider_accounts ORDER BY weight DESC, created_at ASC");
   std::map<std::string, SqlRow> settings;
   for (const auto& r : db_.query("SELECT * FROM provider_account_settings")) {
     settings[rowText(r, "account_id")] = r;
@@ -826,15 +756,6 @@ std::vector<ProviderAccount> ProviderStore::listAccounts(const std::string& temp
     if (sit == settings.end()) {
       if (auto tpl = getTemplate(a.templateId)) {
         if (a.baseUrls.empty() && !tpl->baseUrl.empty()) a.baseUrls.push_back(tpl->baseUrl);
-        if (a.protocols.empty() && !tpl->protocol.empty())
-          a.protocols.push_back(canonicalProtocolChoice(tpl->protocol));
-        if (a.authStyle.empty()) a.authStyle = tpl->authStyle.empty() ? "bearer" : tpl->authStyle;
-        if (trim(a.modelsJson) == "[]") {
-          Json::Value caps;
-          if (tryParseJson(tpl->capabilitiesJson, caps) && caps["models"].isArray()) {
-            a.modelsJson = normalizeModelsJson(caps["models"]);
-          }
-        }
       }
     }
     if (!templateId.empty() &&
@@ -857,9 +778,6 @@ std::optional<ProviderAccount> ProviderStore::getAccount(const std::string& id) 
   if (!sit) {
     if (auto tpl = getTemplate(a.templateId)) {
       if (a.baseUrls.empty() && !tpl->baseUrl.empty()) a.baseUrls.push_back(tpl->baseUrl);
-      if (a.protocols.empty() && !tpl->protocol.empty())
-        a.protocols.push_back(canonicalProtocolChoice(tpl->protocol));
-      if (a.authStyle.empty()) a.authStyle = tpl->authStyle.empty() ? "bearer" : tpl->authStyle;
     }
   }
   return a;
@@ -875,60 +793,27 @@ ProviderAccount ProviderStore::createAccount(ProviderAccount a) {
     throw ApiError(400, "default_template_reserved",
                    "The default template cannot be assigned to an account");
   }
-  // Hydrate legacy single-template API shape into the new provider fields.
-  bool legacyShape = a.baseUrls.empty() && a.protocols.empty() &&
-                     (trim(a.modelsJson).empty() || trim(a.modelsJson) == "[]");
-  if (!a.templateIds.empty()) {
-    for (const auto& tid : a.templateIds) {
-      auto tpl = getTemplate(tid);
-      if (!tpl) throw ApiError(404, "template_not_found", "Provider template not found");
-    }
-    auto legacy = loadLegacyTemplateFields(db_, a.templateIds.front());
-    if (legacy && legacyShape) {
-      if (a.baseUrls.empty() && trim(a.endpoint).empty() && !trim(legacy->baseUrl).empty())
-        a.baseUrls.push_back(trim(legacy->baseUrl));
-      if (a.baseUrls.empty() && !trim(a.endpoint).empty())
-        a.baseUrls.push_back(trim(a.endpoint));
-      if (a.protocols.empty() && !trim(legacy->protocol).empty())
-        a.protocols.push_back(canonicalProtocolChoice(legacy->protocol));
-      if (trim(a.modelsJson).empty() || trim(a.modelsJson) == "[]") {
-        Json::Value caps;
-        if (tryParseJson(legacy->capabilitiesJson, caps) && caps["models"].isArray() &&
-            !caps["models"].empty()) {
-          a.modelsJson = normalizeModelsJson(caps["models"]);
-        }
-      }
-      if (!legacy->authStyle.empty()) a.authStyle = legacy->authStyle;
-      Json::Value cfg = parseJsonOrObject(a.configJson, "config");
-      if (!cfg.isMember("model_mapping") || !cfg["model_mapping"].isObject() ||
-          cfg["model_mapping"].empty()) {
-        Json::Value mapping;
-        if (tryParseJson(legacy->modelMappingJson, mapping) && mapping.isObject() &&
-            !mapping.empty()) {
-          cfg["model_mapping"] = mapping;
-          a.configJson = dumpJson(cfg);
-        }
-      }
-    }
+  for (const auto& tid : a.templateIds) {
+    auto tpl = getTemplate(tid);
+    if (!tpl) throw ApiError(404, "template_not_found", "Provider template not found");
+    if (a.baseUrls.empty() && trim(a.endpoint).empty() && !trim(tpl->baseUrl).empty())
+      a.baseUrls.push_back(trim(tpl->baseUrl));
   }
   if (a.baseUrls.empty() && !trim(a.endpoint).empty()) a.baseUrls.push_back(trim(a.endpoint));
-  if (a.authStyle.empty()) a.authStyle = "bearer";
-  a.protocols = normalizeProtocols(a.protocols, protocolValidator);
   bool modelsOk = false;
   a.modelsJson = normalizeModelsJson(
       parseJson(trim(a.modelsJson).empty() ? "[]" : a.modelsJson), &modelsOk);
   if (!modelsOk) {
     throw ApiError(400, "invalid_argument",
-                   "models must be an array of strings or {name, upstream} objects");
+                   "models must be an array of non-empty strings");
   }
   if (trim(a.taskConfigJson).empty() || trim(a.taskConfigJson) == "{}") {
     if (!trim(a.nonsecretConfigJson).empty() && trim(a.nonsecretConfigJson) != "{}")
       a.taskConfigJson = parseJsonOrCheck(a.nonsecretConfigJson, "{}");
   }
   a.taskConfigJson = dumpJson(parseJsonOrObject(a.taskConfigJson, "task_config"));
-  Json::Value cfg = parseJsonOrObject(a.configJson, "config");
-  a.configJson = dumpJson(cfg);
-  validateAccount(a, protocolValidator);
+  a.configJson = cleanLayerConfig(a.configJson, true);
+  validateAccount(a);
   if (a.templateIds.empty()) a.templateId.clear();
   else a.templateId = a.templateIds.front();
   if (a.id.empty()) a.id = newId();
@@ -944,7 +829,7 @@ ProviderAccount ProviderStore::createAccount(ProviderAccount a) {
         "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         {SqlValue::text(a.id), SqlValue::text(legacyTemplateId), SqlValue::text(a.name),
          a.endpoint.empty() ? SqlValue::null() : SqlValue::text(a.endpoint),
-         SqlValue::integer(a.priority), SqlValue::integer(a.weight), SqlValue::text(a.status),
+         SqlValue::integer(100), SqlValue::integer(a.weight), SqlValue::text(a.status),
          SqlValue::text(a.nonsecretConfigJson), SqlValue::integer(a.configVersion),
          SqlValue::text(a.createdAt), SqlValue::text(a.updatedAt)});
     db_.execute(
@@ -952,8 +837,8 @@ ProviderAccount ProviderStore::createAccount(ProviderAccount a) {
         "base_urls_json, auth_style, protocols_json, models_json, task_config_json, config_json, "
         "updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
         {SqlValue::text(a.id), SqlValue::text(dumpStringArray(a.templateIds)),
-         SqlValue::text(dumpStringArray(a.baseUrls)), SqlValue::text(a.authStyle),
-         SqlValue::text(dumpStringArray(a.protocols)), SqlValue::text(a.modelsJson),
+         SqlValue::text(dumpStringArray(a.baseUrls)), SqlValue::text("bearer"),
+         SqlValue::text("[]"), SqlValue::text(a.modelsJson),
          SqlValue::text(a.taskConfigJson), SqlValue::text(a.configJson),
          SqlValue::text(a.updatedAt)});
     txn.commit();
@@ -984,21 +869,19 @@ ProviderAccount ProviderStore::updateAccount(const std::string& id, ProviderAcco
     if (!getTemplate(tid)) throw ApiError(404, "template_not_found", "Provider template not found");
   }
   if (a.baseUrls.empty() && !trim(a.endpoint).empty()) a.baseUrls.push_back(trim(a.endpoint));
-  if (a.authStyle.empty()) a.authStyle = existing->authStyle.empty() ? "bearer" : existing->authStyle;
   a.id = id;
-  a.protocols = normalizeProtocols(a.protocols, protocolValidator);
   bool modelsOk = false;
   a.modelsJson = normalizeModelsJson(
       parseJson(trim(a.modelsJson).empty() ? "[]" : a.modelsJson), &modelsOk);
   if (!modelsOk) {
     throw ApiError(400, "invalid_argument",
-                   "models must be an array of strings or {name, upstream} objects");
+                   "models must be an array of non-empty strings");
   }
   a.taskConfigJson = dumpJson(parseJsonOrObject(a.taskConfigJson, "task_config"));
-  a.configJson = dumpJson(parseJsonOrObject(a.configJson, "config"));
+  a.configJson = cleanLayerConfig(a.configJson, true);
   if (a.templateIds.empty()) a.templateId.clear();
   else a.templateId = a.templateIds.front();
-  validateAccount(a, protocolValidator);
+  validateAccount(a);
   a.configVersion = existing->configVersion + 1;
   a.createdAt = existing->createdAt;
   a.updatedAt = nowIso();
@@ -1008,7 +891,7 @@ ProviderAccount ProviderStore::updateAccount(const std::string& id, ProviderAcco
       "status=?, nonsecret_config_json=?, config_version=?, updated_at=? WHERE id=?",
       {SqlValue::text(legacyTemplateId), SqlValue::text(a.name),
        a.endpoint.empty() ? SqlValue::null() : SqlValue::text(a.endpoint),
-       SqlValue::integer(a.priority), SqlValue::integer(a.weight), SqlValue::text(a.status),
+       SqlValue::integer(100), SqlValue::integer(a.weight), SqlValue::text(a.status),
        SqlValue::text(a.nonsecretConfigJson), SqlValue::integer(a.configVersion),
        SqlValue::text(a.updatedAt), SqlValue::text(id)});
   db_.execute(
@@ -1016,8 +899,8 @@ ProviderAccount ProviderStore::updateAccount(const std::string& id, ProviderAcco
       "base_urls_json, auth_style, protocols_json, models_json, task_config_json, config_json, "
       "updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
       {SqlValue::text(id), SqlValue::text(dumpStringArray(a.templateIds)),
-       SqlValue::text(dumpStringArray(a.baseUrls)), SqlValue::text(a.authStyle),
-       SqlValue::text(dumpStringArray(a.protocols)), SqlValue::text(a.modelsJson),
+       SqlValue::text(dumpStringArray(a.baseUrls)), SqlValue::text("bearer"),
+       SqlValue::text("[]"), SqlValue::text(a.modelsJson),
        SqlValue::text(a.taskConfigJson), SqlValue::text(a.configJson),
        SqlValue::text(a.updatedAt)});
   txn.commit();
@@ -1109,9 +992,9 @@ ProviderKey ProviderStore::createKey(ProviderKey k) {
       parseJson(trim(k.modelsJson).empty() ? "[]" : k.modelsJson), &modelsOk);
   if (!modelsOk) {
     throw ApiError(400, "invalid_argument",
-                   "models must be an array of strings or {name, upstream} objects");
+                   "models must be an array of non-empty strings");
   }
-  k.configJson = dumpJson(parseJsonOrObject(k.configJson, "config"));
+  k.configJson = cleanLayerConfig(k.configJson, false);
   validateKey(k, protocolValidator);
   if (k.id.empty()) k.id = newId();
   k.createdAt = nowIso();
@@ -1128,7 +1011,7 @@ ProviderKey ProviderStore::createKey(ProviderKey k) {
       "base_url, auth_style, config_json, updated_at) VALUES(?,?,?,?,?,?,?)",
       {SqlValue::text(k.id), SqlValue::text(dumpStringArray(k.protocols)),
        SqlValue::text(k.modelsJson),
-       k.baseUrl.empty() ? SqlValue::null() : SqlValue::text(k.baseUrl),
+       SqlValue::null(),
        k.authStyle.empty() ? SqlValue::null() : SqlValue::text(k.authStyle),
        SqlValue::text(k.configJson), SqlValue::text(k.updatedAt)});
   txn.commit();
@@ -1149,11 +1032,10 @@ ProviderKey ProviderStore::updateKey(const std::string& id, const ProviderKey& k
       parseJson(trim(k.modelsJson).empty() ? "[]" : k.modelsJson), &modelsOk);
   if (!modelsOk) {
     throw ApiError(400, "invalid_argument",
-                   "models must be an array of strings or {name, upstream} objects");
+                   "models must be an array of non-empty strings");
   }
-  updated.baseUrl = trim(k.baseUrl);
   updated.authStyle = trim(k.authStyle);
-  updated.configJson = dumpJson(parseJsonOrObject(k.configJson, "config"));
+  updated.configJson = cleanLayerConfig(k.configJson, false);
   validateKey(updated, protocolValidator);
   updated.updatedAt = nowIso();
   if (updated.status == "active") {
@@ -1176,7 +1058,7 @@ ProviderKey ProviderStore::updateKey(const std::string& id, const ProviderKey& k
       "base_url, auth_style, config_json, updated_at) VALUES(?,?,?,?,?,?,?)",
       {SqlValue::text(id), SqlValue::text(dumpStringArray(updated.protocols)),
        SqlValue::text(updated.modelsJson),
-       updated.baseUrl.empty() ? SqlValue::null() : SqlValue::text(updated.baseUrl),
+       SqlValue::null(),
        updated.authStyle.empty() ? SqlValue::null() : SqlValue::text(updated.authStyle),
        SqlValue::text(updated.configJson), SqlValue::text(updated.updatedAt)});
   txn.commit();

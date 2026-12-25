@@ -159,7 +159,6 @@ Json::Value templateConfigFromBody(const Json::Value& body, const Json::Value& e
   apply("nonsecret_headers", "headers");
   apply("headers", "headers");
   apply("capabilities", "capabilities");
-  apply("model_mapping", "model_mapping");
   apply("timeouts", "timeouts");
   apply("retry", "retry");
   apply("compaction", "compaction");
@@ -191,8 +190,6 @@ void applyAccountBody(const Json::Value& body, ProviderAccount& a, bool creating
     a.baseUrls.clear();
     if (!trim(a.endpoint).empty()) a.baseUrls.push_back(trim(a.endpoint));
   }
-  if (hasField(body, "auth_style")) a.authStyle = reqStr(body, "auth_style");
-  if (hasField(body, "protocols")) a.protocols = reqStringArray(body, "protocols");
   if (hasField(body, "models")) a.modelsJson = jsonFieldToStr(body, "models", "[]");
   const auto previousTasks = a.taskConfigJson;
   bool taskProvided = hasField(body, "task_config");
@@ -205,9 +202,15 @@ void applyAccountBody(const Json::Value& body, ProviderAccount& a, bool creating
     if (creating) a.id = newId();
     prepareTaskConfig(appState(), a, previousTasks);
   }
-  if (hasField(body, "config")) a.configJson = jsonFieldToStr(body, "config", a.configJson);
-  if (creating || hasField(body, "priority"))
-    a.priority = static_cast<int>(reqInt(body, "priority", a.priority));
+  if (hasField(body, "config") || hasField(body, "model_mapping")) {
+    auto cfg = parseJson(a.configJson);
+    auto mapping = cfg.get("model_mapping", Json::Value(Json::objectValue));
+    if (hasField(body, "config")) cfg = jsonBodyValue(body, "config");
+    if (!cfg.isObject()) throw ApiError(400, "invalid_argument", "config must be an object");
+    if (hasField(body, "model_mapping")) mapping = jsonBodyValue(body, "model_mapping");
+    cfg["model_mapping"] = mapping;
+    a.configJson = dumpJson(cfg);
+  }
   if (creating || hasField(body, "weight"))
     a.weight = static_cast<int>(reqInt(body, "weight", a.weight));
   if (creating || hasField(body, "status")) a.status = reqStr(body, "status", a.status);
@@ -223,11 +226,6 @@ void applyKeyBody(const Json::Value& body, ProviderKey& k, bool creating) {
   if (hasField(body, "status")) k.status = reqStr(body, "status", k.status);
   if (hasField(body, "protocols")) k.protocols = reqStringArray(body, "protocols");
   if (hasField(body, "models")) k.modelsJson = jsonFieldToStr(body, "models", "[]");
-  if (body.isObject() && body.isMember("base_url")) {
-    if (body["base_url"].isNull()) k.baseUrl.clear();
-    else if (body["base_url"].isString()) k.baseUrl = body["base_url"].asString();
-    else throw ApiError(400, "invalid_argument", "base_url must be a string or null");
-  }
   if (body.isObject() && body.isMember("auth_style")) {
     if (body["auth_style"].isNull()) k.authStyle.clear();
     else if (body["auth_style"].isString()) k.authStyle = body["auth_style"].asString();
@@ -1339,7 +1337,6 @@ void registerAdminProviderRoutes() {
               hasField(body, "nonsecret_headers")
                   ? jsonFieldToStr(body, "nonsecret_headers", "{}")
                   : (hasField(body, "headers") ? jsonFieldToStr(body, "headers", "{}") : "{}");
-          t.modelMappingJson = jsonFieldToStr(body, "model_mapping", "{}");
           t.capabilitiesJson = jsonFieldToStr(body, "capabilities", "{}");
           t = state.providers->createTemplate(t);
           recordConfigChange(state, actor->id, "provider_template_created", "provider_template",
@@ -1397,8 +1394,6 @@ void registerAdminProviderRoutes() {
             t.nonsecretHeadersJson = jsonFieldToStr(body, "headers", t.nonsecretHeadersJson);
           if (hasField(body, "capabilities"))
             t.capabilitiesJson = jsonFieldToStr(body, "capabilities", t.capabilitiesJson);
-          if (hasField(body, "model_mapping"))
-            t.modelMappingJson = jsonFieldToStr(body, "model_mapping", t.modelMappingJson);
           t = state.providers->updateTemplate(id, t);
           recordConfigChange(state, actor->id, "provider_template_updated", "provider_template",
                              t.id, t.configVersion, templateToJson(t));
@@ -1448,13 +1443,9 @@ void registerAdminProviderRoutes() {
             if (auto t = state.providers->getTemplate(tid)) {
               names.append(t->name);
               if (!aj.isMember("template_name")) aj["template_name"] = t->name;
-              if (!aj.isMember("protocol") && !t->protocol.empty())
-                aj["protocol"] = t->protocol;
             }
           }
           aj["template_names"] = names;
-          if (!aj.isMember("protocol") && !a.protocols.empty())
-            aj["protocol"] = protocolWireNameForChoice(a.protocols.front());
           arr.append(aj);
         }
         out["accounts"] = arr;
@@ -1538,22 +1529,13 @@ void registerAdminProviderRoutes() {
           bool legacyTemplateSwitch = hasField(body, "template_id") &&
                                       !hasField(body, "template_ids") &&
                                       !hasField(body, "base_urls") &&
-                                      !hasField(body, "protocols") &&
                                       !hasField(body, "models");
           applyAccountBody(body, a, false);
           if (legacyTemplateSwitch && !a.templateIds.empty()) {
             if (auto tpl = state.providers->getTemplate(a.templateIds.front())) {
-              if (!tpl->protocol.empty() && !hasField(body, "protocols"))
-                a.protocols = {canonicalProtocolChoice(tpl->protocol)};
               if (!tpl->baseUrl.empty() && !hasField(body, "base_urls") &&
                   !hasField(body, "endpoint"))
                 a.baseUrls = {tpl->baseUrl};
-              if (!tpl->authStyle.empty()) a.authStyle = tpl->authStyle;
-              Json::Value tplCaps;
-              if (tryParseJson(tpl->capabilitiesJson, tplCaps) && tplCaps["models"].isArray())
-                a.modelsJson = dumpJson(tplCaps["models"]);
-              else
-                a.modelsJson = "[]";
             }
           }
           a = state.providers->updateAccount(id, a);

@@ -1757,7 +1757,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           v.templateId = c.tpl.id;
           v.protocol = protocolName(c.protocol);
           v.model = c.upstreamModel;
-          v.priority = c.account.priority;
+          v.priority = -c.account.weight;
           v.weight = static_cast<uint32_t>(std::max(1, c.account.weight));
           views.push_back(std::move(v));
         }

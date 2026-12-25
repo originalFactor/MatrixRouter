@@ -15,15 +15,6 @@
 
 namespace mr {
 
-// Routing-relevant template capabilities. Upstream feature switches
-// (streaming/tools/json_mode/json_schema/reasoning/vision/websocket/
-// native_compaction) are intentionally not modeled here: requests are passed
-// through the IR and the gateway adapts/learns from upstream rejections.
-struct CapabilitySet {
-  int64_t maxContextTokens = 0; // informational only; never gates routing
-  std::vector<std::string> models;
-};
-
 struct Candidate {
   // Materialized effective template layer (headers/caps/mapping/config).
   ProviderTemplate tpl;
@@ -75,7 +66,6 @@ class Router {
                                   bool wsClient);
 
   static Json::Value parseCapabilitiesJson(const std::string& json);
-  static CapabilitySet capabilitiesFromJson(const Json::Value& caps);
   static ProviderTemplate resolveTemplate(const ProviderTemplate& t,
                                           const ProviderTemplate* defaultTpl);
   static bool templateSupports(const Json::Value& caps, const IRRequest& req,

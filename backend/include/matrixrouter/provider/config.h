@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,7 @@ struct EffectiveProviderConfig {
   ProviderTemplate materializedTemplate;
   Json::Value config = Json::Value(Json::objectValue);
   Json::Value modelMapping = Json::Value(Json::objectValue);
+  std::set<std::string> hiddenModels;
   std::vector<std::string> protocols; // ordered effective protocol choices
   std::vector<ModelEntry> models;     // effective model list (empty = unrestricted)
   std::vector<std::string> baseUrls;  // ordered effective base URLs

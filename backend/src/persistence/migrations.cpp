@@ -163,6 +163,58 @@ void copyLegacyProviderData(SqliteDb& db) {
   }
 }
 
+void migrateProviderModels(SqliteDb& db) {
+  if (!tableExists(db, "provider_keys")) return;
+  db.exec(R"sql(
+    UPDATE provider_key_settings AS k
+    SET protocols_json = CASE WHEN k.protocols_json = '[]' THEN a.protocols_json ELSE k.protocols_json END,
+        auth_style = COALESCE(NULLIF(k.auth_style, ''), a.auth_style)
+    FROM provider_keys AS p
+    JOIN provider_account_settings AS a ON a.account_id = p.account_id
+    WHERE k.key_id = p.id;
+  )sql");
+  std::map<std::string, Json::Value> templates;
+  for (const auto& row : db.query("SELECT * FROM provider_template_configs")) {
+    auto cfg = parseObjectOrEmpty(rowText(row, "config_json"));
+    templates[rowText(row, "template_id")] = cfg["model_mapping"];
+  }
+  for (const auto& row : db.query("SELECT * FROM provider_account_settings")) {
+    auto id = rowText(row, "account_id");
+    auto cfg = parseObjectOrEmpty(rowText(row, "config_json"));
+    Json::Value mapping(Json::objectValue);
+    for (const auto& tid : parseJson(rowText(row, "template_ids_json"))) {
+      const auto& rules = templates[tid.asString()];
+      if (rules.isObject()) mapping = deepMergeJson(mapping, rules);
+    }
+    if (cfg["model_mapping"].isObject()) mapping = deepMergeJson(mapping, cfg["model_mapping"]);
+    auto normalize = [&](const std::string& json) {
+      Json::Value models(Json::arrayValue);
+      for (const auto& entry : parseModelEntriesJson(parseJson(json))) {
+        if (!entry.upstream.empty()) mapping[entry.name] = entry.upstream;
+        const auto& rule = mapping[entry.name];
+        models.append(rule.isString() ? rule.asString() : entry.name);
+        if (rule.isNull()) mapping.removeMember(entry.name);
+      }
+      return dumpJson(models);
+    };
+    auto models = normalize(rowText(row, "models_json"));
+    for (const auto& key : db.query(
+             "SELECT s.* FROM provider_key_settings s JOIN provider_keys k ON k.id=s.key_id "
+             "WHERE k.account_id=?", {SqlValue::text(id)})) {
+      auto keyCfg = parseObjectOrEmpty(rowText(key, "config_json"));
+      if (keyCfg["model_mapping"].isObject())
+        mapping = deepMergeJson(mapping, keyCfg["model_mapping"]);
+      keyCfg.removeMember("model_mapping");
+      db.execute("UPDATE provider_key_settings SET models_json=?, config_json=? WHERE key_id=?",
+                 {SqlValue::text(normalize(rowText(key, "models_json"))),
+                  SqlValue::text(dumpJson(keyCfg)), SqlValue::text(rowText(key, "key_id"))});
+    }
+    cfg["model_mapping"] = mapping;
+    db.execute("UPDATE provider_account_settings SET models_json=?, config_json=? WHERE account_id=?",
+               {SqlValue::text(models), SqlValue::text(dumpJson(cfg)), SqlValue::text(id)});
+  }
+}
+
 } // namespace
 
 void applyMigrations(SqliteDb& db, const std::string& migrationsDir) {
@@ -202,6 +254,7 @@ void applyMigrations(SqliteDb& db, const std::string& migrationsDir) {
     db.execute("INSERT INTO schema_migrations(version, name, applied_at) VALUES(?, ?, ?)",
                {SqlValue::integer(m.version), SqlValue::text(m.name), SqlValue::text(nowIso())});
     if (m.version == 8) copyLegacyProviderData(db);
+    if (m.version == 10) migrateProviderModels(db);
   }
   // Also run the idempotent copy if migration 8 was already recorded (for
   // callers that upgrade legacy rows outside normal migration ordering).
