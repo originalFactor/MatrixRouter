@@ -43,6 +43,12 @@ bool containsString(const std::vector<std::string>& v, const std::string& s) {
   return std::find(v.begin(), v.end(), s) != v.end();
 }
 
+bool capabilityBool(const Json::Value& caps, const char* key, const char* alias, bool def) {
+  if (caps.isMember(key) && caps[key].isBool()) return caps[key].asBool();
+  if (alias && caps.isMember(alias) && caps[alias].isBool()) return caps[alias].asBool();
+  return def;
+}
+
 } // namespace
 
 Router::Router(SqliteDb& db, const Config& cfg) : db_(db), cfg_(cfg) {}
@@ -98,7 +104,8 @@ Json::Value Router::parseCapabilitiesJson(const std::string& json) {
 CapabilitySet Router::capabilitiesFromJson(const Json::Value& caps) {
   CapabilitySet c;
   if (!caps.isObject()) return c;
-  c.streaming = jsonBool(caps, "streaming", true);
+  // Accept both "streaming" (canonical) and legacy "stream" (seeds/frontend).
+  c.streaming = capabilityBool(caps, "streaming", "stream", true);
   c.tools = jsonBool(caps, "tools", true);
   c.jsonMode = jsonBool(caps, "json_mode", true);
   c.jsonSchema = jsonBool(caps, "json_schema", false);
@@ -230,127 +237,200 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
     }
   }
 
-  // 2. Load templates and active accounts/keys.
-  std::map<std::string, ProviderTemplate> templates;
-  for (const auto& t : store.listTemplates()) templates[t.id] = t;
-  const ProviderTemplate* defaultTpl = nullptr;
-  if (auto dit = templates.find("default"); dit != templates.end()) {
-    defaultTpl = &dit->second;
+  // 2. Resolve materialized effective configs from the cached catalog, then
+  //    filter by live key health / protocol health per request.
+  auto catalog = getProviderCatalog(db_, cfg_);
+  auto allKeys = store.listAllKeys();
+  std::map<std::string, ProviderKey> keyById;
+  std::map<std::string, std::vector<ProviderKey>> keysByAccount;
+  for (const auto& k : allKeys) {
+    keyById[k.id] = k;
+    keysByAccount[k.accountId].push_back(k);
   }
+  const std::string now = nowIso();
+  auto unavailable = store.listUnavailableProtocols(now);
+  const Protocol inboundWire = req.sourceProtocol;
 
-  std::string now = nowIso();
-  struct AccountEntry {
-    ProviderAccount account;
-    ProviderTemplate tpl;
-    CapabilitySet caps;
-    std::string upstreamModel;
-    std::vector<ProviderKey> keys;
-    Protocol proto = Protocol::OpenAIChat;
+  struct CandidateEntry {
+    Candidate cand;
+    uint64_t weight = 1;
+    int priority = 100;
+    bool direct = false;
+    int healthFailures = 0;
+    std::string createdAt;
   };
-  std::vector<AccountEntry> eligible;
+  std::vector<CandidateEntry> entries;
 
-  for (const auto& account : store.listAccounts()) {
+  for (const auto& account : catalog->accounts) {
     if (account.status != "active") continue;
     if (!allowedAccounts.empty() && !containsString(allowedAccounts, account.id)) continue;
     if (containsString(excludedAccounts, account.id)) continue;
-    auto tit = templates.find(account.templateId);
-    if (tit == templates.end()) continue;
-    const ProviderTemplate resolved = resolveTemplate(tit->second, defaultTpl);
-    const ProviderTemplate& tpl = resolved;
-    Protocol proto;
-    bool builtinProtocol = tryParseProtocolName(tpl.protocol, proto);
-    std::vector<std::string> pluginModels;
-    std::string pluginEndpointTemplate;
-    if (!builtinProtocol) {
-      if (pluginProtocolResolver_) {
-        Protocol wire;
-        if (pluginProtocolResolver_(tpl.protocol, wire, pluginModels, pluginEndpointTemplate)) {
-          proto = wire;
-          builtinProtocol = true;
+    auto kit = keysByAccount.find(account.id);
+    if (kit == keysByAccount.end()) continue;
+
+    for (const auto& freshKey : kit->second) {
+      if (freshKey.status != "active") continue;
+      if (!freshKey.cooldownUntil.empty() && freshKey.cooldownUntil > now) continue;
+      auto effIt = catalog->keys.find(freshKey.id);
+      if (effIt == catalog->keys.end()) continue;
+      const EffectiveProviderConfig& eff = effIt->second;
+      if (eff.baseUrls.empty()) continue; // provider must have a URL
+
+      Json::Value capsJson = Router::parseCapabilitiesJson(eff.materializedTemplate.capabilitiesJson);
+      CapabilitySet caps = Router::capabilitiesFromJson(capsJson);
+
+      struct ProtocolOption {
+        std::string choice;
+        Protocol wire = Protocol::OpenAIChat;
+        bool direct = false;
+        bool websocket = false;
+        std::vector<std::string> pluginModels;
+        std::string upstreamModel;
+      };
+      std::vector<ProtocolOption> usable;
+      std::string upstreamModel = req.model;
+
+      for (const auto& rawChoice : eff.protocols) {
+        std::string choice = canonicalProtocolChoice(rawChoice);
+        if (choice.empty()) continue;
+        auto uit = unavailable.find(freshKey.id);
+        if (uit != unavailable.end() && uit->second.count(choice)) continue;
+        bool direct = false;
+        Protocol wire = Protocol::OpenAIChat;
+        bool builtin = parseProtocolChoice(choice, wire);
+        direct = builtin && wire == inboundWire;
+        std::vector<std::string> pluginModels;
+        std::string endpointTemplate;
+        if (!builtin) {
+          if (!pluginProtocolResolver_) continue;
+          if (!pluginProtocolResolver_(choice, wire, pluginModels, endpointTemplate)) continue;
+          direct = (wire == inboundWire);
+        }
+        if (!allowedProtocols.empty()) {
+          bool allowed = containsString(allowedProtocols, choice) ||
+                         containsString(allowedProtocols, rawChoice) ||
+                         containsString(allowedProtocols, protocolChoiceForWire(wire)) ||
+                         containsString(allowedProtocols, protocolName(wire)) ||
+                         containsString(allowedProtocols, protocolWireNameForChoice(choice));
+          if (!allowed) continue;
+        }
+        if (!templateSupports(capsJson, req, wire, wsClient,
+                              cfg_.gateway.allow_ws_http_fallback)) {
+          continue;
+        }
+
+        // Model filter: effective key/provider models, with plugin-provided
+        // model list additive when the provider layer does not restrict.
+        std::string upstream;
+        bool allowed = false;
+        if (!eff.models.empty()) {
+          allowed = modelListAllows(eff.models, req.model, eff.modelMapping, upstream);
+        }
+        if (!allowed && !pluginModels.empty()) {
+          std::vector<ModelEntry> pm;
+          pm.reserve(pluginModels.size());
+          for (const auto& m : pluginModels) pm.push_back(ModelEntry{m, ""});
+          std::string up2;
+          if (modelListAllows(pm, req.model, eff.modelMapping, up2)) {
+            allowed = true;
+            upstream = up2;
+          }
+        }
+        if (!allowed && eff.models.empty() && pluginModels.empty()) {
+          allowed = modelListAllows({}, req.model, eff.modelMapping, upstream);
+        }
+        if (!allowed) continue;
+
+        ProtocolOption opt;
+        opt.choice = choice;
+        opt.wire = wire;
+        opt.direct = direct;
+        opt.websocket = wsClient && caps.websocket && wire == Protocol::OpenAIResponses;
+        opt.pluginModels = pluginModels;
+        opt.upstreamModel = upstream;
+        if (usable.empty()) upstreamModel = upstream;
+        usable.push_back(std::move(opt));
+      }
+      if (usable.empty()) continue;
+
+      size_t primaryIdx = 0;
+      for (size_t i = 0; i < usable.size(); ++i) {
+        if (usable[i].wire == inboundWire) {
+          primaryIdx = i;
+          break;
         }
       }
-      if (!builtinProtocol) continue;
-    }
-    if (!allowedProtocols.empty() && !containsString(allowedProtocols, tpl.protocol)) continue;
+      std::vector<ProtocolOption> ordered;
+      ordered.reserve(usable.size());
+      ordered.push_back(usable[primaryIdx]);
+      for (size_t i = 0; i < usable.size(); ++i) {
+        if (i != primaryIdx) ordered.push_back(usable[i]);
+      }
+      const ProtocolOption& primary = ordered.front();
 
-    Json::Value capsJson = parseCapabilitiesJson(tpl.capabilitiesJson);
-    CapabilitySet caps = capabilitiesFromJson(capsJson);
-    Json::Value mapping;
-    if (!tryParseJson(tpl.modelMappingJson, mapping) || !mapping.isObject()) {
-      mapping = Json::Value(Json::objectValue);
+      Candidate c;
+      c.tpl = eff.materializedTemplate;
+      c.tpl.baseUrl = eff.baseUrls.front();
+      c.tpl.authStyle = eff.authStyle;
+      c.tpl.protocol = primary.choice;
+      c.account = account;
+      c.key = freshKey;
+      c.upstreamModel = primary.upstreamModel.empty() ? upstreamModel : primary.upstreamModel;
+      c.protocol = primary.wire;
+      c.protocolId = primary.choice;
+      c.inboundProtocol = inboundWire;
+      c.directProtocol = (primary.wire == inboundWire);
+      for (const auto& o : ordered) {
+        c.protocolChoices.push_back(o.choice);
+        c.protocolWires.push_back(o.wire);
+      }
+      c.baseUrls = eff.baseUrls;
+      c.authStyle = eff.authStyle;
+      c.useWebSocket = primary.websocket;
+
+      CandidateEntry entry;
+      entry.weight = static_cast<uint64_t>(std::max(1, account.weight)) *
+                     static_cast<uint64_t>(std::max(1, freshKey.weight));
+      entry.priority = account.priority;
+      entry.direct = c.directProtocol;
+      entry.healthFailures = std::max(0, freshKey.consecutiveFailures);
+      entry.createdAt = account.createdAt;
+      entry.cand = std::move(c);
+      entries.push_back(std::move(entry));
     }
-    std::string upstreamModel = mapModelForTemplate(mapping, req.model);
-    if (!pluginModels.empty()) {
-      for (const auto& m : pluginModels) caps.models.push_back(m);
-    }
-    if (!caps.models.empty()) {
-      bool allowed = containsString(caps.models, req.model) ||
-                     containsString(caps.models, upstreamModel) || mapping.isMember(req.model);
-      if (!allowed) continue;
-    }
-    if (!templateSupports(capsJson, req, proto, wsClient, cfg_.gateway.allow_ws_http_fallback)) {
-      continue;
-    }
-    std::vector<ProviderKey> usableKeys;
-    for (const auto& k : store.listKeys(account.id)) {
-      if (k.status != "active") continue;
-      if (!k.cooldownUntil.empty() && k.cooldownUntil > now) continue;
-      usableKeys.push_back(k);
-    }
-    if (usableKeys.empty()) continue;
-    AccountEntry entry;
-    entry.account = account;
-    entry.tpl = tpl;
-    entry.caps = caps;
-    entry.upstreamModel = upstreamModel;
-    entry.keys = std::move(usableKeys);
-    entry.proto = proto;
-    eligible.push_back(std::move(entry));
   }
 
-  // 3. Order accounts by priority ascending; weighted shuffle within equal priority.
-  std::sort(eligible.begin(), eligible.end(),
-            [](const AccountEntry& a, const AccountEntry& b) {
-              if (a.account.priority != b.account.priority) {
-                return a.account.priority < b.account.priority;
-              }
-              return a.account.createdAt < b.account.createdAt;
-            });
-
-  std::vector<AccountEntry> ordered;
+  // 3. Sort key order:
+  //    (1) priority ascending (explicit intent; protocol preference never
+  //        overrides priority),
+  //    (2) direct outbound == inbound first,
+  //    (3) lower consecutive-failure health count first,
+  //    (4) weighted shuffle inside equal (priority, direct, health) groups by
+  //        account.weight * key.weight.
+  std::sort(entries.begin(), entries.end(), [](const CandidateEntry& a, const CandidateEntry& b) {
+    if (a.priority != b.priority) return a.priority < b.priority;
+    if (a.direct != b.direct) return a.direct > b.direct;
+    if (a.healthFailures != b.healthFailures) return a.healthFailures < b.healthFailures;
+    return a.createdAt < b.createdAt;
+  });
+  std::vector<CandidateEntry> orderedEntries;
   size_t i = 0;
-  while (i < eligible.size()) {
+  while (i < entries.size()) {
     size_t j = i;
-    while (j < eligible.size() &&
-           eligible[j].account.priority == eligible[i].account.priority) {
+    while (j < entries.size() && entries[j].priority == entries[i].priority &&
+           entries[j].direct == entries[i].direct &&
+           entries[j].healthFailures == entries[i].healthFailures) {
       ++j;
     }
-    std::vector<AccountEntry> group(eligible.begin() + static_cast<std::ptrdiff_t>(i),
-                                    eligible.begin() + static_cast<std::ptrdiff_t>(j));
-    auto shuffled = weightedShuffle(std::move(group), [](const AccountEntry& e) -> uint64_t {
-      return static_cast<uint64_t>(std::max(1, e.account.weight));
-    });
-    for (auto& e : shuffled) ordered.push_back(std::move(e));
+    std::vector<CandidateEntry> group(entries.begin() + static_cast<std::ptrdiff_t>(i),
+                                      entries.begin() + static_cast<std::ptrdiff_t>(j));
+    auto shuffled = weightedShuffle(std::move(group),
+                                    [](const CandidateEntry& e) -> uint64_t { return e.weight; });
+    for (auto& e : shuffled) orderedEntries.push_back(std::move(e));
     i = j;
   }
-
-  for (auto& entry : ordered) {
-    auto keys = weightedShuffle(std::move(entry.keys), [](const ProviderKey& k) -> uint64_t {
-      return static_cast<uint64_t>(std::max(1, k.weight));
-    });
-    Protocol proto = entry.proto;
-    bool useWs = wsClient && entry.caps.websocket && proto == Protocol::OpenAIResponses;
-    for (auto& key : keys) {
-      Candidate c;
-      c.tpl = entry.tpl;
-      c.account = entry.account;
-      c.key = std::move(key);
-      c.upstreamModel = entry.upstreamModel;
-      c.protocol = proto;
-      c.useWebSocket = useWs;
-      selection.candidates.push_back(std::move(c));
-    }
-  }
+  selection.candidates.reserve(orderedEntries.size());
+  for (auto& e : orderedEntries) selection.candidates.push_back(std::move(e.cand));
   return selection;
 }
 

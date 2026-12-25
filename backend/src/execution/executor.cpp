@@ -1,10 +1,12 @@
 #include "matrixrouter/execution/executor.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <optional>
 #include <sstream>
+#include <thread>
 
 #include "app/log.h"
 #include "matrixrouter/accounting/pricing.h"
@@ -18,6 +20,7 @@
 #include "matrixrouter/plugins/ir_json.h"
 #include "matrixrouter/plugins/redact.h"
 #include "matrixrouter/protocol/stream.h"
+#include "matrixrouter/provider/config.h"
 #include "matrixrouter/provider/store.h"
 #include "matrixrouter/routing/router.h"
 #include "matrixrouter/session/compaction.h"
@@ -301,8 +304,19 @@ std::string endpointPath(Protocol p) {
   return "/chat/completions";
 }
 
+std::string activeBaseUrl(const Candidate& cand, size_t baseIndex = 0) {
+  if (!cand.baseUrls.empty()) {
+    size_t idx = std::min(baseIndex, cand.baseUrls.size() - 1);
+    return trim(cand.baseUrls[idx]);
+  }
+  if (!trim(cand.tpl.baseUrl).empty()) return trim(cand.tpl.baseUrl);
+  return trim(cand.account.endpoint);
+}
+
 std::string buildUpstreamUrl(const Candidate& cand, bool webSocket) {
-  std::string base = trim(cand.account.endpoint.empty() ? cand.tpl.baseUrl : cand.account.endpoint);
+  std::string base =
+      activeBaseUrl(cand, cand.baseUrls.empty() ? 0 : std::min(cand.baseUrlIndex,
+                                                               cand.baseUrls.size() - 1));
   while (!base.empty() && base.back() == '/') base.pop_back();
   std::string path = endpointPath(cand.protocol);
   std::string url = base;
@@ -326,7 +340,8 @@ std::string joinEndpointUrl(const std::string& baseIn, const std::string& pathIn
   return base + path;
 }
 
-std::optional<Candidate> resolveProviderCandidate(SqliteDb& db, const MasterKey& masterKey,
+std::optional<Candidate> resolveProviderCandidate(SqliteDb& db, const Config& cfg,
+                                                  const MasterKey& masterKey,
                                                   const std::string& selectorRaw,
                                                   const std::string& requestedModel,
                                                   const std::string& now) {
@@ -345,57 +360,96 @@ std::optional<Candidate> resolveProviderCandidate(SqliteDb& db, const MasterKey&
   if (value.empty()) return std::nullopt;
 
   ProviderStore store(db);
-  auto accounts = store.listAccounts();
-  auto templates = store.listTemplates();
-  std::map<std::string, ProviderTemplate> byId;
-  for (const auto& t : templates) byId[t.id] = t;
-  const ProviderTemplate* defaultTpl = nullptr;
-  if (auto dit = byId.find("default"); dit != byId.end()) defaultTpl = &dit->second;
+  auto catalog = getProviderCatalog(db, cfg);
+  auto allKeys = store.listAllKeys();
+  std::map<std::string, std::vector<ProviderKey>> keysByAccount;
+  for (const auto& k : allKeys) keysByAccount[k.accountId].push_back(k);
 
-  for (const auto& account : accounts) {
+  for (const auto& account : catalog->accounts) {
     if (account.status != "active") continue;
-    auto tit = byId.find(account.templateId);
-    if (tit == byId.end()) continue;
-    ProviderTemplate resolved = Router::resolveTemplate(tit->second, defaultTpl);
     bool match = false;
     if (accountOnly) {
       match = account.id == value;
-    } else if (templateOnly) {
-      match = resolved.id == value || resolved.name == value;
     } else {
-      match = account.id == value || resolved.id == value || resolved.name == value ||
-              account.name == value;
+      std::vector<std::string> templateIds = account.templateIds;
+      if (templateIds.empty() && !account.templateId.empty())
+        templateIds.push_back(account.templateId);
+      bool templateMatch = false;
+      for (const auto& tid : templateIds) {
+        if (tid == value) {
+          templateMatch = true;
+          break;
+        }
+        auto tit = catalog->templates.find(tid);
+        if (tit != catalog->templates.end() && tit->second.name == value) {
+          templateMatch = true;
+          break;
+        }
+      }
+      if (templateOnly) match = templateMatch;
+      else match = account.id == value || account.name == value || templateMatch;
     }
     if (!match) continue;
-    Protocol proto;
-    if (!tryParseProtocolName(resolved.protocol, proto)) continue;
-    ProviderKey chosenKey;
-    bool foundKey = false;
-    for (const auto& k : store.listKeys(account.id)) {
+    auto kit = keysByAccount.find(account.id);
+    if (kit == keysByAccount.end()) continue;
+    for (const auto& k : kit->second) {
       if (k.status != "active") continue;
       if (!k.cooldownUntil.empty() && k.cooldownUntil > now) continue;
-      chosenKey = k;
-      foundKey = true;
-      break;
+      auto effIt = catalog->keys.find(k.id);
+      if (effIt == catalog->keys.end()) continue;
+      const EffectiveProviderConfig& eff = effIt->second;
+      if (eff.baseUrls.empty()) continue;
+      // Prefer a Responses protocol for compaction endpoint targets; otherwise
+      // use the first parseable effective protocol.
+      size_t chosenIdx = eff.protocols.size();
+      for (size_t i = 0; i < eff.protocols.size(); ++i) {
+        Protocol wire;
+        if (parseProtocolChoice(eff.protocols[i], wire) && wire == Protocol::OpenAIResponses) {
+          chosenIdx = i;
+          break;
+        }
+      }
+      if (chosenIdx == eff.protocols.size()) {
+        for (size_t i = 0; i < eff.protocols.size(); ++i) {
+          Protocol wire;
+          if (parseProtocolChoice(eff.protocols[i], wire)) {
+            chosenIdx = i;
+            break;
+          }
+        }
+      }
+      if (chosenIdx == eff.protocols.size()) continue;
+      Protocol proto = Protocol::OpenAIChat;
+      parseProtocolChoice(eff.protocols[chosenIdx], proto);
+      try {
+        (void)masterKey.decrypt(k.keyCiphertext);
+      } catch (...) {
+        continue;
+      }
+      Candidate c;
+      c.tpl = eff.materializedTemplate;
+      c.tpl.baseUrl = eff.baseUrls.front();
+      c.tpl.authStyle = eff.authStyle;
+      c.tpl.protocol = eff.protocols[chosenIdx];
+      c.account = account;
+      c.key = k;
+      c.upstreamModel = mapModelForTemplate(eff.modelMapping, requestedModel);
+      c.protocol = proto;
+      c.protocolId = eff.protocols[chosenIdx];
+      c.inboundProtocol = proto;
+      c.directProtocol = true;
+      c.protocolChoices = eff.protocols;
+      for (const auto& choice : eff.protocols) {
+        Protocol wire = Protocol::OpenAIChat;
+        if (!parseProtocolChoice(choice, wire)) continue;
+        c.protocolWires.push_back(wire);
+      }
+      if (c.protocolWires.empty()) c.protocolWires.push_back(proto);
+      c.baseUrls = eff.baseUrls;
+      c.authStyle = eff.authStyle;
+      c.useWebSocket = false;
+      return c;
     }
-    if (!foundKey) continue;
-    try {
-      (void)masterKey.decrypt(chosenKey.keyCiphertext);
-    } catch (...) {
-      continue;
-    }
-    Json::Value mapping;
-    if (!tryParseJson(resolved.modelMappingJson, mapping) || !mapping.isObject()) {
-      mapping = Json::Value(Json::objectValue);
-    }
-    Candidate c;
-    c.tpl = resolved;
-    c.account = account;
-    c.key = chosenKey;
-    c.upstreamModel = mapModelForTemplate(mapping, requestedModel);
-    c.protocol = proto;
-    c.useWebSocket = false;
-    return c;
   }
   return std::nullopt;
 }
@@ -450,7 +504,8 @@ std::optional<Json::Value> postJsonUpstream(const Config& cfg, const Candidate& 
   std::map<std::string, std::string> headers;
   headers["Content-Type"] = "application/json";
   headers["Accept"] = "application/json";
-  if (cand.tpl.authStyle == "x-api-key") {
+  const std::string authStyle = cand.authStyle.empty() ? cand.tpl.authStyle : cand.authStyle;
+  if (authStyle == "x-api-key") {
     headers["x-api-key"] = secret;
   } else {
     headers["Authorization"] = "Bearer " + secret;
@@ -725,39 +780,7 @@ std::string GatewayExecutor::createSessionForUser(const std::string& userId, Pro
 }
 
 std::vector<std::string> GatewayExecutor::listModels() {
-  ProviderStore providers(db_);
-  std::vector<std::string> models;
-  const auto allTemplates = providers.listTemplates();
-  const ProviderTemplate* defaultTpl = nullptr;
-  for (const auto& t : allTemplates) {
-    if (t.id == "default") {
-      defaultTpl = &t;
-      break;
-    }
-  }
-  for (const auto& raw : allTemplates) {
-    const ProviderTemplate resolved = Router::resolveTemplate(raw, defaultTpl);
-    Json::Value caps = Router::parseCapabilitiesJson(resolved.capabilitiesJson);
-    if (caps["models"].isArray()) {
-      for (const auto& m : caps["models"]) {
-        if (m.isString() && !m.asString().empty()) models.push_back(m.asString());
-      }
-    }
-    Json::Value mapping;
-    if (tryParseJson(resolved.modelMappingJson, mapping) && mapping.isObject()) {
-      for (const auto& name : mapping.getMemberNames()) {
-        if (mapping[name].isString() && !mapping[name].asString().empty()) {
-          models.push_back(name);
-          models.push_back(mapping[name].asString());
-        } else {
-          models.push_back(name);
-        }
-      }
-    }
-  }
-  std::sort(models.begin(), models.end());
-  models.erase(std::unique(models.begin(), models.end()), models.end());
-  return models;
+  return listVisibleProviderModels(db_, cfg_);
 }
 
 bool GatewayExecutor::acquireSlot(const std::string& userId, int maxConcurrent) {
@@ -923,15 +946,14 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
     try {
       std::optional<Candidate> target;
       if (!trim(ccfg.compact_endpoint_provider).empty()) {
-        target = resolveProviderCandidate(db_, masterKey_, ccfg.compact_endpoint_provider,
+        target = resolveProviderCandidate(db_, cfg_, masterKey_, ccfg.compact_endpoint_provider,
                                           requestTemplate.model, nowIso());
       } else if (primary) {
         target = *primary;
       }
       if (!target || target->protocol != Protocol::OpenAIResponses) return std::nullopt;
       std::string secret = masterKey_.decrypt(target->key.keyCiphertext);
-      std::string base = trim(target->account.endpoint.empty() ? target->tpl.baseUrl
-                                                               : target->account.endpoint);
+      std::string base = activeBaseUrl(*target);
       std::string url = joinEndpointUrl(base, ccfg.compact_endpoint_path);
       Json::Value body =
           buildResponsesCompactionBody(requestTemplate, segment, target->upstreamModel, false);
@@ -1439,7 +1461,10 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       std::vector<Candidate> filtered;
       for (auto& c : selection.candidates) {
         if (!req.forceAccountId.empty() && c.account.id != req.forceAccountId) continue;
-        if (!req.forceTemplateId.empty() && c.tpl.id != req.forceTemplateId) continue;
+        if (!req.forceTemplateId.empty() && c.tpl.id != req.forceTemplateId &&
+            std::find(c.account.templateIds.begin(), c.account.templateIds.end(),
+                      req.forceTemplateId) == c.account.templateIds.end())
+          continue;
         filtered.push_back(std::move(c));
       }
       selection.candidates = std::move(filtered);
@@ -1473,13 +1498,12 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       CompactionConfig ccfg =
           settingsStore.getCompactionConfig(cfg_.session.compaction);
       const Candidate& primaryCand = selection.candidates.front();
-      Json::Value tplCaps = Router::parseCapabilitiesJson(primaryCand.tpl.capabilitiesJson);
-      Json::Value acctCfg(Json::objectValue);
-      if (!tryParseJson(primaryCand.account.nonsecretConfigJson, acctCfg) ||
-          !acctCfg.isObject()) {
-        acctCfg = Json::Value(Json::objectValue);
+      Json::Value effCfg(Json::objectValue);
+      if (!tryParseJson(primaryCand.tpl.configJson, effCfg) || !effCfg.isObject()) {
+        effCfg = Json::Value(Json::objectValue);
       }
-      applyCompactionOverrides(ccfg, tplCaps, acctCfg);
+      applyEffectiveCompactionConfig(ccfg, effCfg);
+      Json::Value tplCaps = Router::parseCapabilitiesJson(primaryCand.tpl.capabilitiesJson);
       CapabilitySet primaryCaps = Router::capabilitiesFromJson(tplCaps);
       // Levels a/b are only enabled when the current upstream is Responses and
       // the template explicitly declares native_compaction support.
@@ -1548,11 +1572,65 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
     topts.insecureSkipTlsVerify = cfg_.insecure_skip_tls_verify;
 
     std::vector<Candidate> remaining = selection.candidates;
-    const int maxAttempts = std::max(1, selection.policy.maxAttempts);
+    int maxAttempts = std::max(1, selection.policy.maxAttempts);
+    if (!selection.hasExplicitPolicy && !remaining.empty()) {
+      Json::Value frontCfg;
+      if (tryParseJson(remaining.front().tpl.configJson, frontCfg) && frontCfg.isObject() &&
+          frontCfg["retry"].isObject() && frontCfg["retry"]["max_attempts"].isIntegral()) {
+        int retryMax = static_cast<int>(frontCfg["retry"]["max_attempts"].asInt64());
+        if (retryMax >= 1 && retryMax <= 20) maxAttempts = retryMax;
+      }
+    }
     std::string previousErrorCategory;
     int attemptNo = 0;
+    std::vector<Candidate> retryQueue;
+    const int64_t globalRequestDeadlineMs = requestDeadlineMs;
 
-    while (!remaining.empty() && attemptNo < maxAttempts) {
+    auto applyProtocolChoice = [&](Candidate& c, size_t idx) {
+      if (idx < c.protocolChoices.size()) c.protocolId = c.protocolChoices[idx];
+      if (idx < c.protocolWires.size()) c.protocol = c.protocolWires[idx];
+      CapabilitySet caps = Router::capabilitiesFromJson(
+          Router::parseCapabilitiesJson(c.tpl.capabilitiesJson));
+      c.useWebSocket = req.wsFrames && caps.websocket && c.protocol == Protocol::OpenAIResponses;
+    };
+    auto enqueueBaseUrlFallback = [&](const Candidate& c) -> bool {
+      if (c.baseUrlIndex + 1 >= c.baseUrls.size()) return false;
+      Candidate next = c;
+      next.baseUrlIndex = c.baseUrlIndex + 1;
+      retryQueue.insert(retryQueue.begin(), std::move(next));
+      return true;
+    };
+    auto enqueueProtocolFallback = [&](const Candidate& c) -> bool {
+      if (c.protocolChoiceIndex + 1 >= c.protocolChoices.size()) return false;
+      Candidate next = c;
+      next.protocolChoiceIndex = c.protocolChoiceIndex + 1;
+      next.baseUrlIndex = 0;
+      applyProtocolChoice(next, next.protocolChoiceIndex);
+      retryQueue.insert(retryQueue.begin(), std::move(next));
+      return true;
+    };
+    auto retryBackoffMsFor = [&](const Candidate& c) -> int {
+      int backoff = cfg_.gateway.retry_backoff_ms;
+      double mult = cfg_.gateway.retry_backoff_multiplier;
+      int cap = cfg_.gateway.retry_max_backoff_ms;
+      Json::Value effCfg;
+      if (tryParseJson(c.tpl.configJson, effCfg) && effCfg.isObject() &&
+          effCfg["retry"].isObject()) {
+        const auto& r = effCfg["retry"];
+        if (r["backoff_ms"].isIntegral()) backoff = static_cast<int>(r["backoff_ms"].asInt64());
+        if (r["backoff_multiplier"].isNumeric())
+          mult = r["backoff_multiplier"].asDouble();
+        if (r["max_backoff_ms"].isIntegral())
+          cap = static_cast<int>(r["max_backoff_ms"].asInt64());
+      }
+      if (backoff <= 0) return 0;
+      double delay = static_cast<double>(backoff);
+      for (int i = 1; i < attemptNo; ++i) delay *= mult;
+      if (cap > 0 && delay > cap) delay = cap;
+      return static_cast<int>(std::min<double>(delay, 600000.0));
+    };
+
+    while ((!remaining.empty() || !retryQueue.empty()) && attemptNo < maxAttempts) {
       if (shuttingDown_.load()) {
         failPreCommit(503, "shutting_down", "Gateway is shutting down", "shutting_down");
         return;
@@ -1563,34 +1641,77 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       }
       attemptNo++;
 
-      // Plugin on_upstream_select over remaining candidates.
-      std::vector<PluginCandidateView> views;
-      views.reserve(remaining.size());
-      for (const auto& c : remaining) {
-        PluginCandidateView v;
-        v.accountId = c.account.id;
-        v.templateId = c.tpl.id;
-        v.protocol = protocolName(c.protocol);
-        v.model = c.upstreamModel;
-        v.priority = c.account.priority;
-        v.weight = static_cast<uint32_t>(std::max(1, c.account.weight));
-        views.push_back(std::move(v));
+      Candidate cand;
+      if (!retryQueue.empty()) {
+        cand = retryQueue.front();
+        retryQueue.erase(retryQueue.begin());
+      } else {
+        // Plugin on_upstream_select over remaining candidates.
+        std::vector<PluginCandidateView> views;
+        views.reserve(remaining.size());
+        for (const auto& c : remaining) {
+          PluginCandidateView v;
+          v.accountId = c.account.id;
+          v.templateId = c.tpl.id;
+          v.protocol = protocolName(c.protocol);
+          v.model = c.upstreamModel;
+          v.priority = c.account.priority;
+          v.weight = static_cast<uint32_t>(std::max(1, c.account.weight));
+          views.push_back(std::move(v));
+        }
+        uint32_t selected = 0;
+        PluginDecision selDecision = plugins_.onUpstreamSelect(
+            pstate, requestId, selection.policy.id, previousErrorCategory, views,
+            static_cast<uint32_t>(attemptNo), selected);
+        if (selDecision.abort) {
+          std::string code = selDecision.errorCode.empty() ? "plugin_error" : selDecision.errorCode;
+          std::string message = selDecision.errorMessage.empty()
+                                    ? "Upstream selection rejected by plugin"
+                                    : selDecision.errorMessage;
+          failPreCommit(503, "plugin_error", message, code);
+          return;
+        }
+        if (selected >= remaining.size()) selected = 0;
+        cand = remaining[selected];
+        remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(selected));
       }
-      uint32_t selected = 0;
-      PluginDecision selDecision = plugins_.onUpstreamSelect(
-          pstate, requestId, selection.policy.id, previousErrorCategory, views,
-          static_cast<uint32_t>(attemptNo), selected);
-      if (selDecision.abort) {
-        std::string code = selDecision.errorCode.empty() ? "plugin_error" : selDecision.errorCode;
-        std::string message = selDecision.errorMessage.empty()
-                                  ? "Upstream selection rejected by plugin"
-                                  : selDecision.errorMessage;
-        failPreCommit(503, "plugin_error", message, code);
-        return;
+      // Apply effective per-candidate timeouts (global < templates < provider <
+      // key) without extending the request-wide deadline.
+      int candConnectMs = cfg_.gateway.connect_timeout_ms;
+      int candTtftMs = cfg_.gateway.ttft_timeout_ms;
+      int candIdleMs = cfg_.gateway.idle_timeout_ms;
+      {
+        Json::Value effCfg;
+        if (tryParseJson(cand.tpl.configJson, effCfg) && effCfg.isObject() &&
+            effCfg["timeouts"].isObject()) {
+          const auto& t = effCfg["timeouts"];
+          if (t["connect_ms"].isIntegral() && t["connect_ms"].asInt64() > 0)
+            candConnectMs = static_cast<int>(t["connect_ms"].asInt64());
+          if (t["ttft_ms"].isIntegral() && t["ttft_ms"].asInt64() > 0)
+            candTtftMs = static_cast<int>(t["ttft_ms"].asInt64());
+          if (t["idle_ms"].isIntegral() && t["idle_ms"].asInt64() > 0)
+            candIdleMs = static_cast<int>(t["idle_ms"].asInt64());
+          if (t["total_ms"].isIntegral()) {
+            int totalMs = static_cast<int>(t["total_ms"].asInt64());
+            if (totalMs > 0) {
+              requestDeadlineMs =
+                  std::min(globalRequestDeadlineMs, nowMs() + static_cast<int64_t>(totalMs));
+            } else {
+              requestDeadlineMs = globalRequestDeadlineMs;
+            }
+          } else {
+            requestDeadlineMs = globalRequestDeadlineMs;
+          }
+        } else {
+          requestDeadlineMs = globalRequestDeadlineMs;
+        }
       }
-      if (selected >= remaining.size()) selected = 0;
-      Candidate cand = remaining[selected];
-      remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(selected));
+      topts.connectTimeoutMs = candConnectMs;
+      topts.idleTimeoutMs =
+          req.timeoutMs > 0 ? std::min(candIdleMs, requestTimeoutMs) : candIdleMs;
+      ttftDeadlineMs =
+          nowMs() + std::min<int64_t>(candTtftMs, std::max<int64_t>(0, requestDeadlineMs - nowMs()));
+      applyProtocolChoice(cand, cand.protocolChoiceIndex);
 
       const std::string upProto = protocolName(cand.protocol);
 
@@ -1634,7 +1755,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       std::map<std::string, std::string> upHeaders;
       upHeaders["Content-Type"] = "application/json";
       upHeaders["Accept"] = "text/event-stream";
-      if (cand.tpl.authStyle == "x-api-key") {
+      if ((cand.authStyle.empty() ? cand.tpl.authStyle : cand.authStyle) == "x-api-key") {
         upHeaders["x-api-key"] = secret;
       } else {
         upHeaders["Authorization"] = "Bearer " + secret;
@@ -1677,6 +1798,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       // UpstreamRequest middleware phase (after encode + header assembly,
       // before the connection is opened): plugins may patch endpoint/method/
       // body/headers or short-circuit the request.
+      const std::string activeBase =
+          activeBaseUrl(cand, cand.baseUrls.empty() ? 0 : cand.baseUrlIndex);
       std::string upstreamUrl = buildUpstreamUrl(cand, cand.useWebSocket);
       std::string upstreamMethod = "POST";
       std::string upstreamBodyOverride;
@@ -1687,7 +1810,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       std::optional<PluginProviderDef> pluginProviderOpt;
       std::optional<PluginProviderDef> customProviderOpt;
       for (const auto& def : plugins_.listProviderDefs()) {
-        if (def.id != cand.tpl.protocol) continue;
+        if (def.id != cand.protocolId) continue;
         if (def.customProtocol) customProviderOpt = def;
         else pluginProviderOpt = def;
       }
@@ -1703,8 +1826,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         reqCtx["protocol"] = protoName;
         reqCtx["accountId"] = cand.account.id;
         reqCtx["templateId"] = cand.tpl.id;
-        reqCtx["baseUrl"] = redactUrlCredentials(cand.tpl.baseUrl);
-        reqCtx["endpoint"] = redactUrlCredentials(cand.account.endpoint);
+        reqCtx["baseUrl"] = redactUrlCredentials(activeBase);
+        reqCtx["endpoint"] = redactUrlCredentials(activeBase);
         Json::Value irReqJson = irRequestSummaryToJson(effectiveReq);
         irReqJson["upstream_model"] = cand.upstreamModel;
         Json::Value built;
@@ -1752,8 +1875,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       }
       if (pluginProvider) {
         if (!pluginProvider->endpointTemplate.empty()) {
-          std::string base = trim(cand.account.endpoint.empty() ? cand.tpl.baseUrl
-                                                                 : cand.account.endpoint);
+          std::string base = trim(activeBase);
           while (!base.empty() && base.back() == '/') base.pop_back();
           std::string path = pluginProvider->endpointTemplate;
           std::string tmpl = path;
@@ -1786,7 +1908,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         trCtx["accountId"] = cand.account.id;
         trCtx["templateId"] = cand.tpl.id;
         trCtx["endpoint"] = redactUrlCredentials(upstreamUrl);
-        trCtx["baseUrl"] = redactUrlCredentials(cand.tpl.baseUrl);
+        trCtx["baseUrl"] = redactUrlCredentials(activeBase);
         Json::Value irJson(Json::objectValue);
         irJson["model"] = cand.upstreamModel;
         irJson["messages"] = dumpJson(upBody);
@@ -1828,8 +1950,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       // only target the provider's configured origin: the request carries the
       // account credential, so a plugin must not redirect it elsewhere.
       if (pluginProvider || customProvider) {
-        std::string anchorUrl = trim(cand.account.endpoint.empty() ? cand.tpl.baseUrl
-                                                                   : cand.account.endpoint);
+        std::string anchorUrl = trim(activeBase);
         std::string as, ah, ap, ae, us, uh, up, ue;
         int aport = 0, uport = 0;
         auto normalizeScheme = [](std::string sc) {
@@ -1860,8 +1981,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         upCtx.templateId = cand.tpl.id;
         upCtx.providerProtocol = upProto;
         upCtx.providerModel = cand.upstreamModel;
-        upCtx.endpoint = cand.account.endpoint;
-        upCtx.baseUrl = cand.tpl.baseUrl;
+        upCtx.endpoint = activeBase;
+        upCtx.baseUrl = activeBase;
         Json::Value payload(Json::objectValue);
         payload["method"] = upstreamMethod;
         payload["url"] = redactUrlCredentials(upstreamUrl);
@@ -2020,15 +2141,20 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         std::string ec, em;
         int64_t remMs = requestDeadlineMs - nowMs();
         int hsTimeout = static_cast<int>(
-            std::min<int64_t>(cfg_.gateway.ttft_timeout_ms, std::max<int64_t>(500, remMs)));
+            std::min<int64_t>(candTtftMs, std::max<int64_t>(500, remMs)));
         if (!conn->upgradeWebSocket(ureq, ec, em, hsTimeout)) {
           bool cancelledByClient = ec == "cancelled" || (req.clientAlive && !req.clientAlive());
-          bool canRetry = !cancelledByClient && nowMs() < requestDeadlineMs && !remaining.empty() &&
+          bool canRetry = !cancelledByClient && nowMs() < requestDeadlineMs &&
                           attemptNo < maxAttempts;
           if (canRetry) {
-            requestStore.finishAttempt(attemptId, "network_error", 0, ec, em, false);
-            previousErrorCategory = ec;
-            continue;
+            bool variant = enqueueBaseUrlFallback(cand) || enqueueProtocolFallback(cand);
+            if (variant || !remaining.empty() || !retryQueue.empty()) {
+              requestStore.finishAttempt(attemptId, "network_error", 0, ec, em, false);
+              previousErrorCategory = ec;
+              int delay = retryBackoffMsFor(cand);
+              if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+              continue;
+            }
           }
           if (cancelledByClient) {
             requestStore.finishAttempt(attemptId, "cancelled", 0, "cancelled", "client closed",
@@ -2087,18 +2213,22 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         bool sentBody = false;
         int64_t remMs = requestDeadlineMs - nowMs();
         int headTimeout = static_cast<int>(
-            std::min<int64_t>(cfg_.gateway.ttft_timeout_ms, std::max<int64_t>(200, remMs)));
+            std::min<int64_t>(candTtftMs, std::max<int64_t>(200, remMs)));
         if (!conn->openHttp(ureq, ec, em, sentBody, headTimeout, requestDeadlineSteadyMs)) {
           bool cancelledByClient = ec == "cancelled" || (req.clientAlive && !req.clientAlive());
           bool canRetry = !cancelledByClient && !sentBody &&
                           (ec == "connect" || ec == "tls" || ec == "network" ||
                            ec == "timeout") &&
-                          nowMs() < requestDeadlineMs && !remaining.empty() &&
-                          attemptNo < maxAttempts;
+                          nowMs() < requestDeadlineMs && attemptNo < maxAttempts;
           if (canRetry) {
-            requestStore.finishAttempt(attemptId, "network_error", 0, ec, em, false);
-            previousErrorCategory = ec;
-            continue;
+            bool variant = enqueueBaseUrlFallback(cand) || enqueueProtocolFallback(cand);
+            if (variant || !remaining.empty() || !retryQueue.empty()) {
+              requestStore.finishAttempt(attemptId, "network_error", 0, ec, em, false);
+              previousErrorCategory = ec;
+              int delay = retryBackoffMsFor(cand);
+              if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+              continue;
+            }
           }
           if (cancelledByClient) {
             requestStore.finishAttempt(attemptId, "cancelled", 0, "cancelled", "client closed",
@@ -2136,22 +2266,44 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
             providerMsg = "Upstream provider returned HTTP " + std::to_string(httpStatus);
           }
           std::string cat = categoryForHttpStatus(httpStatus);
-          bool retryable = httpStatusRetryable(httpStatus) && !remaining.empty() &&
-                           attemptNo < maxAttempts && nowMs() < requestDeadlineMs;
+          bool protocolLevelFailure = (httpStatus == 404 || httpStatus == 405);
+          bool authFailure = (httpStatus == 401 || httpStatus == 403);
           requestStore.finishAttempt(attemptId, "http_error", httpStatus, cat, providerMsg,
                                      false);
-          bool authFailure = (httpStatus == 401 || httpStatus == 403);
-          if (authFailure || httpStatus == 404 || httpStatus == 408 || httpStatus == 429 ||
-              httpStatus >= 500) {
-            std::string cooldown;
-            if (!authFailure && httpStatus != 404) cooldown = keyCooldown(httpStatus);
-            ProviderStore(db_).markKeyFailure(
-                cand.key.id, cat + " HTTP " + std::to_string(httpStatus), authFailure,
-                cfg_.gateway.key_max_consecutive_failures, cooldown);
-          }
-          if (retryable) {
-            previousErrorCategory = cat;
-            continue;
+          if (protocolLevelFailure) {
+            // Protocol-level failure (missing endpoint / method): isolate the
+            // key+protocol with a TTL probe window; never blacklist the key.
+            ProviderStore(db_).markKeyProtocolFailure(
+                cand.key.id, cand.protocolId,
+                "protocol HTTP " + std::to_string(httpStatus) + ": " + providerMsg,
+                cfg_.gateway.protocol_failure_ttl_seconds);
+            previousErrorCategory = "protocol_unavailable";
+            bool canContinue =
+                attemptNo < maxAttempts && nowMs() < requestDeadlineMs;
+            bool variant = false;
+            if (canContinue) variant = enqueueProtocolFallback(cand);
+            if (canContinue && (variant || !remaining.empty() || !retryQueue.empty())) {
+              int delay = retryBackoffMsFor(cand);
+              if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+              continue;
+            }
+          } else {
+            if (authFailure || httpStatus == 408 || httpStatus == 429 || httpStatus >= 500) {
+              std::string cooldown;
+              if (!authFailure) cooldown = keyCooldown(httpStatus);
+              ProviderStore(db_).markKeyFailure(
+                  cand.key.id, cat + " HTTP " + std::to_string(httpStatus), authFailure,
+                  cfg_.gateway.key_max_consecutive_failures, cooldown);
+            }
+            bool retryable = httpStatusRetryable(httpStatus) && attemptNo < maxAttempts &&
+                             nowMs() < requestDeadlineMs &&
+                             (!remaining.empty() || !retryQueue.empty());
+            if (retryable) {
+              previousErrorCategory = cat;
+              int delay = retryBackoffMsFor(cand);
+              if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+              continue;
+            }
           }
           int clientStatus = 502;
           std::string code = "upstream_error";
@@ -2205,7 +2357,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         std::string rerr;
         int64_t remMs = requestDeadlineMs - nowMs();
         int readTimeout = static_cast<int>(
-            std::min<int64_t>(cfg_.gateway.idle_timeout_ms, std::max<int64_t>(1000, remMs)));
+            std::min<int64_t>(candIdleMs, std::max<int64_t>(1000, remMs)));
         ReadResult rr =
             conn->readAll(body, cfg_.gateway.max_upstream_response_bytes, readTimeout, rerr);
         if (rr != ReadResult::Eof) {
@@ -2507,7 +2659,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
             conn->cancel();
             break;
           }
-          if (nowMs() - lastDataMs > cfg_.gateway.idle_timeout_ms) {
+          if (nowMs() - lastDataMs > candIdleMs) {
             upstreamErrorCode = "timeout";
             upstreamErrorMessage = "Upstream stream idle timeout exceeded";
             conn->cancel();
@@ -2515,7 +2667,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           }
           int64_t slice = std::min<int64_t>(
               {250, std::max<int64_t>(1, requestDeadlineMs - nowMs()),
-               static_cast<int64_t>(cfg_.gateway.idle_timeout_ms)});
+               static_cast<int64_t>(candIdleMs)});
           if (slice < 1) slice = 1;
           std::vector<IREvent> events;
           ReadResult rr = ReadResult::Timeout;
@@ -2605,7 +2757,11 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         irResp.usage = lastMerged.usage;
         if (wsUpstream) conn->sendWebSocketClose();
         requestStore.finishAttempt(attemptId, "succeeded", httpStatus, "", "", true);
-        ProviderStore(db_).markKeySuccess(cand.key.id);
+        {
+          ProviderStore ps(db_);
+          ps.markKeySuccess(cand.key.id);
+          ps.markKeyProtocolSuccess(cand.key.id, cand.protocolId);
+        }
         SettlementInput si;
         si.requestStatus = "succeeded";
         si.finishReason = irResp.finishReason;
@@ -2840,12 +2996,12 @@ GatewayExecutor::ManualCompactionResult GatewayExecutor::compactSessionManually(
   }
   bool responsesLevelsAllowed = false;
   if (primary) {
-    Json::Value tplCaps = Router::parseCapabilitiesJson(primary->tpl.capabilitiesJson);
-    Json::Value acctCfg(Json::objectValue);
-    if (!tryParseJson(primary->account.nonsecretConfigJson, acctCfg) || !acctCfg.isObject()) {
-      acctCfg = Json::Value(Json::objectValue);
+    Json::Value effCfg(Json::objectValue);
+    if (!tryParseJson(primary->tpl.configJson, effCfg) || !effCfg.isObject()) {
+      effCfg = Json::Value(Json::objectValue);
     }
-    applyCompactionOverrides(ccfg, tplCaps, acctCfg);
+    applyEffectiveCompactionConfig(ccfg, effCfg);
+    Json::Value tplCaps = Router::parseCapabilitiesJson(primary->tpl.capabilitiesJson);
     CapabilitySet caps = Router::capabilitiesFromJson(tplCaps);
     responsesLevelsAllowed =
         primary->protocol == Protocol::OpenAIResponses && caps.nativeCompaction;

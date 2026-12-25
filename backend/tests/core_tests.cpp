@@ -1,4 +1,5 @@
 // Backend unit and integration tests (no network listeners required).
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -47,6 +48,7 @@
 #include "matrixrouter/protocol/protocol.h"
 #include "matrixrouter/protocol/sse.h"
 #include "matrixrouter/protocol/stream.h"
+#include "matrixrouter/provider/config.h"
 #include "matrixrouter/provider/store.h"
 #include "matrixrouter/routing/router.h"
 #include "matrixrouter/session/compaction.h"
@@ -6164,6 +6166,572 @@ void testCompaction() {
   }
 }
 
+IRItem testProviderMessage(const std::string& text) {
+  IRItem msg;
+  msg.type = IRItemType::Message;
+  msg.role = "user";
+  IRPart part;
+  part.type = "text";
+  part.text = text;
+  msg.parts.push_back(part);
+  return msg;
+}
+
+void testProviderDeepMergeAndCapabilities() {
+  Json::Value base = parseJson(
+      R"({"headers":{"a":"1","b":"1"},"capabilities":{"tools":true},"list":[1,2],)"
+      R"("scalar":"x","nested":{"k":1,"keep":2}})");
+  Json::Value overlay = parseJson(
+      R"({"headers":{"b":"2"},"capabilities":{"vision":true},"list":[3],)"
+      R"("scalar":"y","nested":{"k":9}})");
+  Json::Value merged = deepMergeJson(base, overlay);
+  CHECK_EQ(merged["headers"]["a"].asString(), std::string("1"));
+  CHECK_EQ(merged["headers"]["b"].asString(), std::string("2"));
+  CHECK(merged["capabilities"]["tools"].asBool());
+  CHECK(merged["capabilities"]["vision"].asBool());
+  CHECK_EQ(merged["list"].size(), static_cast<Json::UInt>(1));
+  CHECK_EQ(merged["list"][0].asInt(), 3);
+  CHECK_EQ(merged["scalar"].asString(), std::string("y"));
+  CHECK_EQ(merged["nested"]["k"].asInt(), 9);
+  CHECK_EQ(merged["nested"]["keep"].asInt(), 2);
+
+  // stream / streaming alias regression: disabling streaming must take effect.
+  CapabilitySet sFalse = Router::capabilitiesFromJson(parseJson(R"({"stream":false})"));
+  CHECK(!sFalse.streaming);
+  CapabilitySet sTrue = Router::capabilitiesFromJson(parseJson(R"({"stream":true})"));
+  CHECK(sTrue.streaming);
+  CapabilitySet stFalse = Router::capabilitiesFromJson(parseJson(R"({"streaming":false})"));
+  CHECK(!stFalse.streaming);
+  CapabilitySet both = Router::capabilitiesFromJson(
+      parseJson(R"({"streaming":true,"stream":false})"));
+  CHECK(both.streaming);
+
+  IRRequest req;
+  req.model = "m";
+  req.stream = true;
+  Json::Value caps = parseJson(R"({"stream":false,"tools":true})");
+  CHECK(!Router::templateSupports(caps, req, Protocol::OpenAIChat, false, true));
+  req.stream = false;
+  CHECK(Router::templateSupports(caps, req, Protocol::OpenAIChat, false, true));
+
+  // Model entries accept strings and alias objects.
+  Json::Value entriesJson =
+      parseJson(R"(["m1",{"name":"alias","upstream":"real"},{"alias2":"real2"}])");
+  std::vector<ModelEntry> entries = parseModelEntriesJson(entriesJson);
+  CHECK_EQ(entries.size(), static_cast<size_t>(3));
+  if (entries.size() == 3) {
+    CHECK_EQ(entries[0].name, std::string("m1"));
+    CHECK_EQ(entries[1].upstream, std::string("real"));
+    CHECK_EQ(entries[2].name, std::string("alias2"));
+    CHECK_EQ(entries[2].upstream, std::string("real2"));
+  }
+  Json::Value mapping = parseJson(R"({"alias":"real"})");
+  std::string upstream;
+  CHECK(modelListAllows(entries, "alias", mapping, upstream));
+  CHECK_EQ(upstream, std::string("real"));
+  CHECK(!modelListAllows(entries, "unknown", mapping, upstream));
+  CHECK(modelListAllows({}, "anything", mapping, upstream));
+}
+
+void testProviderLayeringAndRouting() {
+  Fixture f;
+  Config cfg;
+  ProviderStore providers(f.db);
+
+  ProviderTemplate tplA;
+  tplA.name = "common-a";
+  tplA.nonsecretHeadersJson = R"({"X-Base":"a","X-Order":"a"})";
+  tplA.capabilitiesJson = R"({"stream":true,"tools":true,"vision":false})";
+  tplA.modelMappingJson = R"({"aliasA":"up-a","shared":"tplA"})";
+  tplA.configJson =
+      R"({"compaction":{"max_items":30,"keep_recent_items":10},"timeouts":{"connect_ms":111},"retry":{"backoff_ms":5}})";
+  tplA = providers.createTemplate(tplA);
+
+  ProviderTemplate tplB;
+  tplB.name = "common-b";
+  tplB.nonsecretHeadersJson = R"({"X-Order":"b","X-B":"b"})";
+  tplB.capabilitiesJson = R"({"vision":true})";
+  tplB.modelMappingJson = R"({"shared":"tplB","aliasB":"up-b"})";
+  tplB.configJson = R"({"compaction":{"keep_recent_items":5}})";
+  tplB = providers.createTemplate(tplB);
+
+  ProviderAccount prov;
+  prov.name = "provider-1";
+  prov.templateIds = {tplA.id, tplB.id};
+  prov.baseUrls = {"https://p1.example/v1", "https://p2.example/v1"};
+  prov.authStyle = "bearer";
+  prov.protocols = {"responses", "chat"};
+  prov.modelsJson = R"(["inherited-model","shared","vision-only","aliasB"])";
+  prov.configJson = R"({"headers":{"X-Order":"provider"},"compaction":{"max_items":24}})";
+  prov.taskConfigJson =
+      R"({"checkin":{"enabled":true,"url":"https://p.example/checkin"}})";
+  prov.priority = 10;
+  prov.weight = 2;
+  prov = providers.createAccount(prov);
+  CHECK_EQ(prov.templateIds.size(), static_cast<size_t>(2));
+
+  ProviderKey keyChat;
+  keyChat.accountId = prov.id;
+  keyChat.name = "chat-key";
+  keyChat.keyCiphertext = "cipher";
+  keyChat.keyPrefix = "sk-1...";
+  keyChat.protocols = {"chat"};
+  keyChat.modelsJson = R"([{"name":"key-a-model","upstream":"real-a"}])";
+  keyChat.baseUrl = "https://key.example/v1";
+  keyChat.authStyle = "x-api-key";
+  keyChat = providers.createKey(keyChat);
+
+  ProviderKey keyInherit;
+  keyInherit.accountId = prov.id;
+  keyInherit.name = "inherit-key";
+  keyInherit.keyCiphertext = "cipher";
+  keyInherit.keyPrefix = "sk-2...";
+  keyInherit.weight = 3;
+  keyInherit = providers.createKey(keyInherit);
+
+  EffectiveProviderConfig effChat;
+  CHECK(resolveEffectiveProviderConfig(f.db, cfg, prov.id, keyChat.id, effChat));
+  CHECK_EQ(effChat.protocols.size(), static_cast<size_t>(1));
+  if (!effChat.protocols.empty()) CHECK_EQ(effChat.protocols[0], std::string("chat"));
+  CHECK_EQ(effChat.baseUrls.size(), static_cast<size_t>(1));
+  if (!effChat.baseUrls.empty()) CHECK_EQ(effChat.baseUrls[0], std::string("https://key.example/v1"));
+  CHECK_EQ(effChat.authStyle, std::string("x-api-key"));
+  CHECK(effChat.config["headers"]["X-Base"].isString());
+  CHECK_EQ(effChat.config["headers"]["X-Base"].asString(), std::string("a"));
+  CHECK_EQ(effChat.config["headers"]["X-Order"].asString(), std::string("provider"));
+  CHECK_EQ(effChat.config["headers"]["X-B"].asString(), std::string("b"));
+  CHECK_EQ(effChat.modelMapping["shared"].asString(), std::string("tplB"));
+  CHECK_EQ(effChat.modelMapping["aliasA"].asString(), std::string("up-a"));
+  CHECK_EQ(effChat.modelMapping["key-a-model"].asString(), std::string("real-a"));
+  CompactionConfig cc;
+  applyEffectiveCompactionConfig(cc, effChat.config);
+  CHECK_EQ(cc.max_items, 24);
+  CHECK_EQ(cc.keep_recent_items, 5);
+  CHECK_EQ(effChat.config["timeouts"]["connect_ms"].asInt(), 111);
+  CHECK_EQ(effChat.config["retry"]["backoff_ms"].asInt(), 5);
+  CHECK_EQ(effChat.models.size(), static_cast<size_t>(1));
+  if (!effChat.models.empty()) CHECK_EQ(effChat.models[0].upstream, std::string("real-a"));
+
+  EffectiveProviderConfig effInherit;
+  CHECK(resolveEffectiveProviderConfig(f.db, cfg, prov.id, keyInherit.id, effInherit));
+  CHECK_EQ(effInherit.protocols.size(), static_cast<size_t>(2));
+  if (effInherit.protocols.size() == 2) {
+    CHECK_EQ(effInherit.protocols[0], std::string("responses"));
+    CHECK_EQ(effInherit.protocols[1], std::string("chat"));
+  }
+  CHECK_EQ(effInherit.baseUrls.size(), static_cast<size_t>(2));
+  if (effInherit.baseUrls.size() == 2) {
+    CHECK_EQ(effInherit.baseUrls[0], std::string("https://p1.example/v1"));
+    CHECK_EQ(effInherit.baseUrls[1], std::string("https://p2.example/v1"));
+  }
+  CHECK_EQ(effInherit.authStyle, std::string("bearer"));
+  CHECK_EQ(effInherit.models.size(), static_cast<size_t>(4));
+
+  Router router(f.db, cfg);
+  IRRequest req;
+  req.sourceProtocol = Protocol::OpenAIChat;
+  req.model = "key-a-model";
+  req.stream = true;
+  req.input.push_back(testProviderMessage("hello"));
+
+  RouteSelection sel = router.selectCandidates("user-1", req, false);
+  CHECK_EQ(sel.candidates.size(), static_cast<size_t>(1));
+  if (!sel.candidates.empty()) {
+    CHECK_EQ(sel.candidates[0].key.id, keyChat.id);
+    CHECK(sel.candidates[0].protocol == Protocol::OpenAIChat);
+    CHECK(sel.candidates[0].directProtocol);
+    CHECK_EQ(sel.candidates[0].protocolId, std::string("chat"));
+    CHECK_EQ(sel.candidates[0].upstreamModel, std::string("real-a"));
+    CHECK_EQ(sel.candidates[0].baseUrls.size(), static_cast<size_t>(1));
+    CHECK_EQ(sel.candidates[0].authStyle, std::string("x-api-key"));
+  }
+
+  // Model supported only by the inheriting key routes only to that key.
+  IRRequest inheritReq = req;
+  inheritReq.model = "inherited-model";
+  inheritReq.sourceProtocol = Protocol::OpenAIResponses;
+  RouteSelection inheritSel = router.selectCandidates("user-1", inheritReq, false);
+  CHECK_EQ(inheritSel.candidates.size(), static_cast<size_t>(1));
+  if (!inheritSel.candidates.empty()) {
+    CHECK_EQ(inheritSel.candidates[0].key.id, keyInherit.id);
+    CHECK(inheritSel.candidates[0].protocol == Protocol::OpenAIResponses);
+    CHECK(inheritSel.candidates[0].directProtocol);
+  }
+
+  // Alias mapping from layered templates resolves and matches provider models.
+  IRRequest sharedReq = req;
+  sharedReq.model = "shared";
+  RouteSelection sharedSel = router.selectCandidates("user-1", sharedReq, false);
+  CHECK_EQ(sharedSel.candidates.size(), static_cast<size_t>(1));
+  if (!sharedSel.candidates.empty())
+    CHECK_EQ(sharedSel.candidates[0].upstreamModel, std::string("tplB"));
+  IRRequest aliasReq = req;
+  aliasReq.model = "aliasB";
+  RouteSelection aliasSel = router.selectCandidates("user-1", aliasReq, false);
+  CHECK_EQ(aliasSel.candidates.size(), static_cast<size_t>(1));
+  if (!aliasSel.candidates.empty())
+    CHECK_EQ(aliasSel.candidates[0].upstreamModel, std::string("up-b"));
+
+  // Inbound preference: key declares chat first but supports responses; an
+  // inbound responses request must choose responses (direct, no conversion).
+  IRRequest respInbound;
+  respInbound.sourceProtocol = Protocol::OpenAIResponses;
+  respInbound.model = "inherited-model";
+  respInbound.input.push_back(testProviderMessage("hi"));
+  ProviderKey inheritPatch = *providers.getKey(keyInherit.id);
+  inheritPatch.protocols = {"chat", "responses"};
+  providers.updateKey(keyInherit.id, inheritPatch);
+  RouteSelection respSel = router.selectCandidates("user-1", respInbound, false);
+  CHECK_EQ(respSel.candidates.size(), static_cast<size_t>(1));
+  if (!respSel.candidates.empty()) {
+    CHECK(respSel.candidates[0].protocol == Protocol::OpenAIResponses);
+    CHECK(respSel.candidates[0].directProtocol);
+  }
+
+  // Sort keys: priority first (explicit intent), then direct protocol, then
+  // health, then weighted shuffle. Protocol preference never beats priority.
+  ProviderAccount sortP1;
+  sortP1.name = "sort-low-priority-converted";
+  sortP1.templateIds = {tplA.id};
+  sortP1.baseUrls = {"https://sort1.example/v1"};
+  sortP1.protocols = {"chat"};
+  sortP1.modelsJson = R"(["sort-model"])";
+  sortP1.priority = 1;
+  sortP1 = providers.createAccount(sortP1);
+  ProviderKey sk1;
+  sk1.accountId = sortP1.id;
+  sk1.keyCiphertext = "cipher";
+  sk1.keyPrefix = "sk-s1";
+  providers.createKey(sk1);
+
+  ProviderAccount sortP2;
+  sortP2.name = "sort-same-priority-direct";
+  sortP2.templateIds = {tplA.id};
+  sortP2.baseUrls = {"https://sort2.example/v1"};
+  sortP2.protocols = {"responses"};
+  sortP2.modelsJson = R"(["sort-model"])";
+  sortP2.priority = 1;
+  sortP2 = providers.createAccount(sortP2);
+  ProviderKey sk2;
+  sk2.accountId = sortP2.id;
+  sk2.keyCiphertext = "cipher";
+  sk2.keyPrefix = "sk-s2";
+  providers.createKey(sk2);
+
+  ProviderAccount sortP3;
+  sortP3.name = "sort-higher-priority-direct";
+  sortP3.templateIds = {tplA.id};
+  sortP3.baseUrls = {"https://sort3.example/v1"};
+  sortP3.protocols = {"responses"};
+  sortP3.modelsJson = R"(["sort-model"])";
+  sortP3.priority = 2;
+  sortP3 = providers.createAccount(sortP3);
+  ProviderKey sk3;
+  sk3.accountId = sortP3.id;
+  sk3.keyCiphertext = "cipher";
+  sk3.keyPrefix = "sk-s3";
+  providers.createKey(sk3);
+
+  IRRequest sortReq;
+  sortReq.sourceProtocol = Protocol::OpenAIResponses;
+  sortReq.model = "sort-model";
+  sortReq.input.push_back(testProviderMessage("sort"));
+  RouteSelection sortSel = router.selectCandidates("user-1", sortReq, false);
+  CHECK_EQ(sortSel.candidates.size(), static_cast<size_t>(3));
+  if (sortSel.candidates.size() == 3) {
+    CHECK_EQ(sortSel.candidates[0].account.id, sortP2.id); // same prio direct
+    CHECK_EQ(sortSel.candidates[1].account.id, sortP1.id); // same prio converted
+    CHECK_EQ(sortSel.candidates[2].account.id, sortP3.id); // higher prio number
+    CHECK(sortSel.candidates[0].directProtocol);
+    CHECK(!sortSel.candidates[1].directProtocol);
+  }
+
+  // Only a messages-capable key: chat inbound still generates one candidate
+  // with outbound = messages (IR conversion, not duplicated candidate).
+  ProviderAccount msgProv;
+  msgProv.name = "messages-only";
+  msgProv.templateIds = {tplA.id};
+  msgProv.baseUrls = {"https://msg.example/v1"};
+  msgProv.protocols = {"messages"};
+  msgProv.modelsJson = R"(["msg-model"])";
+  msgProv.priority = 100;
+  msgProv = providers.createAccount(msgProv);
+  ProviderKey msgKey;
+  msgKey.accountId = msgProv.id;
+  msgKey.keyCiphertext = "cipher";
+  msgKey.keyPrefix = "sk-msg";
+  providers.createKey(msgKey);
+  IRRequest msgReq;
+  msgReq.sourceProtocol = Protocol::OpenAIChat;
+  msgReq.model = "msg-model";
+  msgReq.input.push_back(testProviderMessage("msg"));
+  RouteSelection msgSel = router.selectCandidates("user-1", msgReq, false);
+  CHECK_EQ(msgSel.candidates.size(), static_cast<size_t>(1));
+  if (!msgSel.candidates.empty()) {
+    CHECK(msgSel.candidates[0].protocol == Protocol::AnthropicMessages);
+    CHECK(!msgSel.candidates[0].directProtocol);
+    CHECK_EQ(msgSel.candidates[0].protocolChoices.size(), static_cast<size_t>(1));
+  }
+
+  // Stream disabled capability must filter streaming requests.
+  ProviderTemplate noStreamTpl;
+  noStreamTpl.name = "no-stream";
+  noStreamTpl.capabilitiesJson = R"({"stream":false,"tools":true})";
+  noStreamTpl = providers.createTemplate(noStreamTpl);
+  ProviderAccount noStreamProv;
+  noStreamProv.name = "no-stream-prov";
+  noStreamProv.templateIds = {noStreamTpl.id};
+  noStreamProv.baseUrls = {"https://nostream.example/v1"};
+  noStreamProv.protocols = {"chat"};
+  noStreamProv.modelsJson = R"(["no-stream-model"])";
+  noStreamProv = providers.createAccount(noStreamProv);
+  ProviderKey noStreamKey;
+  noStreamKey.accountId = noStreamProv.id;
+  noStreamKey.keyCiphertext = "cipher";
+  noStreamKey.keyPrefix = "sk-ns";
+  providers.createKey(noStreamKey);
+  IRRequest noStreamReq;
+  noStreamReq.sourceProtocol = Protocol::OpenAIChat;
+  noStreamReq.model = "no-stream-model";
+  noStreamReq.stream = true;
+  noStreamReq.input.push_back(testProviderMessage("x"));
+  CHECK(router.selectCandidates("user-1", noStreamReq, false).candidates.empty());
+  noStreamReq.stream = false;
+  CHECK_EQ(router.selectCandidates("user-1", noStreamReq, false).candidates.size(),
+           static_cast<size_t>(1));
+
+  // Protocol-level failure isolates key+protocol only; the key stays active
+  // and the same key can serve via another protocol (TTL probe recovery).
+  providers.markKeyProtocolFailure(keyInherit.id, "responses", "endpoint 404", 60);
+  auto health = providers.listKeyProtocolHealth(keyInherit.id);
+  CHECK(health.count("responses") == 1);
+  auto stillKey = providers.getKey(keyInherit.id);
+  CHECK(stillKey.has_value());
+  if (stillKey) {
+    CHECK_EQ(stillKey->status, std::string("active"));
+    CHECK_EQ(stillKey->consecutiveFailures, 0);
+  }
+  CHECK(providers.listUnavailableProtocols(isoAfterSeconds(120)).empty());
+  RouteSelection degraded = router.selectCandidates("user-1", respInbound, false);
+  CHECK_EQ(degraded.candidates.size(), static_cast<size_t>(1));
+  if (!degraded.candidates.empty()) {
+    CHECK(degraded.candidates[0].protocol == Protocol::OpenAIChat);
+    CHECK(!degraded.candidates[0].directProtocol);
+  }
+  providers.markKeyProtocolSuccess(keyInherit.id, "responses");
+  RouteSelection recovered = router.selectCandidates("user-1", respInbound, false);
+  CHECK_EQ(recovered.candidates.size(), static_cast<size_t>(1));
+  if (!recovered.candidates.empty())
+    CHECK(recovered.candidates[0].protocol == Protocol::OpenAIResponses);
+
+  // /v1/models aggregates effective models across active keys, deduped/sorted.
+  std::vector<std::string> models = listVisibleProviderModels(f.db, cfg);
+  CHECK(std::find(models.begin(), models.end(), "key-a-model") != models.end());
+  CHECK(std::find(models.begin(), models.end(), "inherited-model") != models.end());
+  CHECK(std::find(models.begin(), models.end(), "shared") != models.end());
+  CHECK(std::find(models.begin(), models.end(), "msg-model") != models.end());
+  CHECK(std::is_sorted(models.begin(), models.end()));
+  CHECK(std::adjacent_find(models.begin(), models.end()) == models.end());
+}
+
+void testProviderMigrationIdempotentAndBackup() {
+  namespace fs = std::filesystem;
+  fs::path dir = fs::temp_directory_path() / ("mr_provider_mig_" + randomHex(4));
+  fs::create_directories(dir);
+  const std::string dbPath = (dir / "legacy.db").string();
+  {
+    SqliteDb db(dbPath);
+    db.exec(
+        "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+        "applied_at TEXT NOT NULL);");
+    for (int v = 1; v <= 7; ++v) {
+      db.execute("INSERT INTO schema_migrations(version, name, applied_at) VALUES(?,?,?)",
+                 {SqlValue::integer(v), SqlValue::text("legacy"), SqlValue::text(nowIso())});
+    }
+    db.exec(
+        "CREATE TABLE provider_templates (id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+        "protocol TEXT NOT NULL, base_url TEXT NOT NULL, auth_style TEXT NOT NULL DEFAULT "
+        "'bearer', model_mapping_json TEXT NOT NULL DEFAULT '{}', capabilities_json TEXT NOT "
+        "NULL DEFAULT '{}', nonsecret_headers_json TEXT NOT NULL DEFAULT '{}', config_version "
+        "INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);");
+    db.exec(
+        "CREATE TABLE provider_accounts (id TEXT PRIMARY KEY, template_id TEXT NOT NULL "
+        "REFERENCES provider_templates(id) ON DELETE RESTRICT, name TEXT NOT NULL, endpoint "
+        "TEXT, priority INTEGER NOT NULL DEFAULT 100, weight INTEGER NOT NULL DEFAULT 1, "
+        "status TEXT NOT NULL, nonsecret_config_json TEXT NOT NULL DEFAULT '{}', "
+        "balance_micros INTEGER, balance_currency TEXT, last_checkin_at TEXT, "
+        "last_balance_at TEXT, config_version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT "
+        "NULL, updated_at TEXT NOT NULL);");
+    db.exec(
+        "CREATE TABLE provider_keys (id TEXT PRIMARY KEY, account_id TEXT NOT NULL "
+        "REFERENCES provider_accounts(id) ON DELETE CASCADE, name TEXT NOT NULL DEFAULT '', "
+        "key_ciphertext TEXT NOT NULL, key_prefix TEXT NOT NULL, status TEXT NOT NULL, weight "
+        "INTEGER NOT NULL DEFAULT 1, cooldown_until TEXT, last_error TEXT, last_used_at TEXT, "
+        "consecutive_failures INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at "
+        "TEXT NOT NULL);");
+    db.exec(
+        "CREATE TABLE routing_policies (id TEXT PRIMARY KEY, name TEXT NOT NULL, scope TEXT "
+        "NOT NULL, user_id TEXT, model_pattern TEXT NOT NULL DEFAULT '*', strategy TEXT NOT "
+        "NULL DEFAULT 'priority_weighted', max_attempts INTEGER NOT NULL DEFAULT 3, "
+        "config_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, "
+        "config_version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT "
+        "NOT NULL);");
+    std::string now = nowIso();
+    db.execute(
+        "INSERT INTO provider_templates(id,name,protocol,base_url,auth_style,"
+        "model_mapping_json,capabilities_json,nonsecret_headers_json,config_version,created_at,"
+        "updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        {SqlValue::text("t1"), SqlValue::text("T1"), SqlValue::text("openai_chat"),
+         SqlValue::text("http://template.example/v1"), SqlValue::text("bearer"),
+         SqlValue::text(R"({"alias":"m1"})"),
+         SqlValue::text(R"({"stream":false,"tools":true,"models":["m1","m2"]})"),
+         SqlValue::text(R"({"X-T":"1"})"), SqlValue::integer(1), SqlValue::text(now),
+         SqlValue::text(now)});
+    db.execute(
+        "INSERT INTO provider_templates(id,name,protocol,base_url,auth_style,"
+        "model_mapping_json,capabilities_json,nonsecret_headers_json,config_version,created_at,"
+        "updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        {SqlValue::text("t2"), SqlValue::text("T2"), SqlValue::text("openai_responses"),
+         SqlValue::text("http://resp.example/v1"), SqlValue::text("bearer"),
+         SqlValue::text("{}"), SqlValue::text(R"({"models":["m-resp"]})"),
+         SqlValue::text("{}"), SqlValue::integer(1), SqlValue::text(now),
+         SqlValue::text(now)});
+    db.execute(
+        "INSERT INTO provider_accounts(id,template_id,name,endpoint,priority,weight,status,"
+        "nonsecret_config_json,config_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        {SqlValue::text("a1"), SqlValue::text("t1"), SqlValue::text("A1"),
+         SqlValue::text("http://override.example/v1"), SqlValue::integer(1),
+         SqlValue::integer(1), SqlValue::text("active"), SqlValue::text("{}"),
+         SqlValue::integer(1), SqlValue::text(now), SqlValue::text(now)});
+    db.execute(
+        "INSERT INTO provider_accounts(id,template_id,name,endpoint,priority,weight,status,"
+        "nonsecret_config_json,config_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        {SqlValue::text("a2"), SqlValue::text("t1"), SqlValue::text("A2"),
+         SqlValue::null(), SqlValue::integer(2), SqlValue::integer(1),
+         SqlValue::text("active"), SqlValue::text("{}"), SqlValue::integer(1),
+         SqlValue::text(now), SqlValue::text(now)});
+    db.execute(
+        "INSERT INTO provider_accounts(id,template_id,name,endpoint,priority,weight,status,"
+        "nonsecret_config_json,config_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        {SqlValue::text("a3"), SqlValue::text("t2"), SqlValue::text("A3"), SqlValue::null(),
+         SqlValue::integer(3), SqlValue::integer(1), SqlValue::text("active"),
+         SqlValue::text("{}"), SqlValue::integer(1), SqlValue::text(now),
+         SqlValue::text(now)});
+    db.execute(
+        "INSERT INTO provider_keys(id,account_id,name,key_ciphertext,key_prefix,status,weight,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        {SqlValue::text("k1"), SqlValue::text("a1"), SqlValue::text("k1"),
+         SqlValue::text("cipher"), SqlValue::text("sk-1"), SqlValue::text("active"),
+         SqlValue::integer(1), SqlValue::text(now), SqlValue::text(now)});
+    db.execute(
+        "INSERT INTO provider_keys(id,account_id,name,key_ciphertext,key_prefix,status,weight,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        {SqlValue::text("k2"), SqlValue::text("a2"), SqlValue::text("k2"),
+         SqlValue::text("cipher"), SqlValue::text("sk-2"), SqlValue::text("active"),
+         SqlValue::integer(1), SqlValue::text(now), SqlValue::text(now)});
+    db.execute(
+        "INSERT INTO provider_keys(id,account_id,name,key_ciphertext,key_prefix,status,weight,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        {SqlValue::text("k3"), SqlValue::text("a3"), SqlValue::text("k3"),
+         SqlValue::text("cipher"), SqlValue::text("sk-3"), SqlValue::text("active"),
+         SqlValue::integer(1), SqlValue::text(now), SqlValue::text(now)});
+
+    applyMigrations(db, "");
+    bool sawBackup = false;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      std::string name = entry.path().filename().string();
+      if (name.find("legacy.db.bak-") == 0) sawBackup = true;
+    }
+    CHECK(sawBackup);
+
+    ProviderStore store(db);
+    auto t1 = store.getTemplate("t1");
+    CHECK(t1.has_value());
+    if (t1) {
+      CHECK_EQ(t1->protocol, std::string("openai_chat")); // legacy read-only field
+      CHECK_EQ(t1->baseUrl, std::string("http://template.example/v1"));
+      Json::Value caps = parseJson(t1->capabilitiesJson);
+      CHECK(caps.isMember("stream"));
+      CHECK(!caps.isMember("models"));
+      Json::Value headers = parseJson(t1->nonsecretHeadersJson);
+      CHECK_EQ(headers["X-T"].asString(), std::string("1"));
+      Json::Value mm = parseJson(t1->modelMappingJson);
+      CHECK_EQ(mm["alias"].asString(), std::string("m1"));
+    }
+    auto a1 = store.getAccount("a1");
+    auto a2 = store.getAccount("a2");
+    auto a3 = store.getAccount("a3");
+    CHECK(a1 && a2 && a3);
+    if (a1) {
+      CHECK_EQ(a1->templateIds.size(), static_cast<size_t>(1));
+      if (!a1->templateIds.empty()) CHECK_EQ(a1->templateIds[0], std::string("t1"));
+      CHECK_EQ(a1->baseUrls.size(), static_cast<size_t>(1));
+      if (!a1->baseUrls.empty())
+        CHECK_EQ(a1->baseUrls[0], std::string("http://override.example/v1"));
+      CHECK_EQ(a1->protocols.size(), static_cast<size_t>(1));
+      if (!a1->protocols.empty()) CHECK_EQ(a1->protocols[0], std::string("chat"));
+      CHECK_EQ(a1->authStyle, std::string("bearer"));
+      std::vector<ModelEntry> models =
+          parseModelEntriesJson(parseJson(a1->modelsJson));
+      CHECK_EQ(models.size(), static_cast<size_t>(2));
+      Json::Value cfg = parseJson(a1->configJson);
+      CHECK_EQ(cfg["model_mapping"]["alias"].asString(), std::string("m1"));
+    }
+    if (a2) {
+      CHECK_EQ(a2->baseUrls.size(), static_cast<size_t>(1));
+      if (!a2->baseUrls.empty())
+        CHECK_EQ(a2->baseUrls[0], std::string("http://template.example/v1"));
+    }
+    if (a3) {
+      CHECK_EQ(a3->protocols.size(), static_cast<size_t>(1));
+      if (!a3->protocols.empty()) CHECK_EQ(a3->protocols[0], std::string("responses"));
+    }
+    auto keys = store.listKeys("a1");
+    CHECK_EQ(keys.size(), static_cast<size_t>(1));
+    if (!keys.empty()) {
+      CHECK(keys[0].protocols.empty());
+      CHECK(keys[0].baseUrl.empty());
+      CHECK(keys[0].authStyle.empty());
+    }
+
+    Config cfg;
+    Router router(db, cfg);
+    IRRequest req;
+    req.sourceProtocol = Protocol::OpenAIChat;
+    req.model = "alias";
+    req.input.push_back(testProviderMessage("legacy"));
+    RouteSelection sel = router.selectCandidates("u", req, false);
+    CHECK_EQ(sel.candidates.size(), static_cast<size_t>(2)); // a1 and a2 (same t1)
+    for (const auto& c : sel.candidates) {
+      CHECK_EQ(c.upstreamModel, std::string("m1"));
+      CHECK(c.protocol == Protocol::OpenAIChat);
+      CHECK(c.directProtocol);
+    }
+
+    auto countRows = [&]() {
+      auto r = db.queryOne("SELECT COUNT(*) AS c FROM provider_account_settings");
+      return r ? rowInt(*r, "c") : 0;
+    };
+    int64_t before = countRows();
+    applyMigrations(db, "");
+    applyMigrations(db, "");
+    CHECK_EQ(countRows(), before);
+    auto a1Again = store.getAccount("a1");
+    CHECK(a1Again && !a1Again->baseUrls.empty() &&
+          a1Again->baseUrls[0] == "http://override.example/v1");
+
+    // Legacy columns remain readable for the dual-read release.
+    auto raw = db.queryOne("SELECT protocol, base_url FROM provider_templates WHERE id='t1'");
+    CHECK(raw.has_value());
+    if (raw) {
+      CHECK_EQ(rowText(*raw, "protocol"), std::string("openai_chat"));
+      CHECK_EQ(rowText(*raw, "base_url"), std::string("http://template.example/v1"));
+    }
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -6198,6 +6766,9 @@ int main() {
     testSmtpClientAndMailService();
     testRegistrationFlowAndSecurity();
     testTransportCancelAndTeardown();
+    testProviderDeepMergeAndCapabilities();
+    testProviderLayeringAndRouting();
+    testProviderMigrationIdempotentAndBackup();
   } catch (const std::exception& e) {
     std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
     return 2;

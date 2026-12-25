@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -11,39 +12,90 @@
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/plugins/plugin_store.h"
 #include "matrixrouter/plugins/redact.h"
+#include "matrixrouter/provider/config.h"
 #include "matrixrouter/provider/store.h"
 
 namespace mr {
 namespace {
 
-std::string firstActiveKeyId(AppState& state, const std::string& accountId) {
+std::optional<ProviderKey> firstActiveKey(AppState& state, const std::string& accountId) {
   for (const auto& k : state.providers->listKeys(accountId)) {
-    if (k.status == "active") return k.id;
+    if (k.status == "active") return k;
   }
-  return std::string();
+  return std::nullopt;
 }
 
-// Builds the task payload snapshot from an account's nonsecret_config.sidecar
-// (or nonsecret_config.checkin/balance) entry. Compatibility:
-//   nonsecret_config.sidecar.checkin / .balance  (legacy sidecar layout)
-//   nonsecret_config.checkin / .balance         (flat layout)
+std::string firstActiveKeyId(AppState& state, const std::string& accountId) {
+  auto key = firstActiveKey(state, accountId);
+  return key ? key->id : std::string();
+}
+
+// Builds the task payload snapshot from an account's task_config (new model;
+// legacy nonsecret_config.sidecar/checkin/balance is read as fallback).
 Json::Value buildTaskPayload(AppState& state, const ProviderAccount& account,
                              const ProviderTemplate& tpl, const std::string& taskType) {
   Json::Value cfg(Json::objectValue);
-  tryParseJson(account.nonsecretConfigJson, cfg);
+  if (!tryParseJson(account.taskConfigJson, cfg) || !cfg.isObject() || cfg.empty()) {
+    tryParseJson(account.nonsecretConfigJson, cfg);
+  }
   const Json::Value* cfgNode = nullptr;
   if (cfg.isObject() && cfg["sidecar"].isObject() && cfg["sidecar"][taskType].isObject()) {
     cfgNode = &cfg["sidecar"][taskType];
   } else if (cfg.isObject() && cfg[taskType].isObject()) {
     cfgNode = &cfg[taskType];
   }
+  auto key = firstActiveKey(state, account.id);
+  std::string effectiveProtocol = tpl.protocol;
+  std::string effectiveBaseUrl = tpl.baseUrl;
+  std::string effectiveAuth = tpl.authStyle.empty() ? "bearer" : tpl.authStyle;
+  if (key) {
+    EffectiveProviderConfig eff;
+    bool resolved = false;
+    try {
+      auto catalog = getProviderCatalog(*state.db, state.cfg);
+      auto it = catalog->keys.find(key->id);
+      if (it != catalog->keys.end()) {
+        eff = it->second;
+        resolved = true;
+      }
+    } catch (...) {
+      resolved = false;
+    }
+    if (!resolved) {
+      try {
+        resolved = resolveEffectiveProviderConfig(*state.db, state.cfg, account.id, key->id, eff);
+      } catch (...) {
+        resolved = false;
+      }
+    }
+    if (resolved) {
+      if (!eff.protocols.empty()) {
+        Protocol wire;
+        if (parseProtocolChoice(eff.protocols.front(), wire))
+          effectiveProtocol = protocolName(wire);
+        else effectiveProtocol = eff.protocols.front();
+      }
+      if (!eff.baseUrls.empty()) effectiveBaseUrl = eff.baseUrls.front();
+      if (!eff.authStyle.empty()) effectiveAuth = eff.authStyle;
+    }
+  }
+  if (trim(effectiveBaseUrl).empty()) {
+    if (!account.baseUrls.empty()) effectiveBaseUrl = account.baseUrls.front();
+    else if (!account.endpoint.empty()) effectiveBaseUrl = account.endpoint;
+  }
   Json::Value snapshot(Json::objectValue);
   snapshot["task_type"] = taskType;
   snapshot["account_id"] = account.id;
-  snapshot["provider_key_id"] = firstActiveKeyId(state, account.id);
-  snapshot["auth_style"] = tpl.authStyle;
-  snapshot["template_protocol"] = tpl.protocol;
-  snapshot["template_base_url"] = redactUrlForPlugin(tpl.baseUrl);
+  snapshot["provider_id"] = account.id;
+  snapshot["key_id"] = key ? key->id : std::string();
+  snapshot["provider_key_id"] = key ? key->id : std::string();
+  snapshot["auth_style"] = effectiveAuth;
+  // Legacy key names are kept for compatibility; values are the candidate's
+  // actual effective outbound protocol and base URL (never secret material).
+  snapshot["template_protocol"] = effectiveProtocol;
+  snapshot["template_base_url"] = redactUrlForPlugin(effectiveBaseUrl);
+  snapshot["inbound_protocol"] = effectiveProtocol;
+  snapshot["outbound_protocol"] = effectiveProtocol;
   if (cfgNode) {
     const Json::Value& n = *cfgNode;
     if (n["url"].isString()) snapshot["url"] = redactUrlForPlugin(n["url"].asString());
@@ -78,7 +130,7 @@ Json::Value buildTaskPayload(AppState& state, const ProviderAccount& account,
   }
   if (!snapshot.isMember("url")) {
     throw ApiError(400, "plugin_config_missing",
-                   "Account nonsecret_config.sidecar." + taskType + ".url is required");
+                   "Account task_config." + taskType + ".url is required");
   }
   std::string url = snapshot["url"].asString();
   if (!startsWith(url, "http://") && !startsWith(url, "https://")) {
@@ -96,8 +148,9 @@ Json::Value buildTaskPayload(AppState& state, const ProviderAccount& account,
     // (provider_key_id is an opaque key id). url/template_base_url values are
     // already redacted above and survive because their names are not
     // credential words.
-    for (const char* key : {"provider_key_id", "auth_style", "task_type", "account_id",
-                            "template_protocol"}) {
+    for (const char* key : {"provider_key_id", "key_id", "provider_id", "auth_style",
+                            "task_type", "account_id", "template_protocol",
+                            "inbound_protocol", "outbound_protocol"}) {
       if (snapshot.isMember(key)) redacted[key] = snapshot[key];
     }
   }
@@ -237,7 +290,9 @@ void runPluginTaskScheduler(AppState& state) {
   for (const auto& account : state.providers->listAccounts()) {
     if (account.status != "active") continue;
     Json::Value cfg;
-    if (!tryParseJson(account.nonsecretConfigJson, cfg) || !cfg.isObject()) continue;
+    if (!tryParseJson(account.taskConfigJson, cfg) || !cfg.isObject() || cfg.empty()) {
+      if (!tryParseJson(account.nonsecretConfigJson, cfg) || !cfg.isObject()) continue;
+    }
     const Json::Value* sc = cfg["sidecar"].isObject() ? &cfg["sidecar"] : &cfg;
     for (const std::string taskType : {"checkin", "balance"}) {
       const Json::Value& typeCfg = (*sc)[taskType];

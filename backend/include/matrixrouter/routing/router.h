@@ -10,6 +10,7 @@
 #include "matrixrouter/core/config.h"
 #include "matrixrouter/persistence/db.h"
 #include "matrixrouter/protocol/normalized.h"
+#include "matrixrouter/provider/config.h"
 #include "matrixrouter/provider/store.h"
 
 namespace mr {
@@ -28,11 +29,25 @@ struct CapabilitySet {
 };
 
 struct Candidate {
+  // Materialized effective template layer (headers/caps/mapping/config).
   ProviderTemplate tpl;
   ProviderAccount account;
   ProviderKey key;
   std::string upstreamModel;
+  // Wire protocol used for encode/decode and capability gating.
   Protocol protocol = Protocol::OpenAIChat;
+  // Effective outbound protocol choice id ("chat"/"responses"/"messages" or a
+  // plugin-registered protocol id).
+  std::string protocolId;
+  Protocol inboundProtocol = Protocol::OpenAIChat;
+  bool directProtocol = false;
+  // Ordered compatible outbound choices for this key (primary first).
+  std::vector<std::string> protocolChoices;
+  std::vector<Protocol> protocolWires;
+  size_t protocolChoiceIndex = 0;
+  std::vector<std::string> baseUrls;
+  size_t baseUrlIndex = 0;
+  std::string authStyle = "bearer";
   bool useWebSocket = false;
 };
 

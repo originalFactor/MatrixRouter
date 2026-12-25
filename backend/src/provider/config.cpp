@@ -477,6 +477,46 @@ std::shared_ptr<const ProviderCatalogSnapshot> getProviderCatalog(SqliteDb& db,
   return snap;
 }
 
+std::vector<std::string> listVisibleProviderModels(SqliteDb& db, const Config& cfg) {
+  ProviderStore providers(db);
+  std::vector<std::string> models;
+  auto catalog = getProviderCatalog(db, cfg);
+  auto allKeys = providers.listAllKeys();
+  std::map<std::string, std::vector<ProviderKey>> keysByAccount;
+  for (const auto& k : allKeys) keysByAccount[k.accountId].push_back(k);
+  auto addModel = [&](const std::string& m) {
+    if (!m.empty()) models.push_back(m);
+  };
+  for (const auto& account : catalog->accounts) {
+    if (account.status != "active") continue;
+    auto kit = keysByAccount.find(account.id);
+    if (kit == keysByAccount.end()) continue;
+    for (const auto& key : kit->second) {
+      if (key.status != "active") continue;
+      auto effIt = catalog->keys.find(key.id);
+      if (effIt == catalog->keys.end()) continue;
+      const EffectiveProviderConfig& eff = effIt->second;
+      if (!eff.models.empty()) {
+        for (const auto& m : eff.models) addModel(m.name);
+        if (eff.modelMapping.isObject()) {
+          for (const auto& alias : eff.modelMapping.getMemberNames()) {
+            std::string upstream;
+            if (modelListAllows(eff.models, alias, eff.modelMapping, upstream)) addModel(alias);
+          }
+        }
+      } else if (eff.modelMapping.isObject()) {
+        for (const auto& name : eff.modelMapping.getMemberNames()) {
+          addModel(name);
+          if (eff.modelMapping[name].isString()) addModel(eff.modelMapping[name].asString());
+        }
+      }
+    }
+  }
+  std::sort(models.begin(), models.end());
+  models.erase(std::unique(models.begin(), models.end()), models.end());
+  return models;
+}
+
 bool resolveEffectiveProviderConfig(SqliteDb& db, const Config& cfg,
                                     const std::string& accountId, const std::string& keyId,
                                     EffectiveProviderConfig& out) {

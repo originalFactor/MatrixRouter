@@ -875,7 +875,7 @@ ProviderAccount ProviderStore::createAccount(ProviderAccount a) {
       if (!tpl) throw ApiError(404, "template_not_found", "Provider template not found");
     }
     auto legacy = loadLegacyTemplateFields(db_, a.templateIds.front());
-    if (legacy) {
+    if (legacy && legacyShape) {
       if (a.baseUrls.empty() && trim(a.endpoint).empty() && !trim(legacy->baseUrl).empty())
         a.baseUrls.push_back(trim(legacy->baseUrl));
       if (a.baseUrls.empty() && !trim(a.endpoint).empty())
@@ -889,10 +889,7 @@ ProviderAccount ProviderStore::createAccount(ProviderAccount a) {
           a.modelsJson = normalizeModelsJson(caps["models"]);
         }
       }
-      if (legacyShape || a.authStyle.empty()) {
-        if (legacyShape && !legacy->authStyle.empty()) a.authStyle = legacy->authStyle;
-        else if (legacyShape && a.authStyle.empty()) a.authStyle = "bearer";
-      }
+      if (!legacy->authStyle.empty()) a.authStyle = legacy->authStyle;
       Json::Value cfg = parseJsonOrObject(a.configJson, "config");
       if (!cfg.isMember("model_mapping") || !cfg["model_mapping"].isObject() ||
           cfg["model_mapping"].empty()) {

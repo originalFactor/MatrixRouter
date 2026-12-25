@@ -87,6 +87,10 @@ bool resolveEffectiveProviderConfig(SqliteDb& db, const Config& cfg,
 // Global layer built from Config + runtime compaction settings.
 Json::Value buildGlobalProviderConfig(const Config& cfg, const CompactionConfig& compaction);
 
+// Aggregates client-visible model ids across active providers' active keys
+// (deduplicated and sorted), respecting per-key effective model lists.
+std::vector<std::string> listVisibleProviderModels(SqliteDb& db, const Config& cfg);
+
 // Applies full compaction configuration from a merged effective config JSON
 // (global < templates < provider < key) on top of `cfg`.
 void applyEffectiveCompactionConfig(CompactionConfig& cfg, const Json::Value& effectiveConfig);
