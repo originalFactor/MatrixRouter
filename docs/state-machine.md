@@ -36,8 +36,8 @@ stateDiagram-v2
 3. 同步 `on_request` 插件 hooks（在 worker 线程执行，不在 Drogon event loop）；鉴权/策略类插件失败 fail-closed。插件可通过 `GW_CAP_REQUEST_HEADER_MODIFY` 追加/删除上游请求头，宿主拒绝修改 `authorization`、`x-api-key`、`host`、`content-length`、`cookie`。
 4. 生成候选。匹配作用域最具体的策略，过滤不可用密钥、模型和协议。按供应商权重降序、协议直连优先、连续失败次数升序排列，同组按密钥权重加权随机。两级模型列表为空时在工作线程获取并缓存该密钥的上游模型。
 5. 同步 `on_upstream_select`（仅 `GW_CAP_CANDIDATE_SELECT` 可修改选择；索引必须 `< candidate_count`，否则按插件错误处理）。宿主验证插件不能扩大候选集或绕过策略。
-6. 自动压缩（按 IR context input item 数量 > `max_items` 触发，保留最近 `keep_recent_items`）：读取持久化压缩缓存，命中时复用 `[compressedItem] + 后缀`；未命中/仍超限时按安全边界执行四级降级链（a Responses `compaction_trigger` → b `/responses/compact` → c 摘要模型（内部走正常 executor 计费/限流/记录，禁止递归压缩）→ d 本地 pack），全部失败 fail-open 发送原始上下文。a 级被上游明确拒绝时记录 `native_compaction` 学习标记并跳过后续探测；压缩结果覆盖写 `session_compaction_cache` 并记录级别/前后 item 数/命中或重建日志（不含明文）。
-7. 解密 key（AES-256-GCM），编码上游请求，创建 attempt；上游传输在 worker 线程执行。
+6. 自动压缩（按 IR context input item 数量 > `max_items` 触发，按 `target_ratio` 与可选 `max_ratio` 选取历史前缀）：读取持久化压缩缓存，命中时复用 `[compressedItem] + 后缀`；未命中/仍超限时按安全边界执行四级降级链（a Responses `compaction_trigger` → b `/responses/compact` → c 摘要模型（内部走正常 executor 计费/限流/记录，禁止递归压缩）→ d 本地 pack），全部失败 fail-open 发送原始上下文。a 级被上游明确拒绝时记录 `native_compaction` 学习标记并跳过后续探测；压缩结果覆盖写 `session_compaction_cache` 并记录级别/前后 item 数/命中或重建日志（不含明文）。
+7. 达到 `max_requests` 上限后，在下一次模型调用前轮换上游会话 ID。当前供应商的压缩和摘要调用共享计数。解密 key（AES-256-GCM），编码上游请求，创建 attempt；上游传输在 worker 线程执行。
 8. 上游返回 2xx 响应头：
    - 非流式：读取完整响应体（有上限），解析 usage，转换为客户端协议响应；记录 committed。
    - 流式：开始向客户端交付响应（提交边界），增量解码事件 → 归一化事件 → 客户端协议事件 → 有界队列；队列满时暂停读取上游（背压）。
@@ -70,7 +70,7 @@ stateDiagram-v2
 
 - 只有终态为 `succeeded` 的请求才能提交 `sessions`/`session_messages`；失败、取消、部分失败不提交任何会话消息（准入阶段仅创建空会话行）。压缩/缓存与请求执行交互见 `docs/features/sessions.md`。
 - 无状态请求按客户端标识头或 `user_id + model + 首条消息` 派生 `st_<sha256>` 作为会话 ID，同样记录会话并可使用持久化压缩缓存。
-- 压缩触发只看 IR context input item 数量（`item_count > max_items`），保留最近 `keep_recent_items` 条；四级降级链为 a Responses 原生 trigger（仅 Responses 上游且配置开启、未被 `native_compaction` 学习标记跳过）→ b `/responses/compact`（同前提，配置开启）→ c 摘要模型 → d 本地 pack，全部失败 fail-open 发送原始上下文：
+- 压缩触发只看 IR context input item 数量（`item_count > max_items`），按 `target_ratio` 和可选 `max_ratio` 选择安全前缀；四级降级链为 a Responses 原生 trigger（仅 Responses 上游且配置开启、未被 `native_compaction` 学习标记跳过）→ b `/responses/compact`（同前提，配置开启）→ c 摘要模型 → d 本地 pack，全部失败 fail-open 发送原始上下文：
   - 切割边界不拆散工具调用/结果对（边界向后扩展），pack 也不拆散配对；
   - 摘要/压缩 item 以 `source=gateway_summary` 写回，且**必须位于保留消息之前**（按新 seq 顺序重写活跃消息）；
   - 旧活跃消息置 `active=0` 并清空内容（减少敏感数据面）；压缩缓存位于 `session_compaction_cache`（每用户每会话一条、带 TTL），会话过期/删除时级联清理。

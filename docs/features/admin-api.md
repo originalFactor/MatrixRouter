@@ -67,7 +67,7 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | GET/POST | `/api/provider-templates` | 列表/创建，Body `{name, headers?\|nonsecret_headers?, timeouts?, retry?, compaction?, config?}` |
 | GET/PATCH/DELETE | `/api/provider-templates/{id}` | 查看/更新/删除 |
 
-- `timeouts`：`{connect_ms?, ttft_ms?, idle_ms?, total_ms?}`（非负整数，0 表示沿用上层）；`retry`：`{max_attempts?, backoff_ms?, backoff_multiplier?, max_backoff_ms?}`（`max_attempts` 1..20，倍率 1..10）；`compaction`：压缩覆盖项（`max_items`、`keep_recent_items`、`summary_model`、`summary_provider`、`cache_ttl_hours` 等，见 `docs/features/sessions.md`）。
+- `timeouts`：`{connect_ms?, ttft_ms?, idle_ms?, total_ms?}`（非负整数，0 表示沿用上层）；`retry`：`{max_attempts?, backoff_ms?, backoff_multiplier?, max_backoff_ms?}`（`max_attempts` 1..20，倍率 1..10）；`compaction`：压缩覆盖项（`max_items`、`target_ratio`、`max_ratio`、`timeout_ms`、`max_requests`、`summary_model`、`summary_provider`、`cache_ttl_hours` 等，见 `docs/features/sessions.md`）。
 - 也可直接传 `config` 对象（上述键的集合），与单字段参数合并后保存。
 
 **账户 `provider-accounts`**：供应商层级，拥有有序模板列表、上游地址列表、默认协议/模型、任务配置与路由属性。
@@ -79,7 +79,7 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | GET/PATCH/DELETE | `/api/provider-accounts/{id}` | 查看（含 `keys`、`templates`、`template`）/更新/删除 |
 | POST | `/api/provider-accounts/{id}/tasks` | 入队插件任务，Body `{type:"checkin"|"balance", plugin_id?, idempotency_key?}`；无可用插件返回 404 `plugin_task_unavailable` |
 
-- `template_ids` 按顺序合并。`base_urls` 为有序回退地址，至少一项。
+- `template_ids` 按顺序合并。`base_urls` 为有序 HTTP(S) 回退地址，至少一项。
 - `models` 是上游模型 ID 字符串数组。填写后覆盖全池，清空后恢复各密钥的列表。
 - `model_mapping` 是独立字段，例如 `{"alias1":{"upstream":"m1","mode":"alias"},"alias2":{"upstream":"m2","mode":"replace"}}`。前者同时展示别名与上游名称，后者只展示别名。PATCH 时传 `{}` 清空映射。
 - `config` 提供 `headers`、`timeouts`、`retry` 和 `compaction` 覆盖项。

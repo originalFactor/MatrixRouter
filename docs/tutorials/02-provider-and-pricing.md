@@ -21,7 +21,7 @@ AUTH="Authorization: Bearer $TOKEN"
 ```bash
 curl -s $BASE/api/provider-templates -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "name": "OpenAI common",
-  "compaction": {"max_items": 80, "keep_recent_items": 20},
+  "compaction": {"max_items": 80, "target_ratio": 0.5},
   "timeouts": {"connect_ms": 5000},
   "retry": {"backoff_ms": 100, "backoff_multiplier": 2.0, "max_backoff_ms": 2000}
 }'

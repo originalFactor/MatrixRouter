@@ -28,7 +28,7 @@ Global（配置 + 运行时压缩设置）
 | `headers`（兼容 `nonsecret_headers`） | 非敏感固定请求头 `{header: value}` |
 | `timeouts` | `{connect_ms, ttft_ms, idle_ms, total_ms}`，`0` 表示沿用上层 |
 | `retry` | `{max_attempts, backoff_ms, backoff_multiplier, max_backoff_ms}`；`max_attempts` 范围 1..20 |
-| `compaction` | 上下文压缩覆盖项，如 `max_items`、`keep_recent_items`、`summary_model`、`summary_provider`、`cache_ttl_hours` 等（详见 `docs/features/sessions.md`） |
+| `compaction` | 上下文压缩覆盖项，如 `max_items`、`target_ratio`、`max_ratio`、`max_requests`、`timeout_ms`、`summary_model`、`summary_provider`、`cache_ttl_hours` 等（详见 `docs/features/sessions.md`） |
 
 
 ## 3. 供应商字段
@@ -37,7 +37,7 @@ Global（配置 + 运行时压缩设置）
 |---|---|
 | `name` | 供应商名称 |
 | `template_ids` | 有序模板 ID 列表（可选）；按顺序深度合并，后者覆盖前者 |
-| `base_urls` | 有序上游基地址列表（至少一个），按顺序回退；如 `["https://api.example.com/v1", "https://backup.example.com/v1"]` |
+| `base_urls` | 有序 HTTP(S) 上游基地址列表（至少一个），按顺序回退；如 `["https://api.example.com/v1", "https://backup.example.com/v1"]` |
 | `models` | 上游模型 ID 字符串数组，非空时统一应用到全池 |
 | `model_mapping` | 客户端名称到上游名称的映射，支持替换和别名 |
 | `task_config` | 签到和余额任务分别绑定 `plugin_id`，按插件表单填写 `credentials`，可设置定时执行；兼容旧 `nonsecret_config` |
