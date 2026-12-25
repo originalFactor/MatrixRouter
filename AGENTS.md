@@ -1,142 +1,87 @@
-# Repository Guidelines
+# MatrixRouter 仓库指南
 
-## Project Overview
+MatrixRouter 是单实例、单节点的 AI API 网关，使用 SQLite 持久化数据。后端采用 C++20，提供协议转换、路由与重试、加密密钥池、预付费钱包、会话压缩和插件系统。Vue 3 管理控制台随可执行文件发布，入口为 `/dashboard`。
 
-MatrixRouter is a single-node, multi-protocol AI API gateway. It exposes OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`)—plus SSE and WebSocket variants under `/v1/ws/*`—with cross-protocol conversion, prepaid wallet accounting, persistent session compaction, encrypted provider-key pools, routing/cooldown/retry, native C ABI v1 plugins plus embedded QuickJS (quickjs-ng) plugins with per-plugin worker threads, and an embedded Vue 3 admin console at `/dashboard`.
+- 文档使用简体中文，代码注释使用英文。涉及安装、用法或用户可见行为时，同步更新 `README.md` 和英文版 `README-en.md`。
+- 构建、测试和发布以 Windows x64、MSVC 和 PowerShell 为准。源码中的 POSIX 分支只覆盖部分场景。
+- 核对现行行为时优先查源码、清单和测试。功能说明见 `docs/features/`，操作步骤见 `docs/tutorials/`。`docs/spec.md` 和 `docs/plan.md` 保留早期设计和规划。
 
-- First-release scope is single-instance, single-node, with SQLite.
-- Native plugins run in-process; capability flags are not a security sandbox, and there is no hot unload.
-- Build, test, and packaging workflows target Windows x64/MSVC. POSIX `#ifdef` fallbacks exist in source, but scripts and e2e are Windows-first.
-- Documentation is Simplified Chinese: `docs/` (including `docs/spec.md` and `docs/plan.md`) and `README.md` are written in Simplified Chinese; `README-en.md` is the maintained English counterpart and must be kept in sync with `README.md`. Code comments are English. All future documentation must be written in Simplified Chinese.
+## 开发命令
 
-## Architecture & Data Flow
+在仓库根目录运行以下命令。准备 MSVC Build Tools x64、Ninja、CMake ≥ 3.21、Python 3、vcpkg 和 Node.js/npm。`manage.ps1` 检查 Node.js 主版本 ≥ 20。运行前端测试还需满足 `frontend/package-lock.json` 中 Vitest 和 jsdom 的版本要求，当前两者的交集为 `^22.22.2 || ^24.15.0 || >=26.0.0`。
 
-**Core modules**
+| 任务 | PowerShell 命令 | 说明 |
+| --- | --- | --- |
+| 初始化 | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 setup` | 检查工具链，安装 vcpkg 和前端依赖 |
+| 完整构建 | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 build` | 先构建前端，再构建后端。仅改后端时可加 `-SkipFrontend` 复用已有前端产物 |
+| 构建并启动 | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 dev` | 默认依次查找 `config.json`、`config.example.json`，支持 `-Config`、`-AdminPassword`、`-SkipFrontend` |
+| 直接启动 | `.\build\matrixrouter.exe --config config.example.json` | 也支持 `--config=<path>`、位置参数或 `MR_CONFIG`。直接启动时需显式指定配置文件才会读取该文件 |
+| 前端开发 | `npm --prefix frontend run dev` | Vite 端口为 5173，将 `/api`、`/v1`、`/internal` 代理到 `127.0.0.1:8080` |
+| 类型检查 | `npm --prefix frontend run typecheck` | 运行 `vue-tsc --noEmit` |
+| 前端测试 | `npm --prefix frontend test` | 运行 Vitest 和 jsdom |
+| 后端测试 | `ctest --test-dir build --output-on-failure` | 运行 `backend_core` |
+| 端到端测试 | `node scripts\e2e_test.mjs` | 依赖已构建的网关和示例插件 DLL |
+| 发布 | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish -Version 0.1.0` | 构建、运行 CTest 和端到端测试，打包到 `dist/`。可用 `-SkipTests` 跳过这两项测试 |
 
-- **Entry/bootstrap** — `backend/src/main.cpp`, `backend/src/app/app_state.{h,cpp}`: config, DB/migrations, master key, stores, admin bootstrap, plugin loading, worker pool, executor, route registration, periodic cleanup + plugin task scheduler/timer threads, shutdown.
-- **Ingress/control** — `backend/src/ingress/{gateway_routes,ws_controller,http_helpers,plugin_routes}.cpp`, `backend/src/control/{admin_routes,static_routes}.cpp`: HTTP/WS gateway endpoints, admin JSON API, plugin routes/frontend assets, embedded SPA serving.
-- **Execution** — `backend/src/execution/executor.cpp`, `pool.cpp`, `stream_sink.cpp`, `store.cpp`: blocking request state machine on `WorkerPool`, admission/concurrency limits, retries, streaming, terminal settlement.
-- **Protocol/routing/transport** — `backend/src/protocol/*`, `backend/src/routing/router.cpp`, `backend/src/transport/upstream.cpp`: normalized protocol model, cross-protocol encode/decode, candidate selection/cooldowns, custom blocking HTTP/TLS/WS client.
-- **Persistence/domain** — `backend/src/{accounting,persistence,session,provider,identity,audit,plugins}/`: SQLite stores, immutable ledger, pricing in micros, sessions/compaction, provider key health, audit, plugin KV/tasks/secrets/config.
-- **Plugins** — `backend/src/plugins/manager.cpp`, `plugin-sdk/include/mr/gw_plugin.h`: pure C ABI v1, allowlist/SHA-256/capability checks, synchronous hooks.
-- **Clients** — `frontend/src/` (Vue admin SPA) calling gateway HTTP APIs; plugin frontends are iframe pages served from plugin packages.
+首次直接启动前，通过 `admin.bootstrap_password_env` 指定的环境变量设置管理员密码，默认变量为 `MATRIXROUTER_ADMIN_PASSWORD`。仅在用户表为空且密码已设置时创建首个管理员。默认监听 `127.0.0.1:8080`，数据库为 `data/matrixrouter.db`，主密钥文件为 `data/master.key`。
 
-**Data flow**
+### 依赖和生成文件
 
-1. `handleGatewayHttp` validates body size and submits blocking `GatewayExecutor::execute` work to the `WorkerPool`; WebSocket frames use the same worker path.
-2. `execute` authenticates the gateway key, parses/normalizes the request, applies rate limits/session lookup/pricing, then atomically reserves wallet funds, creates the request record, and ensures the session row in one SQLite transaction.
-3. The attempt loop invokes plugin `onRequest`/`onUpstreamSelect`, calls `Router::selectCandidates`, decrypts the selected provider key, encodes the upstream request, and uses `UpstreamConnection`. Non-streaming responses are parsed and re-encoded; streaming responses are decoded into `StreamEvent`s and re-encoded through a `BoundedStreamQueue` to the client SSE/WS sink.
-4. Retries happen only before commit (connect/TLS/network/timeout without body sent, or configured retryable HTTP statuses). Never switch providers after an upstream 2xx or WebSocket upgrade.
-5. Terminal `finalize` calls idempotent `AccountingStore::settle`, releasing the reservation and writing charge/usage/billing records; session turn commit runs in a SQLite SAVEPOINT so session failure cannot lose billing.
-6. Admin handlers authenticate an admin session cookie/Bearer token, mutate stores, and write audit/config records. A background thread runs the plugin task scheduler, which executes `onPluginTask` on each QuickJS plugin's worker thread and writes results back to provider accounts; plugins call `fetch` through the host transport under the admin allowlist.
-7. Startup order in `main.cpp`: load config → open SQLite + apply migrations → load master key → construct stores → bootstrap first admin → load plugins → start worker pool/executor → recover pending reservations → register routes → run Drogon loops/timers.
+- `vcpkg.json` 固定基线，直接声明 Drogon、OpenSSL、SQLite、Boost.Beast 和启用 OpenSSL 的 curl。CMake 还查找 Boost.Asio 和 JsonCpp。依赖目录为 `vcpkg_installed/x64-windows`。quickjs-ng 优先使用 `third_party/quickjs-ng`，缺失时由 CMake FetchContent 获取。
+- 前端以 `frontend/package-lock.json` 为准，手动安装用 `npm --prefix frontend ci`。Vite 构建和发布脚本均需另行运行类型检查与前端测试。
+- CMake 通过 `CONFIGURE_DEPENDS` 跟踪 `backend/src/**/*.cpp`、前端产物和迁移文件。`main.cpp` 单独编译。新增后端测试源文件时，在 `CMakeLists.txt` 的 `backend_tests` 目标中显式添加。
+- 构建阶段由 `scripts/gen_frontend.py` 和 `scripts/gen_migrations.py` 生成嵌入资源。缺少 `frontend/dist` 时会嵌入空资源集，管理界面无法使用。修改前端或迁移后运行完整构建。
+- 禁止手改 `build/`、`dist/`、`frontend/dist/` 下的产物，尤其是 `build/generated/frontend_embedded.cpp` 和 `build/generated/migrations_embedded.cpp`。本地配置、密钥、数据库和依赖目录应留在工作区。
 
-**Key invariants**
+## 后端请求链路
 
-- Blocking `GatewayExecutor::execute` and `UpstreamConnection` calls must stay on `WorkerPool` threads, never Drogon/Trantor IO threads. IO threads only drain bounded stream queues via `queueInLoop`/timers.
-- SQLite uses one connection guarded by a recursive mutex, `BEGIN IMMEDIATE`, and intentionally rejects nested transactions. Methods ending in `...InTx` require an active `Transaction`.
-- Money is integer micro-units (1e-6 currency unit); rates are stored per-million-token micros. The wallet ledger is append-only, and terminal settlement is idempotent per request.
-- Protocol parsing rejects semantic unsupported fields instead of silently dropping them. Capability gating combines template capabilities with protocol expressiveness.
-- Plugin ABI v1 is frozen/append-only. No STL/exceptions/RTTI across the boundary; borrowed pointers are valid only during a hook; hooks are synchronous and may be called concurrently. Policy hooks fail closed; observation hooks follow per-plugin `fail_policy` or global `observation_fail_policy`.
+下列实现路径相对于 `backend/src/`。公共头文件位于 `backend/include/matrixrouter/<domain>/`，私有头文件与实现放在一起。
 
-## Key Directories
+1. `main.cpp` 和 `app/app_state.{h,cpp}` 加载配置、打开数据库并迁移、加载主密钥、构造各存储、初始化管理员和插件、创建工作池与执行器。启动时调用 `recoverOnStartup` 处理未结算请求，随后注册路由并启动后台任务。
+2. `ingress/gateway_routes.cpp` 注册 `GET /v1/models` 和三个 POST 入口 `/v1/chat/completions`、`/v1/responses`、`/v1/messages`。HTTP 流式响应使用 SSE。`ingress/ws_controller.cpp` 在 `GET /v1/responses` 上处理 WebSocket 升级。两种入口都把执行任务提交给 `WorkerPool`。
+3. `execution/executor.cpp` 的 `GatewayExecutor::execute` 完成鉴权、协议解析、限流、会话查询和定价。在同一事务中预留钱包余额、创建请求记录并按需创建会话。
+4. `onRequest` 之后由 `Router::selectCandidates` 生成候选，执行器按需压缩上下文，在选择上游时调用 `onUpstreamSelect`。结合 `protocol/{ir,normalized,protocol,stream,sse}.cpp` 查看协议转换，结合 `transport/upstream.cpp` 查看基于 Boost.Beast/Asio 的 HTTP、TLS 和 WebSocket 传输。
+5. `AccountingStore::settle` 按请求幂等结算，释放预留并记录扣款、用量和账单。会话提交使用 SQLite SAVEPOINT 隔离，写入会话失败时仍须保留账务结果。
+6. `control/admin_routes.cpp` 处理管理 API、身份与权限校验和审计。`control/static_routes.cpp` 提供内嵌页面。注册和验证码逻辑见 `identity/`，邮件投递见 `mail/`，SMTP 使用 libcurl。
 
-- `backend/src/` plus `backend/include/matrixrouter/<domain>/` — C++20 implementation and public headers grouped by domain (`core`, `execution`, `protocol`, `routing`, `transport`, `accounting`, `persistence`, `session`, `provider`, `identity`, `audit`, `plugins`). Private headers live under `backend/src/{app,ingress,control}/`.
-- `backend/tests/` — single backend test source, `core_tests.cpp`.
-- `frontend/src/` — Vue 3 SFC/views/components, `store.ts`, `api.ts`; `frontend/dist` is generated Vite output consumed by CMake.
-- `plugin-sdk/` — `include/mr/gw_plugin.h` (C ABI v1), C/C++ examples, and compile-only `tests/abi_header_test.c`.
-- `migrations/` — embedded SQLite migrations named `NNNN_name.sql` (currently `0001_init.sql`). Add new numbered files rather than editing applied migrations; rebuild/reconfigure to embed.
-- `manage.ps1` — unified project manager (`setup`, `build`, `publish`, `dev`, `help`).
-- `scripts/` — configure-time Python asset/migration generators, mock upstream, and e2e harness.
-- `docs/` — Simplified Chinese operational/design contracts; `docs/spec.md` and `docs/plan.md` are baseline/planning documents, not necessarily current layout.
-- Generated or gitignored: `build/`, `dist/`, `frontend/dist/`, `frontend/node_modules/`, `vcpkg_installed/`, `data/`, `config.json`, `.env*`. Never hand-edit `build/generated/*.cpp`.
+### 路由、降级与会话
 
-## Development Commands
+- `provider/config.cpp` 按全局、按选中顺序排列的模板、供应商账户、密钥逐层合并配置。对象递归合并，数组和标量整体替换。解析模型映射后按有效模型列表过滤，空列表表示不限模型。
+- `routing/router.cpp` 保留模型、协议、密钥健康与冷却等约束。不要根据模板能力声明预先拒绝流式、工具等请求。协议层仍需校验输入和目标协议的表达能力，禁止静默丢弃语义字段。
+- 在 `routing/upstream_errors.cpp` 查看上游错误分类，在执行器中核对具体重试条件。遵守请求体发送状态、尝试次数和取消条件。**主请求收到上游 2xx 或 WebSocket 升级成功即提交，此后禁止切换供应商或重试。**
+- 提交前，允许时可从 WebSocket 回退到 HTTP/SSE。上游明确拒绝流式时，可改用非流式 HTTP，再通过 `irResponseToEvents` 合成下游事件。每个请求同类自适应降级最多重试一次。保留工具调用、用量和协议结束事件。429 按限流与冷却处理，禁止据此学习能力标记。
+- `routing/capability_markers.cpp` 按账户、密钥、上游模型、协议和功能维护 `streaming`、`websocket`、`native_compaction` 标记。配置指纹变化时使旧标记失效，到期后通过探测窗口限制并发探测，成功后清除标记。有效期由 `gateway.capability_marker_ttl_seconds` 控制。管理入口见 `/api/capability-markers` 和 `SettingsView.vue`。
+- 会话持久化与压缩策略见 `session/{store,compaction}.cpp`。调整自动压缩时同时检查缓存命中、原生压缩降级、失败放行和最终提交的上下文。手动压缩入口为 `GatewayExecutor::compactSessionManually`。
 
-Run from the repository root in PowerShell unless noted. Build prerequisites: Windows x64, MSVC Build Tools, Ninja, CMake ≥ 3.21, Python 3 at configure time, Node.js ≥ 20, and vcpkg dependencies under `vcpkg_installed/x64-windows`.
+### 并发、持久化与编码约定
 
-| Task | Command | Notes |
-|---|---|---|
-| Workspace setup | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 setup` | Verifies MSVC/CMake/Ninja/Python/Node/vcpkg, installs vcpkg deps and frontend npm packages. |
-| Build | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 build` | Builds frontend (installing npm deps if missing) and backend; `-SkipFrontend` rebuilds backend only. |
-| Build and run | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 dev` | Builds frontend/backend and starts the gateway; accepts `-Config`, `-AdminPassword`, `-SkipFrontend`. |
-| Frontend dev server | `cd frontend; npm run dev` | Vite at `127.0.0.1:5173`; proxies `/api`, `/v1`, `/internal` to `127.0.0.1:8080`. |
-| Run gateway | `.\build\matrixrouter.exe --config config.example.json` | First set `$env:MATRIXROUTER_ADMIN_PASSWORD = "<strong-password>"` (placeholder password; env name configured by `admin.bootstrap_password_env` in `config.example.json`). Also accepts `--config=<path>`, positional path, or `MR_CONFIG`; no config file is loaded implicitly. Admin UI: `http://127.0.0.1:8080/dashboard`. |
-| Backend tests | `ctest --test-dir build --output-on-failure` | Runs CTest target `backend_core` (`build/backend_tests.exe`). |
-| E2E tests | `node scripts\e2e_test.mjs` | Requires built `build/matrixrouter.exe` and example plugin DLLs; writes artifacts under `build/e2e/`. |
-| Full release gate | `powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish [-Version 0.1.0] [-SkipTests]` | Builds frontend/backend, runs CTest + e2e unless skipped, stages and zips `dist/matrixrouter-<Version>-win-x64`. |
-| Lint/format/typecheck | None configured | No ESLint/Prettier/tsconfig/clang-format/coverage/CI scripts exist. Compiler warnings (`/W3` on MSVC, `-Wall -Wextra` non-MSVC) and `npm run build` are the only static gates. |
+- 阻塞式网关执行和上游请求放在工作线程。Drogon/Trantor IO 线程通过 `queueInLoop` 或定时器排空 `BoundedStreamQueue`。保留字节数和块数上限、客户端断连检查、取消以及连接、请求、首 token 和空闲超时。
+- SQLite 单连接由递归互斥锁保护，事务使用 `BEGIN IMMEDIATE`。禁止嵌套 `Transaction`，仅在活动事务内调用 `...InTx`。使用参数化 SQL。钱包流水只追加，金额以整数微单位存储，费率以每百万 token 的微单位表示。
+- 在 `migrations/` 中按已有最大序号递增添加 `NNNN_name.sql`，禁止修改已应用的迁移。SQL 中禁止出现原始字符串结束符 `)MRMIG"`。
+- C++ 使用两个空格缩进和 `#pragma once`。类型用 PascalCase，函数及局部变量用 camelCase，成员变量以 `_` 结尾，常量以 `k` 开头。JSON、配置和数据库键用 snake_case。时间戳使用 UTC ISO-8601 毫秒格式，ID 用 UUIDv4，追踪 ID 用 32 位十六进制字符串。
+- 内置协议配置选项规范化为 `chat`、`responses`、`messages`，对应协议名为 `openai_chat`、`openai_responses`、`anthropic_messages`。保留插件注册的协议 ID。
+- 通过 `AppState` 管理服务生命周期。业务错误使用 `ApiError(status, code, message, details)`，处理器通过 `errorResponse` 返回。意外异常返回通用 500。配置、加密和数据库错误分别使用 `ConfigError`、`CryptoError`、`SqliteError`。
+- `Config::load` 读取指定的 JSON 后应用 `MR_LISTEN`、`MR_PORT`、`MR_THREADS`、`MR_DB`。供应商密钥用 AES-256-GCM 加密，网关 API 密钥仅保存哈希。写日志前脱敏并清理不可信输入。
 
-## Code Conventions & Common Patterns
+## 插件
 
-**C++ backend**
+- 默认关闭插件。原生插件在进程内运行，能力授权不提供安全沙箱，禁止热卸载。检查 `plugin-sdk/include/mr/gw_plugin.h` 和 `gw_plugin_ext.h`，保持 C ABI v1 既有布局和签名，扩展只允许追加。同步钩子可能被并发调用，借用指针仅在当前调用内有效。禁止 STL 对象、异常或 RTTI 跨越 ABI，返回 `GW_*` 状态码。
+- `backend/src/plugins/` 下的 `loader.cpp`、`manager.cpp` 和 `extension.cpp` 负责加载与授权。核对允许列表、摘要、配置模式和授权子集，调用时用 `capabilityAllowsPhase` 检查阶段权限。策略钩子失败时拒绝请求，观察钩子遵守插件 `fail_policy` 或全局 `observation_fail_policy`。
+- QuickJS 插件使用含 `manifest.json` 的目录或 ZIP 包，校验规范化摘要、路径、条目限制和 CRC。示例见 `plugins/examples/`。插件路由和 iframe 资源由 `backend/src/ingress/plugin_routes.cpp` 提供。
+- `quickjs/runtime.cpp` 为每个插件维护独立的 `JSRuntime`、`JSContext` 和 `PluginJsWorker`。仅在所属工作线程执行 JS。异步任务按值捕获参数并持有共享状态，同步保护结果，取消并跳过超时任务。`scheduler.cpp` 负责后台插件任务调度。
+- 宿主提供 `matrixrouter` 模块，禁用 `std` 和 `os`。出站 `fetch` 遵守管理员的 `net_allowlist`，清单只能收窄范围，访问私有地址需管理员授予 `allow_private`。密钥和任务凭证使用宿主签发的不透明令牌，仅在 `fetch` 内解析。
 
-- C++20, 2-space indentation, `#pragma once`. Public headers live under `backend/include/matrixrouter/<domain>/`; private headers under `backend/src/`. Include public headers as `"matrixrouter/..."` and private ones as `"app/..."`, `"ingress/..."`, `"control/..."`.
-- Naming: `PascalCase` types, `camelCase` functions/locals, trailing `_` for members (`db_`, `cfg_`), leading `k` for constants (`kNonceBytes`). JSON/config/DB keys are `snake_case`; protocol IDs are `openai_chat`, `openai_responses`, `anthropic_messages`.
-- Errors: throw `ApiError(status, code, message, details)`, `ConfigError`, `CryptoError`, or `SqliteError`. HTTP/admin handlers catch `ApiError` and emit `errorResponse(...)`; unexpected exceptions become generic 500 responses without leaking internals. Plugin hooks return `GW_*` codes and must not throw across the ABI.
-- Concurrency/async: request execution is blocking by design, isolated on `WorkerPool` threads. Streaming uses `BoundedStreamQueue` with byte/chunk caps and client-liveness checks. Guard shared state with `std::mutex`/`std::shared_mutex`/`std::atomic`, and honor explicit connect/request/TTFT/idle timeouts and cancellation.
-- Dependency injection/state: no DI framework. Stores are lightweight objects constructed with `SqliteDb&`. `AppState` (`backend/src/app/app_state.h`) owns config, DB, master key, stores, executor, and plugins; access via `appState()`, initialized in `main.cpp`. Adding a service usually touches `AppState` and `main.cpp`.
-- Persistence: hand-written parameterized SQL, no ORM. Use `...InTx` methods only inside an active `Transaction`; never nest transactions. Timestamps are UTC ISO-8601 ms strings, IDs are UUIDv4, trace IDs are 32 hex chars, and money values are integer micros.
-- Config/secrets: `Config::load` reads JSON only when a path is supplied, then applies `MR_LISTEN`, `MR_PORT`, `MR_THREADS`, `MR_DB`. Secrets come from configured env names or `master_key_file`. Redact/sanitize untrusted values in logs; provider keys are AES-256-GCM encrypted, and gateway API keys are stored hashed.
-- Migrations: add `migrations/NNNN_name.sql` (for example, `0002_add_feature.sql`). Migration SQL must not contain the raw-string terminator `)MRMIG"`.
+## 前端
 
-**Frontend**
+- `frontend/src/` 使用 Vue 3 Composition API、`<script setup lang="ts">` 和严格模式 TypeScript。复用 `components/ui/` 中的 Reka UI 组件、Tailwind CSS 4 样式和现有表单编辑器。Vite 的 `@` 指向 `frontend/src`，`@assets` 指向仓库根目录的 `assets/`。
+- `store.ts` 维护模块级响应式状态、`routeName`、`navigate` 和 `NAV_ITEMS`。新增控制台页面时同步更新 `App.vue` 的 `VIEW_LOADERS`、导航权限和后端 `static_routes.cpp` 的 `spaPaths`，验证直接访问和刷新。后端独立校验访问权限。
+- 通过 `api.ts` 的 `api<T>()` 发起同源 JSON 请求，处理 `ApiError`。共享接口类型见 `types/api.ts`。配置表单复用 `lib/jsonForms.ts`，保留已有配置的往返转换语义。页面卸载时清理定时器和监听器。
+- 界面文案使用 `i18n.ts`，同步维护 `locales/zh-CN.ts` 和 `locales/en.ts` 的键与插值参数。
 
-- Vue 3 SFCs use `<script setup>` and Composition API; plain ESM JavaScript, no TypeScript. No Vue Router/Pinia: pathname routing lives in `store.js` (`routeName`, `navigate`), `App.vue` (`VIEWS`), and `NAV_ITEMS`. New admin routes must stay in sync with `spaPaths` in `backend/src/control/static_routes.cpp`.
-- Shared state is module-level `reactive(...)` in `frontend/src/store.ts`. All HTTP calls go through `api()` in `frontend/src/api.ts` (same-origin credentials, JSON, throws `ApiError`). Views keep local refs and clean up intervals/timers in `onUnmounted`.
-- Vite `base` is `/`, output is `frontend/dist`, target is `es2020`; there is no `VITE_*`/env usage.
+## 变更与验证
 
-**QuickJS plugins**
-
-- `backend/src/plugins/quickjs/runtime.{h,cpp}`: one `JSRuntime`/`JSContext` + one `PluginJsWorker` thread per plugin; host provides the single `"matrixrouter"` native module (`fetch/kv/requestKv/log/metric/config/secret/timer/ctx/host/registerRoute/registerFrontend/defineProvider`). No `std`/`os` modules.
-- Packaging: directory or `.zip` with `manifest.json` (`id,name,version,entry,type:"quickjs",capabilities,config_schema,fail_policy,priority,frontend`). Validate package digest (length-prefixed canonical sha256), zip entry limits/CRC, path safety, capability grant subset, config schema.
-- Capabilities are checked at load AND per phase (`capabilityAllowsPhase`): a hook can only run when its phase capability is granted. Outbound fetch uses the admin allowlist entry (manifest list can only narrow); private IPs need admin `allow_private`. Secrets/task keys are opaque host-issued tokens resolved only inside `fetch`.
-- JS never runs on caller threads: worker jobs capture `shared_ptr` state + value args, results flow through mutex-protected boxes, and timed-out jobs are cancelled and skipped.
-
-**Change checklists**
-
-- Config/default changes: update `config.example.json`, `backend/include/matrixrouter/core/config.h`, `backend/src/core/config.cpp`, and the config reference in `docs/deployment.md`.
-- Protocol/state behavior: update `docs/protocol-matrix.md`, `docs/state-machine.md`, and relevant tests; record frozen design changes in `docs/decisions.md`.
-- Plugin ABI: update `plugin-sdk/include/mr/gw_plugin.h` and `plugin-sdk/tests/abi_header_test.c`.
-- Frontend or migration changes: run `powershell -ExecutionPolicy Bypass -File .\manage.ps1 build` so frontend assets and migrations are rebuilt and re-embedded.
-- Documentation: write all documentation in Simplified Chinese; when setup, usage, or user-visible behavior changes, keep `README.md` and `README-en.md` in sync.
-
-## Important Files
-
-- **Entry/bootstrap:** `backend/src/main.cpp`; `backend/src/app/{app_state.h,app_state.cpp,log.h,log.cpp}`; `backend/src/persistence/{db.cpp,migrations.cpp}`; `migrations/0001_init.sql`.
-- **Gateway core:** `backend/src/execution/executor.cpp` (high-risk state machine); `backend/src/execution/{pool,stream_sink,store}.cpp`; `backend/src/ingress/{gateway_routes,ws_controller,http_helpers}.cpp`; `backend/src/control/{admin_routes,internal_routes,static_routes}.cpp`.
-- **Contracts/domain:** `backend/include/matrixrouter/protocol/normalized.h`; `backend/src/protocol/{protocol,normalized,stream,sse}.cpp`; `backend/src/routing/router.cpp`; `backend/src/transport/upstream.cpp`; `backend/src/accounting/{store,pricing}.cpp`; `backend/src/provider/store.cpp`; `backend/src/session/{store,compaction}.cpp`; `backend/src/plugins/manager.cpp`; `plugin-sdk/include/mr/gw_plugin.h`.
-- **Client entry points:** `frontend/src/{main.ts,App.vue,store.ts,api.ts}` and `frontend/src/views/*.vue`; plugin frontend examples under `plugins/examples/*/web/`.
-- **Build/tooling:** `manage.ps1`, `CMakeLists.txt`, `vcpkg.json`, `frontend/package.json`, `frontend/vite.config.js`, `scripts/{gen_frontend.py,gen_migrations.py,e2e_test.mjs,mock_upstream.mjs}`.
-- **Tests:** `backend/tests/core_tests.cpp`, `plugin-sdk/tests/abi_header_test.c`, `scripts/e2e_test.mjs`.
-- **Docs/contracts:** `README.md`, `README-en.md`, `docs/{decisions,protocol-matrix,state-machine,transport,deployment}.md`, `docs/spec.md`, `docs/plan.md`; spec/plan are planning context.
-- **Never edit generated outputs:** `build/generated/frontend_embedded.cpp`, `build/generated/migrations_embedded.cpp`, `frontend/dist/**`, `build/`, `dist/`.
-- **Known doc drift:** prefer code/manifests when docs conflict. There is no `matrixrouter rekey` CLI (only `--help`/`--config`); `log_level` accepts only `debug|info|warn|error`; `docs/performance.md` references an absent `scripts/bench/`; README's fixed backend check count can lag the test binary.
-
-## Runtime/Tooling Preferences
-
-- **Backend runtime/toolchain:** C++20, CMake ≥ 3.21, MSVC Build Tools x64 + Ninja; Drogon, OpenSSL, JsonCpp, SQLite. vcpkg manifest mode is used (`vcpkg.json`, pinned baseline); `vcpkg.json` directly lists `drogon`, `openssl`, `sqlite3` (JsonCpp is resolved transitively via Drogon). Python 3 is required at CMake configure time.
-- **Frontend runtime:** Node.js ≥ 20/npm with Vue 3 and Vite 6; `frontend/package-lock.json` is authoritative (`npm ci`). Plain JS, no TypeScript config.
-- **E2E runtime:** Node.js ≥ 20 (built-in modules only).
-- **Package managers:** vcpkg for C++ dependencies; npm for frontend only. There is no root `package.json`, workspace tooling, Bun, Docker, Makefile, justfile, Taskfile, or CI configuration.
-- **Code generation/build coupling:** CMake configure runs `scripts/gen_frontend.py` to embed `frontend/dist` and `scripts/gen_migrations.py` to embed `migrations/*.sql`. Missing `frontend/dist` still configures but embeds zero assets, leaving the admin UI unavailable. Re-run the build (`manage.ps1 build`) after frontend or migration changes.
-- **Source discovery:** `backend/src/**/*.cpp` (except `main.cpp`) is globbed at CMake configure time. New backend `.cpp` files are picked up on reconfigure; new test `.cpp` files are not globbed and must be added explicitly to `backend_tests` in `CMakeLists.txt`.
-- **Defaults:** gateway listens on `127.0.0.1:8080`, database is `data/matrixrouter.db`, master key file is `data/master.key`, and plugins are disabled by default. First admin is bootstrapped only when no users exist and `MATRIXROUTER_ADMIN_PASSWORD` (or configured `admin.bootstrap_password_env`) is set.
-- **Plugin configuration:** `plugins.enabled` (default false), `plugins.js_timeout_ms`, `plugins.js_memory_mb`, `plugins.max_quickjs_plugins`, `plugins.route_*`, `plugins.circuit_breaker_seconds`; `plugins.allow[]` entries carry `id, path, sha256?, granted_capabilities, config, net_allowlist, allow_private, fail_policy, priority`. quickjs-ng is fetched by CMake (or a local `third_party/quickjs-ng`).
-- **Quality tooling:** no lint, format, typecheck, coverage, pre-commit, or CI setup exists. Treat compiler warnings and package builds as the available static checks.
-
-## Testing & QA
-
-**Frameworks and running tests**
-
-- **Backend:** `ctest --test-dir build --output-on-failure` runs one CTest test, `backend_core`, backed by `backend/tests/core_tests.cpp`. Tests use hand-rolled `CHECK`, `CHECK_EQ`, and `CHECK_API_ERROR` macros, migrated in-memory SQLite via `Fixture`, and real compiled example plugins passed through `MR_PLUGIN_C_PATH`/`MR_PLUGIN_CPP_PATH`. Add `testXxx()` functions in the anonymous namespace and register them manually in `main()`. `abi_header_test` is a compile-only object target built by CMake, not a CTest test.
-- **E2E:** `node scripts\e2e_test.mjs` requires a built `build/matrixrouter.exe` and the Windows example plugin DLLs (`gw_example_c.dll`, `gw_example_cpp.dll`). It starts the mock provider in-process, spawns gateway process(es), and runs all phases sequentially (including QuickJS plugin/custom-provider checks). Artifacts/logs/DBs are written to `build/e2e/`; assertions pin concrete billing micros, token totals, session counts, retry, and plugin behavior—update them alongside intentional behavior changes.
-- **Frontend:** no unit/component/e2e test framework or test scripts. `npm run build` (Vite build) is the only automated check; use `npm run dev` against a running gateway for manual QA.
-- **All-in-one gate:** `powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish` builds, runs CTest + e2e (unless `-SkipTests`), then stages/zips the release.
-
-**Coverage and expectations**
-
-- No coverage flags, reporting, thresholds, CI, or pre-commit hooks are configured. There is no backend test filter/watch mode and no per-function selection; e2e always runs the full script.
-- For backend changes: rebuild, run `ctest --test-dir build --output-on-failure`, and run `node scripts\e2e_test.mjs` for ingress, streaming, accounting, session, or plugin behavior.
-- For frontend changes: run `powershell -ExecutionPolicy Bypass -File .\manage.ps1 build` to rebuild and embed the frontend, then verify the admin UI/API against a running gateway.
-- When changing edge-case behavior, add deterministic assertions to the relevant existing suite; keep tests isolated and cleanup-safe (temp files/dirs and ephemeral servers). Performance targets in `docs/performance.md` are not runnable because `scripts/bench/` is absent.
+- **后端** 完成构建后运行 CTest。在 `backend/tests/core_tests.cpp` 的匿名命名空间中添加 `testXxx()`，在 `main()` 注册。复用内存 SQLite `Fixture` 及 `CHECK`、`CHECK_EQ`、`CHECK_API_ERROR`。邮件测试可复用 `backend/tests/mock_smtp.h`。
+- **网关与插件** 修改入口、路由、流式、计费、会话或插件行为后运行完整端到端测试。`scripts/e2e_test.mjs` 启动模拟上游和网关，使用 `build/` 下的 `matrixrouter.exe`、`gw_example_c.dll` 和 `gw_example_cpp.dll`，产物位于 `build/e2e/`。边界行为变化需补充确定性断言，覆盖受影响的计费、事件顺序、重试次数和标记状态。
+- **原生 ABI** 同步检查 SDK 头文件和 `plugin-sdk/tests/abi_header_test.c`。`abi_header_test` 是仅编译目标。后端测试还会加载示例插件和 `gw_test_bad_header` 测试插件。
+- **前端** 运行类型检查、Vitest 和完整构建，再连接运行中的网关验证管理界面与 API。`frontend/vitest.config.ts` 匹配 `src/**/*.test.ts`，表单与组件测试可参考 `lib/jsonForms.test.ts`、`components/editors.test.ts`。
+- **配置与文档** 配置项或默认值变化时同步更新 `config.example.json`、`backend/include/matrixrouter/core/config.h`、`backend/src/core/config.cpp` 和 `docs/deployment.md`。协议或状态机变化时更新 `docs/protocol-matrix.md`、`docs/state-machine.md`、相关功能说明和测试。已冻结的设计变更记录在 `docs/decisions.md`。
