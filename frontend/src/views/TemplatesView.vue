@@ -37,10 +37,10 @@ interface TemplateForm {
   nonsecret_headers: string;
   timeouts: string;
   retry: string;
-  compaction_max_items: string;
-  compaction_keep_recent: string;
+  compaction_max_items: string | number;
+  compaction_keep_recent: string | number;
   compaction_summary_model: string;
-  compaction_cache_ttl_hours: string;
+  compaction_cache_ttl_hours: string | number;
 }
 
 const DEFAULT_CAPABILITIES = '{"stream":true,"tools":true,"vision":false}';
@@ -76,8 +76,8 @@ function summaryText(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function optionalInt(value: string, field: string): number | undefined {
-  const s = value.trim();
+function optionalInt(value: string | number, field: string): number | undefined {
+  const s = String(value ?? "").trim();
   if (!s) return undefined;
   const n = Number(s);
   if (!Number.isFinite(n) || !Number.isInteger(n)) {
@@ -131,7 +131,7 @@ async function saveTemplate(): Promise<void> {
       t("providers.compactionKeepRecent"),
     );
     if (keepRecent !== undefined) compaction.keep_recent_items = keepRecent;
-    const summaryModel = tplForm.compaction_summary_model.trim();
+    const summaryModel = String(tplForm.compaction_summary_model ?? "").trim();
     if (summaryModel) compaction.summary_model = summaryModel;
     const cacheTtl = optionalInt(
       tplForm.compaction_cache_ttl_hours,
