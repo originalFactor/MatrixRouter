@@ -28,6 +28,10 @@ await build({
         contents: readFileSync(new URL("./src/teleproto-crypto.js", import.meta.url), "utf8"),
         loader: "js"
       }));
+      pluginBuild.onLoad({ filter: /[\\/]teleproto[\\/]platform[\\/]compression[\\/]index\.js$/ }, () => ({
+        contents: readFileSync(new URL("./src/teleproto-compression.js", import.meta.url), "utf8"),
+        loader: "js"
+      }));
     }
   }, {
     name: "remove-node-only-teleproto-dependencies",

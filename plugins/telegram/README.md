@@ -66,11 +66,11 @@ npm run build
 npm test
 ```
 
-`build.mjs` 使用 `src/index.js` 作为 esbuild 入口，输出根目录 `index.js` 单文件 ESM bundle。它选择 Teleproto 的浏览器兼容分支，以宿主 `matrixrouter.net.connect` 提供 TCP socket，并通过 platform shim 适配 `onData`、关闭、错误事件和 SOCKS5 握手。构建插件把 Teleproto 的 `platform/crypto` 入口替换为 `src/teleproto-crypto.js`，由宿主 `matrixrouter.crypto` 提供摘要、HMAC、AES-CTR/IGE、PBKDF2 和 RSA 公钥解析，避免将 cifrante 带入 bundle。`socks`、`mime`、`node-localstorage` 的 Node-only 入口会被替换为不可用 shim，避免把本地文件存储和 Node 代理实现带入 QuickJS。MTProxy 仍明确返回 `PROXY_UNSUPPORTED`。
+`build.mjs` 使用 `src/index.js` 作为 esbuild 入口，输出根目录 `index.js` 单文件 ESM bundle。它选择 Teleproto 的浏览器兼容分支，以宿主 `matrixrouter.net.connect` 提供 TCP socket，并通过 platform shim 适配 `onData`、关闭、错误事件和 SOCKS5 握手。构建插件把 Teleproto 的 `platform/crypto` 和 `platform/compression` 入口分别替换为 `src/teleproto-crypto.js` 与 `src/teleproto-compression.js`，由宿主 `matrixrouter.crypto` 提供摘要、HMAC、AES-CTR/IGE、PBKDF2、RSA 公钥解析和 gzip/gunzip。CRC32 使用插件内的固定实现，因此 bundle 不包含 cifrante。`socks`、`mime`、`node-localstorage` 的 Node-only 入口会被替换为不可用 shim，避免把本地文件存储和 Node 代理实现带入 QuickJS。MTProxy 仍明确返回 `PROXY_UNSUPPORTED`。
 
 离线测试使用录制回放消息，不构造 Telegram MTProto 包，也不伪造登录成功。测试覆盖 session KV 键隔离、登录状态机、FloodWait、签到文本成功、inline button 成功选择和超时失败分支。真实账号手动联调必须在隔离测试账号上进行。
 
-本次本机构建实际输出为 `{"bundle":"index.js","bytes":2925368,"buildMs":76}`。构建脚本会输出类似以下 JSON，其中 `bytes` 和 `buildMs` 以本机实际结果为准。
+本次本机构建实际输出为 `{"bundle":"index.js","bytes":2521196,"buildMs":74}`。构建脚本会输出类似以下 JSON，其中 `bytes` 和 `buildMs` 以本机实际结果为准。
 
 ```text
 {"bundle":"index.js","bytes":<实际字节数>,"buildMs":<实际毫秒数>}
