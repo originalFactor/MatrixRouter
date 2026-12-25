@@ -172,6 +172,7 @@ export interface ProviderKey {
 export interface ProviderAccount {
   id: string;
   template_id: string;
+  template_ids?: string[];
   template_name?: string;
   template_names?: string[];
   name: string;
