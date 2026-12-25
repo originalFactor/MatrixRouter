@@ -191,16 +191,15 @@ void migrateProviderModels(SqliteDb& db) {
       Json::Value models(Json::arrayValue);
       for (const auto& entry : parseModelEntriesJson(parseJson(json))) {
         if (!entry.upstream.empty()) mapping[entry.name] = entry.upstream;
-        const auto& rule = mapping[entry.name];
+        const auto rule = mapping.get(entry.name, entry.name);
         models.append(rule.isString() ? rule.asString() : entry.name);
-        if (rule.isNull()) mapping.removeMember(entry.name);
       }
       return dumpJson(models);
     };
     auto models = normalize(rowText(row, "models_json"));
     for (const auto& key : db.query(
              "SELECT s.* FROM provider_key_settings s JOIN provider_keys k ON k.id=s.key_id "
-             "WHERE k.account_id=?", {SqlValue::text(id)})) {
+             "WHERE k.account_id=? ORDER BY k.created_at, k.id", {SqlValue::text(id)})) {
       auto keyCfg = parseObjectOrEmpty(rowText(key, "config_json"));
       if (keyCfg["model_mapping"].isObject())
         mapping = deepMergeJson(mapping, keyCfg["model_mapping"]);

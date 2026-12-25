@@ -90,6 +90,13 @@ export function createMockUpstream(options = {}) {
       body: body ?? text,
     });
 
+    if (url.pathname === "/v1/models" && req.method === "GET") {
+      if (req.headers.authorization !== `Bearer ${chatKey}`) {
+        return sendJson(res, 401, { error: { message: "missing auth" } });
+      }
+      return sendJson(res, 200, { data: [{ id: "layer-chat-model" }, { id: "discovered" }] });
+    }
+
     // Sidecar endpoints -----------------------------------------------------
     if (url.pathname === "/checkin" && req.method === "POST") {
       if (!String(req.headers.authorization || "").startsWith("Bearer ")) {

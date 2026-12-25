@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <map>
+#include <functional>
+#include <mutex>
 #include <memory>
 #include <set>
 #include <string>
@@ -42,11 +44,15 @@ std::vector<ModelEntry> parseModelEntriesJson(const Json::Value& j);
 Json::Value modelEntriesToJson(const std::vector<ModelEntry>& entries);
 std::string normalizeModelsJson(const Json::Value& j, bool* ok = nullptr);
 
-// Resolves req model via mapping (and model entry upstream overrides, already
-// folded into mapping by the resolver) then checks the effective model list.
-// An empty model list means unrestricted; a non-empty list is a strict filter.
+// Resolve the client alias before checking the upstream model list.
 bool modelListAllows(const std::vector<ModelEntry>& models, const std::string& requested,
                      const Json::Value& mapping, std::string& upstreamOut);
+
+struct ModelDiscoveryCache {
+  std::mutex mutex;
+  int64_t expiresAt = 0;
+  std::vector<ModelEntry> models;
+};
 
 // Materialized effective configuration for one provider account + key.
 // Built once per config generation (cached) and copied into candidates.
@@ -61,10 +67,14 @@ struct EffectiveProviderConfig {
   Json::Value modelMapping = Json::Value(Json::objectValue);
   std::set<std::string> hiddenModels;
   std::vector<std::string> protocols; // ordered effective protocol choices
-  std::vector<ModelEntry> models;     // effective model list (empty = unrestricted)
+  std::vector<ModelEntry> models;
+  std::shared_ptr<ModelDiscoveryCache> discovery;
   std::vector<std::string> baseUrls;  // ordered effective base URLs
   std::string authStyle = "bearer";
 };
+
+using ModelDiscovery = std::function<std::vector<ModelEntry>(
+    const EffectiveProviderConfig&, const ProviderKey&)>;
 
 struct ProviderCatalogSnapshot {
   std::map<std::string, ProviderTemplate> templates;
@@ -91,7 +101,8 @@ Json::Value buildGlobalProviderConfig(const Config& cfg, const CompactionConfig&
 
 // Aggregates client-visible model ids across active providers' active keys
 // (deduplicated and sorted), respecting per-key effective model lists.
-std::vector<std::string> listVisibleProviderModels(SqliteDb& db, const Config& cfg);
+std::vector<std::string> listVisibleProviderModels(
+    SqliteDb& db, const Config& cfg, const ModelDiscovery& discover = {});
 
 // Applies full compaction configuration from a merged effective config JSON
 // (global < templates < provider < key) on top of `cfg`.

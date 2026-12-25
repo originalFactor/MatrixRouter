@@ -63,7 +63,7 @@ struct ProviderKey {
   std::string keyPrefix;
   std::string status = "active";
   int weight = 1;
-  // New per-key overrides (empty = inherit provider).
+  // Empty protocols use global defaults. Empty model lists enable discovery.
   std::vector<std::string> protocols;
   std::string modelsJson = "[]";
   std::string authStyle;

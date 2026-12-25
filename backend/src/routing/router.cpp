@@ -45,55 +45,14 @@ bool containsString(const std::vector<std::string>& v, const std::string& s) {
 
 } // namespace
 
-Router::Router(SqliteDb& db, const Config& cfg) : db_(db), cfg_(cfg) {}
-
-ProviderTemplate Router::resolveTemplate(const ProviderTemplate& t,
-                                         const ProviderTemplate* defaultTpl) {
-  if (!defaultTpl || t.id == "default") return t;
-  ProviderTemplate r = t;
-  if (r.baseUrl.empty() || r.baseUrl == "http://localhost") r.baseUrl = defaultTpl->baseUrl;
-  if (r.authStyle.empty()) r.authStyle = defaultTpl->authStyle;
-
-  r.capabilitiesJson = "{}";
-  r.modelMappingJson = "{}";
-  Json::Value mergedHeaders(Json::objectValue);
-  if (tryParseJson(defaultTpl->nonsecretHeadersJson, mergedHeaders) &&
-      !mergedHeaders.isObject()) {
-    mergedHeaders = Json::Value(Json::objectValue);
-  }
-  Json::Value headers;
-  if (tryParseJson(t.nonsecretHeadersJson, headers) && headers.isObject()) {
-    for (const auto& name : headers.getMemberNames()) mergedHeaders[name] = headers[name];
-  }
-  r.nonsecretHeadersJson = dumpJson(mergedHeaders);
-  return r;
-}
-
-Json::Value Router::parseCapabilitiesJson(const std::string& json) {
-  Json::Value v;
-  if (!tryParseJson(json, v) || !v.isObject()) return Json::Value(Json::objectValue);
-  return v;
-}
-
-bool Router::templateSupports(const Json::Value& capsJson, const IRRequest& req,
-                              Protocol targetProto, bool wsClient, bool allowWsHttpFallback,
-                              std::string* reason, const Json::Value* modelMapping) {
-  (void)wsClient;
-  (void)allowWsHttpFallback;
-  (void)capsJson;
-  (void)modelMapping;
-  CapabilityRequirements needs = capabilityRequirements(req);
-  if (!protocolSupportsRequirements(targetProto, needs)) {
-    if (reason) *reason = "protocol cannot express requested parameters";
-    return false;
-  }
-  return true;
-}
+Router::Router(SqliteDb& db, const Config& cfg, ModelDiscovery discover)
+    : db_(db), cfg_(cfg), discover_(std::move(discover)) {}
 
 RouteSelection Router::selectCandidates(const std::string& userId, const IRRequest& req,
                                         bool wsClient) {
   ProviderStore store(db_);
   RouteSelection selection;
+  const auto requirements = capabilityRequirements(req);
 
   // 1. Select the most specific enabled routing policy.
   int bestScore = -1;
@@ -196,7 +155,8 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
       const EffectiveProviderConfig& eff = effIt->second;
       if (eff.baseUrls.empty()) continue; // provider must have a URL
 
-      Json::Value capsJson = Router::parseCapabilitiesJson(eff.materializedTemplate.capabilitiesJson);
+      std::vector<ModelEntry> fetched;
+      bool discoveryAttempted = false;
 
       struct ProtocolOption {
         std::string choice;
@@ -233,11 +193,7 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
                          containsString(allowedProtocols, protocolWireNameForChoice(choice));
           if (!allowed) continue;
         }
-        if (!templateSupports(capsJson, req, wire, wsClient,
-                              cfg_.gateway.allow_ws_http_fallback, nullptr,
-                              &eff.modelMapping)) {
-          continue;
-        }
+        if (!protocolSupportsRequirements(wire, requirements)) continue;
         // Global WS policy: Chat/Anthropic egress only supports HTTP/SSE, so a
         // Responses WS client cannot be served when HTTP fallback is disabled.
         if (wsClient && !cfg_.gateway.allow_ws_http_fallback &&
@@ -245,27 +201,18 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
           continue;
         }
 
-        // Model filter: effective key/provider models, with plugin-provided
-        // model list additive when the provider layer does not restrict.
+        if (eff.models.empty() && discover_ && !discoveryAttempted) {
+          fetched = discover_(eff, freshKey);
+          discoveryAttempted = true;
+        }
+        const auto& available = eff.models.empty() ? fetched : eff.models;
         std::string upstream;
-        bool allowed = false;
-        if (!eff.models.empty()) {
-          allowed = modelListAllows(eff.models, req.model, eff.modelMapping, upstream);
+        if (available.empty()) {
+          upstream = mapModelForTemplate(eff.modelMapping, req.model);
+          if (!containsString(pluginModels, upstream)) continue;
+        } else if (!modelListAllows(available, req.model, eff.modelMapping, upstream)) {
+          continue;
         }
-        if (eff.models.empty() && !pluginModels.empty()) {
-          std::vector<ModelEntry> pm;
-          pm.reserve(pluginModels.size());
-          for (const auto& m : pluginModels) pm.push_back(ModelEntry{m, ""});
-          std::string up2;
-          if (modelListAllows(pm, req.model, eff.modelMapping, up2)) {
-            allowed = true;
-            upstream = up2;
-          }
-        }
-        if (!allowed && eff.models.empty() && pluginModels.empty()) {
-          allowed = modelListAllows({}, req.model, eff.modelMapping, upstream);
-        }
-        if (!allowed) continue;
 
         ProtocolOption opt;
         opt.choice = choice;

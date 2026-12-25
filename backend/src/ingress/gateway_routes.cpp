@@ -251,20 +251,30 @@ void registerModelsRoute() {
               auth.status, protocolErrorBody("openai_chat", auth.status, auth.message, auth.code)));
           return;
         }
-        Json::Value root(Json::objectValue);
-        root["object"] = "list";
-        Json::Value data(Json::arrayValue);
-        int64_t created = nowMs() / 1000;
-        for (const auto& model : state.executor->listModels()) {
-          Json::Value m(Json::objectValue);
-          m["id"] = model;
-          m["object"] = "model";
-          m["created"] = static_cast<Json::Int64>(created);
-          m["owned_by"] = "matrixrouter";
-          data.append(m);
+        auto cb = std::make_shared<std::function<void(const drogon::HttpResponsePtr&)>>(
+            std::move(callback));
+        if (!state.pool->submit([cb, &state] {
+          try {
+            Json::Value root(Json::objectValue);
+            root["object"] = "list";
+            Json::Value data(Json::arrayValue);
+            int64_t created = nowMs() / 1000;
+            for (const auto& model : state.executor->listModels()) {
+              Json::Value m(Json::objectValue);
+              m["id"] = model;
+              m["object"] = "model";
+              m["created"] = static_cast<Json::Int64>(created);
+              m["owned_by"] = "matrixrouter";
+              data.append(m);
+            }
+            root["data"] = data;
+            (*cb)(jsonResponse(200, root));
+          } catch (...) {
+            (*cb)(jsonResponse(500, protocolErrorBody("openai_chat", 500, "Internal error", "internal_error")));
+          }
+        })) {
+          (*cb)(jsonResponse(503, protocolErrorBody("openai_chat", 503, "Gateway unavailable", "unavailable")));
         }
-        root["data"] = data;
-        callback(jsonResponse(200, root));
       },
       {drogon::Get});
 }

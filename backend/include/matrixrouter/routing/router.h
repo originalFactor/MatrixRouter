@@ -49,7 +49,7 @@ struct RouteSelection {
 
 class Router {
  public:
-  Router(SqliteDb& db, const Config& cfg);
+  Router(SqliteDb& db, const Config& cfg, ModelDiscovery discover = {});
 
   // Optional provider-protocol resolver (phase 4): returns the wire protocol
   // and models for a plugin-registered protocol id. Set by the executor via
@@ -65,17 +65,10 @@ class Router {
   RouteSelection selectCandidates(const std::string& userId, const IRRequest& req,
                                   bool wsClient);
 
-  static Json::Value parseCapabilitiesJson(const std::string& json);
-  static ProviderTemplate resolveTemplate(const ProviderTemplate& t,
-                                          const ProviderTemplate* defaultTpl);
-  static bool templateSupports(const Json::Value& caps, const IRRequest& req,
-                               Protocol targetProto, bool wsClient,
-                               bool allowWsHttpFallback, std::string* reason = nullptr,
-                               const Json::Value* modelMapping = nullptr);
-
  private:
   SqliteDb& db_;
   const Config& cfg_;
+  ModelDiscovery discover_;
   PluginProtocolResolver pluginProtocolResolver_;
 };
 

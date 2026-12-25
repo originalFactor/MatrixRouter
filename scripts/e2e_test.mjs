@@ -1003,6 +1003,40 @@ async function main() {
       eq(layerFiltered.status, 400, "unrouted provider default model returns unsupported_capability");
       eq(layerFiltered.json?.error?.code, "unsupported_capability", "key model filter yields no eligible candidate");
       eq(mock.state.requests.length, beforeCount, "no upstream call for filtered model");
+      const providerPath = `/api/provider-accounts/${layerProv.id}`;
+      const modelNames = async () => {
+        const response = await apiFetch(base, "/v1/models", { headers: layeredAuth });
+        eq(response.status, 200, "list effective models");
+        return response.json.data.map((m) => m.id);
+      };
+      const pool = await adminReq(base, adminToken, "PATCH", providerPath, {
+        models: ["layer-provider-model"],
+        model_mapping: { public: { upstream: "layer-provider-model", mode: "replace" } },
+      });
+      ok(!("priority" in pool || "auth_style" in pool || "protocols" in pool), "provider fields removed");
+      ok(!("base_url" in layerKeyChat || "model_mapping" in layerTpl), "key and template fields removed");
+      const pooled = await modelNames();
+      ok(pooled.includes("public") && !pooled.includes("layer-provider-model"), "replace hides target");
+      ok(!pooled.includes("layer-chat-model") && !pooled.includes("layer-claude-model"), "pool overrides both keys");
+      await adminReq(base, adminToken, "PATCH", `/api/provider-keys/${layerKeyChat.id}`, { models: [] });
+      beforeCount = mock.state.requests.length;
+      await modelNames();
+      eq(mock.state.requests.length, beforeCount, "pool suppresses discovery");
+      await adminReq(base, adminToken, "PATCH", providerPath, {
+        models: [],
+        model_mapping: { public: { upstream: "discovered", mode: "alias" } },
+      });
+      const discovered = await modelNames();
+      ok(discovered.includes("public") && discovered.includes("discovered"), "alias retains discovered target");
+      ok(discovered.includes("layer-claude-model"), "manual key list restored");
+      const mapped = await apiFetch(base, "/v1/chat/completions", {
+        method: "POST", headers: layeredAuth,
+        body: { model: "public", messages: [{ role: "user", content: "hi" }] },
+      });
+      eq(mapped.status, 200, "discovered alias routes");
+      eq(mock.state.requests.at(-1).body.model, "discovered", "mapped upstream model");
+      eq(mock.state.requests.slice(beforeCount).filter((r) => r.path === "/v1/models").length, 1, "discovery cached");
+      await adminReq(base, adminToken, "PATCH", providerPath, { status: "disabled" });
       console.log("[e2e] layered provider routing ok");
     }
 

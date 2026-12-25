@@ -478,32 +478,26 @@ bool resolveProviderSelector(SqliteDb& db, const std::string& selectorRaw,
       return true;
     }
   }
-  auto templates = store.listTemplates();
-  std::map<std::string, ProviderTemplate> byId;
-  for (const auto& t : templates) byId[t.id] = t;
-  const ProviderTemplate* defaultTpl = nullptr;
-  if (auto dit = byId.find("default"); dit != byId.end()) defaultTpl = &dit->second;
-  for (const auto& t : templates) {
-    ProviderTemplate resolved = Router::resolveTemplate(t, defaultTpl);
-    if (resolved.id == selector || resolved.name == selector) {
-      templateId = resolved.id;
+  for (const auto& t : store.listTemplates()) {
+    if (t.id == selector || t.name == selector) {
+      templateId = t.id;
       return true;
     }
   }
   return false;
 }
 
-struct PostJsonResult {
+struct UpstreamJsonResult {
   bool transportOk = false;
   int status = 0;
   Json::Value body;
   std::string errorBody;
 };
 
-PostJsonResult postJsonUpstream(const Config& cfg, const Candidate& cand,
+UpstreamJsonResult requestJsonUpstream(const Config& cfg, const Candidate& cand,
                                 const std::string& secret, const std::string& url,
                                 const Json::Value& body, int timeoutMs) {
-  PostJsonResult result;
+  UpstreamJsonResult result;
   TransportOptions opts;
   int timeout = std::max(100, timeoutMs);
   opts.connectTimeoutMs = std::min(cfg.gateway.connect_timeout_ms, timeout);
@@ -539,16 +533,20 @@ PostJsonResult postJsonUpstream(const Config& cfg, const Candidate& cand,
 
   UpstreamConnection conn(opts);
   UpstreamRequest ureq;
-  ureq.method = "POST";
+  ureq.method = body.isNull() ? "GET" : "POST";
   ureq.url = url;
   ureq.headers = headers;
-  ureq.body = dumpJson(body);
+  if (!body.isNull()) ureq.body = dumpJson(body);
   std::string ec, em;
   bool sentBody = false;
   int64_t deadline = steadyNowMs() + timeout;
   if (!conn.openHttp(ureq, ec, em, sentBody, timeout, deadline)) return result;
   result.transportOk = true;
   result.status = conn.statusCode();
+  if (body.isNull()) {
+    timeout = static_cast<int>(deadline - steadyNowMs());
+    if (timeout <= 0 || result.status != 200) return result;
+  }
   std::string rerr;
   if (result.status < 200 || result.status >= 300) {
     conn.readAll(result.errorBody, 8192, timeout, rerr);
@@ -565,6 +563,49 @@ PostJsonResult postJsonUpstream(const Config& cfg, const Candidate& cand,
     result.body = Json::Value(Json::objectValue);
   }
   return result;
+}
+
+ModelDiscovery modelDiscovery(const Config& cfg, const MasterKey& masterKey,
+                              int64_t deadline = 0, std::function<bool()> alive = {}) {
+  if (!deadline) deadline = nowMs() + cfg.gateway.request_timeout_ms;
+  return [&cfg, &masterKey, deadline, alive](const EffectiveProviderConfig& eff, const ProviderKey& key) {
+    constexpr int kDiscoveryTimeoutMs = 5000;
+    constexpr int kFailureTtlMs = 15000;
+    constexpr int kSuccessTtlMs = 300000;
+    auto& cache = *eff.discovery;
+    std::lock_guard lock(cache.mutex);
+    if (cache.expiresAt > steadyNowMs()) return cache.models;
+
+    if ((alive && !alive()) || deadline - nowMs() < 100) return std::vector<ModelEntry>{};
+    cache.models.clear();
+    cache.expiresAt = steadyNowMs() + kFailureTtlMs;
+    Candidate candidate;
+    candidate.tpl = eff.materializedTemplate;
+    candidate.authStyle = eff.authStyle;
+    std::string secret;
+    try {
+      secret = masterKey.decrypt(key.keyCiphertext);
+    } catch (const CryptoError&) {
+      return cache.models;
+    }
+    for (const auto& base : eff.baseUrls) {
+      auto remaining = std::min<int64_t>(kDiscoveryTimeoutMs, deadline - nowMs());
+      if (remaining < 100 || (alive && !alive())) break;
+      auto result = requestJsonUpstream(cfg, candidate, secret, joinEndpointUrl(base, "/models"),
+                                        Json::Value(), static_cast<int>(remaining));
+      if (!result.transportOk || result.status != 200 || !result.body.isObject() ||
+          !result.body["data"].isArray()) continue;
+      std::set<std::string> seen;
+      for (const auto& item : result.body["data"]) {
+        if (!item.isObject() || !item["id"].isString()) continue;
+        auto name = trim(item["id"].asString());
+        if (!name.empty() && seen.insert(name).second) cache.models.push_back({name, ""});
+      }
+      cache.expiresAt = steadyNowMs() + kSuccessTtlMs;
+      break;
+    }
+    return cache.models;
+  };
 }
 
 Json::Value buildResponsesCompactionBody(const IRRequest& requestTemplate,
@@ -805,7 +846,7 @@ std::string GatewayExecutor::createSessionForUser(const std::string& userId, Pro
 }
 
 std::vector<std::string> GatewayExecutor::listModels() {
-  return listVisibleProviderModels(db_, cfg_);
+  return listVisibleProviderModels(db_, cfg_, modelDiscovery(cfg_, masterKey_));
 }
 
 bool GatewayExecutor::acquireSlot(const std::string& userId, int maxConcurrent) {
@@ -973,8 +1014,8 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
         Json::Value body =
             buildResponsesCompactionBody(requestTemplate, segment, pc.upstreamModel, true);
         std::string url = buildUpstreamUrl(pc, false);
-        PostJsonResult resp =
-            postJsonUpstream(cfg_, pc, secret, url, body, ccfg.compact_timeout_ms);
+        UpstreamJsonResult resp =
+            requestJsonUpstream(cfg_, pc, secret, url, body, ccfg.compact_timeout_ms);
         if (!resp.transportOk) {
           if (probe) {
             markers.mark(pc.account.id, pc.key.id, pc.upstreamModel, pc.protocolId,
@@ -1054,8 +1095,8 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
       std::string url = joinEndpointUrl(base, ccfg.compact_endpoint_path);
       Json::Value body =
           buildResponsesCompactionBody(requestTemplate, segment, target->upstreamModel, false);
-      PostJsonResult resp =
-          postJsonUpstream(cfg_, *target, secret, url, body, ccfg.compact_timeout_ms);
+      UpstreamJsonResult resp =
+          requestJsonUpstream(cfg_, *target, secret, url, body, ccfg.compact_timeout_ms);
       if (!resp.transportOk || resp.status < 200 || resp.status >= 300) return std::nullopt;
       return parseCompactionResponseOutput(resp.body, false);
     } catch (...) {
@@ -1519,7 +1560,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
     }
 
     // 9. Candidate selection.
-    Router router(db_, cfg_);
+    Router router(db_, cfg_, modelDiscovery(cfg_, masterKey_, requestDeadlineMs, req.clientAlive));
     router.setPluginProtocolResolver([this](const std::string& protocolId, Protocol& wire,
                                              std::vector<std::string>& models,
                                              std::string& endpointTemplate) -> bool {
@@ -3299,7 +3340,7 @@ GatewayExecutor::ManualCompactionResult GatewayExecutor::compactSessionManually(
   requestTemplate.model = session->model;
   std::optional<Candidate> primary;
   if (!session->model.empty()) {
-    Router router(db_, cfg_);
+    Router router(db_, cfg_, modelDiscovery(cfg_, masterKey_));
     RouteSelection selection = router.selectCandidates(session->userId, requestTemplate, false);
     if (!selection.candidates.empty()) primary = selection.candidates.front();
   }

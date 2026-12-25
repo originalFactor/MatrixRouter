@@ -1517,21 +1517,18 @@ void testReview2Fixes() {
     CHECK(!isValidHeaderField("X-Test:", "value"));
   }
 
-  // 10. Template capabilities are not inherited from the default template.
+  // Templates expose only shared settings, including on legacy input.
   {
-    ProviderTemplate def;
-    def.id = "default";
-    def.baseUrl = "http://localhost";
-    def.authStyle = "bearer";
-    def.capabilitiesJson =
-        R"({"models":["default-model"],"max_context_tokens":128000})";
+    Fixture f;
+    ProviderStore providers(f.db);
     ProviderTemplate t;
-    t.id = "t1";
-    t.capabilitiesJson = R"({"models":["t1-model"]})";
-    ProviderTemplate resolved = Router::resolveTemplate(t, &def);
-    Json::Value caps = Router::parseCapabilitiesJson(resolved.capabilitiesJson);
-    CHECK(!caps.isMember("max_context_tokens"));
-    CHECK(!caps.isMember("models"));
+    t.name = "legacy-fields";
+    t.configJson = R"({"capabilities":{"models":["old"],"max_context_tokens":128000},"model_mapping":{"a":"b"}})";
+    const auto saved = providers.createTemplate(t);
+    auto response = templateToJson(saved);
+    CHECK(!response.isMember("model_mapping"));
+    CHECK(!response["capabilities"].isMember("models"));
+    CHECK(!response["capabilities"].isMember("max_context_tokens"));
   }
 }
 
@@ -6201,24 +6198,6 @@ void testProviderDeepMergeAndCapabilities() {
   CHECK_EQ(merged["nested"]["k"].asInt(), 9);
   CHECK_EQ(merged["nested"]["keep"].asInt(), 2);
 
-  IRRequest req;
-  req.model = "m";
-  req.stream = true;
-  Json::Value caps = parseJson(R"({"stream":false,"streaming":false,"tools":false,"vision":false})");
-  CHECK(Router::templateSupports(caps, req, Protocol::OpenAIChat, false, true));
-  IRRequest toolReq = req;
-  toolReq.tools.push_back(IRTool{});
-  CHECK(Router::templateSupports(caps, toolReq, Protocol::OpenAIChat, false, true));
-  // Legacy capability whitelists are inert.
-  Json::Value modelCaps = parseJson(R"({"models":["allowed"]})");
-  IRRequest otherReq = req;
-  otherReq.model = "other";
-  CHECK(Router::templateSupports(modelCaps, otherReq, Protocol::OpenAIChat, false, true));
-  IRRequest allowedReq = req;
-  allowedReq.model = "allowed";
-  CHECK(Router::templateSupports(modelCaps, allowedReq, Protocol::OpenAIChat, false, true));
-  (void)req;
-
   // Model entries accept strings and alias objects.
   Json::Value entriesJson =
       parseJson(R"(["m1",{"name":"alias","upstream":"real"},{"alias2":"real2"}])");
@@ -6235,7 +6214,7 @@ void testProviderDeepMergeAndCapabilities() {
   CHECK(modelListAllows(entries, "alias", mapping, upstream));
   CHECK_EQ(upstream, std::string("real"));
   CHECK(!modelListAllows(entries, "unknown", mapping, upstream));
-  CHECK(modelListAllows({}, "anything", mapping, upstream));
+  CHECK(!modelListAllows({}, "anything", mapping, upstream));
 }
 
 void testProviderLayeringAndRouting() {
@@ -6457,7 +6436,7 @@ void testProviderLayeringAndRouting() {
   // a candidate and rely on passthrough + adaptive fallback.
   ProviderTemplate noStreamTpl;
   noStreamTpl.name = "no-stream";
-  noStreamTpl.capabilitiesJson = R"({"stream":false,"streaming":false,"tools":false})";
+  noStreamTpl.capabilitiesJson = R"({"models":["other"],"stream":false,"streaming":false,"tools":false})";
   noStreamTpl = providers.createTemplate(noStreamTpl);
   ProviderAccount noStreamProv;
   noStreamProv.name = "no-stream-prov";

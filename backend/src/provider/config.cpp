@@ -112,6 +112,7 @@ EffectiveProviderConfig materializeConfig(
   eff.models = parseModelEntriesJson(parseJson(account.modelsJson));
   if (eff.models.empty()) eff.models = parseModelEntriesJson(parseJson(key.modelsJson));
 
+  if (eff.models.empty()) eff.discovery = std::make_shared<ModelDiscoveryCache>();
   const auto provider = parseObjectOrEmpty(account.configJson);
   const auto& rules = provider["model_mapping"];
   if (rules.isObject()) {
@@ -329,12 +330,7 @@ std::string normalizeModelsJson(const Json::Value& j, bool* ok) {
 
 bool modelListAllows(const std::vector<ModelEntry>& models, const std::string& requested,
                      const Json::Value& mapping, std::string& upstreamOut) {
-  upstreamOut = requested;
-  if (mapping.isObject() && mapping.isMember(requested) && mapping[requested].isString() &&
-      !mapping[requested].asString().empty()) {
-    upstreamOut = mapping[requested].asString();
-  }
-  if (models.empty()) return true;
+  upstreamOut = mapModelForTemplate(mapping, requested);
   for (const auto& m : models) {
     if (m.name == upstreamOut) return true;
     if (!m.upstream.empty() && (m.upstream == requested || m.upstream == upstreamOut)) return true;
@@ -460,7 +456,8 @@ std::shared_ptr<const ProviderCatalogSnapshot> getProviderCatalog(SqliteDb& db,
   return snap;
 }
 
-std::vector<std::string> listVisibleProviderModels(SqliteDb& db, const Config& cfg) {
+std::vector<std::string> listVisibleProviderModels(
+    SqliteDb& db, const Config& cfg, const ModelDiscovery& discover) {
   ProviderStore providers(db);
   std::vector<std::string> models;
   auto catalog = getProviderCatalog(db, cfg);
@@ -479,13 +476,17 @@ std::vector<std::string> listVisibleProviderModels(SqliteDb& db, const Config& c
       auto effIt = catalog->keys.find(key.id);
       if (effIt == catalog->keys.end()) continue;
       const EffectiveProviderConfig& eff = effIt->second;
-      for (const auto& m : eff.models) {
+      std::vector<ModelEntry> fetched;
+      if (eff.models.empty() && discover) fetched = discover(eff, key);
+      const auto& available = eff.models.empty() ? fetched : eff.models;
+      if (available.empty()) continue;
+      for (const auto& m : available) {
         if (!eff.hiddenModels.count(m.name) && !eff.modelMapping.isMember(m.name))
           addModel(m.name);
       }
       for (const auto& alias : eff.modelMapping.getMemberNames()) {
         std::string upstream;
-        if (modelListAllows(eff.models, alias, eff.modelMapping, upstream)) addModel(alias);
+        if (modelListAllows(available, alias, eff.modelMapping, upstream)) addModel(alias);
       }
     }
   }
