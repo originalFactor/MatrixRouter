@@ -3,14 +3,12 @@ import { flushPromises, mount } from "@vue/test-utils";
 import AdvancedJsonField from "../components/AdvancedJsonField.vue";
 import TagListEditor from "../components/TagListEditor.vue";
 import KeyValueEditor from "../components/KeyValueEditor.vue";
-import ModelListEditor from "../components/ModelListEditor.vue";
 import {
-  capabilitiesCodec,
+  timeoutsCodec,
   createJsonField,
   headerNameError,
   headerValueError,
   keyValueFromJson,
-  modelEntriesFromJson,
   type KeyValueRow,
 } from "../lib/jsonForms";
 
@@ -159,13 +157,12 @@ describe("KeyValueEditor", () => {
 
 describe("AdvancedJsonField", () => {
   it("syncs form <-> JSON and blocks invalid JSON until fixed", async () => {
-    const controller = createJsonField(capabilitiesCodec, {
-      models: ["m1"],
-      max_context_tokens: 64000,
+    const controller = createJsonField(timeoutsCodec, {
+      connect_ms: 64000,
       extra: 1,
     });
     const wrapper = mount(AdvancedJsonField, {
-      props: { controller, label: "Capabilities" },
+      props: { controller, label: "Timeouts" },
       slots: {
         default: "<div class='form-slot'>form fields</div>",
       },
@@ -178,8 +175,7 @@ describe("AdvancedJsonField", () => {
     expect(wrapper.find(".form-slot").exists()).toBe(false);
     const textarea = wrapper.find("textarea");
     expect(JSON.parse((textarea.element as HTMLTextAreaElement).value)).toEqual({
-      models: ["m1"],
-      max_context_tokens: 64000,
+      connect_ms: 64000,
       extra: 1,
     });
 
@@ -190,55 +186,11 @@ describe("AdvancedJsonField", () => {
     expect(controller.mode).toBe("json");
     expect(wrapper.text()).toContain("Invalid JSON");
 
-    await textarea.setValue(JSON.stringify({ models: ["m2"], custom: 2 }));
+    await textarea.setValue(JSON.stringify({ connect_ms: 2000, custom: 2 }));
     await toggle.trigger("click");
     expect(wrapper.find(".form-slot").exists()).toBe(true);
     expect(controller.mode).toBe("form");
-    expect(controller.form.models).toEqual(["m2"]);
-    expect(controller.serialize()).toEqual({ models: ["m2"], custom: 2 });
-  });
-});
-
-describe("ModelListEditor", () => {
-  it("renders string, object, shorthand and unknown entries in order and edits fields", async () => {
-    const entries = modelEntriesFromJson([
-      "plain",
-      { name: "alias", upstream: "up-model", extra: { deep: 1 } },
-      { short: "short-up" },
-      42,
-    ]);
-    const wrapper = mountVModel(ModelListEditor, entries);
-    expect(wrapper.findAll("input").length).toBeGreaterThanOrEqual(4);
-    expect((wrapper.findAll("input")[0].element as HTMLInputElement).value).toBe("plain");
-    expect(wrapper.text()).toContain("preserved as-is");
-    expect(wrapper.text()).toContain("unrecognized field");
-
-    await wrapper.findAll("input")[0].setValue("changed");
-    expect(wrapper.props("modelValue")[0].name).toBe("changed");
-
-    await wrapper.findAll("input")[1].setValue("");
-    expect(wrapper.props("modelValue")[1].nameValue).toBe("");
-    expect(wrapper.text()).toContain("Model name is required");
-
-    const mappedButton = wrapper
-      .findAll("button")
-      .find((button: any) => button.text().includes("Add mapped model"))!;
-    await mappedButton.trigger("click");
-    const next = wrapper.props("modelValue");
-    expect(next).toHaveLength(5);
-    expect(next[4].kind).toBe("object");
-  });
-
-  it("adds tagged string models through the embedded add bar", async () => {
-    const wrapper = mountVModel(ModelListEditor, modelEntriesFromJson(["a"]));
-    const input = wrapper.find("input[placeholder*='Add model names']");
-    await input.setValue("b,c");
-    expect(wrapper.props("modelValue").map((e: any) => (e.kind === "string" ? e.name : e.kind))).toEqual(
-      ["a", "b"],
-    );
-    await input.trigger("keydown", { key: "Enter" });
-    expect(wrapper.props("modelValue").map((e: any) => (e.kind === "string" ? e.name : e.kind))).toEqual(
-      ["a", "b", "c"],
-    );
+    expect(controller.form.connect_ms).toEqual("2000");
+    expect(controller.serialize()).toEqual({ connect_ms: 2000, custom: 2 });
   });
 });

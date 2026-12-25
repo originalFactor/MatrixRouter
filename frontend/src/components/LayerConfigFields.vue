@@ -5,14 +5,11 @@ import { t } from "../i18n";
 import {
   headerNameError,
   headerValueError,
-  nonEmptyStringError,
   validateHeadersUnknown,
   validateLayerConfig,
-  validateModelMappingUnknown,
   type LayerConfigForm,
 } from "../lib/jsonForms";
 import { Label } from "@/components/ui/label";
-import CapabilitiesFields from "./CapabilitiesFields.vue";
 import CompactionFields from "./CompactionFields.vue";
 import KeyValueEditor from "./KeyValueEditor.vue";
 import RetryFields from "./RetryFields.vue";
@@ -25,9 +22,6 @@ const props = defineProps<{
 
 const errors = computed(() => validateLayerConfig(props.form));
 const headerUnknownError = computed(() => validateHeadersUnknown(props.form.headers.unknown));
-const mappingUnknownError = computed(() =>
-  validateModelMappingUnknown(props.form.model_mapping.unknown),
-);
 const prefix = computed(() => props.idPrefix || "layer-config");
 const extraTopLevel = computed(() => Object.keys(props.form.unknown).length);
 </script>
@@ -52,31 +46,6 @@ const extraTopLevel = computed(() => Object.keys(props.form.unknown).length);
       />
       <p v-if="headerUnknownError || errors['headers.__unknown__']" class="text-xs text-destructive">
         {{ headerUnknownError || errors["headers.__unknown__"] }}
-      </p>
-    </section>
-
-    <section class="grid gap-2">
-      <h4 class="text-sm font-medium">{{ t("providers.layer.capabilities") }}</h4>
-      <CapabilitiesFields :form="form.capabilities" :id-prefix="`${prefix}-cap`" />
-    </section>
-
-    <section class="grid gap-2">
-      <h4 class="text-sm font-medium">{{ t("providers.layer.modelMapping") }}</h4>
-      <KeyValueEditor
-        v-model="form.model_mapping.rows"
-        string-only
-        require-value
-        :key-label="t('providers.modelMappingKey')"
-        :value-label="t('providers.modelMappingValue')"
-        :key-placeholder="t('providers.modelMappingKeyPlaceholder')"
-        :value-placeholder="t('providers.modelMappingValuePlaceholder')"
-        :validate-value="nonEmptyStringError"
-      />
-      <p
-        v-if="mappingUnknownError || errors['model_mapping.__unknown__']"
-        class="text-xs text-destructive"
-      >
-        {{ mappingUnknownError || errors["model_mapping.__unknown__"] }}
       </p>
     </section>
 

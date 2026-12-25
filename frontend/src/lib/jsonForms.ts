@@ -102,15 +102,6 @@ export function validateHeadersUnknown(unknown: JsonObject): string | null {
   return null;
 }
 
-export function validateModelMappingUnknown(unknown: JsonObject): string | null {
-  for (const value of Object.values(unknown)) {
-    if (typeof value !== "string" || value.trim() === "") {
-      return t("forms.mustBeNonEmptyString");
-    }
-  }
-  return null;
-}
-
 // ---------- JSON-backed field controller ----------
 
 export interface JsonCodec<F, J> {
@@ -233,11 +224,14 @@ export function createJsonField<F, J>(
           field.error = parsed.error;
           return { __json: parsed.error };
         }
-        const parsedForm = codec.parse(parsed.value);
-        const errors = codec.validate ? codec.validate(parsedForm) : {};
-        const messages = Object.values(errors);
-        field.error = messages.length ? messages[0] : "";
-        return errors;
+        try {
+          const errors = codec.validate?.(codec.parse(parsed.value)) ?? {};
+          field.error = Object.values(errors)[0] ?? "";
+          return errors;
+        } catch (error) {
+          field.error = errorMessage(error);
+          return { __json: field.error };
+        }
       }
       return codec.validate ? codec.validate(field.form) : {};
     },
@@ -411,12 +405,42 @@ export const headersCodec: JsonCodec<KeyValueState, JsonObject> = createKeyValue
   validateUnknown: validateHeadersUnknown,
 });
 
-export const modelMappingCodec: JsonCodec<KeyValueState, JsonObject> = createKeyValueCodec({
-  stringOnly: true,
-  requireValue: true,
-  validateValue: nonEmptyStringError,
-  validateUnknown: validateModelMappingUnknown,
-});
+export interface ModelMappingRow {
+  name: string;
+  upstream: string;
+  mode: "alias" | "replace";
+}
+
+export const modelMappingCodec: JsonCodec<ModelMappingRow[], JsonObject> = {
+  root: "object",
+  parse(value) {
+    if (!isPlainObject(value)) return [];
+    return Object.entries(value).map(([name, rule]) => {
+      if (typeof rule === "string") return { name, upstream: rule, mode: "alias" };
+      if (!isPlainObject(rule) || typeof rule.upstream !== "string" ||
+          (rule.mode !== "alias" && rule.mode !== "replace")) {
+        throw new Error(t("providers.invalidMapping"));
+      }
+      return { name, upstream: rule.upstream, mode: rule.mode };
+    });
+  },
+  serialize(rows) {
+    return Object.fromEntries(rows.map(({ name, upstream, mode }) => [
+      name.trim(), { upstream: upstream.trim(), mode },
+    ]));
+  },
+  validate(rows) {
+    const errors: Record<string, string> = {};
+    const seen = new Set<string>();
+    rows.forEach(({ name, upstream }, index) => {
+      const key = name.trim();
+      if (!key || !upstream.trim()) errors[index] = t("forms.valueRequired");
+      else if (seen.has(key)) errors[index] = t("forms.duplicateKey", { key });
+      seen.add(key);
+    });
+    return errors;
+  },
+};
 
 export const taskHeadersCodec: JsonCodec<KeyValueState, JsonObject> = headersCodec;
 
@@ -460,97 +484,6 @@ export function stringListErrors(items: string[]): string | null {
   if (items.some((item) => item.trim() === "")) return t("forms.valueRequired");
   return null;
 }
-
-// ---------- Capabilities ----------
-
-// Legacy upstream feature switches are accepted by the backend as inert keys
-// and are intentionally not shown or written by the admin form. Capabilities
-// only carry the optional model whitelist and informational context size.
-const CAPABILITY_LEGACY_KEYS = new Set<string>([
-  "stream",
-  "streaming",
-  "tools",
-  "json_mode",
-  "json_schema",
-  "reasoning",
-  "vision",
-  "websocket",
-  "native_compaction",
-]);
-
-export interface CapabilitiesForm {
-  max_context_tokens: string;
-  models: string[];
-  modelsExtras: StringListExtra[];
-  unknown: JsonObject;
-}
-
-export function defaultCapabilitiesForm(): CapabilitiesForm {
-  return {
-    max_context_tokens: "0",
-    models: [],
-    modelsExtras: [],
-    unknown: {},
-  };
-}
-
-export function capabilitiesFromJson(value: unknown): CapabilitiesForm {
-  const form = defaultCapabilitiesForm();
-  if (!isPlainObject(value)) return form;
-  for (const [key, raw] of Object.entries(value)) {
-    if (CAPABILITY_LEGACY_KEYS.has(key)) continue;
-    if (key === "max_context_tokens") {
-      const s = numberToInput(raw);
-      if (s !== null) form.max_context_tokens = s;
-      else form.unknown[key] = cloneJson(raw);
-      continue;
-    }
-    if (key === "models") {
-      if (Array.isArray(raw)) {
-        const list = splitStringList(raw);
-        form.models = list.items;
-        form.modelsExtras = list.extras;
-      } else {
-        form.unknown[key] = cloneJson(raw);
-      }
-      continue;
-    }
-    form.unknown[key] = cloneJson(raw);
-  }
-  return form;
-}
-
-export function serializeCapabilities(form: CapabilitiesForm): JsonObject {
-  const out = cloneJson(form.unknown);
-  const maxText = String(form.max_context_tokens ?? "").trim();
-  if (maxText !== "") {
-    const n = Number(maxText);
-    if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
-      throw new Error(t("forms.integerMin", { min: 0 }));
-    }
-    if (n !== 0) out.max_context_tokens = n;
-  }
-  const models = joinStringList({ items: form.models, extras: form.modelsExtras });
-  if (models.length > 0) out.models = models;
-  return out;
-}
-
-export function validateCapabilities(form: CapabilitiesForm): Record<string, string> {
-  const out: Record<string, string> = {};
-  const maxErr = integerError(form.max_context_tokens, 0);
-  if (maxErr) out.max_context_tokens = maxErr;
-  if (form.models.some((model) => model.trim() === "")) {
-    out.models = t("forms.modelNameRequired");
-  }
-  return out;
-}
-
-export const capabilitiesCodec: JsonCodec<CapabilitiesForm, JsonObject> = {
-  root: "object",
-  parse: capabilitiesFromJson,
-  serialize: serializeCapabilities,
-  validate: validateCapabilities,
-};
 
 // ---------- Timeouts ----------
 
@@ -863,27 +796,21 @@ export function validateCompaction(form: CompactionForm): Record<string, string>
 
 export interface LayerConfigForm {
   headers: KeyValueState;
-  capabilities: CapabilitiesForm;
-  model_mapping: KeyValueState;
   timeouts: TimeoutsForm;
   retry: RetryForm;
   compaction: CompactionForm;
-  present: Record<"headers" | "capabilities" | "model_mapping" | "timeouts" | "retry" | "compaction", boolean>;
+  present: Record<"headers" | "timeouts" | "retry" | "compaction", boolean>;
   unknown: JsonObject;
 }
 
 export function defaultLayerConfigForm(): LayerConfigForm {
   return {
     headers: { rows: [], unknown: {} },
-    capabilities: defaultCapabilitiesForm(),
-    model_mapping: { rows: [], unknown: {} },
     timeouts: defaultTimeoutsForm(),
     retry: defaultRetryForm(),
     compaction: defaultCompactionForm(),
     present: {
       headers: false,
-      capabilities: false,
-      model_mapping: false,
       timeouts: false,
       retry: false,
       compaction: false,
@@ -905,20 +832,14 @@ export function layerConfigFromJson(value: unknown): LayerConfigForm {
           form.unknown[key] = cloneJson(raw);
         }
         break;
+      case "model_mapping":
+        break;
       case "capabilities":
         if (isPlainObject(raw)) {
-          form.present.capabilities = true;
-          form.capabilities = capabilitiesFromJson(raw);
-        } else {
-          form.unknown[key] = cloneJson(raw);
-        }
-        break;
-      case "model_mapping":
-        if (isPlainObject(raw)) {
-          form.present.model_mapping = true;
-          form.model_mapping = keyValueFromJson(raw, { stringOnly: true });
-        } else {
-          form.unknown[key] = cloneJson(raw);
+          const extra = cloneJson(raw);
+          delete extra.models;
+          delete extra.max_context_tokens;
+          if (Object.keys(extra).length) form.unknown[key] = extra;
         }
         break;
       case "timeouts":
@@ -959,8 +880,6 @@ export function serializeLayerConfig(form: LayerConfigForm): JsonObject {
     if (form.present[key] || Object.keys(obj).length > 0) out[key] = obj;
   };
   include("headers", serializeKeyValueState(form.headers));
-  include("capabilities", serializeCapabilities(form.capabilities));
-  include("model_mapping", serializeKeyValueState(form.model_mapping));
   include("timeouts", serializeTimeouts(form.timeouts));
   include("retry", serializeRetry(form.retry));
   include("compaction", serializeCompaction(form.compaction));
@@ -978,20 +897,6 @@ export function validateLayerConfig(form: LayerConfigForm): Record<string, strin
   const headerUnknown = validateHeadersUnknown(form.headers.unknown);
   if (headerUnknown) out["headers.__unknown__"] = headerUnknown;
 
-  const mappingRows = keyValueRowErrors(form.model_mapping.rows, {
-    allowedTypes: ["string"],
-    requireValue: true,
-    validateValue: nonEmptyStringError,
-  });
-  for (const [id, err] of Object.entries(mappingRows)) {
-    out[`model_mapping.${id}`] = joinRowError(err);
-  }
-  const mappingUnknown = validateModelMappingUnknown(form.model_mapping.unknown);
-  if (mappingUnknown) out["model_mapping.__unknown__"] = mappingUnknown;
-
-  for (const [key, message] of Object.entries(validateCapabilities(form.capabilities))) {
-    out[`capabilities.${key}`] = message;
-  }
   for (const [key, message] of Object.entries(validateTimeouts(form.timeouts))) {
     out[`timeouts.${key}`] = message;
   }
@@ -1011,190 +916,21 @@ export const layerConfigCodec: JsonCodec<LayerConfigForm, JsonObject> = {
   validate: validateLayerConfig,
 };
 
-// ---------- Model list (strings + mapped objects, unknown entries preserved) ----------
-
-export const MODEL_NAME_KEYS = ["name", "model", "id", "alias"] as const;
-export const MODEL_UPSTREAM_KEYS = ["upstream", "upstream_model", "target", "to"] as const;
-
-export interface ModelEntryState {
-  id: string;
-  kind: "string" | "object" | "unknown";
-  /** String entry value. */
-  name: string;
-  /** Object entry fields. */
-  nameKey: string;
-  nameValue: string;
-  upstreamKey: string;
-  upstreamValue: string;
-  upstreamPresent: boolean;
-  shorthand: boolean;
-  extras: JsonObject;
-  raw: unknown;
-}
-
-export function newStringModelEntry(name = ""): ModelEntryState {
-  return {
-    id: newRowId(),
-    kind: "string",
-    name,
-    nameKey: "",
-    nameValue: "",
-    upstreamKey: "",
-    upstreamValue: "",
-    upstreamPresent: false,
-    shorthand: false,
-    extras: {},
-    raw: undefined,
-  };
-}
-
-export function newObjectModelEntry(): ModelEntryState {
-  return {
-    id: newRowId(),
-    kind: "object",
-    name: "",
-    nameKey: "name",
-    nameValue: "",
-    upstreamKey: "upstream",
-    upstreamValue: "",
-    upstreamPresent: false,
-    shorthand: false,
-    extras: {},
-    raw: undefined,
-  };
-}
-
-function newUnknownModelEntry(raw: unknown): ModelEntryState {
-  return {
-    id: newRowId(),
-    kind: "unknown",
-    name: "",
-    nameKey: "",
-    nameValue: "",
-    upstreamKey: "",
-    upstreamValue: "",
-    upstreamPresent: false,
-    shorthand: false,
-    extras: {},
-    raw: cloneJson(raw),
-  };
-}
-
-function modelEntryFromValue(value: unknown): ModelEntryState {
-  if (typeof value === "string") return newStringModelEntry(value);
-  if (!isPlainObject(value)) return newUnknownModelEntry(value);
-
-  let nameKey = "";
-  let nameValue = "";
-  for (const key of MODEL_NAME_KEYS) {
-    if (hasOwn(value, key) && typeof value[key] === "string" && (value[key] as string).trim() !== "") {
-      nameKey = key;
-      nameValue = value[key] as string;
-      break;
-    }
-  }
-  if (!nameKey) {
-    for (const key of MODEL_NAME_KEYS) {
-      if (hasOwn(value, key) && typeof value[key] === "string") {
-        nameKey = key;
-        nameValue = value[key] as string;
-        break;
-      }
-    }
-  }
-  if (!nameKey) {
-    const keys = Object.keys(value);
-    if (keys.length === 1 && typeof value[keys[0]] === "string") {
-      const entry = newObjectModelEntry();
-      entry.shorthand = true;
-      entry.nameValue = keys[0];
-      entry.upstreamValue = value[keys[0]] as string;
-      entry.upstreamPresent = true;
-      return entry;
-    }
-    return newUnknownModelEntry(value);
-  }
-
-  let upstreamKey = "";
-  let upstreamValue = "";
-  let upstreamPresent = false;
-  for (const key of MODEL_UPSTREAM_KEYS) {
-    if (hasOwn(value, key) && typeof value[key] === "string" && (value[key] as string).trim() !== "") {
-      upstreamKey = key;
-      upstreamValue = value[key] as string;
-      upstreamPresent = true;
-      break;
-    }
-  }
-  if (!upstreamKey && !upstreamPresent) {
-    for (const key of MODEL_UPSTREAM_KEYS) {
-      if (hasOwn(value, key) && typeof value[key] === "string") {
-        upstreamKey = key;
-        upstreamValue = value[key] as string;
-        upstreamPresent = true;
-        break;
-      }
-    }
-  }
-
-  const extras: JsonObject = {};
-  for (const [key, raw] of Object.entries(value)) {
-    if (key === nameKey || (upstreamKey && key === upstreamKey)) continue;
-    extras[key] = cloneJson(raw);
-  }
-
-  return {
-    id: newRowId(),
-    kind: "object",
-    name: "",
-    nameKey,
-    nameValue,
-    upstreamKey,
-    upstreamValue,
-    upstreamPresent,
-    shorthand: false,
-    extras,
-    raw: undefined,
-  };
-}
-
-export function modelEntriesFromJson(value: unknown): ModelEntryState[] {
-  if (value === null || value === undefined) return [];
-  if (!Array.isArray(value)) return [newUnknownModelEntry(value)];
-  return value.map(modelEntryFromValue);
-}
-
-export function modelEntriesToJson(entries: ModelEntryState[]): unknown[] {
-  return entries.map((entry) => {
-    if (entry.kind === "string") return entry.name;
-    if (entry.kind === "unknown") return cloneJson(entry.raw);
-    if (entry.shorthand) return { [entry.nameValue]: entry.upstreamValue };
-    const out = cloneJson(entry.extras);
-    out[entry.nameKey || "name"] = entry.nameValue;
-    if (entry.upstreamPresent || entry.upstreamValue !== "") {
-      out[entry.upstreamKey || "upstream"] = entry.upstreamValue;
-    }
-    return out;
-  });
-}
-
-export function validateModelEntries(entries: ModelEntryState[]): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const entry of entries) {
-    if (entry.kind === "string" && entry.name.trim() === "") {
-      out[entry.id] = t("forms.modelNameRequired");
-    } else if (entry.kind === "object" && entry.nameValue.trim() === "") {
-      out[entry.id] = t("forms.modelNameRequired");
-    }
-  }
-  return out;
-}
-
-export const modelsCodec: JsonCodec<ModelEntryState[], unknown[]> = {
+export const modelsCodec: JsonCodec<string[], string[]> = {
   root: "array",
-  parse: modelEntriesFromJson,
-  serialize: modelEntriesToJson,
-  validate: validateModelEntries,
+  parse(value) {
+    if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+      throw new Error(t("providers.modelsArrayRequired"));
+    }
+    return [...value];
+  },
+  serialize: (names) => names.map((name) => name.trim()),
+  validate(names) {
+    const errors: Record<string, string> = {};
+    const error = stringListErrors(names);
+    if (error) errors.models = error;
+    return errors;
+  },
 };
 
 // ---------- Routing policy config ----------

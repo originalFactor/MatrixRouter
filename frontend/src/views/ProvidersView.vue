@@ -11,13 +11,14 @@ import {
   firstError,
   layerConfigCodec,
   modelsCodec,
+  modelMappingCodec,
   taskConfigCodec,
   type TaskType,
   validateUrlValue,
   type JsonFieldController,
   type JsonObject,
   type LayerConfigForm,
-  type ModelEntryState,
+  type ModelMappingRow,
   type TaskConfigForm,
   type TaskForms,
 } from "../lib/jsonForms";
@@ -52,7 +53,6 @@ import {
 } from "@/components/ui/table";
 import AdvancedJsonField from "../components/AdvancedJsonField.vue";
 import LayerConfigFields from "../components/LayerConfigFields.vue";
-import ModelListEditor from "../components/ModelListEditor.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import TagListEditor from "../components/TagListEditor.vue";
 import TaskConfigFields from "../components/TaskConfigFields.vue";
@@ -70,12 +70,10 @@ interface AccountForm {
   template_ids: string[];
   name: string;
   base_urls: string[];
-  auth_style: string;
-  protocols: string[];
-  models: JsonFieldController<ModelEntryState[], unknown[]>;
+  models: JsonFieldController<string[], string[]>;
+  mapping: JsonFieldController<ModelMappingRow[], JsonObject>;
   task_config: JsonFieldController<TaskConfigForm, JsonObject>;
   config: JsonFieldController<LayerConfigForm, JsonObject>;
-  priority: number;
   weight: number;
   status: string;
 }
@@ -86,12 +84,10 @@ function blankAccountForm(): AccountForm {
     template_ids: [],
     name: "",
     base_urls: [],
-    auth_style: "bearer",
-    protocols: [],
+    mapping: createJsonField(modelMappingCodec, {}),
     models: createJsonField(modelsCodec, []),
     task_config: createJsonField(taskConfigCodec, {}),
     config: createJsonField(layerConfigCodec, {}),
-    priority: 100,
     weight: 1,
     status: "active",
   };
@@ -105,8 +101,7 @@ interface KeyForm {
   secret: string;
   weight: number;
   protocols: string[];
-  models: JsonFieldController<ModelEntryState[], unknown[]>;
-  base_url: string;
+  models: JsonFieldController<string[], string[]>;
   auth_style: string;
 }
 
@@ -118,8 +113,7 @@ function blankKeyForm(): KeyForm {
     weight: 1,
     protocols: [],
     models: createJsonField(modelsCodec, []),
-    base_url: "",
-    auth_style: "inherit",
+    auth_style: "bearer",
   };
 }
 
@@ -151,24 +145,13 @@ function validateBaseUrls(urls: string[]): string | null {
 }
 
 function protocolsText(list: string[] | undefined): string {
-  if (!list || !list.length) return t("providers.inherit");
+  if (!list?.length) return t("providers.defaultProtocols");
   return list.map((p) => protocolLabel(p)).join(", ");
 }
 
-function modelsSummary(models: unknown[] | undefined): string {
-  if (!models || !models.length) return t("providers.inherit");
-  return models
-    .map((m) => {
-      if (typeof m === "string") return m;
-      if (m && typeof m === "object") {
-        const o = m as Record<string, unknown>;
-        const name = typeof o.name === "string" ? o.name : JSON.stringify(o);
-        const upstream = typeof o.upstream === "string" && o.upstream ? ` → ${o.upstream}` : "";
-        return `${name}${upstream}`;
-      }
-      return String(m);
-    })
-    .join(", ");
+function modelsSummary(models?: string[]): string {
+  const effective = detail.value?.models?.length ? detail.value.models : models;
+  return effective?.length ? effective.join(", ") : t("providers.autoModels");
 }
 
 function protocolHealth(k: ProviderKey): Array<[string, string]> {
@@ -178,7 +161,6 @@ function protocolHealth(k: ProviderKey): Array<[string, string]> {
 function resetAccountForm(): void {
   Object.assign(accountForm, blankAccountForm());
   accountForm.template_ids = [];
-  accountForm.protocols = [];
 }
 
 function resetKeyForm(): void {
@@ -227,12 +209,10 @@ async function selectAccount(id: string): Promise<void> {
   accountForm.template_ids = templateIds;
   accountForm.name = a.name;
   accountForm.base_urls = [...baseUrls];
-  accountForm.auth_style = a.auth_style || "bearer";
-  accountForm.protocols = [...(a.protocols || [])];
+  accountForm.mapping.load(a.model_mapping || {});
   accountForm.models.load(a.models || []);
   accountForm.task_config.load(a.task_config || a.nonsecret_config || {});
   accountForm.config.load(a.config || {});
-  accountForm.priority = a.priority;
   accountForm.weight = a.weight;
   accountForm.status = a.status;
   resetKeyForm();
@@ -250,6 +230,7 @@ async function saveAccount(): Promise<void> {
     }
   }
   const fieldError = firstError([
+    accountForm.mapping.validate(),
     accountForm.models.validate(),
     accountForm.task_config.validate(),
     accountForm.config.validate(),
@@ -277,12 +258,10 @@ async function saveAccount(): Promise<void> {
       template_ids: [...accountForm.template_ids],
       name: accountForm.name.trim(),
       base_urls: trimmedUrls,
-      auth_style: accountForm.auth_style,
-      protocols: [...accountForm.protocols],
+      model_mapping: accountForm.mapping.serialize(),
       models,
       task_config: taskConfig,
       config,
-      priority: Number(accountForm.priority),
       weight: Number(accountForm.weight),
       status: accountForm.status,
     };
@@ -336,8 +315,7 @@ function editKey(k: ProviderKey): void {
   keyForm.weight = k.weight;
   keyForm.protocols = [...(k.protocols || [])];
   keyForm.models.load(k.models || []);
-  keyForm.base_url = k.base_url || "";
-  keyForm.auth_style = k.auth_style || "inherit";
+  keyForm.auth_style = k.auth_style || "bearer";
 }
 
 async function saveKey(): Promise<void> {
@@ -346,28 +324,19 @@ async function saveKey(): Promise<void> {
     toast(t("providers.secretRequired"), "error");
     return;
   }
-  const fieldError = firstError([keyForm.models.validate()]);
+  const fieldError = detail.value?.models?.length ? null : firstError([keyForm.models.validate()]);
   if (fieldError) {
     toast(fieldError, "error");
     return;
   }
-  if (keyForm.base_url.trim()) {
-    const baseUrlErr = validateUrlValue(keyForm.base_url.trim(), true);
-    if (baseUrlErr) {
-      toast(baseUrlErr, "error");
-      return;
-    }
-  }
   busy.value = true;
   try {
-    const models = keyForm.models.serialize();
     const payload: Record<string, unknown> = {
       name: keyForm.name.trim() || "default",
       weight: Number(keyForm.weight),
       protocols: [...keyForm.protocols],
-      models,
-      base_url: keyForm.base_url.trim() || null,
-      auth_style: keyForm.auth_style === "inherit" ? null : keyForm.auth_style,
+      ...(detail.value?.models?.length ? {} : { models: keyForm.models.serialize() }),
+      auth_style: keyForm.auth_style,
     };
     if (keyForm.id) {
       await api(`/api/provider-keys/${keyForm.id}`, { method: "PATCH", body: payload });
@@ -464,7 +433,7 @@ onMounted(async () => {
                 <TableHead>{{ t("common.name") }}</TableHead>
                 <TableHead>{{ t("providers.template") }}</TableHead>
                 <TableHead>{{ t("providers.baseUrl") }}</TableHead>
-                <TableHead class="text-right">{{ t("providers.priorityWeight") }}</TableHead>
+                <TableHead class="text-right">{{ t("common.weight") }}</TableHead>
                 <TableHead>{{ t("common.status") }}</TableHead>
                 <TableHead class="text-right">{{ t("providers.balance") }}</TableHead>
                 <TableHead>{{ t("providers.lastCheckin") }}</TableHead>
@@ -490,7 +459,7 @@ onMounted(async () => {
                 <TableCell class="max-w-[240px] truncate font-mono text-xs">
                   {{ (a.base_urls || []).join(", ") || a.endpoint || "-" }}
                 </TableCell>
-                <TableCell class="text-right tabular-nums">{{ a.priority }} / {{ a.weight }}</TableCell>
+                <TableCell class="text-right tabular-nums">{{ a.weight }}</TableCell>
                 <TableCell>
                   <StatusBadge :status="a.status" :label="enumLabel('status', a.status)" />
                 </TableCell>
@@ -537,18 +506,6 @@ onMounted(async () => {
               <Input id="acct-name" v-model="accountForm.name" placeholder="account-1" required />
             </div>
             <div class="grid gap-2">
-              <Label for="acct-auth-style">{{ t("providers.authStyle") }}</Label>
-              <Select v-model="accountForm.auth_style">
-                <SelectTrigger id="acct-auth-style" class="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="bearer">bearer</SelectItem>
-                  <SelectItem value="x-api-key">x-api-key</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div class="grid gap-2">
               <Label for="acct-status">{{ t("common.status") }}</Label>
               <Select v-model="accountForm.status">
                 <SelectTrigger id="acct-status" class="w-full">
@@ -561,16 +518,12 @@ onMounted(async () => {
               </Select>
             </div>
             <div class="grid gap-2">
-              <Label for="acct-priority">{{ t("common.priority") }}</Label>
-              <Input id="acct-priority" v-model="accountForm.priority" type="number" />
-            </div>
-            <div class="grid gap-2">
               <Label for="acct-weight">{{ t("common.weight") }}</Label>
               <Input id="acct-weight" v-model="accountForm.weight" type="number" min="1" />
             </div>
           </div>
 
-          <div class="grid gap-3 lg:grid-cols-2">
+          <div class="grid gap-3">
             <div class="grid gap-2">
               <Label>{{ t("providers.templatesOrdered") }}</Label>
               <div class="grid gap-1 rounded-lg border p-3">
@@ -641,67 +594,6 @@ onMounted(async () => {
               <p class="text-xs text-muted-foreground">{{ t("providers.templatesOrderedHint") }}</p>
             </div>
 
-            <div class="grid gap-2">
-              <Label>{{ t("providers.protocolsOrdered") }}</Label>
-              <div class="grid gap-1 rounded-lg border p-3">
-                <div
-                  v-for="p in PROTOCOL_CHOICES"
-                  :key="p"
-                  class="flex items-center gap-2 py-0.5"
-                >
-                  <Checkbox
-                    :model-value="accountForm.protocols.includes(p)"
-                    @update:model-value="
-                      (v) =>
-                        (accountForm.protocols = toggleOrdered(accountForm.protocols, p, !!v))
-                    "
-                  />
-                  <span class="text-sm">{{ protocolLabel(p) }}</span>
-                  <template v-if="accountForm.protocols.includes(p)">
-                    <Badge variant="secondary">
-                      #{{ accountForm.protocols.indexOf(p) + 1 }}
-                    </Badge>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      class="h-6 px-2"
-                      :disabled="accountForm.protocols.indexOf(p) === 0"
-                      :title="t('providers.moveUp')"
-                      @click="
-                        accountForm.protocols = moveOrdered(
-                          accountForm.protocols,
-                          accountForm.protocols.indexOf(p),
-                          -1,
-                        )
-                      "
-                    >
-                      ↑
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      class="h-6 px-2"
-                      :disabled="
-                        accountForm.protocols.indexOf(p) === accountForm.protocols.length - 1
-                      "
-                      :title="t('providers.moveDown')"
-                      @click="
-                        accountForm.protocols = moveOrdered(
-                          accountForm.protocols,
-                          accountForm.protocols.indexOf(p),
-                          1,
-                        )
-                      "
-                    >
-                      ↓
-                    </Button>
-                  </template>
-                </div>
-              </div>
-              <p class="text-xs text-muted-foreground">{{ t("providers.protocolsHint") }}</p>
-            </div>
           </div>
 
           <div class="grid gap-3 lg:grid-cols-2">
@@ -722,10 +614,45 @@ onMounted(async () => {
                 :hint="t('providers.modelsHint')"
                 :rows="8"
               >
-                <ModelListEditor v-model="accountForm.models.form" />
+                <TagListEditor v-model="accountForm.models.form" :placeholder="t('providers.modelsAddPlaceholder')" />
               </AdvancedJsonField>
             </div>
           </div>
+
+          <AdvancedJsonField
+            :controller="accountForm.mapping"
+            :label="t('providers.modelMapping')"
+            :hint="t('providers.modelMappingHint')"
+          >
+            <div class="grid gap-2">
+              <div
+                v-for="(row, index) in accountForm.mapping.form"
+                :key="index"
+                class="grid gap-2 md:grid-cols-[1fr_1fr_8rem_auto]"
+              >
+                <Input v-model="row.name" :placeholder="t('providers.modelMappingKey')" :aria-label="t('providers.modelMappingKey')" />
+                <Input v-model="row.upstream" :placeholder="t('providers.modelMappingValue')" :aria-label="t('providers.modelMappingValue')" />
+                <Select v-model="row.mode">
+                  <SelectTrigger class="w-full" :aria-label="t('providers.modelMapping')"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="alias">{{ t("providers.alias") }}</SelectItem>
+                    <SelectItem value="replace">{{ t("providers.replace") }}</SelectItem>
+                  </SelectContent>
+                </Select>
+                <Button type="button" variant="outline" @click="accountForm.mapping.form.splice(index, 1)">
+                  {{ t("common.delete") }}
+                </Button>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                class="justify-self-start"
+                @click="accountForm.mapping.form.push({ name: '', upstream: '', mode: 'alias' })"
+              >
+                {{ t("providers.modelsAddMapped") }}
+              </Button>
+            </div>
+          </AdvancedJsonField>
 
           <div class="grid gap-4">
             <div class="rounded-lg border p-3">
@@ -765,13 +692,7 @@ onMounted(async () => {
     <Card v-if="detail">
       <CardHeader>
         <CardTitle>{{ t("providers.keyPoolTitle", { name: detail.name }) }}</CardTitle>
-        <CardDescription>
-          {{
-            t("providers.keyPoolSubtitle", {
-              auth: detail.auth_style || detail.template?.auth_style || "bearer",
-            })
-          }}
-        </CardDescription>
+        <CardDescription>{{ t("providers.keyPoolSubtitle") }}</CardDescription>
       </CardHeader>
       <CardContent class="grid gap-4">
         <div class="rounded-lg border">
@@ -814,9 +735,6 @@ onMounted(async () => {
                     >
                       {{ protocolLabel(proto) }}
                     </Badge>
-                  </div>
-                  <div v-if="k.base_url" class="mt-1 truncate font-mono text-muted-foreground">
-                    {{ k.base_url }}
                   </div>
                   <div v-if="k.auth_style" class="mt-1 text-muted-foreground">
                     {{ k.auth_style }}
@@ -898,21 +816,12 @@ onMounted(async () => {
               <Input id="key-weight" v-model="keyForm.weight" type="number" min="1" />
             </div>
             <div class="grid gap-2">
-              <Label for="key-base-url">{{ t("providers.keyBaseUrl") }}</Label>
-              <Input
-                id="key-base-url"
-                v-model="keyForm.base_url"
-                :placeholder="t('providers.inheritPlaceholder')"
-              />
-            </div>
-            <div class="grid gap-2">
               <Label for="key-auth-style">{{ t("providers.keyAuthStyle") }}</Label>
               <Select v-model="keyForm.auth_style">
                 <SelectTrigger id="key-auth-style" class="w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="inherit">{{ t("providers.inheritOption") }}</SelectItem>
                   <SelectItem value="bearer">bearer</SelectItem>
                   <SelectItem value="x-api-key">x-api-key</SelectItem>
                 </SelectContent>
@@ -976,15 +885,20 @@ onMounted(async () => {
                   </template>
                 </div>
               </div>
+              <p class="text-xs text-muted-foreground">{{ t("providers.protocolsHint") }}</p>
             </div>
             <div class="grid gap-2">
-              <AdvancedJsonField
+              <template v-if="detail.models?.length">
+                <Label>{{ t("providers.poolModels") }}</Label>
+                <Input :model-value="detail.models.join(', ')" disabled />
+              </template>
+              <AdvancedJsonField v-else
                 :controller="keyForm.models"
                 :label="t('providers.keyModels')"
-                :hint="t('providers.modelsHint')"
+                :hint="t('providers.keyModelsHint')"
                 :rows="8"
               >
-                <ModelListEditor v-model="keyForm.models.form" />
+                <TagListEditor v-model="keyForm.models.form" :placeholder="t('providers.modelsAddPlaceholder')" />
               </AdvancedJsonField>
             </div>
           </div>

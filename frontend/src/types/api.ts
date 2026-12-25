@@ -141,7 +141,6 @@ export interface ProviderTemplate {
   protocol?: string;
   base_url?: string;
   auth_style?: string;
-  model_mapping?: JsonObject;
   capabilities?: JsonObject;
   nonsecret_headers?: JsonObject;
   headers?: JsonObject;
@@ -158,8 +157,7 @@ export interface ProviderKey {
   status: string;
   weight: number;
   protocols?: string[];
-  models?: unknown[];
-  base_url?: string | null;
+  models?: string[];
   auth_style?: string | null;
   config?: JsonObject;
   protocol_health?: Record<string, string>;
@@ -178,12 +176,10 @@ export interface ProviderAccount {
   name: string;
   endpoint?: string | null;
   base_urls?: string[];
-  auth_style?: string;
-  protocols?: string[];
-  models?: unknown[];
+  models?: string[];
+  model_mapping?: JsonObject;
   task_config?: JsonObject;
   config?: JsonObject;
-  priority: number;
   weight: number;
   status: string;
   balance_micros?: number | null;

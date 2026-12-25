@@ -7,7 +7,6 @@ import { t } from "../i18n";
 import { toast } from "../store";
 import { confirmDialog } from "../lib/confirm";
 import {
-  capabilitiesCodec,
   compactionFromJson,
   serializeCompaction,
   validateCompaction,
@@ -17,11 +16,8 @@ import {
   headersCodec,
   headerNameError,
   headerValueError,
-  modelMappingCodec,
-  nonEmptyStringError,
   retryCodec,
   timeoutsCodec,
-  type CapabilitiesForm,
   type JsonFieldController,
   type JsonObject,
   type KeyValueState,
@@ -49,7 +45,6 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import AdvancedJsonField from "../components/AdvancedJsonField.vue";
-import CapabilitiesFields from "../components/CapabilitiesFields.vue";
 import CompactionFields from "../components/CompactionFields.vue";
 import KeyValueEditor from "../components/KeyValueEditor.vue";
 import RetryFields from "../components/RetryFields.vue";
@@ -59,8 +54,6 @@ import TimeoutsFields from "../components/TimeoutsFields.vue";
 interface TemplateForm {
   id: string;
   name: string;
-  capabilities: JsonFieldController<CapabilitiesForm, JsonObject>;
-  model_mapping: JsonFieldController<KeyValueState, JsonObject>;
   nonsecret_headers: JsonFieldController<KeyValueState, JsonObject>;
   timeouts: JsonFieldController<TimeoutsForm, JsonObject>;
   retry: JsonFieldController<RetryForm, JsonObject>;
@@ -71,8 +64,6 @@ function blankForm(): TemplateForm {
   return {
     id: "",
     name: "",
-    capabilities: createJsonField(capabilitiesCodec, {}),
-    model_mapping: createJsonField(modelMappingCodec, {}),
     nonsecret_headers: createJsonField(headersCodec, {}),
     timeouts: createJsonField(timeoutsCodec, {}),
     retry: createJsonField(retryCodec, {}),
@@ -110,8 +101,6 @@ function editTemplate(tpl: ProviderTemplate): void {
     name: tpl.name,
     compaction: compactionFromJson(tpl.compaction),
   });
-  tplForm.capabilities.load(tpl.capabilities || {});
-  tplForm.model_mapping.load(tpl.model_mapping || {});
   tplForm.nonsecret_headers.load(tpl.nonsecret_headers || tpl.headers || {});
   tplForm.timeouts.load(tpl.timeouts || {});
   tplForm.retry.load(tpl.retry || {});
@@ -119,9 +108,7 @@ function editTemplate(tpl: ProviderTemplate): void {
 
 async function saveTemplate(): Promise<void> {
   const fieldError = firstError([
-    ...Object.values(validateCompaction(tplForm.compaction)),
-    tplForm.capabilities.validate(),
-    tplForm.model_mapping.validate(),
+    validateCompaction(tplForm.compaction),
     tplForm.nonsecret_headers.validate(),
     tplForm.timeouts.validate(),
     tplForm.retry.validate(),
@@ -135,8 +122,6 @@ async function saveTemplate(): Promise<void> {
     const compaction = serializeCompaction(tplForm.compaction);
     const body = {
       name: tplForm.name.trim(),
-      model_mapping: tplForm.model_mapping.serialize(),
-      capabilities: tplForm.capabilities.serialize(),
       nonsecret_headers: tplForm.nonsecret_headers.serialize(),
       timeouts: tplForm.timeouts.serialize(),
       retry: tplForm.retry.serialize(),
@@ -202,8 +187,6 @@ onMounted(load);
             <TableHeader>
               <TableRow>
                 <TableHead>{{ t("common.name") }}</TableHead>
-                <TableHead>{{ t("providers.capabilities") }}</TableHead>
-                <TableHead>{{ t("providers.modelMappingColumn") }}</TableHead>
                 <TableHead>{{ t("providers.compaction") }}</TableHead>
                 <TableHead class="text-right">{{ t("providers.version") }}</TableHead>
                 <TableHead class="text-right"></TableHead>
@@ -225,12 +208,6 @@ onMounted(load);
                     />
                   </div>
                 </TableCell>
-                <TableCell class="max-w-[260px] truncate font-mono text-xs">
-                  {{ summaryText(tpl.capabilities) }}
-                </TableCell>
-                <TableCell class="max-w-[220px] truncate font-mono text-xs">
-                  {{ summaryText(tpl.model_mapping) }}
-                </TableCell>
                 <TableCell class="max-w-[240px] truncate font-mono text-xs">
                   {{ summaryText(tpl.compaction) }}
                 </TableCell>
@@ -251,7 +228,7 @@ onMounted(load);
                   </div>
                 </TableCell>
               </TableRow>
-              <TableEmpty v-if="!templates.length" :colspan="6">
+              <TableEmpty v-if="!templates.length" :colspan="4">
                 {{ t("providers.noTemplates") }}
               </TableEmpty>
             </TableBody>
@@ -275,40 +252,6 @@ onMounted(load);
           </div>
 
           <div class="grid gap-4 xl:grid-cols-2">
-            <div class="rounded-lg border p-3 xl:col-span-2">
-              <AdvancedJsonField
-                :controller="tplForm.capabilities"
-                :label="t('providers.capabilitiesLabel')"
-                :hint="t('providers.capabilitiesHint')"
-                :rows="10"
-              >
-                <CapabilitiesFields
-                  :form="tplForm.capabilities.form"
-                  id-prefix="tpl-capabilities"
-                />
-              </AdvancedJsonField>
-            </div>
-
-            <div class="rounded-lg border p-3">
-              <AdvancedJsonField
-                :controller="tplForm.model_mapping"
-                :label="t('providers.modelMapping')"
-                :hint="t('providers.modelMappingHint')"
-                :rows="6"
-              >
-                <KeyValueEditor
-                  v-model="tplForm.model_mapping.form.rows"
-                  string-only
-                  require-value
-                  :key-label="t('providers.modelMappingKey')"
-                  :value-label="t('providers.modelMappingValue')"
-                  :key-placeholder="t('providers.modelMappingKeyPlaceholder')"
-                  :value-placeholder="t('providers.modelMappingValuePlaceholder')"
-                  :validate-value="nonEmptyStringError"
-                />
-              </AdvancedJsonField>
-            </div>
-
             <div class="rounded-lg border p-3">
               <AdvancedJsonField
                 :controller="tplForm.nonsecret_headers"
