@@ -187,6 +187,7 @@ export interface ProviderAccount {
   model_mapping?: JsonObject;
   task_config?: JsonObject;
   config?: JsonObject;
+  priority?: number;
   weight: number;
   status: string;
   balance_micros?: number | null;

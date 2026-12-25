@@ -38,6 +38,7 @@ struct ProviderAccount {
   std::string name;
   std::string endpoint;
   int weight = 1;
+  int priority = 100;
   std::string status = "active";
   std::string nonsecretConfigJson = "{}";
   // New layered provider fields.

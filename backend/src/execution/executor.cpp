@@ -852,6 +852,10 @@ std::vector<std::string> GatewayExecutor::listModels() {
   return listVisibleProviderModels(db_, cfg_, modelDiscovery(cfg_, masterKey_));
 }
 
+std::vector<std::string> GatewayExecutor::listRoutingTargets() {
+  return listVisibleProviderModels(db_, cfg_, modelDiscovery(cfg_, masterKey_), true, true);
+}
+
 bool GatewayExecutor::acquireSlot(const std::string& userId, int maxConcurrent) {
   std::lock_guard<std::mutex> lock(admissionMutex_);
   if (globalActive_ >= cfg_.gateway.max_concurrent_global) return false;
@@ -1590,7 +1594,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       }
       return false;
     });
-    RouteSelection selection = router.selectCandidates(auth.userId, nreq, req.wsFrames);
+    RouteSelection selection = router.selectCandidates(auth.userId, nreq, req.wsFrames, sessionId);
     if (!req.forceAccountId.empty() || !req.forceTemplateId.empty()) {
       std::vector<Candidate> filtered;
       for (auto& c : selection.candidates) {
@@ -3373,7 +3377,8 @@ GatewayExecutor::ManualCompactionResult GatewayExecutor::compactSessionManually(
   std::optional<Candidate> primary;
   if (!session->model.empty()) {
     Router router(db_, cfg_, modelDiscovery(cfg_, masterKey_));
-    RouteSelection selection = router.selectCandidates(session->userId, requestTemplate, false);
+    RouteSelection selection = router.selectCandidates(session->userId, requestTemplate, false,
+                                                       sessionId);
     if (!selection.candidates.empty()) primary = selection.candidates.front();
   }
   bool responsesLevelsAllowed = false;

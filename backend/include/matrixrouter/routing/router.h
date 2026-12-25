@@ -63,7 +63,7 @@ class Router {
   }
 
   RouteSelection selectCandidates(const std::string& userId, const IRRequest& req,
-                                  bool wsClient);
+                                  bool wsClient, const std::string& sessionId = {});
 
  private:
   SqliteDb& db_;

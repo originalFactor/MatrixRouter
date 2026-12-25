@@ -87,6 +87,7 @@ class GatewayExecutor {
   AuthResult authenticateHeaders(const std::map<std::string, std::string>& headers);
   std::string createSessionForUser(const std::string& userId, Protocol protocol);
   std::vector<std::string> listModels();
+  std::vector<std::string> listRoutingTargets();
 
   // Blocks until the request reaches its terminal settlement and response has
   // been handed to finish()/startStream(). Call only from a worker thread.

@@ -49,41 +49,32 @@ Router::Router(SqliteDb& db, const Config& cfg, ModelDiscovery discover)
     : db_(db), cfg_(cfg), discover_(std::move(discover)) {}
 
 RouteSelection Router::selectCandidates(const std::string& userId, const IRRequest& req,
-                                        bool wsClient) {
+                                        bool wsClient, const std::string& sessionId) {
   ProviderStore store(db_);
   RouteSelection selection;
+  (void)userId;
   const auto requirements = capabilityRequirements(req);
 
-  // 1. Select the most specific enabled routing policy.
-  int bestScore = -1;
-  std::string bestUpdated;
+  // Resolve a custom client id to one or more provider or aggregate targets.
+  // Target ids are deliberately resolved independently from custom ids, so a
+  // route named "model-a" never shadows an aggregate target named "model-a".
+  std::vector<std::string> targets{req.model};
   for (const auto& p : store.listEnabledRoutingPolicies()) {
-    bool userOk = false;
-    if (p.scope == "global" || p.scope == "model") {
-      userOk = true;
-    } else if (p.scope == "user" || p.scope == "user_model") {
-      userOk = (p.userId == userId);
+    if (p.scope != "global" || p.modelPattern != req.model) continue;
+    Json::Value cfgJson;
+    if (!tryParseJson(p.configJson, cfgJson) || !cfgJson.isObject() ||
+        !cfgJson["targets"].isArray()) continue;
+    std::vector<std::string> routeTargets;
+    for (const auto& target : cfgJson["targets"]) {
+      if (target.isString() && !trim(target.asString()).empty()) {
+        routeTargets.push_back(trim(target.asString()));
+      }
     }
-    if (!userOk) continue;
-    bool patternOk = true;
-    if (p.scope == "model" || p.scope == "user_model") {
-      patternOk = globMatch(p.modelPattern, req.model);
-    } else if (p.scope == "user" && p.modelPattern != "*" && !p.modelPattern.empty()) {
-      patternOk = globMatch(p.modelPattern, req.model);
-    }
-    if (!patternOk) continue;
-    bool exact = (p.modelPattern.find('*') == std::string::npos);
-    int score = 0;
-    if (p.scope == "user_model") score = 40 + (exact ? 2 : 1);
-    else if (p.scope == "user") score = 30 + (p.modelPattern == "*" ? 0 : (exact ? 2 : 1));
-    else if (p.scope == "model") score = 20 + (exact ? 2 : 1);
-    else score = 10;
-    if (!selection.hasExplicitPolicy || score > bestScore ||
-        (score == bestScore && p.updatedAt > bestUpdated)) {
+    if (routeTargets.empty()) continue;
+    if (!selection.hasExplicitPolicy || p.updatedAt > selection.policy.updatedAt) {
       selection.policy = p;
       selection.hasExplicitPolicy = true;
-      bestScore = score;
-      bestUpdated = p.updatedAt;
+      targets = std::move(routeTargets);
     }
   }
   if (!selection.hasExplicitPolicy) {
@@ -96,7 +87,7 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
     selection.policy.maxAttempts = cfg_.gateway.default_max_attempts;
   }
 
-  // Optional policy constraints from config_json.
+  // Optional target filters from the route config.
   std::vector<std::string> allowedProtocols;
   std::vector<std::string> allowedAccounts;
   std::vector<std::string> excludedAccounts;
@@ -130,6 +121,20 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
   auto unavailable = store.listUnavailableProtocols(now);
   const Protocol inboundWire = req.sourceProtocol;
 
+  struct Target {
+    std::string provider;
+    std::string model;
+  };
+  std::vector<Target> resolvedTargets;
+  for (const auto& raw : targets) {
+    const auto slash = raw.find('/');
+    if (slash == std::string::npos || slash == 0 || slash + 1 >= raw.size()) {
+      resolvedTargets.push_back({"", raw});
+    } else {
+      resolvedTargets.push_back({raw.substr(0, slash), raw.substr(slash + 1)});
+    }
+  }
+
   struct CandidateEntry {
     Candidate cand;
     uint64_t weight = 1;
@@ -144,6 +149,13 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
     if (account.status != "active") continue;
     if (!allowedAccounts.empty() && !containsString(allowedAccounts, account.id)) continue;
     if (containsString(excludedAccounts, account.id)) continue;
+    std::vector<Target> accountTargets;
+    for (const auto& target : resolvedTargets) {
+      if (target.provider.empty() || target.provider == account.id || target.provider == account.name) {
+        accountTargets.push_back(target);
+      }
+    }
+    if (accountTargets.empty()) continue;
     auto kit = keysByAccount.find(account.id);
     if (kit == keysByAccount.end()) continue;
 
@@ -167,7 +179,11 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
         std::string upstreamModel;
       };
       std::vector<ProtocolOption> usable;
-      std::string upstreamModel = req.model;
+      std::string upstreamModel;
+      for (const auto& target : accountTargets) {
+        upstreamModel = target.model;
+        break;
+      }
 
       for (const auto& rawChoice : eff.protocols) {
         std::string choice = canonicalProtocolChoice(rawChoice);
@@ -207,10 +223,17 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
         }
         const auto& available = eff.models.empty() ? fetched : eff.models;
         std::string upstream;
-        if (available.empty()) {
-          upstream = mapModelForTemplate(eff.modelMapping, req.model);
-          if (!containsString(pluginModels, upstream)) continue;
-        } else if (!modelListAllows(available, req.model, eff.modelMapping, upstream)) {
+        bool targetAllowed = false;
+        for (const auto& target : accountTargets) {
+          if (available.empty()) {
+            upstream = mapModelForTemplate(eff.modelMapping, target.model);
+            targetAllowed = containsString(pluginModels, upstream);
+          } else {
+            targetAllowed = modelListAllows(available, target.model, eff.modelMapping, upstream);
+          }
+          if (targetAllowed) break;
+        }
+        if (!targetAllowed) {
           continue;
         }
 
@@ -274,6 +297,9 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
 
   // Prefer higher provider weights, then direct protocols and healthier keys.
   std::sort(entries.begin(), entries.end(), [](const CandidateEntry& a, const CandidateEntry& b) {
+    if (a.cand.account.priority != b.cand.account.priority) {
+      return a.cand.account.priority < b.cand.account.priority;
+    }
     if (a.providerWeight != b.providerWeight) return a.providerWeight > b.providerWeight;
     if (a.direct != b.direct) return a.direct > b.direct;
     if (a.healthFailures != b.healthFailures) return a.healthFailures < b.healthFailures;
@@ -284,6 +310,7 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
   while (i < entries.size()) {
     size_t j = i;
     while (j < entries.size() && entries[j].providerWeight == entries[i].providerWeight &&
+           entries[j].cand.account.priority == entries[i].cand.account.priority &&
            entries[j].direct == entries[i].direct &&
            entries[j].healthFailures == entries[i].healthFailures) {
       ++j;
@@ -297,6 +324,29 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
   }
   selection.candidates.reserve(orderedEntries.size());
   for (auto& e : orderedEntries) selection.candidates.push_back(std::move(e.cand));
+  if (!sessionId.empty() && !selection.candidates.empty()) {
+    auto row = db_.queryOne(
+        "SELECT provider_account_id FROM request_records WHERE session_id = ? AND committed = 1 "
+        "AND provider_account_id IS NOT NULL ORDER BY finished_at DESC, created_at DESC LIMIT 1",
+        {SqlValue::text(sessionId)});
+    if (row) {
+      const std::string sticky = rowText(*row, "provider_account_id");
+      auto stickyIt = std::find_if(selection.candidates.begin(), selection.candidates.end(),
+                                   [&](const Candidate& c) { return c.account.id == sticky; });
+      if (stickyIt != selection.candidates.end()) {
+        const int stickyPriority = stickyIt->account.priority;
+        auto first = std::find_if(selection.candidates.begin(), selection.candidates.end(),
+                                  [&](const Candidate& c) {
+                                    return c.account.priority == stickyPriority;
+                                  });
+        auto last = std::find_if(first, selection.candidates.end(), [&](const Candidate& c) {
+          return c.account.priority != stickyPriority;
+        });
+        std::stable_partition(first, last,
+                              [&](const Candidate& c) { return c.account.id == sticky; });
+      }
+    }
+  }
   return selection;
 }
 

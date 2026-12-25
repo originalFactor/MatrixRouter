@@ -103,6 +103,9 @@ Json::Value buildGlobalProviderConfig(const Config& cfg, const CompactionConfig&
 // (deduplicated and sorted), respecting per-key effective model lists.
 std::vector<std::string> listVisibleProviderModels(
     SqliteDb& db, const Config& cfg, const ModelDiscovery& discover = {});
+std::vector<std::string> listVisibleProviderModels(
+    SqliteDb& db, const Config& cfg, const ModelDiscovery& discover,
+    bool includeProviderModels, bool includeAggregateModels);
 
 // Applies full compaction configuration from a merged effective config JSON
 // (global < templates < provider < key) on top of `cfg`.

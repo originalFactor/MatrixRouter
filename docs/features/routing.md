@@ -1,20 +1,22 @@
 # 路由与重试
 
-路由负责为每条网关请求生成候选（**供应商 × 密钥**）、选择出站协议与地址，并在提交边界之前执行有界重试、回退与冷却。核心实现见 `backend/src/routing/router.cpp`、`backend/src/execution/executor.cpp`、`backend/src/provider/config.cpp`。
+路由负责把客户端模型 ID 解析为供应商模型或自动聚合模型，再为每条网关请求生成候选（**供应商 × 密钥**）、选择出站协议与地址，并在提交边界之前执行有界重试、回退与冷却。核心实现见 `backend/src/routing/router.cpp`、`backend/src/execution/executor.cpp`、`backend/src/provider/config.cpp`。
+
+模型目录有两个全局开关，分别控制 `provider/model` 供应商模型和 `model` 自动聚合模型。自动聚合会收集所有可用供应商对同一模型的候选。自定义路由使用精确的 `model_pattern` 作为客户端 ID，并在 `config.targets` 中填写一个或多个目标。目标可以是 `provider-id/model` 或裸 `model`。裸目标始终按自动聚合解析，不会被同名自定义 ID 覆盖。候选按供应商优先级、会话粘性、健康状态和权重排序。
 
 ## 1. 候选生成与协议选择
 
 选择流程：
 
-1. **策略解析**：按用户 `routing_policies` 匹配，作用域优先级 `user_model` > `user` > `model` > `global`（同作用域精确模型优先于通配、较新的 `updated_at` 优先）；无匹配策略时使用缺省策略（`strategy=priority_weighted`、`max_attempts=gateway.default_max_attempts`）。策略 `config` 可携带 `allowed_protocols`、`allowed_accounts`、`exclude_accounts` 约束候选集。
+1. **模型解析**：请求模型若命中启用的精确自定义路由，则读取该路由 `config.targets`。每个目标是 `provider-id/model` 或裸 `model`。裸模型目标直接进入自动聚合解析，不查询其他自定义 ID。无自定义路由时，裸请求模型也按自动聚合解析，带供应商前缀的请求按指定供应商解析。
 2. **生效配置物化**：从供应商目录缓存读取每个 `供应商 × 密钥` 的生效配置（全局 < 有序模板 < 供应商 < 密钥，对象深度合并、数组/标量替换）；`base_urls`、`protocols`、`models`、`auth_style` 按各自继承链解析。
 3. **过滤** 保留活跃供应商和活跃、未冷却的密钥。按供应商映射解析上游模型，匹配全池列表、密钥列表或自动发现结果。跳过协议故障 TTL 内的密钥与协议组合。
 4. **出站协议选择**：对候选内每个可用协议按声明顺序检查协议表达能力（`protocolSupportsRequirements`）；**若入站协议可用则优先直连（direct）**，否则使用声明顺序中第一个兼容协议。协议顺序为：密钥 `protocols` 非空 → 密钥列表；否则全局默认 `chat, responses, messages`。兼容插件注册的协议 id。
 5. **候选排序**（一个候选始终为一个 `供应商 × 密钥`，不按协议拆分）：
-   1. 供应商 `weight` 降序，数值越大越优先。
-   2. 同权重内优先直连协议。
-   3. 同直连状态内密钥 `consecutive_failures` 较小者优先；
-   4. 以上条件相同时按密钥 `weight` 加权随机排序。
+   1. 供应商 `priority` 升序，数值越小越优先。
+   2. 同优先级内优先直连协议和更健康的密钥。
+   3. 同组内按密钥 `weight` 加权随机排序。
+   4. 同一会话最近成功使用的供应商在其优先级组内保持粘性。
 6. **插件钩子**：`on_upstream_select` 可修改候选选择（需 `GW_CAP_CANDIDATE_SELECT`，索引须有效，且不能扩大候选集/绕过策略）。
 
 候选携带生效配置、有序 `base_urls`、有序协议选项（首项为选中的出站协议，其余为回退协议）与鉴权方式；候选本身不含明文密钥，执行时才解密。
@@ -70,19 +72,18 @@
 - 每用户并发上限：配额策略 `quota_policies.max_concurrent`，缺省 `gateway.max_concurrent_per_user`（默认 8）。
 - 每用户每分钟请求数：配额策略 `quota_policies.max_requests_per_minute`，缺省 `admin.api_rate_limit_per_minute`（默认 600）；超出返回 429 `rate_limit_exceeded` 并附 `Retry-After: 60`。
 
-## 6. 路由策略配置字段
+## 6. 自定义路由配置字段
 
 `POST/PATCH /api/routing-policies` 的 Body：
 
 | 字段 | 说明 |
 |---|---|
 | `name` | 策略名称 |
-| `scope` | `global`、`user`、`model` 或 `user_model` |
-| `user_id` | `scope=user` / `user_model` 时必填 |
-| `model_pattern` | 模型匹配（`scope=model` / `user_model` 时生效），缺省 `*` |
+| `scope` | 自定义模型路由使用 `global` |
+| `model_pattern` | 精确的客户端自定义 ID |
 | `strategy` | 选择策略，默认 `priority_weighted` |
 | `max_attempts` | 最大尝试次数（1..20），缺省 `gateway.default_max_attempts` |
-| `config` | 扩展配置 JSON（`allowed_protocols`、`allowed_accounts`、`exclude_accounts` 等） |
+| `config` | 必须包含 `targets` 字符串数组，也可包含 `allowed_protocols`、`allowed_accounts`、`exclude_accounts` |
 | `enabled` | 是否启用，默认 true |
 
 具体候选排序与回退逻辑以 `backend/src/routing/router.cpp`、`backend/src/execution/executor.cpp` 为准。

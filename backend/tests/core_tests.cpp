@@ -901,11 +901,11 @@ void testStoresAndRouter() {
   CHECK_API_ERROR(providers.createRoutingPolicy(badPolicy), "invalid_argument");
   RoutingPolicy policy;
   policy.name = "alice-model";
-  policy.scope = "user_model";
-  policy.userId = alice.id;
+  policy.scope = "global";
   policy.modelPattern = "m1";
   policy.strategy = "priority_weighted";
   policy.maxAttempts = 5;
+  policy.configJson = R"({"targets":["m1"]})";
   policy.enabled = true;
   policy = providers.createRoutingPolicy(policy);
 

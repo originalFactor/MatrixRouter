@@ -46,6 +46,11 @@ struct RegistrationConfig {
   std::string productName = "MatrixRouter";
 };
 
+struct ModelRoutingConfig {
+  bool showProviderModels = true;
+  bool showAggregateModels = true;
+};
+
 class SettingsStore {
  public:
   explicit SettingsStore(SqliteDb& db) : db_(db) {}
@@ -60,6 +65,10 @@ class SettingsStore {
   RegistrationConfig getRegistrationConfig();
   RegistrationConfig saveRegistrationConfig(const Json::Value& input);
   static Json::Value registrationConfigToJson(const RegistrationConfig& cfg);
+
+  ModelRoutingConfig getModelRoutingConfig();
+  ModelRoutingConfig saveModelRoutingConfig(const Json::Value& input);
+  static Json::Value modelRoutingConfigToJson(const ModelRoutingConfig& cfg);
 
   // Runtime auto-compaction overrides (system_settings key "compaction_config").
   // When no row exists the supplied config-file defaults are returned.

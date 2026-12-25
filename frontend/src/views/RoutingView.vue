@@ -1,20 +1,13 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
+import { NetworkIcon, XIcon } from "@lucide/vue";
 import { api, fmtTime } from "../api";
 import type { RoutingPolicy } from "../types/api";
-import { enumLabel, t, yesNo } from "../i18n";
-import { revealConfigError } from "../lib/configMenu";
+import { t, yesNo } from "../i18n";
 import { toast } from "../store";
 import { confirmDialog } from "../lib/confirm";
-import {
-  createJsonField,
-  firstError,
-  routingConfigCodec,
-  type JsonObject,
-  type JsonFieldController,
-  type RoutingConfigForm,
-} from "../lib/jsonForms";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import {
   Card,
   CardAction,
@@ -25,13 +18,6 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
   Table,
@@ -42,84 +28,142 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import AdvancedJsonField from "../components/AdvancedJsonField.vue";
-import RoutingConfigFields from "../components/RoutingConfigFields.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 
+interface ModelRoutingConfigView {
+  show_provider_models: boolean;
+  show_aggregate_models: boolean;
+}
+
 const policies = ref<RoutingPolicy[]>([]);
+const availableModels = ref<string[]>([]);
+const targetSearch = ref("");
+const targetMenuOpen = ref(false);
 const busy = ref(false);
+const savingCatalog = ref(false);
+const modelRouting = reactive<ModelRoutingConfigView>({
+  show_provider_models: true,
+  show_aggregate_models: true,
+});
 const form = reactive({
   id: "",
-  name: "",
-  scope: "global",
-  user_id: "",
-  model_pattern: "*",
-  strategy: "priority_weighted",
-  max_attempts: 3,
-  config: createJsonField(routingConfigCodec, {}) as JsonFieldController<
-    RoutingConfigForm,
-    JsonObject
-  >,
+  customId: "",
+  targets: [] as string[],
   enabled: true,
 });
 
+const customRoutes = computed(() =>
+  policies.value.filter((policy) => Array.isArray(policy.config?.targets)),
+);
+
 async function load(): Promise<void> {
   try {
-    const res = await api<{ policies?: RoutingPolicy[] }>("/api/routing-policies");
-    policies.value = res.policies || [];
+    const [routing, catalog, models] = await Promise.all([
+      api<{ policies?: RoutingPolicy[] }>("/api/routing-policies"),
+      api<ModelRoutingConfigView>("/api/model-routing-config"),
+      api<{ models?: string[] }>("/api/model-catalog"),
+    ]);
+    policies.value = routing.policies || [];
+    modelRouting.show_provider_models = Boolean(catalog.show_provider_models);
+    modelRouting.show_aggregate_models = Boolean(catalog.show_aggregate_models);
+    availableModels.value = models.models || [];
   } catch (e: any) {
     toast(e.message, "error");
   }
 }
 
 function reset(): void {
+  Object.assign(form, { id: "", customId: "", targets: [], enabled: true });
+  targetSearch.value = "";
+}
+
+function edit(policy: RoutingPolicy): void {
   Object.assign(form, {
-    id: "",
-    name: "",
-    scope: "global",
-    user_id: "",
-    model_pattern: "*",
-    strategy: "priority_weighted",
-    max_attempts: 3,
-    config: createJsonField(routingConfigCodec, {}),
-    enabled: true,
+    id: policy.id,
+    customId: policy.model_pattern || "",
+    targets: policyTargets(policy),
+    enabled: policy.enabled,
   });
 }
 
-function edit(p: RoutingPolicy): void {
-  Object.assign(form, {
-    id: p.id,
-    name: p.name,
-    scope: p.scope,
-    user_id: p.user_id || "",
-    model_pattern: p.model_pattern || "*",
-    strategy: p.strategy,
-    max_attempts: p.max_attempts,
-    enabled: p.enabled,
-  });
-  form.config.load(p.config || {});
+function policyTargets(policy: RoutingPolicy): string[] {
+  const value = policy.config?.targets;
+  return Array.isArray(value)
+    ? value.filter((target): target is string => typeof target === "string")
+    : [];
 }
 
-async function save(event: Event): Promise<void> {
-  const fieldError = firstError([form.config.validate()]);
-  if (fieldError) {
-    void revealConfigError(event);
-    toast(fieldError, "error");
+const filteredModels = computed(() => {
+  const query = targetSearch.value.trim().toLowerCase();
+  return availableModels.value
+    .filter((model) => !form.targets.includes(model))
+    .filter((model) => !query || model.toLowerCase().includes(query))
+    .slice(0, 80);
+});
+
+function addTarget(model: string): void {
+  const target = model.trim();
+  if (!target || form.targets.includes(target)) return;
+  form.targets.push(target);
+  targetSearch.value = "";
+  targetMenuOpen.value = true;
+}
+
+function removeTarget(model: string): void {
+  form.targets = form.targets.filter((target) => target !== model);
+}
+
+function addTypedTarget(): void {
+  addTarget(targetSearch.value);
+}
+
+function closeTargetMenu(): void {
+  window.setTimeout(() => {
+    targetMenuOpen.value = false;
+  }, 150);
+}
+
+async function saveCatalog(): Promise<void> {
+  savingCatalog.value = true;
+  try {
+    await api<ModelRoutingConfigView>("/api/model-routing-config", {
+      method: "PUT",
+      body: {
+        show_provider_models: modelRouting.show_provider_models,
+        show_aggregate_models: modelRouting.show_aggregate_models,
+      },
+    });
+    toast(t("settings.modelRoutingSaved"), "success");
+  } catch (e: any) {
+    toast(e.message, "error");
+  } finally {
+    savingCatalog.value = false;
+  }
+}
+
+async function save(): Promise<void> {
+  const customId = form.customId.trim();
+  const targets = form.targets;
+  if (!customId) {
+    toast(t("routing.customIdRequired"), "error");
+    return;
+  }
+  if (!targets.length) {
+    toast(t("routing.targetsRequired"), "error");
     return;
   }
   busy.value = true;
   try {
     const body = {
-      name: form.name.trim(),
-      scope: form.scope,
-      user_id: form.scope === "user" || form.scope === "user_model" ? form.user_id.trim() : "",
-      model_pattern: form.scope === "model" || form.scope === "user_model" ? form.model_pattern.trim() : "*",
-      strategy: form.strategy,
-      max_attempts: Number(form.max_attempts),
-      config: form.config.serialize(),
+      name: customId,
+      scope: "global",
+      user_id: "",
+      model_pattern: customId,
+      strategy: "priority_weighted",
+      max_attempts: 3,
+      config: { targets },
       enabled: Boolean(form.enabled),
     };
-    if (!body.name) throw new Error(t("routing.nameRequired"));
     if (form.id) {
       await api(`/api/routing-policies/${form.id}`, { method: "PATCH", body });
       toast(t("routing.updated"), "success");
@@ -136,16 +180,16 @@ async function save(event: Event): Promise<void> {
   }
 }
 
-async function remove(p: RoutingPolicy): Promise<void> {
+async function remove(policy: RoutingPolicy): Promise<void> {
   const ok = await confirmDialog({
-    title: t("routing.deleteConfirm", { name: p.name }),
+    title: t("routing.deleteConfirm", { name: policy.model_pattern }),
     confirmText: t("common.delete"),
   });
   if (!ok) return;
   try {
-    await api(`/api/routing-policies/${p.id}`, { method: "DELETE" });
+    await api(`/api/routing-policies/${policy.id}`, { method: "DELETE" });
     toast(t("routing.deleted"), "success");
-    if (form.id === p.id) reset();
+    if (form.id === policy.id) reset();
     await load();
   } catch (e: any) {
     toast(e.message, "error");
@@ -159,6 +203,33 @@ onMounted(load);
   <div class="grid gap-6">
     <Card>
       <CardHeader>
+        <CardTitle class="flex items-center gap-3">
+          <NetworkIcon class="size-5 text-primary" />
+          {{ t("settings.modelRoutingTitle") }}
+        </CardTitle>
+        <CardDescription>{{ t("settings.modelRoutingSubtitle") }}</CardDescription>
+      </CardHeader>
+      <CardContent class="grid gap-4">
+        <div class="grid gap-3">
+          <div class="flex items-center gap-3">
+            <Switch id="routing-show-provider-models" v-model="modelRouting.show_provider_models" />
+            <Label for="routing-show-provider-models">{{ t("settings.showProviderModels") }}</Label>
+          </div>
+          <div class="flex items-center gap-3">
+            <Switch id="routing-show-aggregate-models" v-model="modelRouting.show_aggregate_models" />
+            <Label for="routing-show-aggregate-models">{{ t("settings.showAggregateModels") }}</Label>
+          </div>
+        </div>
+        <div>
+          <Button :disabled="savingCatalog" @click="saveCatalog">
+            {{ t("settings.modelRoutingSave") }}
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+
+    <Card>
+      <CardHeader>
         <CardTitle>{{ t("routing.title") }}</CardTitle>
         <CardDescription>{{ t("routing.subtitle") }}</CardDescription>
         <CardAction>
@@ -170,42 +241,31 @@ onMounted(load);
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>{{ t("common.name") }}</TableHead>
-                <TableHead>{{ t("routing.scope") }}</TableHead>
-                <TableHead>{{ t("common.userId") }}</TableHead>
-                <TableHead>{{ t("routing.modelPattern") }}</TableHead>
-                <TableHead>{{ t("routing.strategy") }}</TableHead>
-                <TableHead class="text-right">{{ t("routing.maxAttempts") }}</TableHead>
+                <TableHead>{{ t("routing.customId") }}</TableHead>
+                <TableHead>{{ t("routing.targetsLabel") }}</TableHead>
                 <TableHead>{{ t("common.enabled") }}</TableHead>
                 <TableHead>{{ t("common.updated") }}</TableHead>
                 <TableHead class="text-right"></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              <TableRow v-for="p in policies" :key="p.id" :class="form.id === p.id ? 'bg-muted/70' : ''">
-                <TableCell class="font-medium">{{ p.name }}</TableCell>
-                <TableCell>{{ enumLabel("scope", p.scope) }}</TableCell>
-                <TableCell class="font-mono text-xs">{{ p.user_id || "-" }}</TableCell>
-                <TableCell class="font-mono text-xs">{{ p.model_pattern }}</TableCell>
-                <TableCell>{{ enumLabel("strategy", p.strategy) }}</TableCell>
-                <TableCell class="text-right tabular-nums">{{ p.max_attempts }}</TableCell>
-                <TableCell>
-                  <StatusBadge
-                    :status="p.enabled ? 'active' : 'disabled'"
-                    :label="yesNo(p.enabled)"
-                  />
+              <TableRow v-for="policy in customRoutes" :key="policy.id" :class="form.id === policy.id ? 'bg-muted/70' : ''">
+                <TableCell class="font-medium font-mono text-sm">{{ policy.model_pattern }}</TableCell>
+                <TableCell class="whitespace-pre-wrap font-mono text-xs">
+                  {{ policyTargets(policy).join("\n") }}
                 </TableCell>
-                <TableCell>{{ fmtTime(p.updated_at) }}</TableCell>
+                <TableCell>
+                  <StatusBadge :status="policy.enabled ? 'active' : 'disabled'" :label="yesNo(policy.enabled)" />
+                </TableCell>
+                <TableCell>{{ fmtTime(policy.updated_at) }}</TableCell>
                 <TableCell class="text-right">
                   <div class="flex justify-end gap-2">
-                    <Button variant="outline" size="sm" @click="edit(p)">{{ t("common.edit") }}</Button>
-                    <Button variant="destructive" size="sm" @click="remove(p)">
-                      {{ t("common.delete") }}
-                    </Button>
+                    <Button variant="outline" size="sm" @click="edit(policy)">{{ t("common.edit") }}</Button>
+                    <Button variant="destructive" size="sm" @click="remove(policy)">{{ t("common.delete") }}</Button>
                   </div>
                 </TableCell>
               </TableRow>
-              <TableEmpty v-if="!policies.length" :colspan="9">
+              <TableEmpty v-if="!customRoutes.length" :colspan="5">
                 {{ t("routing.noPolicies") }}
               </TableEmpty>
             </TableBody>
@@ -220,83 +280,60 @@ onMounted(load);
       </CardHeader>
       <CardContent>
         <form class="grid gap-4" @submit.prevent="save">
-          <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-            <div class="grid gap-2">
-              <Label for="routing-name">{{ t("common.name") }}</Label>
-              <Input
-                id="routing-name"
-                v-model="form.name"
-                :placeholder="t('routing.namePlaceholder')"
-                required
-              />
-            </div>
-            <div class="grid gap-2">
-              <Label for="routing-scope">{{ t("routing.scope") }}</Label>
-              <Select v-model="form.scope">
-                <SelectTrigger id="routing-scope" class="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="global">{{ enumLabel("scope", "global") }}</SelectItem>
-                  <SelectItem value="user">{{ enumLabel("scope", "user") }}</SelectItem>
-                  <SelectItem value="model">{{ enumLabel("scope", "model") }}</SelectItem>
-                  <SelectItem value="user_model">{{ enumLabel("scope", "user_model") }}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div class="grid gap-2">
-              <Label for="routing-user">{{ t("routing.userIdLabel") }}</Label>
-              <Input
-                id="routing-user"
-                v-model="form.user_id"
-                :placeholder="t('common.optional')"
-              />
-            </div>
-            <div class="grid gap-2">
-              <Label for="routing-pattern">{{ t("routing.modelPatternLabel") }}</Label>
-              <Input
-                id="routing-pattern"
-                v-model="form.model_pattern"
-                :placeholder="t('routing.modelPatternPlaceholder')"
-              />
-            </div>
-            <div class="grid gap-2">
-              <Label for="routing-strategy">{{ t("routing.strategy") }}</Label>
-              <Select v-model="form.strategy">
-                <SelectTrigger id="routing-strategy" class="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="priority_weighted">
-                    {{ enumLabel("strategy", "priority_weighted") }}
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div class="grid gap-2">
-              <Label for="routing-attempts">{{ t("routing.maxAttempts") }}</Label>
-              <Input
-                id="routing-attempts"
-                v-model="form.max_attempts"
-                type="number"
-                min="1"
-                max="10"
-              />
-            </div>
+          <div class="grid gap-2">
+            <Label for="routing-custom-id">{{ t("routing.customId") }}</Label>
+            <Input id="routing-custom-id" v-model="form.customId" :placeholder="t('routing.customIdPlaceholder')" required />
           </div>
-          <div class="rounded-lg border p-3">
-            <AdvancedJsonField
-              :controller="form.config"
-              :label="t('routing.configLabel')"
-              :hint="t('routing.configHint')"
-              :rows="8"
-            >
-              <RoutingConfigFields :form="form.config.form" id-prefix="routing-cfg" />
-            </AdvancedJsonField>
-          </div>
-          <div class="flex items-center gap-2">
-            <Switch id="routing-enabled" v-model="form.enabled" />
-            <Label for="routing-enabled">{{ t("common.enabled") }}</Label>
+          <div class="grid gap-2">
+            <Label for="routing-targets">{{ t("routing.targetsLabel") }}</Label>
+            <div class="relative">
+              <div class="dark:bg-input/30 border-input focus-within:border-ring focus-within:ring-ring/50 flex min-h-9 flex-wrap items-center gap-2 rounded-md border bg-transparent px-2.5 py-1 shadow-xs transition-[color,box-shadow] focus-within:ring-3">
+                <Badge v-for="target in form.targets" :key="target" variant="secondary" class="gap-1 font-mono text-xs">
+                  {{ target }}
+                  <button
+                    type="button"
+                    class="rounded-sm opacity-70 hover:opacity-100"
+                    :aria-label="t('routing.removeTarget')"
+                    @click.stop="removeTarget(target)"
+                  >
+                    <XIcon class="size-3" />
+                  </button>
+                </Badge>
+                <Input
+                  id="routing-targets"
+                  v-model="targetSearch"
+                  :placeholder="form.targets.length ? t('routing.targetSearchPlaceholder') : t('routing.targetsPlaceholder')"
+                  class="!h-7 min-w-56 flex-1 !border-0 !bg-transparent !p-0 !shadow-none focus-visible:ring-0"
+                  autocomplete="off"
+                  @focus="targetMenuOpen = true"
+                  @blur="closeTargetMenu"
+                  @keydown.enter.prevent="addTypedTarget"
+                />
+              </div>
+              <div v-if="targetMenuOpen" class="bg-popover text-popover-foreground ring-foreground/10 absolute z-20 mt-2 max-h-64 w-full overflow-auto rounded-md p-1 shadow-md ring-1">
+                <button
+                  v-for="model in filteredModels"
+                  :key="model"
+                  type="button"
+                  class="block w-full rounded-sm px-3 py-2 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
+                  @mousedown.prevent="addTarget(model)"
+                >
+                  {{ model }}
+                </button>
+                <button
+                  v-if="targetSearch.trim() && !form.targets.includes(targetSearch.trim())"
+                  type="button"
+                  class="block w-full rounded-sm px-3 py-2 text-left text-sm text-primary hover:bg-accent"
+                  @mousedown.prevent="addTypedTarget"
+                >
+                  {{ t("routing.addTarget", { target: targetSearch.trim() }) }}
+                </button>
+                <p v-if="!filteredModels.length && !targetSearch.trim()" class="px-3 py-2 text-xs text-muted-foreground">
+                  {{ t("routing.noTargetModels") }}
+                </p>
+              </div>
+            </div>
+            <p class="text-xs text-muted-foreground">{{ t("routing.targetsHint") }}</p>
           </div>
           <div class="flex flex-wrap gap-2">
             <Button type="submit" :disabled="busy">

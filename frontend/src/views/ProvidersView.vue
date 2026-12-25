@@ -77,6 +77,7 @@ interface AccountForm {
   mapping: JsonFieldController<ModelMappingRow[], JsonObject>;
   task_config: JsonFieldController<TaskConfigForm, JsonObject>;
   config: JsonFieldController<LayerConfigForm, JsonObject>;
+  priority: number;
   weight: number;
   status: string;
 }
@@ -91,6 +92,7 @@ function blankAccountForm(): AccountForm {
     models: createJsonField(modelsCodec, []),
     task_config: createJsonField(taskConfigCodec, {}),
     config: createJsonField(layerConfigCodec, {}),
+    priority: 100,
     weight: 1,
     status: "active",
   };
@@ -221,6 +223,7 @@ async function selectAccount(id: string): Promise<void> {
   accountForm.task_config.load(a.task_config || a.nonsecret_config || {});
   accountForm.config.load(a.config || {});
   accountForm.weight = a.weight;
+  accountForm.priority = a.priority ?? 100;
   accountForm.status = a.status;
   resetKeyForm();
 }
@@ -272,6 +275,7 @@ async function saveAccount(event: Event): Promise<void> {
       task_config: taskConfig,
       config,
       weight: Number(accountForm.weight),
+      priority: Number(accountForm.priority),
       status: accountForm.status,
     };
     let res: { id: string };
@@ -525,6 +529,10 @@ onMounted(async () => {
                   <SelectItem value="disabled">{{ enumLabel("status", "disabled") }}</SelectItem>
                 </SelectContent>
               </Select>
+            </div>
+            <div class="grid gap-2">
+              <Label for="acct-priority">{{ t("common.priority") }}</Label>
+              <Input id="acct-priority" v-model="accountForm.priority" type="number" min="0" />
             </div>
             <div class="grid gap-2">
               <Label for="acct-weight">{{ t("common.weight") }}</Label>

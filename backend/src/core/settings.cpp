@@ -376,6 +376,34 @@ Json::Value SettingsStore::registrationConfigToJson(const RegistrationConfig& cf
   return j;
 }
 
+ModelRoutingConfig SettingsStore::getModelRoutingConfig() {
+  Json::Value j = getJson("model_routing_config");
+  ModelRoutingConfig cfg;
+  cfg.showProviderModels = jsonBool(j, "show_provider_models", true);
+  cfg.showAggregateModels = jsonBool(j, "show_aggregate_models", true);
+  return cfg;
+}
+
+ModelRoutingConfig SettingsStore::saveModelRoutingConfig(const Json::Value& input) {
+  if (!input.isObject()) {
+    throw ApiError(400, "invalid_argument", "Request body must be a JSON object");
+  }
+  ModelRoutingConfig cfg = getModelRoutingConfig();
+  cfg.showProviderModels = jsonBoolField(input, "show_provider_models", cfg.showProviderModels);
+  cfg.showAggregateModels = jsonBoolField(input, "show_aggregate_models", cfg.showAggregateModels);
+  Json::Value stored = modelRoutingConfigToJson(cfg);
+  setJson("model_routing_config", stored);
+  bumpProviderCatalogGeneration();
+  return cfg;
+}
+
+Json::Value SettingsStore::modelRoutingConfigToJson(const ModelRoutingConfig& cfg) {
+  Json::Value j(Json::objectValue);
+  j["show_provider_models"] = cfg.showProviderModels;
+  j["show_aggregate_models"] = cfg.showAggregateModels;
+  return j;
+}
+
 Json::Value SettingsStore::compactionConfigToJson(const CompactionConfig& cfg) {
   return compactionFields(cfg);
 }

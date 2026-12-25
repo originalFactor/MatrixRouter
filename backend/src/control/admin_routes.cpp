@@ -213,6 +213,8 @@ void applyAccountBody(const Json::Value& body, ProviderAccount& a, bool creating
   }
   if (creating || hasField(body, "weight"))
     a.weight = static_cast<int>(reqInt(body, "weight", a.weight));
+  if (creating || hasField(body, "priority"))
+    a.priority = static_cast<int>(reqInt(body, "priority", a.priority));
   if (creating || hasField(body, "status")) a.status = reqStr(body, "status", a.status);
   // Provide guidance for new-shape requests that omit base URLs.
   if (creating && a.baseUrls.empty() && a.endpoint.empty() && a.templateIds.empty()) {
@@ -1710,6 +1712,55 @@ void registerAdminProviderRoutes() {
 // ----------------------------- Admin: routing, pricing, requests, stats -------
 
 void registerAdminRoutingPricingRoutes() {
+  drogon::app().registerHandler(
+      "/api/model-routing-config",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        reply(jsonResponse(200, SettingsStore::modelRoutingConfigToJson(
+                                  appState().settings->getModelRoutingConfig())));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/api/model-routing-config",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          auto saved = appState().settings->saveModelRoutingConfig(bodyJson(req));
+          Json::Value snapshot = SettingsStore::modelRoutingConfigToJson(saved);
+          appState().audit->record("admin", actor->id, "model_routing_config_updated",
+                                   "system_setting", "model_routing_config", dumpJson(snapshot));
+          reply(jsonResponse(200, snapshot));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Put});
+
+  drogon::app().registerHandler(
+      "/api/model-catalog",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          Json::Value out(Json::objectValue);
+          Json::Value models(Json::arrayValue);
+          for (const auto& model : appState().executor->listRoutingTargets()) models.append(model);
+          out["models"] = models;
+          reply(jsonResponse(200, out));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Get});
+
   drogon::app().registerHandler(
       "/api/routing-policies",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {

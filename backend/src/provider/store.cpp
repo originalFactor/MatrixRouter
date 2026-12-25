@@ -280,6 +280,7 @@ ProviderAccount accountBaseFromRow(const SqlRow& r) {
   a.templateId = rowText(r, "template_id");
   a.name = rowText(r, "name");
   a.endpoint = legacyHttpUrl(rowText(r, "endpoint"));
+  a.priority = static_cast<int>(rowInt(r, "priority", 100));
   a.weight = static_cast<int>(rowInt(r, "weight", 1));
   a.status = rowText(r, "status", "active");
   a.nonsecretConfigJson = rowText(r, "nonsecret_config_json", "{}");
@@ -400,6 +401,7 @@ void validateTemplate(const ProviderTemplate& t,
 void validateAccount(const ProviderAccount& a) {
   if (trim(a.name).empty()) throw ApiError(400, "invalid_argument", "Account name is required");
   if (a.weight < 1) throw ApiError(400, "invalid_argument", "weight must be >= 1");
+  if (a.priority < 0) throw ApiError(400, "invalid_argument", "priority must be >= 0");
   if (a.status != "active" && a.status != "disabled") {
     throw ApiError(400, "invalid_argument", "Invalid account status");
   }
@@ -457,6 +459,20 @@ void validatePolicy(const RoutingPolicy& p) {
   }
   if (p.strategy != "priority_weighted") {
     throw ApiError(400, "invalid_argument", "Unsupported routing strategy");
+  }
+  Json::Value cfg;
+  if (tryParseJson(p.configJson, cfg) && cfg.isObject() && cfg.isMember("targets")) {
+    if (p.scope != "global" || p.modelPattern.empty() || p.modelPattern == "*") {
+      throw ApiError(400, "invalid_argument", "model routes require a global exact custom id");
+    }
+    if (!cfg["targets"].isArray() || cfg["targets"].empty()) {
+      throw ApiError(400, "invalid_argument", "targets must contain at least one model target");
+    }
+    for (const auto& target : cfg["targets"]) {
+      if (!target.isString() || trim(target.asString()).empty()) {
+        throw ApiError(400, "invalid_argument", "targets must contain non-empty strings");
+      }
+    }
   }
 }
 
@@ -529,6 +545,7 @@ Json::Value accountToJson(const ProviderAccount& a) {
   j["model_mapping"] = j["config"].get("model_mapping", Json::Value(Json::objectValue));
   j["config"].removeMember("model_mapping");
   j["weight"] = a.weight;
+  j["priority"] = a.priority;
   j["status"] = a.status;
   Json::Value cfg;
   if (!tryParseJson(a.nonsecretConfigJson, cfg)) cfg = Json::Value(Json::objectValue);
@@ -833,7 +850,7 @@ ProviderAccount ProviderStore::createAccount(ProviderAccount a) {
         "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         {SqlValue::text(a.id), SqlValue::text(legacyTemplateId), SqlValue::text(a.name),
          a.endpoint.empty() ? SqlValue::null() : SqlValue::text(a.endpoint),
-         SqlValue::integer(100), SqlValue::integer(a.weight), SqlValue::text(a.status),
+         SqlValue::integer(a.priority), SqlValue::integer(a.weight), SqlValue::text(a.status),
          SqlValue::text(a.nonsecretConfigJson), SqlValue::integer(a.configVersion),
          SqlValue::text(a.createdAt), SqlValue::text(a.updatedAt)});
     db_.execute(
@@ -895,7 +912,7 @@ ProviderAccount ProviderStore::updateAccount(const std::string& id, ProviderAcco
       "status=?, nonsecret_config_json=?, config_version=?, updated_at=? WHERE id=?",
       {SqlValue::text(legacyTemplateId), SqlValue::text(a.name),
        a.endpoint.empty() ? SqlValue::null() : SqlValue::text(a.endpoint),
-       SqlValue::integer(100), SqlValue::integer(a.weight), SqlValue::text(a.status),
+       SqlValue::integer(a.priority), SqlValue::integer(a.weight), SqlValue::text(a.status),
        SqlValue::text(a.nonsecretConfigJson), SqlValue::integer(a.configVersion),
        SqlValue::text(a.updatedAt), SqlValue::text(id)});
   db_.execute(

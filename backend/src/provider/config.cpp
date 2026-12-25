@@ -412,8 +412,13 @@ std::shared_ptr<const ProviderCatalogSnapshot> getProviderCatalog(SqliteDb& db,
 }
 
 std::vector<std::string> listVisibleProviderModels(
-    SqliteDb& db, const Config& cfg, const ModelDiscovery& discover) {
+    SqliteDb& db, const Config& cfg, const ModelDiscovery& discover,
+    bool includeProviderModels, bool includeAggregateModels) {
   ProviderStore providers(db);
+  SettingsStore settings(db);
+  const ModelRoutingConfig configuredVisibility = settings.getModelRoutingConfig();
+  const bool showProviderModels = includeProviderModels || configuredVisibility.showProviderModels;
+  const bool showAggregateModels = includeAggregateModels || configuredVisibility.showAggregateModels;
   std::vector<std::string> models;
   auto catalog = getProviderCatalog(db, cfg);
   auto allKeys = providers.listAllKeys();
@@ -436,18 +441,33 @@ std::vector<std::string> listVisibleProviderModels(
       const auto& available = eff.models.empty() ? fetched : eff.models;
       if (available.empty()) continue;
       for (const auto& m : available) {
-        if (!eff.hiddenModels.count(m.name) && !eff.modelMapping.isMember(m.name))
-          addModel(m.name);
+        if (eff.hiddenModels.count(m.name) || eff.modelMapping.isMember(m.name)) continue;
+        if (showAggregateModels) addModel(m.name);
+        if (showProviderModels) addModel(account.id + "/" + m.name);
       }
       for (const auto& alias : eff.modelMapping.getMemberNames()) {
         std::string upstream;
-        if (modelListAllows(available, alias, eff.modelMapping, upstream)) addModel(alias);
+        if (modelListAllows(available, alias, eff.modelMapping, upstream)) {
+          if (showAggregateModels) addModel(alias);
+          if (showProviderModels) addModel(account.id + "/" + alias);
+        }
       }
+    }
+  }
+  for (const auto& policy : providers.listRoutingPolicies()) {
+    if (policy.enabled && policy.scope == "global" && !policy.modelPattern.empty() &&
+        policy.modelPattern != "*") {
+      addModel(policy.modelPattern);
     }
   }
   std::sort(models.begin(), models.end());
   models.erase(std::unique(models.begin(), models.end()), models.end());
   return models;
+}
+
+std::vector<std::string> listVisibleProviderModels(
+    SqliteDb& db, const Config& cfg, const ModelDiscovery& discover) {
+  return listVisibleProviderModels(db, cfg, discover, false, false);
 }
 
 bool resolveEffectiveProviderConfig(SqliteDb& db, const Config& cfg,
