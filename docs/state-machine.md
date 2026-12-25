@@ -34,7 +34,7 @@ stateDiagram-v2
 1. 校验网关 API key（hash 查找、active、用户 active）、请求体大小、JSON、协议与模型；按协议解析为统一请求（不支持的字段在此拒绝）。
 2. 生成 `request_id`、`trace_id`；解析价格版本（按模型最长匹配并校验生效 CRON，请求开始时绑定 `price_version_id`，后续费率变更不影响该请求）；估算预留额；检查用户并发配额与全局并发上限；在单个事务内：扣减可用余额（reserve 分录）、写 `request_records(status=reserved)`。
 3. 同步 `on_request` 插件 hooks（在 worker 线程执行，不在 Drogon event loop）；鉴权/策略类插件失败 fail-closed。插件可通过 `GW_CAP_REQUEST_HEADER_MODIFY` 追加/删除上游请求头，宿主拒绝修改 `authorization`、`x-api-key`、`host`、`content-length`、`cookie`。
-4. 生成候选：按用户路由策略（作用域最具体优先）→ 模型白名单/协议表达能力过滤（`capabilities` 旧功能开关不参与过滤）→ 账户优先级 → 同优先级按权重随机 → key 池（active、未冷却；同 key 权重随机）。候选只含账户/模板/key ID，不含明文 key。
+4. 生成候选。匹配作用域最具体的策略，过滤不可用密钥、模型和协议。按供应商权重降序、协议直连优先、连续失败次数升序排列，同组按密钥权重加权随机。两级模型列表为空时在工作线程获取并缓存该密钥的上游模型。
 5. 同步 `on_upstream_select`（仅 `GW_CAP_CANDIDATE_SELECT` 可修改选择；索引必须 `< candidate_count`，否则按插件错误处理）。宿主验证插件不能扩大候选集或绕过策略。
 6. 自动压缩（按 IR context input item 数量 > `max_items` 触发，保留最近 `keep_recent_items`）：读取持久化压缩缓存，命中时复用 `[compressedItem] + 后缀`；未命中/仍超限时按安全边界执行四级降级链（a Responses `compaction_trigger` → b `/responses/compact` → c 摘要模型（内部走正常 executor 计费/限流/记录，禁止递归压缩）→ d 本地 pack），全部失败 fail-open 发送原始上下文。a 级被上游明确拒绝时记录 `native_compaction` 学习标记并跳过后续探测；压缩结果覆盖写 `session_compaction_cache` 并记录级别/前后 item 数/命中或重建日志（不含明文）。
 7. 解密 key（AES-256-GCM），编码上游请求，创建 attempt；上游传输在 worker 线程执行。

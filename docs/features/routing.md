@@ -8,13 +8,13 @@
 
 1. **策略解析**：按用户 `routing_policies` 匹配，作用域优先级 `user_model` > `user` > `model` > `global`（同作用域精确模型优先于通配、较新的 `updated_at` 优先）；无匹配策略时使用缺省策略（`strategy=priority_weighted`、`max_attempts=gateway.default_max_attempts`）。策略 `config` 可携带 `allowed_protocols`、`allowed_accounts`、`exclude_accounts` 约束候选集。
 2. **生效配置物化**：从供应商目录缓存读取每个 `供应商 × 密钥` 的生效配置（全局 < 有序模板 < 供应商 < 密钥，对象深度合并、数组/标量替换）；`base_urls`、`protocols`、`models`、`auth_style` 按各自继承链解析。
-3. **过滤**：仅保留 `active` 供应商、`active` 且未冷却（`cooldown_until` 已过或为空）的密钥；要求生效 `base_urls` 非空；按生效 `models` 列表与 `model_mapping`/`models[].upstream` 过滤模型（空列表不限制）；协议级故障 TTL 内跳过该 `(密钥, 协议)`。`capabilities` 中的旧功能开关（`streaming`/`tools`/`json_mode`/`vision` 等）为惰性兼容键，**不参与过滤**，`max_context_tokens` 仅作参考。
-4. **出站协议选择**：对候选内每个可用协议按声明顺序检查协议表达能力（`protocolSupportsRequirements`）；**若入站协议可用则优先直连（direct）**，否则使用声明顺序中第一个兼容协议。协议顺序为：密钥 `protocols` 非空 → 密钥列表；否则供应商 `protocols` 非空 → 供应商列表；否则全局默认 `chat, responses, messages`。兼容插件注册的协议 id。
+3. **过滤** 保留活跃供应商和活跃、未冷却的密钥。按供应商映射解析上游模型，匹配全池列表、密钥列表或自动发现结果。跳过协议故障 TTL 内的密钥与协议组合。
+4. **出站协议选择**：对候选内每个可用协议按声明顺序检查协议表达能力（`protocolSupportsRequirements`）；**若入站协议可用则优先直连（direct）**，否则使用声明顺序中第一个兼容协议。协议顺序为：密钥 `protocols` 非空 → 密钥列表；否则全局默认 `chat, responses, messages`。兼容插件注册的协议 id。
 5. **候选排序**（一个候选始终为一个 `供应商 × 密钥`，不按协议拆分）：
-   1. 供应商 `priority` 升序（数值越小越优先）——协议偏好不得跨越优先级；
-   2. 同优先级内直连候选（`outbound == inbound`）优先于转换协议候选；
+   1. 供应商 `weight` 降序，数值越大越优先。
+   2. 同权重内优先直连协议。
    3. 同直连状态内密钥 `consecutive_failures` 较小者优先；
-   4. 同健康状态组内按 `account.weight × key.weight` 加权随机洗牌。
+   4. 以上条件相同时按密钥 `weight` 加权随机排序。
 6. **插件钩子**：`on_upstream_select` 可修改候选选择（需 `GW_CAP_CANDIDATE_SELECT`，索引须有效，且不能扩大候选集/绕过策略）。
 
 候选携带生效配置、有序 `base_urls`、有序协议选项（首项为选中的出站协议，其余为回退协议）与鉴权方式；候选本身不含明文密钥，执行时才解密。
@@ -45,7 +45,7 @@
 - **可观测与管理**：日志记录 `upstream_error class=...`、`fallback_trigger ...`、`capability_marker_*`、`request_path transport=... streaming_mode=...`（不记录请求正文与密钥）；管理 API `GET /api/capability-markers` 与 `DELETE /api/capability-markers/{id}`，后台 **系统设置 → 已学习不可用** 展示 provider/脱敏密钥前缀/model/protocol/feature/标记与到期时间并可手动清除。
 - **ResponseComplete 快照**：插件快照保留 `capabilities` 键名，值改为实际路径信息 `{"outbound_transport":"ws|http","streaming_mode":"native|synthesized|aggregated"}`。
 
-- **地址回退**：候选按生效 `base_urls` 顺序依次尝试（密钥 `base_url` 覆盖时只有该项）；地址回退仅发生在未发送请求体的连接类失败。
+- **地址回退**：候选按生效 `base_urls` 顺序依次尝试；地址回退仅发生在未发送请求体的连接类失败。
 - **协议回退**：候选内按有序协议选项逐个尝试；协议级 404/405 只影响当前 `(key, protocol)` 并推进到下一个协议选项。
 - **总尝试次数**：由策略 `max_attempts` 决定；无显式策略时若生效配置 `retry.max_attempts`（1..20）存在则覆盖缺省 `gateway.default_max_attempts`。显式策略的 `max_attempts` 作为上限生效。
 - **退避**：重试间隔取生效配置 `retry.backoff_ms`（基值）、`retry.backoff_multiplier`（倍率，1..10）、`retry.max_backoff_ms`（上限），按尝试序号指数增长；全局缺省来自 `gateway.retry_backoff_ms` / `retry_backoff_multiplier` / `retry_max_backoff_ms`（默认 0 / 2.0 / 5000ms，即默认不等待）。退避总受请求总截止时间约束。

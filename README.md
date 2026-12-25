@@ -72,7 +72,7 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - **流式与自适应降级** — Chat/Responses/Anthropic SSE 与 Responses WebSocket（`/v1/responses`，多 `stream_id` lane）；出口默认流式调用上游，非流式入口由 IR 事件聚合后一次性序列化。上游拒绝 `stream=true` 时同候选自动改非流式重试一次并合成合法 SSE（含 usage/finish 与工具调用分片）；WS 升级被拒回退 HTTP/SSE；原生压缩 trigger 被拒降级到 `/responses/compact` → 摘要 → pack。学习标记（`provider+key+model+protocol+feature`，SQLite，默认 24h TTL，到期单次探测续期，配置指纹变化失效）可在后台「已学习不可用」查看/清除；有界队列、字节/分块上限以及基于客户端存活的取消机制。
 - **预付钱包计费** — 整数微单位金额、只追加账本和幂等的终态结算。
 - **持久会话与自动压缩** — 有状态/无状态请求均记录会话；压缩仅按 IR item 数量触发，支持四级降级链（Responses compaction trigger、`/responses/compact`、跨供应商摘要模型、pack 兜底）、持久化缓存与手动压缩；会话提交在 SQLite SAVEPOINT 中执行，因此不会丢失计费。
-- **供应商密钥池** — 全局 < 模板 < 供应商 < 密钥分层配置（模板只保存公共配置，供应商/密钥可覆盖协议、模型、`base_urls` 与鉴权方式）；`/v1/models` 按生效模型聚合；AES-256-GCM 加密密钥、健康状态追踪、按优先级/直连协议/连续失败/加权随机选路、冷却、404/405 协议级隔离与提交前有界重试。
+- **供应商密钥池** — 供应商统一配置地址、权重与模型映射。非空模型列表覆盖全池，否则使用各密钥的列表，空列表自动从上游获取。密钥独立配置协议与认证，使用 AES-256-GCM 加密。路由优先选择高权重供应商，支持健康追踪、冷却、协议故障隔离和提交前有界重试。
 - **QuickJS 插件** — 内嵌 quickjs-ng 二级插件运行时（签到示例 `plugins/examples/checkin-demo`），与原生 ABI v1 插件共享统一扩展接口与能力授权；Node sidecar 进程已删除。 在供应商账户中为签到和余额查询分别选择插件，按插件注册的表单填写凭据。保存后可手动执行或设置定时间隔。详见[签到与余额插件教程](docs/tutorials/08-quickjs-plugin.md)。
 - **原生插件** — 进程内 C ABI v1 插件，支持能力位、allowlist/SHA-256 校验与同步钩子。
 - **SMTP 与邮箱注册** — 基于 libcurl（OpenSSL 后端）的异步 SMTP 发件队列、管理员测试邮件与邮箱验证码注册（默认关闭，支持域名白名单、过期与限流）。
@@ -156,7 +156,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 
 访问 `http://127.0.0.1:8080/` 查看首页，或打开 `http://127.0.0.1:8080/dashboard` 使用 `admin` 登录。
 
-1. 在 **供应商与密钥** 中配置供应商模板（公共配置）、供应商（模板列表/基地址/协议/模型）与密钥（可按密钥覆盖协议/模型/地址/鉴权）。
+1. 在 **模板** 设置公共请求头、超时、重试与完整的上下文压缩参数。在 **供应商与密钥** 填写基础 URL，添加密钥并选择协议与认证方式。模型列表填写上游原名。映射选择「替换」时 `/v1/models` 隐藏上游原名，选择「别名」时同时展示两个名称。
 2. 在 **计费定价** 中添加价格版本，并（可选）在 **路由策略** 中配置路由策略。
 3. 在 **用户与钱包** 中创建用户，接受邀请链接，为钱包充值，并创建网关 API 密钥；或在 **系统设置** 中配置 SMTP 并开启邮箱验证码自助注册。
 4. 调用 `/v1/chat/completions`、`/v1/responses`（含 WebSocket Upgrade）、`/v1/messages`。

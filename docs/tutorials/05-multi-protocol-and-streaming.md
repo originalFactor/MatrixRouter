@@ -77,7 +77,7 @@ ws.on("message", (data) => console.log(data.toString()));
 
 ## 5. 模型映射
 
-在模板 `model_mapping` 配置 `{"client-model": "upstream-model"}` 后，客户端发送 `client-model`，网关传给上游 `upstream-model`。未命中时原样透传。路由策略的 `model_pattern` 也会参与定价与策略匹配，注意保持一致。
+在供应商的 `model_mapping` 中配置 `{"client-model":{"upstream":"upstream-model","mode":"alias"}}`。模型列表填写 `upstream-model`，客户端可以请求任一名称。改用 `replace` 后，`/v1/models` 只展示 `client-model`。
 
 ## 6. 工具调用
 

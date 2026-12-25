@@ -16,26 +16,22 @@ AUTH="Authorization: Bearer $TOKEN"
 
 ## 2. 创建供应商模板
 
-模板只保存公共配置（请求头、能力、模型映射、超时、重试、压缩）。以 OpenAI 上游为例：
+模板共享请求头、超时、重试和上下文压缩设置。
 
 ```bash
 curl -s $BASE/api/provider-templates -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "name": "OpenAI common",
-  "model_mapping": {"gpt-4o": "gpt-4o-2024-08-06"},
-  "capabilities": {
-    "models": ["gpt-4o"],
-    "max_context_tokens": 128000
-  },
+  "compaction": {"max_items": 80, "keep_recent_items": 20},
   "timeouts": {"connect_ms": 5000},
   "retry": {"backoff_ms": 100, "backoff_multiplier": 2.0, "max_backoff_ms": 2000}
 }'
 ```
 
-记录返回的 `id`。`capabilities` 仅保留可选模型白名单 `models` 与参考性的 `max_context_tokens`（不参与路由门控）；旧功能开关（`streaming`/`tools`/`vision` 等）为惰性兼容键，保存不报错但不生效。超时/重试/压缩等配置按「全局 < 模板 < 供应商 < 密钥」深度合并，详见 [`docs/features/providers.md`](../features/providers.md)。
+记录返回的 `id`。压缩参数可按字段覆盖，详见[配置合并规则](../features/providers.md)。
 
 ## 3. 创建供应商并录入密钥
 
-协议、基地址、鉴权方式与模型都在供应商层级配置（可同时引用多个模板并覆盖配置）：
+在供应商上填写地址、上游模型列表和客户端名称映射。
 
 ```bash
 TPL_ID=<上一步返回的模板 id>
@@ -44,17 +40,15 @@ curl -s $BASE/api/provider-accounts -H "$AUTH" -H 'Content-Type: application/jso
   "name": "openai-main",
   "template_ids": ["'$TPL_ID'"],
   "base_urls": ["https://api.openai.com/v1"],
-  "auth_style": "bearer",
-  "protocols": ["chat", "responses"],
-  "models": ["gpt-4o", "gpt-4o-mini"],
-  "priority": 100,
+  "models": ["gpt-4o-2024-08-06", "gpt-4o-mini"],
+  "model_mapping": {"gpt-4o": {"upstream": "gpt-4o-2024-08-06", "mode": "replace"}},
   "weight": 1
 }'
 ```
 
-Anthropic 供应商示例：`base_urls: ["https://api.anthropic.com/v1"]`、`auth_style: "x-api-key"`、`protocols: ["messages"]`、`models: ["claude-sonnet-4"]`。`models` 支持字符串或 `{"name":"alias","upstream":"upstream-model"}`，空数组表示不限制；`base_urls` 按顺序回退。旧形态 `template_id`/`endpoint` 仍被管理 API 兼容转换为新字段。
+此例中 `/v1/models` 展示 `gpt-4o` 和 `gpt-4o-mini`。若需同时展示原名，把 `mode` 改为 `alias`。
 
-记录供应商 `id`，然后录入密钥（明文仅提交一次，响应只返回前缀）；密钥可覆盖 `protocols`/`models`/`base_url`/`auth_style`/`config`，留空继承供应商：
+记录供应商 `id`，添加密钥并选择协议和认证方式。使用 Anthropic 时可在密钥上设置 `"auth_style":"x-api-key"` 和 `"protocols":["messages"]`。
 
 ```bash
 ACC_ID=<供应商 id>
@@ -62,6 +56,8 @@ ACC_ID=<供应商 id>
 curl -s $BASE/api/provider-accounts/$ACC_ID/keys -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "secret": "sk-proj-...",
   "name": "key-1",
+  "protocols": ["chat", "responses"],
+  "auth_style": "bearer",
   "weight": 1
 }'
 ```

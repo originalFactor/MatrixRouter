@@ -39,12 +39,12 @@
 请求在进入执行前经过三层检查：
 
 1. **语义字段校验**：显式拒绝无法等价表达的参数（如 Chat `n>1`、Responses `background`、`conversation` 等），不会静默丢弃。完整拒绝规则见 `docs/protocol-matrix.md`。
-2. **模型与协议表达能力**：按生效 `models` 列表（供应商/密钥层）与 `model_mapping` 过滤候选，并按 `protocolSupportsRequirements` 过滤无法表达请求参数的协议；`capabilities` 只保留可选 `models` 白名单与参考性 `max_context_tokens`，旧功能开关（`streaming`/`tools`/`json_mode`/`json_schema`/`vision`/`reasoning`/`websocket`/`native_compaction`）为惰性兼容键，不参与门控或排序。
+2. **模型与协议表达能力** 按供应商映射和生效模型列表匹配上游模型，再按 `protocolSupportsRequirements` 过滤无法表达请求参数的协议。
 3. **自适应执行**：请求默认透传，不再预判上游能力。上游明确拒绝流式时同候选自动改 `stream=false` 重试一次并合成 SSE；上游 WS 升级被拒时回退 HTTP/SSE；原生压缩 trigger 被拒时降级到 `/responses/compact` → 摘要 → pack。流式/WS/原生压缩拒绝会按 `provider + key + model + protocol + feature` 学习 SQLite 标记（TTL 默认 24h，到期探测，配置变更失效）；tools/json_schema/vision/reasoning 等无降级功能不写标记，全部候选拒绝时透传上游原始状态码与错误文案。
 
 无可用候选时：存在 `active` 供应商则返回 400 `unsupported_capability`（模型白名单或协议表达能力过滤无匹配），否则返回 503 `no_candidate`。完整 fallback 表与标记机制见 `docs/protocol-matrix.md` 第 1 节。
 
-`GET /v1/models` 聚合所有 `active` 供应商下 `active` 密钥的生效模型列表（密钥 `models` 非空时覆盖供应商 `models`，包含可解析的别名），去重排序；空模型列表表示不限制路由但不额外枚举任意模型名。
+`GET /v1/models` 聚合活跃供应商下活跃密钥的生效模型，去重排序。供应商列表优先，其次是密钥列表，两者为空时自动从上游获取。替换隐藏该供应商的原名，别名保留原名。详见[供应商模型配置](providers.md)。
 
 ## 5. 流式响应
 

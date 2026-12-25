@@ -14,22 +14,19 @@ TPL_ID=<模板 id>
 
 ## 1. 添加第二个供应商与多个密钥
 
-供应商拥有 `base_urls`、鉴权方式、默认 `protocols`/`models`，并可按顺序引用多个模板：
+将主供应商的权重设为 2，备用供应商设为 1。以下示例留空全池模型列表，按密钥配置模型。
 
 ```bash
 curl -s $BASE/api/provider-accounts -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "name": "openai-backup",
   "template_ids": ["'$TPL_ID'"],
   "base_urls": ["https://api.openai.com/v1"],
-  "auth_style": "bearer",
-  "protocols": ["chat", "responses"],
-  "models": ["gpt-4o", "gpt-4o-mini"],
-  "priority": 200,
+  "models": [],
   "weight": 1
 }'
 ```
 
-为每个供应商录入多个密钥（同账户内按 `weight` 加权随机）；密钥可覆盖 `protocols`/`models`/`base_url`/`auth_style`，用于同一供应商下按协议或模型分流到不同密钥：
+为供应商录入密钥，在每个密钥上分别填写协议、认证方式和模型。模型列表为空时自动向上游获取。
 
 ```bash
 curl -s $BASE/api/provider-accounts/<供应商 id>/keys -H "$AUTH" \
@@ -37,7 +34,7 @@ curl -s $BASE/api/provider-accounts/<供应商 id>/keys -H "$AUTH" \
   -d '{"secret":"sk-2","name":"key-2","weight":2,"protocols":["responses"],"models":["gpt-4o"]}'
 ```
 
-优先级数值越小越优先；同优先级内直连协议优先、连续失败更少优先，再按 `account.weight × key.weight` 加权随机。只有高优先级候选不可用（冷却/协议故障 TTL/模型或协议表达能力不匹配）时才会用到低优先级；`capabilities` 旧功能开关不再剔除候选。
+供应商权重越大越优先。同权重内优先直连协议、连续失败更少的密钥，再按密钥权重加权随机。
 
 ## 2. 创建路由策略
 
@@ -77,7 +74,7 @@ curl -s $BASE/api/routing-policies -H "$AUTH" -H 'Content-Type: application/json
 
 ## 4. 模拟验证
 
-1. 停用高优先级账户的全部 key（或在密钥上指向一个会返回 429 的 mock 上游）。
+1. 停用高权重供应商的全部密钥，或将其地址指向返回 429 的模拟上游。
 2. 发一个请求，`/requests/{id}` 的 attempts 应显示第一个候选失败、第二个候选成功。
 3. 检查第一账户密钥的状态变为 `cooldown`（冷却时间见 `cooldown_until`）。
 4. 把 `max_attempts` 设为 1 再试，应返回协议化错误且不发往第二个候选。

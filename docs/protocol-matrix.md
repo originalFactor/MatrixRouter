@@ -20,23 +20,10 @@
 
 ## 1. 能力透传、自适应降级与学习标记
 
-`capabilities` 仅保留可选的 `models` 白名单与参考性的 `max_context_tokens`：
-
-```json
-{
-  "models": ["gpt-4o"],
-  "max_context_tokens": 128000
-}
-```
-
 - 旧能力开关（`streaming`/`stream`/`tools`/`json_mode`/`json_schema`/`reasoning`/`vision`/
   `websocket`/`native_compaction`）是惰性兼容键：读取与保存不报错但不生效，不参与路由过滤或
   候选排序；已应用迁移 `0002` 中保留的旧键同样无害。新配置不要再写入这些键。
-- 路由阶段只执行：模型匹配（供应商/密钥 `models` 与 `model_mapping`/`models[].upstream`，空列表
-  不限制）与协议表达能力约束（`protocolSupportsRequirements`）；`max_context_tokens` 仅作参考，
-  不参与门控。模板/供应商/密钥分层仍按 **全局 < 模板 < 供应商 < 密钥** 深度合并
-  `capabilities` 对象。
-- 分层配置 `model_mapping`（及 `models[].upstream`）：`{"client-model": "upstream-model"}`；未命中时原样传给上游。
+- 路由按供应商 `model_mapping` 解析上游名称，依次使用非空供应商列表、非空密钥列表、上游模型发现结果进行匹配。具体规则见[供应商模型配置](features/providers.md)。
 - 协议表达能力约束（`protocolSupportsRequirements`）：
   - 停止序列（`stop`/`stop_sequences`）不能发往 Responses 上游，路由阶段过滤；
   - `json_object` 不能发往 Anthropic 上游（Anthropic 只表达 `output_config.format` 的
