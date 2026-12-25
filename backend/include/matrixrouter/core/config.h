@@ -22,6 +22,12 @@ struct GatewayConfig {
   int max_concurrent_global = 128;
   int max_concurrent_per_user = 8;
   int default_max_attempts = 3;
+  // Retry backoff and protocol-probe recovery knobs (layered template/provider/
+  // key retry config can override the backoff values).
+  int retry_backoff_ms = 0;
+  double retry_backoff_multiplier = 2.0;
+  int retry_max_backoff_ms = 5000;
+  int protocol_failure_ttl_seconds = 60;
   int default_output_tokens = 1024;
   int64_t reserve_floor_micros = 0;
   int cooldown_seconds = 30;

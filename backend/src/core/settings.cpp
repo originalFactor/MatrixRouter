@@ -7,6 +7,7 @@
 #include "matrixrouter/core/config.h"
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/mail/mime.h"
+#include "matrixrouter/provider/config.h"
 
 namespace mr {
 namespace {
@@ -478,6 +479,7 @@ CompactionConfig SettingsStore::saveCompactionConfig(const Json::Value& input,
     throw ApiError(400, "invalid_argument", e.what());
   }
   setJson("compaction_config", compactionConfigToJson(cfg));
+  bumpProviderCatalogGeneration();
   return cfg;
 }
 

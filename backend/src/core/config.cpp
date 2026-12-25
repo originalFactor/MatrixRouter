@@ -133,6 +133,13 @@ void loadGateway(const Json::Value& j, GatewayConfig& g) {
       static_cast<int>(jsonInt64(j, "max_concurrent_per_user", g.max_concurrent_per_user));
   g.default_max_attempts =
       static_cast<int>(jsonInt64(j, "default_max_attempts", g.default_max_attempts));
+  g.retry_backoff_ms = static_cast<int>(jsonInt64(j, "retry_backoff_ms", g.retry_backoff_ms));
+  g.retry_backoff_multiplier =
+      jsonDouble(j, "retry_backoff_multiplier", g.retry_backoff_multiplier);
+  g.retry_max_backoff_ms =
+      static_cast<int>(jsonInt64(j, "retry_max_backoff_ms", g.retry_max_backoff_ms));
+  g.protocol_failure_ttl_seconds = static_cast<int>(
+      jsonInt64(j, "protocol_failure_ttl_seconds", g.protocol_failure_ttl_seconds));
   g.default_output_tokens =
       static_cast<int>(jsonInt64(j, "default_output_tokens", g.default_output_tokens));
   g.reserve_floor_micros = jsonInt64(j, "reserve_floor_micros", g.reserve_floor_micros);
@@ -574,6 +581,8 @@ Config Config::load(const std::string& path) {
                    "max_upstream_response_bytes", "connect_timeout_ms", "request_timeout_ms",
                    "ttft_timeout_ms", "idle_timeout_ms", "worker_threads",
                    "max_concurrent_global", "max_concurrent_per_user", "default_max_attempts",
+                   "retry_backoff_ms", "retry_backoff_multiplier", "retry_max_backoff_ms",
+                   "protocol_failure_ttl_seconds",
                    "default_output_tokens", "reserve_floor_micros", "cooldown_seconds",
                    "cooldown_max_seconds", "key_max_consecutive_failures",
                    "allow_ws_http_fallback", "max_sse_queue_chunks"},
@@ -660,6 +669,22 @@ Config Config::load(const std::string& path) {
   if (cfg.gateway.max_sse_queue_chunks > 1000000) {
     throw ConfigError("gateway.max_sse_queue_chunks must be <= 1000000");
   }
+  if (cfg.gateway.default_max_attempts < 1 || cfg.gateway.default_max_attempts > 20) {
+    throw ConfigError("gateway.default_max_attempts must be in 1..20");
+  }
+  if (cfg.gateway.retry_backoff_ms < 0 || cfg.gateway.retry_backoff_ms > 600000) {
+    throw ConfigError("gateway.retry_backoff_ms must be in 0..600000");
+  }
+  if (cfg.gateway.retry_backoff_multiplier < 1.0 || cfg.gateway.retry_backoff_multiplier > 10.0) {
+    throw ConfigError("gateway.retry_backoff_multiplier must be in 1..10");
+  }
+  if (cfg.gateway.retry_max_backoff_ms < 0 || cfg.gateway.retry_max_backoff_ms > 600000) {
+    throw ConfigError("gateway.retry_max_backoff_ms must be in 0..600000");
+  }
+  if (cfg.gateway.protocol_failure_ttl_seconds < 1 ||
+      cfg.gateway.protocol_failure_ttl_seconds > 86400) {
+    throw ConfigError("gateway.protocol_failure_ttl_seconds must be in 1..86400");
+  }
   if (cfg.session.ttl_hours < 1) throw ConfigError("session.ttl_hours must be >= 1");
   try {
     validateCompactionConfig(cfg.session.compaction);
@@ -704,6 +729,10 @@ Json::Value Config::toJson() const {
   gw["max_concurrent_global"] = gateway.max_concurrent_global;
   gw["max_concurrent_per_user"] = gateway.max_concurrent_per_user;
   gw["default_max_attempts"] = gateway.default_max_attempts;
+  gw["retry_backoff_ms"] = gateway.retry_backoff_ms;
+  gw["retry_backoff_multiplier"] = gateway.retry_backoff_multiplier;
+  gw["retry_max_backoff_ms"] = gateway.retry_max_backoff_ms;
+  gw["protocol_failure_ttl_seconds"] = gateway.protocol_failure_ttl_seconds;
   gw["default_output_tokens"] = gateway.default_output_tokens;
   gw["reserve_floor_micros"] = static_cast<Json::Int64>(gateway.reserve_floor_micros);
   gw["cooldown_seconds"] = gateway.cooldown_seconds;
