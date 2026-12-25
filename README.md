@@ -75,8 +75,8 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - **持久会话与自动压缩** — 超过 `max_items` 后按 `target_ratio` 选择历史前缀，`max_ratio` 可选设置强制压缩阈值。原生压缩、当前供应商的 `/responses/compact` 和摘要共用 `timeout_ms`。摘要与本地打包保留完整文本。`max_requests` 可独立轮换上游会话 ID，客户端继续使用原会话。支持持久化缓存与手动压缩，会话提交使用 SQLite SAVEPOINT 隔离。
 - **供应商密钥池** — 供应商统一配置地址、权重与模型映射。非空模型列表覆盖全池，否则使用各密钥的列表，空列表自动从上游获取。密钥独立配置协议与认证，使用 AES-256-GCM 加密。路由优先选择高权重供应商，支持健康追踪、冷却、协议故障隔离和提交前有界重试。
 - **模型目录与自定义路由** — 可分别展示 `provider/model` 供应商模型和 `model` 自动聚合模型。自定义 ID 可指向一个或多个供应商模型或自动聚合模型，候选结合供应商优先级、会话粘性、健康状态和权重选择。
-- **QuickJS 插件** — 内嵌 quickjs-ng 插件运行时，提供通用签到示例 `plugins/examples/checkin-demo` 和从 magpie-autocompact 提取的预设适配器 `plugins/builtin/magpie-presets`。插件 fetch 使用 `libcurl-impersonate` 的 Chrome 指纹执行出站 HTTP 请求。插件默认启用，配置中只需列出插件路径，不需要逐项声明能力或网络权限，Node sidecar 进程已删除。在供应商账户中为签到和余额查询分别选择插件，按插件注册的表单填写 preset 和凭据。保存后可手动执行或设置定时间隔。详见[签到与余额插件教程](docs/tutorials/08-quickjs-plugin.md)。
-- 插件任务表单支持字符串和枚举下拉框，并在每个 provider API key 上保存独立的签到输入。启用签到后，任务按 active key 分别执行。
+- **QuickJS 插件** — 内嵌 quickjs-ng 插件运行时，提供通用签到示例 `plugins/examples/checkin-demo`、从 magpie-autocompact 提取的预设适配器 `plugins/builtin/magpie-presets` 和 Telegram MTProto 插件 `plugins/telegram`。插件 fetch 使用 `libcurl-impersonate` 的 Chrome 指纹执行出站 HTTP 请求。Node sidecar 进程已删除。在供应商账户中为签到和余额查询分别选择插件，按插件注册的表单填写 preset、凭据或 Telegram 任务参数。Telegram 的 TCP 连接会执行管理员网络白名单和私网策略，保存后可手动执行或设置定时间隔。详见[签到与余额插件教程](docs/tutorials/08-quickjs-plugin.md)和 [`plugins/telegram/README.md`](plugins/telegram/README.md)。
+- 插件任务表单支持字符串和枚举下拉框，并在每个 provider API key 上保存独立的签到输入。启用签到后，任务按 active key 分别执行。Telegram 签到任务使用账号、bot、命令、按钮文本和间隔配置，session 与 auth key 不进入任务配置或日志。独立插件的构建、API 表和真实账号手动验收清单见 [`plugins/telegram/README.md`](plugins/telegram/README.md)。
 - **原生插件** — 进程内 C ABI v1 插件，支持可选 SHA-256 校验与同步钩子。
 - **插件间 API** — QuickJS 与原生插件可在双方授予 `plugin_api` 后互相开放 JSON API。QuickJS 调用 `plugin.call(pluginId, method, args)`，原生插件使用 `gw_host_api_v2::plugin_call`，详见 [`docs/features/plugins.md`](docs/features/plugins.md)。
 - **SMTP 与邮箱注册** — 基于 curl-impersonate 的异步 SMTP 发件队列、管理员测试邮件与邮箱验证码注册（默认关闭，支持域名白名单、过期与限流）。

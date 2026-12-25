@@ -43,6 +43,8 @@ QuickJS（quickjs-ng）作为插件运行时内嵌在网关进程中，与原生
 | `plugins.max_quickjs_plugins` | `32` | QuickJS 插件数量上限（每插件一个线程） |
 | `plugins.js_memory_mb` / `js_stack_kb` | `64` / `1024` | 运行时内存/栈上限 |
 | `plugins.js_fetch_timeout_ms` | `10000` | 宿主 fetch 默认超时 |
+| `plugins.plugin_call_max_timeout_ms` | `120000` | `plugin.call(..., {timeoutMs})` 的单次上限，省略时仍使用 `js_timeout_ms` |
+| `plugins.max_sockets_per_plugin` | `8` | 每个 QuickJS 插件的 TCP/代理 socket 上限，含连接中的 socket |
 | `plugins.kv_max_bytes` | `4194304` | 每插件持久 KV 配额 |
 | `plugins.timer_poll_ms` | `250` | 定时器扫描周期 |
 | `plugins.route_rate_limit_per_minute` | `60` | 插件路由默认限流 |
@@ -57,8 +59,8 @@ QuickJS（quickjs-ng）作为插件运行时内嵌在网关进程中，与原生
 ## 4. JS 宿主模块 `"matrixrouter"`
 
 ```js
-import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
-         registerRoute, registerFrontend, defineProvider } from "matrixrouter";
+import { fetch, kv, requestKv, log, metric, config, secret, timer, net, crypto, ctx, host,
+         plugin, registerRoute, registerFrontend, defineProvider } from "matrixrouter";
 ```
 
 - `fetch(url, { method, headers, body, timeoutMs })`：由宿主执行出站 HTTP 请求，不受插件网络白名单、私网开关或 secret 目标绑定限制，超时仍受当前调用 deadline 约束。
@@ -69,7 +71,9 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
 - `timer.setTimeout/setInterval/clear/cron(expr, cb)`：宿主调度，重入时跳过并记 `timer_overlap`。`cron` 支持完整 5 字段 UTC cron（分/时/日/月/周，`*`、列表、范围、步长），表达式非法在注册时抛 `invalid_argument`；`*` 与 `*/1` 视为不限制，`*/n`（n>1）参与日/周 OR 规则。
 - `ctx`：当前调用上下文（`requestId, attemptNo, userId, model, protocol, stream, sessionId, provider?`），`user_context`/`provider_context` 门控。
 - `host.getUser/getUsageSummary/listProviderAccounts/getProviderAccount/reportCheckin/reportBalance`。
-- `plugin.call(pluginId, method, args)`：需 `plugin_api` 能力。调用另一个获得 `plugin_api` 的插件导出的同名函数，参数和返回值使用 JSON。调用方和目标插件不能是同一插件。
+- `plugin.call(pluginId, method, args, { timeoutMs })`：需 `plugin_api` 能力。调用另一个获得 `plugin_api` 的插件导出的同名函数，参数和返回值使用 JSON。调用方和目标插件不能是同一插件。第四参数可选，宿主把目标 worker deadline 同步扩展到该值并限制在 `plugins.plugin_call_max_timeout_ms` 内。省略时沿用 `plugins.js_timeout_ms`。
+- `net.connect({ host, port, timeoutMs?, proxy? })`：需 `outbound_fetch`。返回 Promise socket，socket 提供 `write(Uint8Array)`、单 pending 的 `read()`、`onData(cb)`、`onError(cb)`、`onClose(cb)` 和 `close()`。TCP 与 HTTP CONNECT 由宿主处理，SOCKS5 交给插件在原始代理 socket 上完成握手，MTProxy 目前返回明确的 `PROXY_UNSUPPORTED`。目标与代理都经过 `net_allowlist` 和私网策略校验，单插件连接数由 `plugins.max_sockets_per_plugin` 限制。接收和写入队列各有 1 MiB 上限，JS 消费慢时暂停读取。插件卸载、重载和 worker 终止会关闭全部 socket，过期代际事件会丢弃。
+- `crypto.randomBytes/md5/sha1/sha256/sha384/sha512/hmacSha1/hmacSha256/hmacSha512/aesCtr/aesIgeEncrypt/aesIgeDecrypt/pbkdf2Sha512/rsaEncrypt/rsaPublicKey/gzip/gunzip`：固定算法 API，输入为字节串、ArrayBuffer 或 TypedArray，输出为 Uint8Array 或固定结构。AES-IGE 使用 32 字节 key/iv，AES-CTR 使用 16/24/32 字节 key 和 16 字节计数器，RSA 接受 Telegram modulus/exponent 字节对象或 PEM 并使用 PKCS#1 v1.5，gzip 输出限制为 16 MiB。PBKDF2-SHA512 通过宿主 crypto worker 队列异步计算，结果回投当前插件 worker。算法名不可由插件拼接。Telegram 插件通过构建期 platform shim 使用这些宿主固定原语，数学辅助函数只处理 Teleproto 协议所需的整数运算。
 - `registerRoute(method, path, [options,] handler)`：仅模块加载期调用、需 `route_register`；路径必须在 `/<ns>/api/` 下。`options = { auth?: "admin"|"user"|"public"（默认 admin）, rateLimitPerMinute?, maxBodyBytes? }`，非法 `auth` 使加载失败。Handler 返回 `{status, contentType?, headers?, body}`，status 限于 100–599；header 名须为合法 RFC 7230 字段名（禁止 CR/LF/冒号/控制符），响应头使用共享禁止清单（`content-length/transfer-encoding/set-cookie/connection/content-type/cache-control/CSP/XFO/nosniff/location/refresh/www-authenticate/ACAO/ACAC/…/HSTS/Vary/COOP/CORP/COEP/Permissions-Policy/Alt-Svc`），上限 64 个、重复（大小写不敏感）拒绝、值禁止 CR/LF 且 ≤4096 字节。传给 handler 的请求头已按共享凭据词表剔除（`authorization/token/secret/key/credential/session/signature/password/cookie/otp/csrf/code/sig/jwt` 等词根）。`public` 档路由仅对 `Origin: null`（插件 iframe 不透明源）返回 `Access-Control-Allow-Origin: null`（无 Allow-Credentials），preflight `OPTIONS` 与公开路由共用每 IP 限流；错误响应（公开路由上的 404/413/429）带 CORS 头。`user` 档仅接受管理会话登录用户。路由路径正则允许 id 含 `.` 与 `_`。
 - `registerFrontend({navLabel, navKey, icon, assetsDir})`：托管 `/plugins/<id>/<assetsDir 内文件>`（需 `frontend_assets` 与**未撤销**的管理员会话；仅 `assetsDir` 内文件可读，包代码/manifest 永不暴露；响应 `Cache-Control: private, no-cache`，CSP 含 `base-uri 'none'; form-action 'none'; object-src 'none'`）。未调用时回退 manifest `frontend` 字段（仅当授予 `frontend_assets`）。管理端 iframe 使用 `sandbox="allow-scripts allow-forms"`（无 `allow-same-origin`），插件页为不透明源，不能以同源身份调用管理 API。
 - `defineProvider(def)`：阶段 4 自定义供应商定义。内置协议 id（`openai_chat/openai_responses/anthropic_messages`）保留不可占用（`reserved_protocol`）；`def.id` 会自动加上 `<pluginId>.` 命名空间前缀，模板协议引用该命名空间 id。模式 A `endpointTemplate` 与模式 B `buildRequest` 返回的 URL 必须与模板/账户 endpoint 同 scheme+host+port（否则 `plugin_provider_target_denied`）。

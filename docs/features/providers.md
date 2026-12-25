@@ -40,7 +40,7 @@ Global（配置 + 运行时压缩设置）
 | `base_urls` | 有序 HTTP(S) 上游基地址列表（至少一个），按顺序回退；如 `["https://api.example.com/v1", "https://backup.example.com/v1"]` |
 | `models` | 上游模型 ID 字符串数组，非空时统一应用到全池 |
 | `model_mapping` | 客户端名称到上游名称的映射，支持替换和别名 |
-| `task_config` | 签到和余额任务分别绑定 `plugin_id`，按插件表单填写 `credentials`，可设置定时执行；兼容旧 `nonsecret_config` |
+| `task_config` | 签到和余额任务分别绑定 `plugin_id`，按插件表单填写 `credentials`，可设置定时执行；Telegram 任务使用 `account`、`bot`、`command`、可选 `buttonText` 和 `interval`；兼容旧 `nonsecret_config` |
 | `config` | 层级覆盖配置 JSON（`headers`、`timeouts`、`retry`、`compaction`），深度合并到模板层之上 |
 | `weight` | 默认 1，数值越大越先尝试 |
 | `status` | `active` / `disabled`，默认 `active` |

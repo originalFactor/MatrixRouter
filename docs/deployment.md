@@ -101,7 +101,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 
 Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删除。签到/余额逻辑由 QuickJS 插件承载。仓库包含通用示例 `plugins/examples/checkin-demo/` 和从 magpie-autocompact 提取的预设适配器 `plugins/builtin/magpie-presets/`。
 
-1. `plugins.enabled=true`，在 `plugins.allow[]` 加入目录 `plugins/builtin/magpie-presets` 或 `plugins/examples/checkin-demo`。插件加载后直接拥有宿主提供的扩展 API，不需要声明 capability、网络白名单或私网访问开关。
+1. `plugins.enabled=true`，在 `plugins.allow[]` 加入目录 `plugins/builtin/magpie-presets`、`plugins/examples/checkin-demo` 或 `plugins/telegram`。Telegram 插件需要在其 `config` 中填写 `api_id`、`api_hash`，并在管理员配置的 `net_allowlist` 中列出 Telegram DC 或代理地址。插件加载后直接拥有宿主提供的扩展 API，`net.connect` 仍执行目标和私网策略校验。
 2. 供应商账户任务配置使用新字段 `task_config`（最新结构；旧 `nonsecret_config.sidecar.checkin/balance` 仍作为兼容回退读取）。
 3. 任务由网关内置调度器（每 5s）执行并写回 `provider_accounts` 余额/签到时间；任务记录在 `plugin_task`，通过 `/api/plugin-tasks` 查看。
 4. 旧表 `sidecar_tasks/sidecar_state` 保留只读不再写入，可按需 `DELETE FROM sidecar_tasks`。

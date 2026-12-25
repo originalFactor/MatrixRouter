@@ -75,7 +75,7 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | GET | `/api/provider-accounts?template_id=` | 账户列表，含模板名称和供应商配置 |
 | POST | `/api/provider-accounts` | 创建 `{name, template_ids?, base_urls, models?, model_mapping?, task_config?, config?, weight?, status?}` |
 | GET/PATCH/DELETE | `/api/provider-accounts/{id}` | 查看（含 `keys`、`templates`、`template`）/更新/删除 |
-| POST | `/api/provider-accounts/{id}/tasks` | 入队插件任务，Body `{type:"checkin"|"balance", plugin_id?, idempotency_key?}`；无可用插件返回 404 `plugin_task_unavailable` |
+| POST | `/api/provider-accounts/{id}/tasks` | 入队插件任务，Body `{type:"checkin"|"balance"|"telegram", plugin_id?, idempotency_key?}`；无可用插件返回 404 `plugin_task_unavailable` |
 
 - `template_ids` 按顺序合并。`base_urls` 为有序 HTTP(S) 回退地址，至少一项。
 - `models` 是上游模型 ID 字符串数组。填写后覆盖全池，清空后恢复各密钥的列表。
@@ -83,6 +83,7 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 - `config` 提供 `headers`、`timeouts`、`retry` 和 `compaction` 覆盖项。
 - `GET /api/provider-accounts` 同时返回 `task_forms[任务类型][插件 ID]`。含 `fields` 的插件支持在 provider API key 编辑表单中填写任务输入。字段默认是字符串输入，可用 `type:"enum"` 和 `options` 注册枚举下拉框。字段定义见 [QuickJS 插件说明](plugins-quickjs.md)。
 - 账户创建和更新时可传 `"task_config":{"checkin":{"plugin_id":"checkin-demo","enabled":true,"interval_minutes":1440}}`。余额任务使用 `balance`。提交 `task_config` 会整体替换任务配置，省略某项任务即可解除该项绑定。任务输入值在 provider key 配置中提交。
+- Telegram 签到使用 `"task_config":{"telegram":{"enabled":true,"account":"账号 ID","bot":"bot_name","command":"/checkin","buttonText":"确认","interval":1440}}`。该配置只包含任务参数，不包含 session、auth key 或其它凭据。调度器通过 Telegram 插件 API 的 `checkin` 方法执行，插件未安装、未加载或未授予 `plugin_api` 时任务会明确失败并沿用现有退避策略。
 - provider key 创建或更新时可传 `"task_config":{"checkin":{"credentials":{"cookie":"…"}}}`。字段由账户当前选中的任务插件注册，值按 provider key 加密保存。响应中的 `configured_task_credentials` 只列出已保存字段名。启用签到后，每个 active provider key 都会独立执行签到。
 - 手动执行只需提交 `type`，指定冲突的 `plugin_id` 返回 400。定时任务使用相同的绑定，默认间隔为 360 分钟。旧版 URL 任务仍支持平铺和 `sidecar` 结构。
 - `weight` 默认为 1，数值越大越优先。`status` 可选 `active`（默认）或 `disabled`。
