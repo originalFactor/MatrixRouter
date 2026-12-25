@@ -160,8 +160,8 @@ describe("KeyValueEditor", () => {
 describe("AdvancedJsonField", () => {
   it("syncs form <-> JSON and blocks invalid JSON until fixed", async () => {
     const controller = createJsonField(capabilitiesCodec, {
-      stream: false,
-      tools: false,
+      models: ["m1"],
+      max_context_tokens: 64000,
       extra: 1,
     });
     const wrapper = mount(AdvancedJsonField, {
@@ -178,8 +178,8 @@ describe("AdvancedJsonField", () => {
     expect(wrapper.find(".form-slot").exists()).toBe(false);
     const textarea = wrapper.find("textarea");
     expect(JSON.parse((textarea.element as HTMLTextAreaElement).value)).toEqual({
-      streaming: false,
-      tools: false,
+      models: ["m1"],
+      max_context_tokens: 64000,
       extra: 1,
     });
 
@@ -190,12 +190,12 @@ describe("AdvancedJsonField", () => {
     expect(controller.mode).toBe("json");
     expect(wrapper.text()).toContain("Invalid JSON");
 
-    await textarea.setValue(JSON.stringify({ vision: true, custom: 2 }));
+    await textarea.setValue(JSON.stringify({ models: ["m2"], custom: 2 }));
     await toggle.trigger("click");
     expect(wrapper.find(".form-slot").exists()).toBe(true);
     expect(controller.mode).toBe("form");
-    expect(controller.form.vision).toBe(true);
-    expect(controller.serialize()).toEqual({ vision: true, custom: 2 });
+    expect(controller.form.models).toEqual(["m2"]);
+    expect(controller.serialize()).toEqual({ models: ["m2"], custom: 2 });
   });
 });
 

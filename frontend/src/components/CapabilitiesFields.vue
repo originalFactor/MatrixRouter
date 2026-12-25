@@ -1,14 +1,9 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { t } from "../i18n";
-import {
-  CAPABILITY_BOOL_KEYS,
-  validateCapabilities,
-  type CapabilitiesForm,
-} from "../lib/jsonForms";
+import { validateCapabilities, type CapabilitiesForm } from "../lib/jsonForms";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
 import TagListEditor from "./TagListEditor.vue";
 
 const props = defineProps<{
@@ -26,14 +21,7 @@ function modelNameError(value: string): string | null {
 
 <template>
   <div class="grid gap-4">
-    <div class="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-      <div v-for="key in CAPABILITY_BOOL_KEYS" :key="key" class="flex items-center gap-2 py-0.5">
-        <Switch :id="`${prefix}-${key}`" v-model="form[key]" />
-        <Label :for="`${prefix}-${key}`" class="font-normal">
-          {{ t(`providers.cap.${key}`) }}
-        </Label>
-      </div>
-    </div>
+    <p class="text-xs text-muted-foreground">{{ t("providers.capabilitiesHint") }}</p>
 
     <div class="grid gap-3 md:grid-cols-2">
       <div class="grid gap-2">

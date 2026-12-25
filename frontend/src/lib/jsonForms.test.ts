@@ -22,25 +22,27 @@ import {
 } from "./jsonForms";
 
 describe("capabilities round-trip", () => {
-  it("maps legacy stream, writes canonical streaming and keeps unknown keys", () => {
+  it("drops legacy feature switches, keeps models/max context and unknown keys", () => {
     const form = capabilitiesFromJson({
       stream: true,
+      streaming: false,
       tools: false,
       vision: true,
+      websocket: true,
+      native_compaction: true,
       max_context_tokens: 128000,
+      models: ["m1"],
       custom: { nested: [1, 2] },
     });
-    expect(form.streaming).toBe(true);
     expect(serializeCapabilities(form)).toEqual({
-      tools: false,
-      vision: true,
       max_context_tokens: 128000,
+      models: ["m1"],
       custom: { nested: [1, 2] },
     });
 
-    expect(serializeCapabilities(capabilitiesFromJson({ stream: false }))).toEqual({
-      streaming: false,
-    });
+    expect(serializeCapabilities(capabilitiesFromJson({ stream: false, tools: false }))).toEqual(
+      {},
+    );
     expect(serializeCapabilities(capabilitiesFromJson({}))).toEqual({});
   });
 
@@ -113,7 +115,7 @@ describe("layer config round-trip", () => {
   it("preserves unknown keys, empty sections, and compaction string empties", () => {
     const sample = {
       headers: {},
-      capabilities: { vision: true, custom_cap: 1 },
+      capabilities: { models: ["m1"], custom_cap: 1 },
       model_mapping: { alias: "upstream" },
       timeouts: { connect_ms: 100, weird_timeout: 2 },
       retry: { max_attempts: 3 },
@@ -124,6 +126,12 @@ describe("layer config round-trip", () => {
     const form = layerConfigCodec.parse(sample);
     expect(layerConfigCodec.serialize(form)).toEqual(sample);
     expect(layerConfigCodec.serialize(layerConfigCodec.parse({}))).toEqual({});
+
+    // Legacy capability switches are ignored and dropped by the layer form.
+    const legacy = layerConfigCodec.parse({
+      capabilities: { streaming: false, tools: false, models: ["m1"] },
+    });
+    expect(layerConfigCodec.serialize(legacy)).toEqual({ capabilities: { models: ["m1"] } });
   });
 
   it("validates malformed header rows", () => {
@@ -250,11 +258,14 @@ describe("JsonFieldController", () => {
   });
 
   it("syncs form <-> JSON and stays in JSON mode on parse errors", () => {
-    const field = createJsonField(capabilitiesCodec, { stream: false, tools: false });
+    const field = createJsonField(capabilitiesCodec, {
+      models: ["m1"],
+      max_context_tokens: 64000,
+    });
     expect(field.mode).toBe("form");
     field.toggle();
     expect(field.mode).toBe("json");
-    expect(JSON.parse(field.raw)).toEqual({ streaming: false, tools: false });
+    expect(JSON.parse(field.raw)).toEqual({ models: ["m1"], max_context_tokens: 64000 });
 
     field.raw = "{invalid";
     field.toggle();
@@ -262,11 +273,11 @@ describe("JsonFieldController", () => {
     expect(field.error).toBeTruthy();
     expect(() => field.serialize()).toThrow();
 
-    field.raw = JSON.stringify({ vision: true, custom: 1 });
+    field.raw = JSON.stringify({ models: ["m2"], custom: 1 });
     field.toggle();
     expect(field.mode).toBe("form");
-    expect(field.form.vision).toBe(true);
-    expect(field.serialize()).toEqual({ vision: true, custom: 1 });
+    expect(field.form.models).toEqual(["m2"]);
+    expect(field.serialize()).toEqual({ models: ["m2"], custom: 1 });
   });
 
   it("supports array-root models JSON and rejects root type mismatches", () => {

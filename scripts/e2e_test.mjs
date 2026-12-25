@@ -299,9 +299,6 @@ async function setupProvider(base, adminToken, mockBase) {
     return { tpl, acct };
   };
   const chat = await mk("chat", "openai_chat", `${mockBase}/v1`, "bearer", {
-    stream: true,
-    tools: true,
-    vision: true,
     models: ["chat-model", "chat-model-mini", "cron-only-model", "always-on-model", "slow-chat-model", "fail-model"],
   });
   await adminReq(base, adminToken, "POST", `/api/provider-accounts/${chat.acct.id}/keys`, {
@@ -309,11 +306,6 @@ async function setupProvider(base, adminToken, mockBase) {
     secret: "sk-e2e-key",
   });
   const resp = await mk("resp", "openai_responses", `${mockBase}/v1`, "bearer", {
-    stream: true,
-    websocket: true,
-    tools: true,
-    vision: false,
-    native_compaction: true,
     models: ["resp-model"],
   });
   await adminReq(base, adminToken, "POST", `/api/provider-accounts/${resp.acct.id}/keys`, {
@@ -881,7 +873,6 @@ async function main() {
     {
       const layerTpl = await adminReq(base, adminToken, "POST", "/api/provider-templates", {
         name: "layered-common",
-        capabilities: { stream: true, tools: true, vision: false },
         headers: { "X-Layer-Template": "1" },
         timeouts: { connect_ms: 5000 },
         retry: { max_attempts: 2, backoff_ms: 1 },
@@ -1049,7 +1040,7 @@ async function main() {
         protocol: "openai_chat",
         base_url: `${mockBase}/v1`,
         auth_style: "bearer",
-        capabilities: { stream: true, tools: false, json_mode: false, models: ["summary-model"] },
+        capabilities: { models: ["summary-model"] },
         model_mapping: {},
       });
       const cmpSummaryAcct = await adminReq(base, adminToken, "POST", "/api/provider-accounts", {
@@ -2509,7 +2500,7 @@ async function main() {
           protocol,
           base_url: `${mockBase}`,
           auth_style: "bearer",
-          capabilities: { stream: true, tools: true, json_mode: true, models },
+          capabilities: { models },
           model_mapping: {},
         });
         const acct = await adminReq(gw2.base, adminToken2, "POST", "/api/provider-accounts", {

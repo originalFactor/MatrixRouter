@@ -463,7 +463,11 @@ export function stringListErrors(items: string[]): string | null {
 
 // ---------- Capabilities ----------
 
-export const CAPABILITY_BOOL_KEYS = [
+// Legacy upstream feature switches are accepted by the backend as inert keys
+// and are intentionally not shown or written by the admin form. Capabilities
+// only carry the optional model whitelist and informational context size.
+const CAPABILITY_LEGACY_KEYS = new Set<string>([
+  "stream",
   "streaming",
   "tools",
   "json_mode",
@@ -472,30 +476,9 @@ export const CAPABILITY_BOOL_KEYS = [
   "vision",
   "websocket",
   "native_compaction",
-] as const;
-
-export type CapabilityBoolKey = (typeof CAPABILITY_BOOL_KEYS)[number];
-
-export const CAPABILITY_DEFAULTS: Record<CapabilityBoolKey, boolean> = {
-  streaming: true,
-  tools: true,
-  json_mode: true,
-  json_schema: false,
-  reasoning: false,
-  vision: false,
-  websocket: false,
-  native_compaction: false,
-};
+]);
 
 export interface CapabilitiesForm {
-  streaming: boolean;
-  tools: boolean;
-  json_mode: boolean;
-  json_schema: boolean;
-  reasoning: boolean;
-  vision: boolean;
-  websocket: boolean;
-  native_compaction: boolean;
   max_context_tokens: string;
   models: string[];
   modelsExtras: StringListExtra[];
@@ -504,14 +487,6 @@ export interface CapabilitiesForm {
 
 export function defaultCapabilitiesForm(): CapabilitiesForm {
   return {
-    streaming: CAPABILITY_DEFAULTS.streaming,
-    tools: CAPABILITY_DEFAULTS.tools,
-    json_mode: CAPABILITY_DEFAULTS.json_mode,
-    json_schema: CAPABILITY_DEFAULTS.json_schema,
-    reasoning: CAPABILITY_DEFAULTS.reasoning,
-    vision: CAPABILITY_DEFAULTS.vision,
-    websocket: CAPABILITY_DEFAULTS.websocket,
-    native_compaction: CAPABILITY_DEFAULTS.native_compaction,
     max_context_tokens: "0",
     models: [],
     modelsExtras: [],
@@ -519,38 +494,11 @@ export function defaultCapabilitiesForm(): CapabilitiesForm {
   };
 }
 
-function capabilityBool(obj: JsonObject, key: string, alias: string | null, fallback: boolean): boolean {
-  if (hasOwn(obj, key) && typeof obj[key] === "boolean") return obj[key] as boolean;
-  if (alias && hasOwn(obj, alias) && typeof obj[alias] === "boolean") return obj[alias] as boolean;
-  return fallback;
-}
-
-const CAPABILITY_KNOWN_KEYS = new Set<string>([
-  ...CAPABILITY_BOOL_KEYS,
-  "stream",
-  "max_context_tokens",
-  "models",
-]);
-
 export function capabilitiesFromJson(value: unknown): CapabilitiesForm {
   const form = defaultCapabilitiesForm();
   if (!isPlainObject(value)) return form;
-  form.streaming = capabilityBool(value, "streaming", "stream", CAPABILITY_DEFAULTS.streaming);
-  for (const key of CAPABILITY_BOOL_KEYS) {
-    if (key === "streaming") continue;
-    if (hasOwn(value, key) && typeof value[key] === "boolean") {
-      form[key] = value[key] as boolean;
-    }
-  }
   for (const [key, raw] of Object.entries(value)) {
-    if (key === "stream" || key === "streaming") {
-      if (typeof raw !== "boolean") form.unknown[key] = cloneJson(raw);
-      continue;
-    }
-    if ((CAPABILITY_BOOL_KEYS as readonly string[]).includes(key)) {
-      if (typeof raw !== "boolean") form.unknown[key] = cloneJson(raw);
-      continue;
-    }
+    if (CAPABILITY_LEGACY_KEYS.has(key)) continue;
     if (key === "max_context_tokens") {
       const s = numberToInput(raw);
       if (s !== null) form.max_context_tokens = s;
@@ -567,16 +515,13 @@ export function capabilitiesFromJson(value: unknown): CapabilitiesForm {
       }
       continue;
     }
-    if (!CAPABILITY_KNOWN_KEYS.has(key)) form.unknown[key] = cloneJson(raw);
+    form.unknown[key] = cloneJson(raw);
   }
   return form;
 }
 
 export function serializeCapabilities(form: CapabilitiesForm): JsonObject {
   const out = cloneJson(form.unknown);
-  for (const key of CAPABILITY_BOOL_KEYS) {
-    if (form[key] !== CAPABILITY_DEFAULTS[key]) out[key] = form[key];
-  }
   const maxText = String(form.max_context_tokens ?? "").trim();
   if (maxText !== "") {
     const n = Number(maxText);

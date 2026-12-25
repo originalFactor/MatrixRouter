@@ -23,6 +23,15 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableEmpty,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import TagListEditor from "../components/TagListEditor.vue";
 
@@ -81,13 +90,30 @@ interface SmtpTestResult {
   curl_code?: number;
 }
 
+interface CapabilityMarker {
+  id: string;
+  provider_account_id: string;
+  provider_name: string;
+  key_prefix: string;
+  model: string;
+  protocol: string;
+  feature: string;
+  marked_at: string;
+  expires_at: string;
+  probe_until: string | null;
+  last_error: string;
+  expired: boolean;
+}
+
 const loading = ref(true);
 const savingSmtp = ref(false);
 const savingReg = ref(false);
 const savingCompaction = ref(false);
 const testing = ref(false);
+const clearingMarker = ref("");
 const error = ref("");
 const testResult = ref<SmtpTestResult | null>(null);
+const markers = ref<CapabilityMarker[]>([]);
 
 const smtp = reactive({
   enabled: false,
@@ -193,16 +219,36 @@ async function loadCompaction(): Promise<void> {
   compaction.max_rounds = res.max_rounds ?? 16;
 }
 
+async function loadMarkers(): Promise<void> {
+  const res = await api<{ markers: CapabilityMarker[] }>("/api/capability-markers");
+  markers.value = res.markers || [];
+}
+
 async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = "";
   try {
-    await Promise.all([loadSmtp(), loadRegistration(), loadCompaction()]);
+    await Promise.all([loadSmtp(), loadRegistration(), loadCompaction(), loadMarkers()]);
   } catch (e: any) {
     error.value = e.message;
     toast(e.message, "error");
   } finally {
     loading.value = false;
+  }
+}
+
+async function clearMarker(id: string): Promise<void> {
+  clearingMarker.value = id;
+  error.value = "";
+  try {
+    await api(`/api/capability-markers/${encodeURIComponent(id)}`, { method: "DELETE" });
+    toast(t("settings.markersCleared"), "success");
+    await loadMarkers();
+  } catch (e: any) {
+    error.value = e.message;
+    toast(e.message, "error");
+  } finally {
+    clearingMarker.value = "";
   }
 }
 
@@ -646,6 +692,72 @@ onMounted(loadAll);
               {{ t("settings.compactionSave") }}
             </Button>
           </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>{{ t("settings.markersTitle") }}</CardTitle>
+          <CardDescription>{{ t("settings.markersSubtitle") }}</CardDescription>
+        </CardHeader>
+        <CardContent class="grid gap-4">
+          <div class="rounded-lg border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{{ t("settings.markersProvider") }}</TableHead>
+                  <TableHead>{{ t("settings.markersKey") }}</TableHead>
+                  <TableHead>{{ t("settings.markersModel") }}</TableHead>
+                  <TableHead>{{ t("settings.markersProtocol") }}</TableHead>
+                  <TableHead>{{ t("settings.markersFeature") }}</TableHead>
+                  <TableHead>{{ t("settings.markersMarkedAt") }}</TableHead>
+                  <TableHead>{{ t("settings.markersExpiresAt") }}</TableHead>
+                  <TableHead class="text-right"></TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                <TableRow v-for="marker in markers" :key="marker.id">
+                  <TableCell class="font-medium">
+                    {{ marker.provider_name || marker.provider_account_id }}
+                  </TableCell>
+                  <TableCell class="font-mono text-xs">{{ marker.key_prefix || "-" }}</TableCell>
+                  <TableCell class="font-mono text-xs">{{ marker.model }}</TableCell>
+                  <TableCell class="font-mono text-xs">{{ marker.protocol }}</TableCell>
+                  <TableCell class="font-mono text-xs">{{ marker.feature }}</TableCell>
+                  <TableCell class="text-xs tabular-nums">{{ marker.marked_at }}</TableCell>
+                  <TableCell class="text-xs tabular-nums">
+                    <span>{{ marker.expires_at }}</span>
+                    <span v-if="marker.expired" class="ml-1 text-destructive">
+                      ({{ t("settings.markersExpired") }})
+                    </span>
+                  </TableCell>
+                  <TableCell class="text-right">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      :disabled="clearingMarker === marker.id"
+                      @click="clearMarker(marker.id)"
+                    >
+                      <Loader2Icon
+                        v-if="clearingMarker === marker.id"
+                        class="animate-spin"
+                      />
+                      {{ t("settings.markersClear") }}
+                    </Button>
+                  </TableCell>
+                </TableRow>
+                <TableEmpty v-if="!markers.length" :colspan="8">
+                  {{ t("settings.markersEmpty") }}
+                </TableEmpty>
+              </TableBody>
+            </Table>
+          </div>
+          <p v-if="markers.some((m) => m.last_error)" class="text-xs text-muted-foreground">
+            {{ t("settings.markersLastError") }}:
+            <span v-for="marker in markers.filter((m) => m.last_error)" :key="`err-${marker.id}`" class="mr-3 font-mono">
+              {{ marker.model }}/{{ marker.feature }}: {{ marker.last_error }}
+            </span>
+          </p>
         </CardContent>
       </Card>
     </template>
