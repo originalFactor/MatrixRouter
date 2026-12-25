@@ -138,12 +138,16 @@ export interface SessionDetail {
 export interface ProviderTemplate {
   id: string;
   name: string;
-  protocol: string;
-  base_url: string;
+  protocol?: string;
+  base_url?: string;
   auth_style?: string;
   model_mapping?: JsonObject;
   capabilities?: JsonObject;
   nonsecret_headers?: JsonObject;
+  headers?: JsonObject;
+  timeouts?: JsonObject;
+  retry?: JsonObject;
+  compaction?: JsonObject;
   config_version?: number;
 }
 
@@ -153,6 +157,12 @@ export interface ProviderKey {
   prefix: string;
   status: string;
   weight: number;
+  protocols?: string[];
+  models?: unknown[];
+  base_url?: string | null;
+  auth_style?: string | null;
+  config?: JsonObject;
+  protocol_health?: Record<string, string>;
   consecutive_failures: number;
   cooldown_until?: string | null;
   last_used_at?: string | null;
@@ -163,8 +173,15 @@ export interface ProviderAccount {
   id: string;
   template_id: string;
   template_name?: string;
+  template_names?: string[];
   name: string;
   endpoint?: string | null;
+  base_urls?: string[];
+  auth_style?: string;
+  protocols?: string[];
+  models?: unknown[];
+  task_config?: JsonObject;
+  config?: JsonObject;
   priority: number;
   weight: number;
   status: string;
@@ -173,6 +190,7 @@ export interface ProviderAccount {
   last_checkin_at?: string | null;
   nonsecret_config?: JsonObject;
   template?: ProviderTemplate | null;
+  templates?: ProviderTemplate[];
   keys?: ProviderKey[];
 }
 

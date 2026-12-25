@@ -874,6 +874,151 @@ async function main() {
     ok(crossStream.text.includes("Hello "), "cross stream text delta");
     console.log("[e2e] protocols and streaming ok");
 
+    // 6a. Layered provider model: new-shape template (common config only),
+    //     one provider with two keys overriding protocols/models/auth style,
+    //     cross-protocol conversion through each key and /v1/models
+    //     aggregation from effective per-key model lists.
+    {
+      const layerTpl = await adminReq(base, adminToken, "POST", "/api/provider-templates", {
+        name: "layered-common",
+        capabilities: { stream: true, tools: true, vision: false },
+        headers: { "X-Layer-Template": "1" },
+        timeouts: { connect_ms: 5000 },
+        retry: { max_attempts: 2, backoff_ms: 1 },
+        compaction: { max_items: 50, keep_recent_items: 10 },
+      });
+      ok(!layerTpl.protocol && !layerTpl.base_url, "new-shape template omits protocol/base_url");
+      eq(layerTpl.headers?.["X-Layer-Template"], "1", "template headers persisted");
+      eq(layerTpl.compaction?.max_items, 50, "template compaction persisted");
+
+      const layerProv = await adminReq(base, adminToken, "POST", "/api/provider-accounts", {
+        name: "layered-provider",
+        template_ids: [layerTpl.id],
+        base_urls: [`${mockBase}/v1`],
+        auth_style: "bearer",
+        protocols: ["chat", "responses", "messages"],
+        models: ["layer-provider-model"],
+        task_config: { custom: { enabled: false } },
+        config: { headers: { "X-Layer-Provider": "1" } },
+        priority: 5,
+        weight: 1,
+        status: "active",
+      });
+      eq(layerProv.base_urls?.[0], `${mockBase}/v1`, "provider base_urls persisted");
+      eq(layerProv.template_ids?.[0], layerTpl.id, "provider template_ids persisted");
+      eq(layerProv.models?.[0], "layer-provider-model", "provider default models persisted");
+      eq(layerProv.task_config?.custom?.enabled, false, "provider task_config persisted");
+
+      const layerKeyChat = await adminReq(
+        base,
+        adminToken,
+        "POST",
+        `/api/provider-accounts/${layerProv.id}/keys`,
+        {
+          name: "chat-key",
+          secret: "sk-e2e-key",
+          protocols: ["chat"],
+          models: ["layer-chat-model"],
+        },
+      );
+      eq(layerKeyChat.protocols?.[0], "chat", "chat key protocols persisted");
+      eq(layerKeyChat.models?.[0], "layer-chat-model", "chat key models persisted");
+      ok(layerKeyChat.auth_style === null, "chat key auth style inherits provider");
+
+      const layerKeyMsg = await adminReq(
+        base,
+        adminToken,
+        "POST",
+        `/api/provider-accounts/${layerProv.id}/keys`,
+        {
+          name: "messages-key",
+          secret: "sk-e2e-anthropic",
+          protocols: ["messages"],
+          models: ["layer-claude-model"],
+          auth_style: "x-api-key",
+        },
+      );
+      eq(layerKeyMsg.protocols?.[0], "messages", "messages key protocols persisted");
+      eq(layerKeyMsg.models?.[0], "layer-claude-model", "messages key models persisted");
+      eq(layerKeyMsg.auth_style, "x-api-key", "messages key auth style override persisted");
+
+      const layeredUser = await createUserWithKey(base, adminToken, "layered-user", 5_000_000);
+      const layeredAuth = { Authorization: `Bearer ${layeredUser.apiKey}` };
+
+      // Chat inbound, model owned by the messages-only key -> converted to
+      // /v1/messages using the key-level x-api-key override; layered headers
+      // from template + provider reach the upstream.
+      beforeCount = mock.state.requests.length;
+      const layerChat = await apiFetch(base, "/v1/chat/completions", {
+        method: "POST",
+        headers: layeredAuth,
+        body: { model: "layer-claude-model", messages: [{ role: "user", content: "hi" }] },
+      });
+      eq(layerChat.status, 200, `layered chat -> messages status (${layerChat.text})`);
+      eq(layerChat.json.choices?.[0]?.message?.content, "Hello from anthropic", "layered chat model conversation content");
+      const layerUpA = mock.state.requests.slice(beforeCount);
+      eq(layerUpA.length, 1, "one upstream call for layered chat model");
+      eq(layerUpA[0].path, "/v1/messages", "chat inbound uses messages upstream for messages-only key");
+      eq(layerUpA[0].headers["x-api-key"], "sk-e2e-anthropic", "key auth style override applies");
+      eq(layerUpA[0].headers["x-layer-template"], "1", "template header reaches upstream");
+      eq(layerUpA[0].headers["x-layer-provider"], "1", "provider header reaches upstream");
+      eq(layerUpA[0].body.model, "layer-claude-model", "layered upstream model uses key model list");
+
+      // Messages inbound, model owned by the chat-only key -> converted to
+      // /v1/chat/completions with the provider's bearer auth.
+      beforeCount = mock.state.requests.length;
+      const layerMsg = await apiFetch(base, "/v1/messages", {
+        method: "POST",
+        headers: { ...layeredAuth, "anthropic-version": "2023-06-01" },
+        body: {
+          model: "layer-chat-model",
+          max_tokens: 64,
+          messages: [{ role: "user", content: "hi" }],
+        },
+      });
+      eq(layerMsg.status, 200, `layered messages -> chat status (${layerMsg.text})`);
+      ok(layerMsg.text.includes("Hello from mock"), "layered messages -> chat content");
+      const layerUpB = mock.state.requests.slice(beforeCount);
+      eq(layerUpB.length, 1, "one upstream call for layered messages model");
+      eq(layerUpB[0].path, "/v1/chat/completions", "messages inbound uses chat upstream for chat-only key");
+      eq(layerUpB[0].headers.authorization, "Bearer sk-e2e-key", "chat key uses provider bearer secret");
+      eq(layerUpB[0].body.model, "layer-chat-model", "chat key upstream model");
+
+      // Responses inbound, messages upstream conversion.
+      beforeCount = mock.state.requests.length;
+      const layerResp = await apiFetch(base, "/v1/responses", {
+        method: "POST",
+        headers: layeredAuth,
+        body: { model: "layer-claude-model", input: "hello layered responses" },
+      });
+      eq(layerResp.status, 200, `layered responses -> messages status (${layerResp.text})`);
+      ok(layerResp.text.includes("Hello from anthropic"), "layered responses -> messages content");
+      eq(mock.state.requests[beforeCount]?.path, "/v1/messages", "responses inbound uses messages upstream");
+
+      // /v1/models aggregates only effective per-key model lists: both key
+      // models are visible, the provider default overridden by both keys is not.
+      const layerModels = await apiFetch(base, "/v1/models", { headers: layeredAuth });
+      eq(layerModels.status, 200, "layered GET /v1/models");
+      const layerModelIds = (layerModels.json.data || []).map((m) => m.id);
+      ok(layerModelIds.includes("layer-chat-model"), "/v1/models includes chat key model");
+      ok(layerModelIds.includes("layer-claude-model"), "/v1/models includes messages key model");
+      ok(!layerModelIds.includes("layer-provider-model"), "/v1/models excludes provider model overridden by all keys");
+      eq(new Set(layerModelIds).size, layerModelIds.length, "/v1/models ids are deduplicated");
+
+      // Key model filters are enforced on routing: provider default model has
+      // no eligible key and must fail before any upstream call.
+      beforeCount = mock.state.requests.length;
+      const layerFiltered = await apiFetch(base, "/v1/chat/completions", {
+        method: "POST",
+        headers: layeredAuth,
+        body: { model: "layer-provider-model", messages: [{ role: "user", content: "hi" }] },
+      });
+      eq(layerFiltered.status, 400, "unrouted provider default model returns unsupported_capability");
+      eq(layerFiltered.json?.error?.code, "unsupported_capability", "key model filter yields no eligible candidate");
+      eq(mock.state.requests.length, beforeCount, "no upstream call for filtered model");
+      console.log("[e2e] layered provider routing ok");
+    }
+
     // 6b. Auto-compaction: item-count trigger, stateless cache hit/rebuild,
     //     four-level degradation chain, cross-provider summary, fail-open and
     //     manual compaction with seq ordering.

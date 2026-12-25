@@ -118,10 +118,15 @@ export function parseJsonText(text: string, fallback: unknown = {}): unknown {
 
 export function protocolLabel(protocol: string | null | undefined): string {
   switch (protocol) {
+    case "chat":
     case "openai_chat":
+      return t("protocol.openai_chat");
+    case "responses":
     case "openai_responses":
+      return t("protocol.openai_responses");
+    case "messages":
     case "anthropic_messages":
-      return t(`protocol.${protocol}`);
+      return t("protocol.anthropic_messages");
     default:
       return protocol || "-";
   }

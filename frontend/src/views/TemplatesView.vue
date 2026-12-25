@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
-import { api, parseJsonText, protocolLabel } from "../api";
+import { api, parseJsonText } from "../api";
 import type { ProviderTemplate } from "../types/api";
-import { enumLabel, t } from "../i18n";
+import { t } from "../i18n";
 import { toast } from "../store";
 import { confirmDialog } from "../lib/confirm";
 import { Button } from "@/components/ui/button";
@@ -18,13 +18,6 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
   Table,
   TableBody,
   TableCell,
@@ -36,28 +29,62 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import StatusBadge from "../components/StatusBadge.vue";
 
-const templates = ref<ProviderTemplate[]>([]);
-const busy = ref(false);
-
-const tplForm = reactive<{
+interface TemplateForm {
   id: string;
   name: string;
-  protocol: string;
-  base_url: string;
-  auth_style: string;
   model_mapping: string;
   capabilities: string;
   nonsecret_headers: string;
-}>({
-  id: "",
-  name: "",
-  protocol: "openai_chat",
-  base_url: "",
-  auth_style: "bearer",
-  model_mapping: "{}",
-  capabilities: '{"stream":true,"tools":true,"vision":false,"models":[]}',
-  nonsecret_headers: "{}",
-});
+  timeouts: string;
+  retry: string;
+  compaction_max_items: string;
+  compaction_keep_recent: string;
+  compaction_summary_model: string;
+  compaction_cache_ttl_hours: string;
+}
+
+const DEFAULT_CAPABILITIES = '{"stream":true,"tools":true,"vision":false}';
+
+function blankForm(): TemplateForm {
+  return {
+    id: "",
+    name: "",
+    model_mapping: "{}",
+    capabilities: DEFAULT_CAPABILITIES,
+    nonsecret_headers: "{}",
+    timeouts: "{}",
+    retry: "{}",
+    compaction_max_items: "",
+    compaction_keep_recent: "",
+    compaction_summary_model: "",
+    compaction_cache_ttl_hours: "",
+  };
+}
+
+const templates = ref<ProviderTemplate[]>([]);
+const busy = ref(false);
+const tplForm = reactive<TemplateForm>(blankForm());
+
+function jsonText(value: unknown): string {
+  return JSON.stringify(value && typeof value === "object" ? value : {}, null, 2);
+}
+
+function summaryText(value: unknown): string {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "-";
+  const keys = Object.keys(value as Record<string, unknown>);
+  if (!keys.length) return "-";
+  return JSON.stringify(value);
+}
+
+function optionalInt(value: string, field: string): number | undefined {
+  const s = value.trim();
+  if (!s) return undefined;
+  const n = Number(s);
+  if (!Number.isFinite(n) || !Number.isInteger(n)) {
+    throw new Error(t("providers.invalidNumber", { field }));
+  }
+  return n;
+}
 
 async function load(): Promise<void> {
   try {
@@ -69,44 +96,59 @@ async function load(): Promise<void> {
 }
 
 function resetTemplateForm(): void {
-  Object.assign(tplForm, {
-    id: "",
-    name: "",
-    protocol: "openai_chat",
-    base_url: "",
-    auth_style: "bearer",
-    model_mapping: "{}",
-    capabilities: '{"stream":true,"tools":true,"vision":false,"models":[]}',
-    nonsecret_headers: "{}",
-  });
+  Object.assign(tplForm, blankForm());
 }
 
 function editTemplate(tpl: ProviderTemplate): void {
+  const compaction = (tpl.compaction || {}) as Record<string, unknown>;
+  const asText = (v: unknown): string => (v === null || v === undefined ? "" : String(v));
   Object.assign(tplForm, {
     id: tpl.id,
     name: tpl.name,
-    protocol: tpl.protocol,
-    base_url: tpl.base_url,
-    auth_style: tpl.auth_style || "bearer",
-    model_mapping: JSON.stringify(tpl.model_mapping || {}, null, 2),
-    capabilities: JSON.stringify(tpl.capabilities || {}, null, 2),
-    nonsecret_headers: JSON.stringify(tpl.nonsecret_headers || {}, null, 2),
+    model_mapping: jsonText(tpl.model_mapping),
+    capabilities: jsonText(tpl.capabilities),
+    nonsecret_headers: jsonText(tpl.nonsecret_headers || tpl.headers),
+    timeouts: jsonText(tpl.timeouts),
+    retry: jsonText(tpl.retry),
+    compaction_max_items: asText(compaction.max_items),
+    compaction_keep_recent: asText(compaction.keep_recent_items),
+    compaction_summary_model: asText(compaction.summary_model),
+    compaction_cache_ttl_hours: asText(compaction.cache_ttl_hours),
   });
 }
 
 async function saveTemplate(): Promise<void> {
   busy.value = true;
   try {
+    const compaction: Record<string, unknown> = {};
+    const maxItems = optionalInt(
+      tplForm.compaction_max_items,
+      t("providers.compactionMaxItems"),
+    );
+    if (maxItems !== undefined) compaction.max_items = maxItems;
+    const keepRecent = optionalInt(
+      tplForm.compaction_keep_recent,
+      t("providers.compactionKeepRecent"),
+    );
+    if (keepRecent !== undefined) compaction.keep_recent_items = keepRecent;
+    const summaryModel = tplForm.compaction_summary_model.trim();
+    if (summaryModel) compaction.summary_model = summaryModel;
+    const cacheTtl = optionalInt(
+      tplForm.compaction_cache_ttl_hours,
+      t("providers.compactionCacheTtlHours"),
+    );
+    if (cacheTtl !== undefined) compaction.cache_ttl_hours = cacheTtl;
+
     const body = {
       name: tplForm.name.trim(),
-      protocol: tplForm.protocol,
-      base_url: tplForm.base_url.trim(),
-      auth_style: tplForm.auth_style,
       model_mapping: parseJsonText(tplForm.model_mapping, {}),
       capabilities: parseJsonText(tplForm.capabilities, {}),
       nonsecret_headers: parseJsonText(tplForm.nonsecret_headers, {}),
+      timeouts: parseJsonText(tplForm.timeouts, {}),
+      retry: parseJsonText(tplForm.retry, {}),
+      compaction,
     };
-    if (!body.name || !body.base_url) throw new Error(t("providers.templateRequired"));
+    if (!body.name) throw new Error(t("providers.templateRequired"));
     if (tplForm.id) {
       await api(`/api/provider-templates/${tplForm.id}`, { method: "PATCH", body });
       toast(t("providers.templateUpdated"), "success");
@@ -166,10 +208,9 @@ onMounted(load);
             <TableHeader>
               <TableRow>
                 <TableHead>{{ t("common.name") }}</TableHead>
-                <TableHead>{{ t("common.protocol") }}</TableHead>
-                <TableHead>{{ t("providers.baseUrl") }}</TableHead>
-                <TableHead>{{ t("providers.auth") }}</TableHead>
                 <TableHead>{{ t("providers.capabilities") }}</TableHead>
+                <TableHead>{{ t("providers.modelMappingColumn") }}</TableHead>
+                <TableHead>{{ t("providers.compaction") }}</TableHead>
                 <TableHead class="text-right">{{ t("providers.version") }}</TableHead>
                 <TableHead class="text-right"></TableHead>
               </TableRow>
@@ -183,14 +224,21 @@ onMounted(load);
                 <TableCell class="font-medium">
                   <div class="flex items-center gap-2">
                     <span>{{ tpl.name }}</span>
-                    <StatusBadge v-if="tpl.id === 'default'" status="active" :label="t('providers.defaultTemplate')" />
+                    <StatusBadge
+                      v-if="tpl.id === 'default'"
+                      status="active"
+                      :label="t('providers.defaultTemplate')"
+                    />
                   </div>
                 </TableCell>
-                <TableCell>{{ protocolLabel(tpl.protocol) }}</TableCell>
-                <TableCell class="font-mono text-xs">{{ tpl.base_url }}</TableCell>
-                <TableCell>{{ tpl.auth_style }}</TableCell>
                 <TableCell class="max-w-[260px] truncate font-mono text-xs">
-                  {{ JSON.stringify(tpl.capabilities) }}
+                  {{ summaryText(tpl.capabilities) }}
+                </TableCell>
+                <TableCell class="max-w-[220px] truncate font-mono text-xs">
+                  {{ summaryText(tpl.model_mapping) }}
+                </TableCell>
+                <TableCell class="max-w-[240px] truncate font-mono text-xs">
+                  {{ summaryText(tpl.compaction) }}
                 </TableCell>
                 <TableCell class="text-right tabular-nums">{{ tpl.config_version }}</TableCell>
                 <TableCell class="text-right">
@@ -203,11 +251,13 @@ onMounted(load);
                         {{ t("common.delete") }}
                       </Button>
                     </template>
-                    <span v-else class="text-xs text-muted-foreground">{{ t("providers.builtin") }}</span>
+                    <span v-else class="text-xs text-muted-foreground">
+                      {{ t("providers.builtin") }}
+                    </span>
                   </div>
                 </TableCell>
               </TableRow>
-              <TableEmpty v-if="!templates.length" :colspan="7">
+              <TableEmpty v-if="!templates.length" :colspan="6">
                 {{ t("providers.noTemplates") }}
               </TableEmpty>
             </TableBody>
@@ -218,7 +268,7 @@ onMounted(load);
           <h3 class="font-medium">
             {{ tplForm.id ? t("providers.editTemplate") : t("providers.createTemplate") }}
           </h3>
-          <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+          <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
             <div class="grid gap-2">
               <Label for="tpl-name">{{ t("common.name") }}</Label>
               <Input
@@ -229,55 +279,19 @@ onMounted(load);
               />
             </div>
             <div class="grid gap-2">
-              <Label for="tpl-protocol">{{ t("common.protocol") }}</Label>
-              <Select v-model="tplForm.protocol">
-                <SelectTrigger id="tpl-protocol" class="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="openai_chat">OpenAI Chat Completions</SelectItem>
-                  <SelectItem value="openai_responses">OpenAI Responses</SelectItem>
-                  <SelectItem value="anthropic_messages">Anthropic Messages</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div class="grid gap-2">
-              <Label for="tpl-base-url">{{ t("providers.baseUrl") }}</Label>
-              <Input
-                id="tpl-base-url"
-                v-model="tplForm.base_url"
-                :placeholder="t('providers.baseUrlPlaceholder')"
-                required
-              />
-            </div>
-            <div class="grid gap-2">
-              <Label for="tpl-auth-style">{{ t("providers.authStyle") }}</Label>
-              <Select v-model="tplForm.auth_style">
-                <SelectTrigger id="tpl-auth-style" class="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="bearer">bearer</SelectItem>
-                  <SelectItem value="x-api-key">x-api-key</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-          <div class="grid gap-3 lg:grid-cols-3">
-            <div class="grid gap-2">
-              <Label for="tpl-model-mapping">{{ t("providers.modelMapping") }}</Label>
+              <Label for="tpl-capabilities">{{ t("providers.capabilitiesLabel") }}</Label>
               <Textarea
-                id="tpl-model-mapping"
-                v-model="tplForm.model_mapping"
+                id="tpl-capabilities"
+                v-model="tplForm.capabilities"
                 rows="3"
                 class="font-mono text-xs"
               />
             </div>
             <div class="grid gap-2">
-              <Label for="tpl-capabilities">{{ t("providers.capabilitiesLabel") }}</Label>
+              <Label for="tpl-model-mapping">{{ t("providers.modelMapping") }}</Label>
               <Textarea
-                id="tpl-capabilities"
-                v-model="tplForm.capabilities"
+                id="tpl-model-mapping"
+                v-model="tplForm.model_mapping"
                 rows="3"
                 class="font-mono text-xs"
               />
@@ -291,7 +305,79 @@ onMounted(load);
                 class="font-mono text-xs"
               />
             </div>
+            <div class="grid gap-2">
+              <Label for="tpl-timeouts">{{ t("providers.timeoutsLabel") }}</Label>
+              <Textarea
+                id="tpl-timeouts"
+                v-model="tplForm.timeouts"
+                rows="3"
+                class="font-mono text-xs"
+              />
+            </div>
+            <div class="grid gap-2">
+              <Label for="tpl-retry">{{ t("providers.retryLabel") }}</Label>
+              <Textarea
+                id="tpl-retry"
+                v-model="tplForm.retry"
+                rows="3"
+                class="font-mono text-xs"
+              />
+            </div>
           </div>
+
+          <div class="grid gap-3 rounded-lg border p-4">
+            <div>
+              <h4 class="font-medium">{{ t("providers.compaction") }}</h4>
+              <p class="text-xs text-muted-foreground">{{ t("providers.compactionHint") }}</p>
+            </div>
+            <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+              <div class="grid gap-2">
+                <Label for="tpl-compaction-max">{{ t("providers.compactionMaxItems") }}</Label>
+                <Input
+                  id="tpl-compaction-max"
+                  v-model="tplForm.compaction_max_items"
+                  type="number"
+                  min="2"
+                  :placeholder="t('providers.inheritPlaceholder')"
+                />
+              </div>
+              <div class="grid gap-2">
+                <Label for="tpl-compaction-keep">
+                  {{ t("providers.compactionKeepRecent") }}
+                </Label>
+                <Input
+                  id="tpl-compaction-keep"
+                  v-model="tplForm.compaction_keep_recent"
+                  type="number"
+                  min="0"
+                  :placeholder="t('providers.inheritPlaceholder')"
+                />
+              </div>
+              <div class="grid gap-2">
+                <Label for="tpl-compaction-model">
+                  {{ t("providers.compactionSummaryModel") }}
+                </Label>
+                <Input
+                  id="tpl-compaction-model"
+                  v-model="tplForm.compaction_summary_model"
+                  :placeholder="t('providers.inheritPlaceholder')"
+                />
+              </div>
+              <div class="grid gap-2">
+                <Label for="tpl-compaction-ttl">
+                  {{ t("providers.compactionCacheTtlHours") }}
+                </Label>
+                <Input
+                  id="tpl-compaction-ttl"
+                  v-model="tplForm.compaction_cache_ttl_hours"
+                  type="number"
+                  min="1"
+                  :placeholder="t('providers.inheritPlaceholder')"
+                />
+              </div>
+            </div>
+          </div>
+
           <div class="flex flex-wrap gap-2">
             <Button type="submit" :disabled="busy">
               {{ tplForm.id ? t("providers.saveTemplate") : t("providers.createTemplateAction") }}
