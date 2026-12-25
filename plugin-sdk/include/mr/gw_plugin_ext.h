@@ -32,6 +32,7 @@ extern "C" {
 
 /* Host queries this extension id for plugin-provided provider definitions. */
 #define GW_EXT_PROVIDER_HOOKS_ID "mr.provider.hooks.v1"
+#define GW_EXT_PLUGIN_API_ID "mr.plugin.api.v1"
 
 /* Extended phases (superset of the four legacy hooks). */
 enum {
@@ -62,7 +63,18 @@ enum {
   GW_CAP2_SECRETS = 1u << 19,
   GW_CAP2_PROVIDER_CONTEXT = 1u << 20,
   GW_CAP2_USER_CONTEXT = 1u << 21
+  ,GW_CAP2_PLUGIN_API = 1u << 22
 };
+
+/* A native plugin API exported to other plugins. The method callback receives
+ * JSON arguments and writes a JSON result using the host buffer convention. */
+typedef struct gw_plugin_api {
+  uint32_t abi_version;
+  uint32_t struct_size;
+  void (*invoke)(gw_plugin_instance *instance, const char *method,
+                 const char *args_json, char *out_buf, size_t *inout_len,
+                 int32_t *out_status);
+} gw_plugin_api;
 
 /* One patch operation on an HTTP request/response. */
 typedef struct gw_http_patch {
@@ -158,6 +170,8 @@ typedef struct gw_host_api_v2 {
    * caller wipes and frees the returned buffer with free_secret. */
   int32_t (*secret_get)(void *host_ctx, const char *name, char *out_buf, size_t *inout_len);
   void (*free_secret)(void *host_ctx, char *buf);
+  int32_t (*plugin_call)(void *host_ctx, const char *plugin_id, const char *method,
+                         const char *args_json, char *out_buf, size_t *inout_len);
 } gw_host_api_v2;
 
 /* IR event structure exchanged with custom provider hooks (append-only). */

@@ -82,6 +82,7 @@ struct ExtensionCapabilitySet {
   bool userContext = false;
   bool configSchema = false;
   bool secrets = false;
+  bool pluginApi = false;
 
   // Legacy ABI bits (low 6 bits) mapped onto the named flags.
   uint32_t legacyMask() const;

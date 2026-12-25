@@ -2205,6 +2205,28 @@ JSValue jsHostCall(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, i
   return p;
 }
 
+JSValue jsPluginCall(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl || !impl->services.granted.pluginApi) {
+    return throwCodedError(ctx, "capability_denied", "plugin_api capability not granted");
+  }
+  if (argc < 2 || !JS_IsString(argv[0]) || !JS_IsString(argv[1])) {
+    return throwCodedError(ctx, "invalid_argument", "plugin.call requires plugin id and method");
+  }
+  const char* target = JS_ToCString(ctx, argv[0]);
+  const char* method = JS_ToCString(ctx, argv[1]);
+  Json::Value args = argc >= 3 ? jsToJson(ctx, argv[2]) : Json::Value(Json::nullValue);
+  std::string code, message;
+  Json::Value result = impl->services.pluginCall
+                           ? impl->services.pluginCall(target ? target : "", method ? method : "",
+                                                       args, code, message)
+                           : Json::Value(Json::nullValue);
+  if (target) JS_FreeCString(ctx, target);
+  if (method) JS_FreeCString(ctx, method);
+  if (!code.empty()) return throwCodedError(ctx, code, message);
+  return jsonToJs(ctx, result);
+}
+
 // Module loader.
 int matrixrouterModuleInit(JSContext* ctx, JSModuleDef* m);
 
@@ -2252,7 +2274,7 @@ JSModuleDef* moduleLoader(JSContext* ctx, const char* moduleName, void* opaque,
   if (name == "matrixrouter") {
     JSModuleDef* m = JS_NewCModule(ctx, "matrixrouter", matrixrouterModuleInit);
     if (!m) return nullptr;
-    static const char* kExports[] = {"fetch", "kv", "requestKv", "log",
+    static const char* kExports[] = {"fetch", "kv", "requestKv", "log", "plugin",
                                      "metric", "config", "secret", "timer",
                                      "ctx", "host", "registerRoute",
                                      "registerFrontend", "defineProvider"};
@@ -2293,6 +2315,9 @@ int matrixrouterModuleInit(JSContext* ctx, JSModuleDef* m) {
   if (auto* impl = implOf(ctx)) impl->mutatedInCall.store(true);
   auto set = [&](const char* name, JSValue fn) { JS_SetModuleExport(ctx, m, name, fn); };
   set("fetch", JS_NewCFunction(ctx, jsFetchFn, "fetch", 2));
+  JSValue pluginObj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, pluginObj, "call", JS_NewCFunction(ctx, jsPluginCall, "call", 3));
+  set("plugin", pluginObj);
   set("metric", JS_NewCFunction(ctx, jsMetricFn, "metric", 3));
   set("config", JS_NewCFunction(ctx, jsConfigFn, "config", 1));
   set("secret", JS_NewCFunction(ctx, jsSecretFn, "secret", 1));

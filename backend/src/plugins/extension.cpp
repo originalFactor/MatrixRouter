@@ -44,6 +44,7 @@ const CapabilityEntry* capabilityTable(size_t& count) {
       {"secrets", -1, &ExtensionCapabilitySet::secrets},
       {"provider_context", -1, &ExtensionCapabilitySet::providerContext},
       {"user_context", -1, &ExtensionCapabilitySet::userContext},
+      {"plugin_api", -1, &ExtensionCapabilitySet::pluginApi},
   };
   count = sizeof(kTable) / sizeof(kTable[0]);
   return kTable;
@@ -101,6 +102,7 @@ uint32_t ExtensionCapabilitySet::v2Mask() const {
   if (secrets) mask |= 1u << 19;
   if (providerContext) mask |= 1u << 20;
   if (userContext) mask |= 1u << 21;
+  if (pluginApi) mask |= 1u << 22;
   return mask;
 }
 
@@ -128,6 +130,7 @@ ExtensionCapabilitySet ExtensionCapabilitySet::fromMask(uint32_t legacyMask, uin
   s.secrets = (v2Mask & (1u << 19)) != 0;
   s.providerContext = (v2Mask & (1u << 20)) != 0;
   s.userContext = (v2Mask & (1u << 21)) != 0;
+  s.pluginApi = (v2Mask & (1u << 22)) != 0;
   return s;
 }
 

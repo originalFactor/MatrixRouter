@@ -239,6 +239,9 @@ struct NativeRuntime {
   bool accepting = true;
   std::string loadedAt;
   std::string error;
+  std::function<Json::Value(const std::string&, const std::string&, const Json::Value&,
+                            std::string&, std::string&)> pluginCall;
+  const gw_plugin_api* pluginApi = nullptr;
 
   mutable std::mutex callMutex;
   std::unordered_map<uint64_t, int64_t> activeCalls;
@@ -425,6 +428,24 @@ int32_t nativeHostExtensionGet(void* ctx, const char* extensionId, uint32_t revi
   return GW_OK;
 }
 
+int32_t nativeHostPluginCall(void* ctx, const char* pluginId, const char* method,
+                             const char* argsJson, char* outBuf, size_t* inoutLen) {
+  auto* p = nativeFromCtx(ctx);
+  if (!p || !p->granted.pluginApi || !p->pluginCall || !pluginId || !method || !inoutLen) {
+    return GW_ERR_DENIED;
+  }
+  Json::Value args(Json::nullValue);
+  if (argsJson && *argsJson && !tryParseJson(argsJson, args)) return GW_ERR_INVALID_ARGUMENT;
+  std::string code, message;
+  Json::Value result = p->pluginCall(pluginId, method, args, code, message);
+  if (!code.empty()) return code == "plugin_not_found" ? GW_ERR_NOT_FOUND : GW_ERR_INTERNAL;
+  std::string encoded = dumpJson(result);
+  std::string copied = copyToBuffer(encoded, outBuf, inoutLen);
+  if (copied == "ok") return GW_OK;
+  if (copied == "too_small") return GW_ERR_TOO_SMALL;
+  return GW_ERR_INVALID_ARGUMENT;
+}
+
 int nativeV2RegisterExtension(void* ctx, const char* extensionId, uint32_t revision,
                               const void* ops) {
   auto* p = nativeFromCtx(ctx);
@@ -432,6 +453,16 @@ int nativeV2RegisterExtension(void* ctx, const char* extensionId, uint32_t revis
   (void)revision;
   if (!p->accepting) return GW_ERR_DENIED;
   std::string id = extensionId;
+  if (id == GW_EXT_PLUGIN_API_ID) {
+    if (!p->granted.pluginApi) return GW_ERR_DENIED;
+    auto* api = static_cast<const gw_plugin_api*>(ops);
+    if ((api->abi_version >> 16) != GW_ABI_MAJOR ||
+        api->struct_size < sizeof(gw_plugin_api) || !api->invoke) {
+      return GW_ERR_INVALID_ARGUMENT;
+    }
+    p->pluginApi = api;
+    return GW_OK;
+  }
   if (id == GW_EXT_HOOKS_V2_ID) {
     p->hooksV2 = static_cast<const gw_hooks_v2*>(ops);
     return GW_OK;
@@ -1480,6 +1511,84 @@ struct PluginManager::Impl {
   std::map<std::string, std::string> namespaceByPlugin;
   std::map<std::string, std::vector<PluginProviderDef>> providersByPlugin;
 
+  Json::Value callPluginApi(const std::string& callerId, const std::string& pluginId,
+                            const std::string& method, const Json::Value& args,
+                            std::string& errorCode, std::string& errorMessage) {
+    errorCode.clear();
+    errorMessage.clear();
+    if (callerId == pluginId) {
+      errorCode = "plugin_api_denied";
+      errorMessage = "a plugin cannot call its own plugin API";
+      return Json::Value(Json::nullValue);
+    }
+    std::shared_lock<std::shared_mutex> lock(mutex);
+    JsExtensionProvider* target = findJs(pluginId);
+    if (target) {
+      if (!target->descInfo.granted.pluginApi) {
+        errorCode = "plugin_api_denied";
+        errorMessage = "target plugin has not granted plugin_api";
+        return Json::Value(Json::nullValue);
+      }
+      auto runtime = target->jsRuntime();
+      if (!runtime) {
+        errorCode = "plugin_not_loaded";
+        errorMessage = "target plugin runtime is not loaded";
+        return Json::Value(Json::nullValue);
+      }
+      lock.unlock();
+      Json::Value out;
+      if (!target->worker->run([&]() {
+            runtime->callExport(method, {args}, out, errorCode, errorMessage,
+                                cfg.plugins.js_timeout_ms);
+          }, cfg.plugins.js_timeout_ms)) {
+        errorCode = "plugin_timeout";
+        errorMessage = "target plugin API timed out";
+      }
+      return out;
+    }
+    NativeExtensionProvider* native = nullptr;
+    for (auto& p : nativeProviders) {
+      if (p->descInfo.id == pluginId) {
+        native = p.get();
+        break;
+      }
+    }
+    if (!native || !native->rt || !native->rt->pluginApi || !native->rt->instance) {
+      errorCode = "plugin_not_found";
+      errorMessage = "target plugin API was not found";
+      return Json::Value(Json::nullValue);
+    }
+    if (!native->descInfo.granted.pluginApi) {
+      errorCode = "plugin_api_denied";
+      errorMessage = "target plugin has not granted plugin_api";
+      return Json::Value(Json::nullValue);
+    }
+    lock.unlock();
+    std::string encoded = dumpJson(args);
+    size_t size = 64 * 1024;
+    std::string buffer(size, '\0');
+    int32_t status = GW_ERR_INTERNAL;
+    native->rt->pluginApi->invoke(native->rt->instance, method.c_str(), encoded.c_str(),
+                                  buffer.data(), &size, &status);
+    if (status != GW_OK) {
+      errorCode = status == GW_ERR_NOT_FOUND ? "api_method_not_found" : "plugin_api_error";
+      errorMessage = "native plugin API invocation failed";
+      return Json::Value(Json::nullValue);
+    }
+    if (size > buffer.size()) {
+      errorCode = "plugin_api_error";
+      errorMessage = "native plugin API result is too large";
+      return Json::Value(Json::nullValue);
+    }
+    Json::Value out;
+    if (!tryParseJson(std::string(buffer.data(), size ? size - 1 : 0), out)) {
+      errorCode = "plugin_api_error";
+      errorMessage = "native plugin API returned invalid JSON";
+      return Json::Value(Json::nullValue);
+    }
+    return out;
+  }
+
   Impl(SqliteDb& d, Config c, std::function<void(const std::string&)> l,
        const MasterKey* mk = nullptr, const std::string& dbPath = "")
       : db(d), cfg(std::move(c)), log(std::move(l)), masterKey(mk), databasePath(dbPath) {
@@ -1834,6 +1943,13 @@ struct PluginManager::Impl {
     rt.hostApiV2.register_extension = nativeV2RegisterExtension;
     rt.hostApiV2.request_context = nativeV2RequestContext;
     rt.hostApiV2.kv_perm_get = nativeV2KvGet;
+    rt.hostApiV2.plugin_call = nativeHostPluginCall;
+    rt.pluginCall = [this, caller = rt.pluginId](const std::string& target,
+                                                 const std::string& method,
+                                                 const Json::Value& args,
+                                                 std::string& code, std::string& message) {
+      return callPluginApi(caller, target, method, args, code, message);
+    };
 
     gw_string cfgGw = stdToGw(rt.configJson);
     gw_plugin_instance* inst = nullptr;
@@ -2078,6 +2194,11 @@ struct PluginManager::Impl {
       (void)magic;
       (void)args;
       return Json::Value(Json::nullValue);
+    };
+    svc.pluginCall = [this, caller = pkg.id](const std::string& target, const std::string& method,
+                                             const Json::Value& args, std::string& code,
+                                             std::string& message) {
+      return callPluginApi(caller, target, method, args, code, message);
     };
     svc.notifyTimer = []() {};
     provider->services = std::move(services);

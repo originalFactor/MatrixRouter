@@ -76,6 +76,7 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - **模型目录与自定义路由** — 可分别展示 `provider/model` 供应商模型和 `model` 自动聚合模型。自定义 ID 可指向一个或多个供应商模型或自动聚合模型，候选结合供应商优先级、会话粘性、健康状态和权重选择。
 - **QuickJS 插件** — 内嵌 quickjs-ng 二级插件运行时，提供通用签到示例 `plugins/examples/checkin-demo` 和从 magpie-autocompact 提取的预设适配器 `plugins/builtin/magpie-presets`。与原生 ABI v1 插件共享统一扩展接口与能力授权，Node sidecar 进程已删除。在供应商账户中为签到和余额查询分别选择插件，按插件注册的表单填写 preset 和凭据。保存后可手动执行或设置定时间隔。详见[签到与余额插件教程](docs/tutorials/08-quickjs-plugin.md)。
 - **原生插件** — 进程内 C ABI v1 插件，支持能力位、allowlist/SHA-256 校验与同步钩子。
+- **插件间 API** — QuickJS 与原生插件可在双方授予 `plugin_api` 后互相开放 JSON API。QuickJS 调用 `plugin.call(pluginId, method, args)`，原生插件使用 `gw_host_api_v2::plugin_call`，详见 [`docs/features/plugins.md`](docs/features/plugins.md)。
 - **SMTP 与邮箱注册** — 基于 libcurl（OpenSSL 后端）的异步 SMTP 发件队列、管理员测试邮件与邮箱验证码注册（默认关闭，支持域名白名单、过期与限流）。
 - **内嵌管理后台** — 在根路径（`/dashboard`）提供的 Vue 3 SPA，包含 24 小时统计图表。桌面端的全局错误提示悬浮在窗口右下角。系统设置、供应商任务和分层配置、模板及路由列表使用手风琴卡片。同组一次可展开一张，再次点击标题可收起。切换卡片会保留当前表单的输入，提交时会展开校验失败的配置项。
 

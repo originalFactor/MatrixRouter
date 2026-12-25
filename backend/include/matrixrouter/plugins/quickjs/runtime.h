@@ -81,6 +81,9 @@ struct QuickJsHostServices {
   // host.* calls; magic: 0 usageSummary, 1 getUser, 2 listProviderAccounts,
   // 3 getProviderAccount, 4 reportCheckin, 5 reportBalance.
   std::function<Json::Value(int magic, const Json::Value& args)> hostCall;
+  std::function<Json::Value(const std::string& pluginId, const std::string& method,
+                            const Json::Value& args, std::string& errorCode,
+                            std::string& errorMessage)> pluginCall;
 };
 
 // Single QuickJS plugin instance. JSRuntime is single-threaded: every method
