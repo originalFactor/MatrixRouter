@@ -48,7 +48,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
    ```
 3. 打开 `http://127.0.0.1:8080/dashboard`，用 `admin` 与上述密码登录。
 4. 在 **Users & Wallet** 创建普通用户，复制一次性邀请链接；用户在 `/invite?token=...` 设置密码后登录 `/account` 创建网关 API key。也可在 **系统设置** 配置 SMTP、发送测试邮件并开启 `/register` 邮箱验证码注册（默认关闭）。
-5. 在 **Providers & Keys** 创建供应商模板/账户，并录入供应商密钥（加密存储，界面只显示短前缀）。
+5. 在 **Providers** 创建供应商模板/账户，并录入供应商密钥（加密存储，界面只显示短前缀）。
 6. 在 **Pricing** 配置价格版本（模型匹配 `*` 或精确模型名），在 **Routing** 配置路由策略；未配置有效价格时请求会被 400 `price_not_configured` 拒绝。
 
 启动日志会输出监听地址、迁移结果、插件加载结果（不输出任何密钥）。
@@ -91,7 +91,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 - **轮换**：
   1. 生成新密钥：设置 `MATRIXROUTER_MASTER_KEY=<new-base64>`（或替换 `master.key`）。
   2. 把旧密钥放入 `previous_master_keys`（或 `MATRIXROUTER_PREVIOUS_MASTER_KEYS`），重启网关；旧密文仍可解密，新写入使用新密钥。
-  3. 本版本没有在线批量重加密接口；要完成全量迁移，请在 **Providers & Keys** 重新录入密钥，随后从 `previous_master_keys` 移除旧密钥并重启。
+  3. 本版本没有在线批量重加密接口；要完成全量迁移，请在 **Providers** 重新录入密钥，随后从 `previous_master_keys` 移除旧密钥并重启。
 - **备份**：建议先停止网关（或使用 `sqlite3 data/matrixrouter.db ".backup backup.db"` 做一致性备份），同时备份数据库与主密钥（文件或环境变量值）。数据库中的供应商密钥密文离开主密钥不可用；审计、账务与 usage 记录不包含明文密钥。升级时若存在待执行迁移，网关会在同目录自动生成 `<database>.bak-<毫秒时间戳>-<随机hex>` 备份（内存库除外）。
 - **恢复**：停止网关，恢复数据库文件与对应主密钥（若使用环境变量则设置相同值），启动后检查 `/health` 与管理员登录。旧备份中的会话可能已过期，清理定时器会自动删除过期会话，不影响 billing/usage/audit。
 - **会话数据保留**：默认 24 小时 TTL；删除会话只删除 `sessions` 与 `session_messages`，不删除账务、usage 与审计记录。需要保留更久时调整 `session.ttl_hours` 并自行制定备份策略。

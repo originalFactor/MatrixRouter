@@ -133,12 +133,12 @@ function moveOrdered(list: string[], index: number, delta: number): string[] {
 }
 
 function baseUrlError(value: string): string | null {
-  return validateUrlValue(value, true);
+  return validateUrlValue(value);
 }
 
 function validateBaseUrls(urls: string[]): string | null {
   for (const url of urls) {
-    const err = validateUrlValue(url, true);
+    const err = validateUrlValue(url);
     if (err) return err;
   }
   return null;

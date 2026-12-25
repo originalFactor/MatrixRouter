@@ -56,13 +56,13 @@ export function numberRangeError(text: string, min: number, max: number): string
   return null;
 }
 
-export function validateUrlValue(value: string, allowWs = true): string | null {
+export function validateUrlValue(value: string): string | null {
   const v = String(value ?? "").trim();
-  const message = allowWs ? t("forms.invalidUrl") : t("forms.invalidHttpUrl");
-  if (!v) return message;
+  const message = t("forms.invalidHttpUrl");
+  if (!/^https?:\/\//.test(v)) return message;
   try {
     const parsed = new URL(v);
-    const allowed = allowWs ? ["http:", "https:", "ws:", "wss:"] : ["http:", "https:"];
+    const allowed = ["http:", "https:"];
     if (!allowed.includes(parsed.protocol) || !parsed.host) return message;
     return null;
   } catch {
@@ -1201,7 +1201,7 @@ export function validateTaskAction(action: TaskActionForm): Record<string, strin
   const out: Record<string, string> = {};
   if (action.enabled && !action.pluginId && !action.url) out.plugin_id = t("providers.task.select");
   if (action.url !== "") {
-    const err = validateUrlValue(action.url, false);
+    const err = validateUrlValue(action.url);
     if (err) out.url = err;
   }
   const intervalErr = integerError(action.interval_minutes, 1);

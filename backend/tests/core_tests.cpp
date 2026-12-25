@@ -881,6 +881,11 @@ void testStoresAndRouter() {
   account.name = "acct";
   account.modelsJson = R"(["m1"])";
   account.configJson = R"({"model_mapping":{"alias":"m1"}})";
+  for (const auto* url : {"ws://localhost/v1", "wss://localhost/v1"}) {
+    ProviderAccount invalid = account;
+    invalid.baseUrls = {url};
+    CHECK_API_ERROR(providers.createAccount(invalid), "invalid_url");
+  }
   account = providers.createAccount(account);
   ProviderKey key;
   key.accountId = account.id;

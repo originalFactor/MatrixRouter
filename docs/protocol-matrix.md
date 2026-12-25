@@ -216,7 +216,7 @@ budget 档位推断 effort。
   `status=401` 错误事件后以 1008 关闭。连接最长 60 分钟，到期发送
   `websocket_connection_limit_reached` 并以 1000 关闭。
 - 上游 Responses WebSocket：当客户端为 Responses WS 且目标协议为 `openai_responses` 时，
-  默认以 `wss://.../responses` Upgrade，发送 `{"type":"response.create", ...}`（不带 `stream`），
+  使用供应商 HTTP(S) 基地址向 `/responses` 发起 Upgrade，发送 `{"type":"response.create", ...}`（不带 `stream`），
   读取同构 JSON 事件帧。握手/升级被拒时学习 `websocket` 标记；`gateway.allow_ws_http_fallback=true`
   （默认）时同候选回退上游 HTTP/SSE，后续请求按标记直接走 HTTP/SSE；为 false 时拒绝该候选。
 

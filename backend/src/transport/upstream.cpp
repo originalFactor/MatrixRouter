@@ -931,9 +931,9 @@ bool UpstreamConnection::upgradeWebSocket(const UpstreamRequest& req, std::strin
     errorMessage = parseErr;
     return false;
   }
-  if (impl_->scheme != "ws" && impl_->scheme != "wss") {
+  if (impl_->scheme != "http" && impl_->scheme != "https") {
     errorCategory = "invalid_url";
-    errorMessage = "WebSocket upgrade requires ws:// or wss:// URL";
+    errorMessage = "WebSocket upgrade requires an HTTP(S) URL";
     return false;
   }
   if (impl_->path.empty() || impl_->path[0] != '/' ||
@@ -943,7 +943,7 @@ bool UpstreamConnection::upgradeWebSocket(const UpstreamRequest& req, std::strin
     errorMessage = "invalid request target";
     return false;
   }
-  impl_->tls = impl_->scheme == "wss";
+  impl_->tls = impl_->scheme == "https";
   if (!impl_->connect(impl_->options.connectTimeoutMs, errorCategory, errorMessage)) {
     if (impl_->cancelled.load()) errorCategory = "cancelled";
     return false;

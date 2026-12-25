@@ -32,10 +32,18 @@ Json::Value parseJsonOrObject(const std::string& in, const char* field) {
   return v;
 }
 
+std::string legacyHttpUrl(const std::string& url) {
+  if (startsWith(url, "ws://")) return "http://" + url.substr(5);
+  if (startsWith(url, "wss://")) return "https://" + url.substr(6);
+  return url;
+}
+
 void validateUrl(const std::string& url, const char* field) {
-  if (!(startsWith(url, "http://") || startsWith(url, "https://") || startsWith(url, "ws://") ||
-        startsWith(url, "wss://"))) {
-    throw ApiError(400, "invalid_url", std::string(field) + " must be an http(s) or ws(s) URL");
+  std::string scheme, host, path, error;
+  int port = 0;
+  if ((!startsWith(url, "http://") && !startsWith(url, "https://")) ||
+      !parseHttpUrl(url, scheme, host, port, path, error)) {
+    throw ApiError(400, "invalid_url", std::string(field) + " must be an HTTP(S) URL");
   }
 }
 
@@ -239,7 +247,7 @@ ProviderTemplate templateBaseFromRow(const SqlRow& r) {
   t.id = rowText(r, "id");
   t.name = rowText(r, "name");
   t.protocol = rowText(r, "protocol");
-  t.baseUrl = rowText(r, "base_url");
+  t.baseUrl = legacyHttpUrl(rowText(r, "base_url"));
   t.authStyle = rowText(r, "auth_style", "bearer");
   t.modelMappingJson = rowText(r, "model_mapping_json", "{}");
   t.capabilitiesJson = rowText(r, "capabilities_json", "{}");
@@ -276,7 +284,7 @@ ProviderAccount accountBaseFromRow(const SqlRow& r) {
   a.id = rowText(r, "id");
   a.templateId = rowText(r, "template_id");
   a.name = rowText(r, "name");
-  a.endpoint = rowText(r, "endpoint");
+  a.endpoint = legacyHttpUrl(rowText(r, "endpoint"));
   a.weight = static_cast<int>(rowInt(r, "weight", 1));
   a.status = rowText(r, "status", "active");
   a.nonsecretConfigJson = rowText(r, "nonsecret_config_json", "{}");
@@ -296,6 +304,7 @@ void applyAccountSettings(ProviderAccount& a, const std::optional<SqlRow>& setti
                                           "template_ids");
     a.baseUrls =
         parseStringArrayField(rowText(*settings, "base_urls_json", "[]"), "base_urls");
+    for (auto& url : a.baseUrls) url = legacyHttpUrl(url);
     a.modelsJson = rowText(*settings, "models_json", "[]");
     if (trim(a.modelsJson).empty()) a.modelsJson = "[]";
     a.taskConfigJson = rowText(*settings, "task_config_json", "{}");

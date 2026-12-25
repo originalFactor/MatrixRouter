@@ -44,7 +44,7 @@ client HTTP/SSE/WS
 ## TLS 与 WebSocket
 
 - 上游 HTTPS/WSS 使用 OpenSSL 校验系统 CA 或 `ca_bundle_path`（`asio::ssl::host_name_verification` 进行主机名校验）；`insecure_skip_tls_verify=true` 仅用于受控测试环境。Windows 下 OpenSSL 的 `set_default_verify_paths()` 不读取系统证书库，因此未配置 `ca_bundle_path` 时会额外把 Windows `ROOT`/`CA` 系统证书库载入信任库，使公开 CA 的 HTTPS 默认可用。
-- 上游 WS 通过 Boost.Beast `websocket::stream` 握手建立（`ws://` 使用 `beast::tcp_stream`，`wss://` 使用 `asio::ssl::stream<beast::tcp_stream>`），仅用于 Responses 上游（发送 `response.create` 帧、接收同构 Responses 事件帧）；`read_message_max` 受 `maxWebSocketFrameBytes` 约束，粘包/分片与 ping/pong 由 Beast 处理。
+- 上游 WS 通过 Boost.Beast `websocket::stream` 握手建立（`http://` 通过 Upgrade 使用 `beast::tcp_stream`，`https://` 通过 Upgrade 使用 `asio::ssl::stream<beast::tcp_stream>`），仅用于 Responses 上游（发送 `response.create` 帧、接收同构 Responses 事件帧）；`read_message_max` 受 `maxWebSocketFrameBytes` 约束，粘包/分片与 ping/pong 由 Beast 处理。
 - 客户端 WS 由 Drogon `WebSocketController` 提供官方路径 `/v1/responses`（`GET` + Upgrade）；支持 `response.create`、`stream_id` 多 lane、`sequence_number` 与 `error` 事件，原 `/v1/ws/*` 路径已移除。
 - Responses WS 客户端且目标协议为 `openai_responses` 时默认尝试上游 WS；握手/升级被拒时学习 `websocket` 标记，并按 `gateway.allow_ws_http_fallback`（默认允许）同候选回退 HTTP/SSE，后续请求按标记直接走 HTTP/SSE；Chat/Anthropic 出口始终使用 HTTP/SSE。流式请求被上游明确拒绝时自动改非流式重试并合成 SSE/聚合响应（见 `docs/protocol-matrix.md`）。
 

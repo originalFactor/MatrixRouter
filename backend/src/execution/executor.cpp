@@ -316,7 +316,7 @@ std::string activeBaseUrl(const Candidate& cand, size_t baseIndex = 0) {
   return trim(cand.account.endpoint);
 }
 
-std::string buildUpstreamUrl(const Candidate& cand, bool webSocket) {
+std::string buildUpstreamUrl(const Candidate& cand) {
   std::string base =
       activeBaseUrl(cand, cand.baseUrls.empty() ? 0 : std::min(cand.baseUrlIndex,
                                                                cand.baseUrls.size() - 1));
@@ -324,10 +324,6 @@ std::string buildUpstreamUrl(const Candidate& cand, bool webSocket) {
   std::string path = endpointPath(cand.protocol);
   std::string url = base;
   if (!endsWith(base, path)) url = base + path;
-  if (webSocket) {
-    if (startsWith(url, "https://")) url = "wss://" + url.substr(8);
-    else if (startsWith(url, "http://")) url = "ws://" + url.substr(7);
-  }
   return url;
 }
 
@@ -1013,7 +1009,7 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
         std::string secret = masterKey_.decrypt(pc.key.keyCiphertext);
         Json::Value body =
             buildResponsesCompactionBody(requestTemplate, segment, pc.upstreamModel, true);
-        std::string url = buildUpstreamUrl(pc, false);
+        std::string url = buildUpstreamUrl(pc);
         UpstreamJsonResult resp =
             requestJsonUpstream(cfg_, pc, secret, url, body, ccfg.compact_timeout_ms);
         if (!resp.transportOk) {
@@ -1987,7 +1983,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       // body/headers or short-circuit the request.
       const std::string activeBase =
           activeBaseUrl(cand, cand.baseUrls.empty() ? 0 : cand.baseUrlIndex);
-      std::string upstreamUrl = buildUpstreamUrl(cand, wsUpstream);
+      std::string upstreamUrl = buildUpstreamUrl(cand);
       std::string upstreamMethod = "POST";
       std::string upstreamBodyOverride;
       bool hasBodyOverride = false;
@@ -2079,11 +2075,6 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
             upstreamUrl = tmpl;
           } else {
             upstreamUrl = base + (startsWith(tmpl, "/") ? tmpl : "/" + tmpl);
-          }
-          if (wsUpstream) {
-            if (startsWith(upstreamUrl, "https://")) upstreamUrl = "wss://" + upstreamUrl.substr(8);
-            else if (startsWith(upstreamUrl, "http://"))
-              upstreamUrl = "ws://" + upstreamUrl.substr(7);
           }
         }
         // transform(irRequestJson, ctx) -> { headers?, body? }
