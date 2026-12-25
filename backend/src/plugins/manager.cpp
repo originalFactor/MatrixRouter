@@ -438,7 +438,7 @@ int32_t nativeHostPluginCall(void* ctx, const char* pluginId, const char* method
   Json::Value args(Json::nullValue);
   if (argsJson && *argsJson && !tryParseJson(argsJson, args)) return GW_ERR_INVALID_ARGUMENT;
   std::string code, message;
-  Json::Value result = p->pluginCall(pluginId, method, args, code, message);
+  Json::Value result = p->pluginCall(pluginId, method, args, 0, code, message);
   if (!code.empty()) return code == "plugin_not_found" ? GW_ERR_NOT_FOUND : GW_ERR_INTERNAL;
   std::string encoded = dumpJson(result);
   std::string copied = copyToBuffer(encoded, outBuf, inoutLen);
@@ -1482,7 +1482,7 @@ struct PluginManager::Impl {
   }
 
   Json::Value callPluginApi(const std::string& callerId, const std::string& pluginId,
-                            const std::string& method, const Json::Value& args,
+                            const std::string& method, const Json::Value& args, int timeoutMs,
                             std::string& errorCode, std::string& errorMessage) {
     errorCode.clear();
     errorMessage.clear();
@@ -1506,11 +1506,13 @@ struct PluginManager::Impl {
         return Json::Value(Json::nullValue);
       }
       lock.unlock();
+      int effectiveTimeout = timeoutMs > 0 ? timeoutMs : cfg.plugins.js_timeout_ms;
+      effectiveTimeout = std::max(1, std::min(effectiveTimeout, cfg.plugins.plugin_call_max_timeout_ms));
       Json::Value out;
-      if (!target->worker->run([&]() {
-            runtime->callExport(method, {args}, out, errorCode, errorMessage,
-                                cfg.plugins.js_timeout_ms);
-          }, cfg.plugins.js_timeout_ms)) {
+      auto outcome = target->worker->runOutcome([&]() {
+        runtime->callExport(method, {args}, out, errorCode, errorMessage, effectiveTimeout);
+      }, effectiveTimeout);
+      if (!outcome.completed) {
         errorCode = "plugin_timeout";
         errorMessage = "target plugin API timed out";
       }
@@ -1935,9 +1937,9 @@ struct PluginManager::Impl {
     rt.hostApiV2.plugin_call = nativeHostPluginCall;
     rt.pluginCall = [this, caller = rt.pluginId](const std::string& target,
                                                  const std::string& method,
-                                                 const Json::Value& args,
+                                                 const Json::Value& args, int timeoutMs,
                                                  std::string& code, std::string& message) {
-      return callPluginApi(caller, target, method, args, code, message);
+      return callPluginApi(caller, target, method, args, timeoutMs, code, message);
     };
 
     gw_string cfgGw = stdToGw(rt.configJson);
@@ -2144,6 +2146,7 @@ struct PluginManager::Impl {
     svc.jsTimeoutMs = cfg.plugins.js_timeout_ms;
     svc.loadTimeoutMs = std::max(5000, cfg.plugins.js_timeout_ms * 10);
     svc.defaultFetchTimeoutMs = cfg.plugins.js_fetch_timeout_ms;
+    svc.maxSockets = cfg.plugins.max_sockets_per_plugin;
     svc.routeRateLimitPerMinute = cfg.plugins.route_rate_limit_per_minute;
     svc.routeMaxBodyBytes = cfg.plugins.route_max_body_bytes;
     svc.log = [pluginId = pkg.id, l = log](int level, const std::string& msg) {
@@ -2175,9 +2178,9 @@ struct PluginManager::Impl {
       return Json::Value(Json::nullValue);
     };
     svc.pluginCall = [this, caller = pkg.id](const std::string& target, const std::string& method,
-                                             const Json::Value& args, std::string& code,
-                                             std::string& message) {
-      return callPluginApi(caller, target, method, args, code, message);
+                                             const Json::Value& args, int timeoutMs,
+                                             std::string& code, std::string& message) {
+      return callPluginApi(caller, target, method, args, timeoutMs, code, message);
     };
     svc.notifyTimer = []() {};
     provider->services = std::move(services);
@@ -3634,6 +3637,42 @@ bool PluginManager::invokeProviderDefFn(const std::string& pluginId, int defInde
 
 PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   PluginTaskOutcome outcome;
+  // Telegram tasks are routed through the target plugin API so the scheduler
+  // can invoke its checkin method without exposing provider credentials.
+  if (ctx.taskType == "telegram") {
+    std::string errorCode;
+    std::string errorMessage;
+    const int timeoutMs = std::min(impl_->cfg.plugins.plugin_call_max_timeout_ms, 120000);
+    Json::Value out = impl_->callPluginApi("__matrixrouter_scheduler__", ctx.pluginId,
+                                          "checkin", ctx.requestSnapshot, timeoutMs, errorCode,
+                                          errorMessage);
+    if (!errorCode.empty()) {
+      outcome.error = errorCode + ": " + errorMessage;
+      outcome.retryable = errorCode == "plugin_timeout" || errorCode == "plugin_api_error" ||
+                          errorCode == "plugin_error";
+      return outcome;
+    }
+    if (out.isObject()) {
+      outcome.ok = out.isMember("ok") && out["ok"].isBool() ? out["ok"].asBool() : true;
+      outcome.retryable = out.isMember("retryable") && out["retryable"].isBool()
+                              ? out["retryable"].asBool()
+                              : false;
+      outcome.httpStatus = out.isMember("httpStatus") && out["httpStatus"].isNumeric()
+                               ? out["httpStatus"].asInt()
+                               : 0;
+      outcome.result = out.isMember("result") ? out["result"] : out;
+      if (outcome.ok && ctx.taskType == "telegram" && outcome.result.isObject()) {
+        outcome.result["checked_in"] = true;
+      }
+      if (out.isMember("error")) {
+        outcome.error = out["error"].isString() ? out["error"].asString() : dumpJson(out["error"]);
+      }
+    } else {
+      outcome.ok = true;
+      outcome.result = out;
+    }
+    return outcome;
+  }
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
   std::shared_ptr<JsExtensionProvider> prov;
   for (auto& p : impl_->jsProviders) {

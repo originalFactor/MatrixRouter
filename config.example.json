@@ -72,6 +72,8 @@
     "slow_hook_warn_ms": 50,
     "timeout_ms": 500,
     "js_timeout_ms": 500,
+    "plugin_call_max_timeout_ms": 120000,
+    "max_sockets_per_plugin": 8,
     "circuit_breaker_seconds": 30,
     "error_budget": 5,
     "max_quickjs_plugins": 32,

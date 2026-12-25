@@ -30,8 +30,18 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <limits>
+#include <stdexcept>
 
 #include <quickjs.h>
+#include <openssl/aes.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/pem.h>
+#include <openssl/rand.h>
+#include <openssl/rsa.h>
+#include <zlib.h>
+#include <boost/asio.hpp>
 #include "matrixrouter/plugins/redact.h"
 
 #include "matrixrouter/core/util.h"
@@ -53,6 +63,47 @@ int64_t monotonicMs() {
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
 }
+
+class CryptoThreadPool {
+ public:
+  static CryptoThreadPool& instance() {
+    static auto* pool = new CryptoThreadPool();
+    return *pool;
+  }
+
+  bool submit(std::function<void()> job) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (jobs_.size() >= 64) return false;
+    jobs_.push_back(std::move(job));
+    condition_.notify_one();
+    return true;
+  }
+
+ private:
+  CryptoThreadPool() {
+    for (int i = 0; i < 2; ++i) {
+      std::thread([this]() {
+        for (;;) {
+          std::function<void()> job;
+          {
+            std::unique_lock<std::mutex> lock(mutex_);
+            condition_.wait(lock, [&]() { return !jobs_.empty(); });
+            job = std::move(jobs_.front());
+            jobs_.pop_front();
+          }
+          try {
+            job();
+          } catch (...) {
+          }
+        }
+      }).detach();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable condition_;
+  std::deque<std::function<void()>> jobs_;
+};
 
 // Consumes and frees a pending JS exception (no-op when none is pending).
 // Every error exit that is not propagating JS_EXCEPTION to a caller that
@@ -461,6 +512,52 @@ struct JsFetchState : public JsFetchHandle {
   void cancel() override { isCancelled.store(true); }
 };
 
+struct JsSocketState;
+struct JsConnectState {
+  JSValue resolve = JS_UNDEFINED;
+  JSValue reject = JS_UNDEFINED;
+  std::atomic<bool> done{false};
+  std::weak_ptr<PluginJsRuntime::Impl> owner;
+};
+struct JsSocketEvent {
+  std::shared_ptr<JsSocketState> socket;
+  std::shared_ptr<JsConnectState> connect;
+  std::string data;
+  std::string error;
+  bool eof = false;
+};
+struct JsSocketState : public std::enable_shared_from_this<JsSocketState> {
+  std::weak_ptr<PluginJsRuntime::Impl> owner;
+  std::shared_ptr<boost::asio::io_context> io;
+  std::shared_ptr<boost::asio::ip::tcp::socket> socket;
+  std::atomic<bool> closed{false};
+  std::atomic<bool> readerStarted{false};
+  std::atomic<bool> closeNotified{false};
+  std::atomic<size_t> pendingBytes{0};
+  std::atomic<size_t> pendingWriteBytes{0};
+  std::mutex writeMutex;
+  uint64_t generation = 0;
+  size_t bufferedBytes = 0;
+  std::mutex pauseMutex;
+  std::condition_variable pauseCondition;
+  std::deque<std::string> buffered;
+  JSValue readResolve = JS_UNDEFINED;
+  JSValue readReject = JS_UNDEFINED;
+  JSValue onData = JS_UNDEFINED;
+  JSValue onError = JS_UNDEFINED;
+  JSValue onClose = JS_UNDEFINED;
+  void closeNative() {
+    const bool wasClosed = closed.exchange(true);
+    if (!wasClosed && socket) {
+      boost::system::error_code ec;
+      socket->cancel(ec);
+      socket->close(ec);
+    }
+    pauseCondition.notify_all();
+  }
+  ~JsSocketState() { closeNative(); }
+};
+
 struct PluginJsRuntime::Impl : public std::enable_shared_from_this<PluginJsRuntime::Impl> {
   QuickJsHostServices services;
   PluginPackage pkg;
@@ -539,6 +636,12 @@ struct PluginJsRuntime::Impl : public std::enable_shared_from_this<PluginJsRunti
   std::mutex fetchMutex;
   std::vector<std::shared_ptr<JsFetchState>> fetches;
   uint64_t nextFetchId = 1;
+  std::mutex socketMutex;
+  std::vector<std::shared_ptr<JsSocketState>> sockets;
+  std::vector<std::shared_ptr<JsConnectState>> pendingConnects;
+  std::mutex socketEventMutex;
+  std::vector<JsSocketEvent> pendingSocketEvents;
+  uint64_t socketGeneration = 1;
   PluginRequestState* activeState = nullptr; // borrowed during hook only
   PluginRequestMeta activeMeta;
   bool hasActiveState = false;
@@ -639,8 +742,13 @@ struct PluginJsRuntime::Impl : public std::enable_shared_from_this<PluginJsRunti
     bool trigger = false;
     {
       std::lock_guard<std::mutex> lock(resumeMutex);
-      trigger = !pendingResumes.empty() && !wakeupPending.exchange(true);
+      trigger = !pendingResumes.empty();
     }
+    if (!trigger) {
+      std::lock_guard<std::mutex> lock(socketEventMutex);
+      trigger = !pendingSocketEvents.empty();
+    }
+    if (trigger) trigger = !wakeupPending.exchange(true);
     if (!trigger) return;
     if (wakeup) {
       wakeup();
@@ -1297,6 +1405,763 @@ bool hostAllowed(const std::string& host, const Json::Value& allowlist) {
 // ---------------------------------------------------------------------------
 // module function implementations
 // ---------------------------------------------------------------------------
+JSValue cryptoBytesArg(JSContext* ctx, JSValueConst value, std::string& out) {
+  if (!bytesOfJsValue(ctx, value, out)) {
+    return throwCodedError(ctx, "invalid_argument", "crypto input must be bytes");
+  }
+  return JS_UNDEFINED;
+}
+
+JSValue cryptoDigestFn(JSContext* ctx, int argc, JSValueConst* argv, const EVP_MD* md) {
+  if (argc < 1) return throwCodedError(ctx, "invalid_argument", "digest input is required");
+  std::string input;
+  JSValue err = cryptoBytesArg(ctx, argv[0], input);
+  if (!JS_IsUndefined(err)) return err;
+  EVP_MD_CTX* c = EVP_MD_CTX_new();
+  unsigned char output[EVP_MAX_MD_SIZE];
+  unsigned int outputLen = 0;
+  bool ok = c && EVP_DigestInit_ex(c, md, nullptr) == 1 &&
+            EVP_DigestUpdate(c, input.data(), input.size()) == 1 &&
+            EVP_DigestFinal_ex(c, output, &outputLen) == 1;
+  if (c) EVP_MD_CTX_free(c);
+  if (!ok) return throwCodedError(ctx, "crypto_error", "digest failed");
+  return JS_NewUint8ArrayCopy(ctx, output, outputLen);
+}
+
+JSValue jsRandomBytesFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  int64_t n = argc > 0 ? jsInt(ctx, argv[0], -1) : -1;
+  if (n < 0 || n > 1024 * 1024) {
+    return throwCodedError(ctx, "invalid_argument", "randomBytes length must be 0..1048576");
+  }
+  std::vector<unsigned char> out(static_cast<size_t>(n));
+  if (n > 0 && RAND_bytes(out.data(), static_cast<int>(n)) != 1) {
+    return throwCodedError(ctx, "crypto_error", "randomBytes failed");
+  }
+  return JS_NewUint8ArrayCopy(ctx, out.data(), out.size());
+}
+
+JSValue jsSha1Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  return cryptoDigestFn(ctx, argc, argv, EVP_sha1());
+}
+JSValue jsMd5Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  return cryptoDigestFn(ctx, argc, argv, EVP_md5());
+}
+JSValue jsSha256Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  return cryptoDigestFn(ctx, argc, argv, EVP_sha256());
+}
+JSValue jsSha384Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  return cryptoDigestFn(ctx, argc, argv, EVP_sha384());
+}
+JSValue jsSha512Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  return cryptoDigestFn(ctx, argc, argv, EVP_sha512());
+}
+
+JSValue cryptoHmacFn(JSContext* ctx, int argc, JSValueConst* argv, const EVP_MD* md) {
+  if (argc < 2) return throwCodedError(ctx, "invalid_argument", "HMAC requires key and data");
+  std::string key, data;
+  JSValue err = cryptoBytesArg(ctx, argv[0], key);
+  if (!JS_IsUndefined(err)) return err;
+  err = cryptoBytesArg(ctx, argv[1], data);
+  if (!JS_IsUndefined(err)) return err;
+  unsigned char output[EVP_MAX_MD_SIZE];
+  unsigned int outputLen = 0;
+  unsigned char* result = HMAC(md,
+                               reinterpret_cast<const unsigned char*>(key.data()),
+                               static_cast<int>(key.size()),
+                               reinterpret_cast<const unsigned char*>(data.data()),
+                               data.size(), output, &outputLen);
+  if (!result) return throwCodedError(ctx, "crypto_error", "HMAC failed");
+  return JS_NewUint8ArrayCopy(ctx, output, outputLen);
+}
+JSValue jsHmacSha1Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  return cryptoHmacFn(ctx, argc, argv, EVP_sha1());
+}
+JSValue jsHmacSha256Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  return cryptoHmacFn(ctx, argc, argv, EVP_sha256());
+}
+JSValue jsHmacSha512Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  return cryptoHmacFn(ctx, argc, argv, EVP_sha512());
+}
+
+JSValue jsAesCtrFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 3) return throwCodedError(ctx, "invalid_argument", "AES-CTR requires data, key, iv");
+  std::string data, key, iv;
+  JSValue err = cryptoBytesArg(ctx, argv[0], data);
+  if (!JS_IsUndefined(err)) return err;
+  err = cryptoBytesArg(ctx, argv[1], key);
+  if (!JS_IsUndefined(err)) return err;
+  err = cryptoBytesArg(ctx, argv[2], iv);
+  if (!JS_IsUndefined(err)) return err;
+  if ((key.size() != 16 && key.size() != 24 && key.size() != 32) || iv.size() != 16) {
+    return throwCodedError(ctx, "invalid_argument", "AES-CTR requires a 16, 24, or 32-byte key and 16-byte iv");
+  }
+  AES_KEY aes{};
+  if (AES_set_encrypt_key(reinterpret_cast<const unsigned char*>(key.data()),
+                          static_cast<int>(key.size() * 8), &aes) != 0) {
+    return throwCodedError(ctx, "crypto_error", "AES key setup failed");
+  }
+  std::vector<unsigned char> out(data.size());
+  std::array<unsigned char, 16> counter{};
+  std::memcpy(counter.data(), iv.data(), counter.size());
+  for (size_t off = 0; off < data.size();) {
+    unsigned char stream[16];
+    AES_encrypt(counter.data(), stream, &aes);
+    const size_t count = std::min<size_t>(16, data.size() - off);
+    for (size_t i = 0; i < count; ++i) {
+      out[off + i] = static_cast<unsigned char>(data[off + i]) ^ stream[i];
+    }
+    off += count;
+    for (int i = 15; i >= 0; --i) {
+      if (++counter[static_cast<size_t>(i)] != 0) break;
+    }
+  }
+  return JS_NewUint8ArrayCopy(ctx, out.data(), out.size());
+}
+
+JSValue jsAesIgeFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, bool decrypt) {
+  if (argc < 3) return throwCodedError(ctx, "invalid_argument", "AES-IGE requires data, key, iv");
+  std::string data, key, iv;
+  JSValue err = cryptoBytesArg(ctx, argv[0], data);
+  if (!JS_IsUndefined(err)) return err;
+  err = cryptoBytesArg(ctx, argv[1], key);
+  if (!JS_IsUndefined(err)) return err;
+  err = cryptoBytesArg(ctx, argv[2], iv);
+  if (!JS_IsUndefined(err)) return err;
+  if (key.size() != 32 || iv.size() != 32 || data.size() % AES_BLOCK_SIZE != 0) {
+    return throwCodedError(ctx, "invalid_argument", "AES-IGE requires a 32-byte key/iv and block-aligned data");
+  }
+  AES_KEY aes{};
+  if ((decrypt ? AES_set_decrypt_key : AES_set_encrypt_key)(
+          reinterpret_cast<const unsigned char*>(key.data()), 256, &aes) != 0) {
+    return throwCodedError(ctx, "crypto_error", "AES key setup failed");
+  }
+  std::vector<unsigned char> out(data.size());
+  unsigned char ivLocal[32];
+  std::memcpy(ivLocal, iv.data(), sizeof(ivLocal));
+  const unsigned char* in = reinterpret_cast<const unsigned char*>(data.data());
+  for (size_t off = 0; off < data.size(); off += AES_BLOCK_SIZE) {
+    unsigned char block[16];
+    for (size_t i = 0; i < 16; ++i) block[i] = in[off + i] ^ ivLocal[i];
+    unsigned char crypt[16];
+    if (decrypt) AES_decrypt(block, crypt, &aes);
+    else AES_encrypt(block, crypt, &aes);
+    for (size_t i = 0; i < 16; ++i) out[off + i] = crypt[i] ^ ivLocal[16 + i];
+    if (decrypt) {
+      std::memcpy(ivLocal, in + off, 16);
+      std::memcpy(ivLocal + 16, out.data() + off, 16);
+    } else {
+      std::memcpy(ivLocal, out.data() + off, 16);
+      std::memcpy(ivLocal + 16, in + off, 16);
+    }
+  }
+  return JS_NewUint8ArrayCopy(ctx, out.data(), out.size());
+}
+
+JSValue jsAesIgeEncryptFn(JSContext* ctx, JSValueConst thisV, int argc, JSValueConst* argv) {
+  return jsAesIgeFn(ctx, thisV, argc, argv, false);
+}
+JSValue jsAesIgeDecryptFn(JSContext* ctx, JSValueConst thisV, int argc, JSValueConst* argv) {
+  return jsAesIgeFn(ctx, thisV, argc, argv, true);
+}
+
+JSValue jsPbkdf2Sha512Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (argc < 3) return throwCodedError(ctx, "invalid_argument", "pbkdf2Sha512 requires password, salt, iterations");
+  std::string password, salt;
+  JSValue err = cryptoBytesArg(ctx, argv[0], password);
+  if (!JS_IsUndefined(err)) return err;
+  err = cryptoBytesArg(ctx, argv[1], salt);
+  if (!JS_IsUndefined(err)) return err;
+  int64_t iterations = jsInt(ctx, argv[2], -1);
+  int64_t keyLength = argc > 3 ? jsInt(ctx, argv[3], 64) : 64;
+  if (iterations < 1 || iterations > 10000000 || keyLength < 1 || keyLength > 1024) {
+    return throwCodedError(ctx, "invalid_argument", "invalid PBKDF2 parameters");
+  }
+
+  JSValue resolving[2];
+  JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+  auto fs = std::make_shared<JsFetchState>();
+  fs->resolve = resolving[0];
+  fs->reject = resolving[1];
+  fs->promiseObj = JS_DupValue(ctx, promise);
+  fs->ownerCall = impl->activeCall.load();
+  {
+    std::lock_guard<std::mutex> lock(impl->fetchMutex);
+    fs->id = impl->nextFetchId++;
+    impl->fetches.push_back(fs);
+  }
+  std::weak_ptr<PluginJsRuntime::Impl> weakOwner = impl->weak_from_this();
+  std::weak_ptr<JsFetchState> weakFetch = fs;
+  fs->resumeFn = [weakOwner, weakFetch](const Json::Value& result) {
+    if (auto owner = weakOwner.lock()) {
+      if (auto fetch = weakFetch.lock()) {
+        if (!owner->shuttingDown.load()) owner->enqueueResume(fetch, result);
+      }
+    }
+  };
+  const bool submitted = CryptoThreadPool::instance().submit(
+      [fs, password = std::move(password), salt = std::move(salt), iterations, keyLength]() {
+        Json::Value result(Json::objectValue);
+        std::vector<unsigned char> output(static_cast<size_t>(keyLength));
+        const int rc = PKCS5_PBKDF2_HMAC(
+            password.data(), static_cast<int>(password.size()),
+            reinterpret_cast<const unsigned char*>(salt.data()), static_cast<int>(salt.size()),
+            static_cast<int>(iterations), EVP_sha512(), static_cast<int>(output.size()),
+            output.data());
+        if (rc != 1) {
+          result["error"] = "PBKDF2 failed";
+        } else {
+          result["__bytes_b64"] = base64Encode(output.data(), output.size());
+        }
+        fs->resume(result);
+      });
+  if (!submitted) {
+    {
+      std::lock_guard<std::mutex> lock(impl->fetchMutex);
+      for (auto it = impl->fetches.begin(); it != impl->fetches.end(); ++it) {
+        if (it->get() == fs.get()) {
+          impl->fetches.erase(it);
+          break;
+        }
+      }
+    }
+    JS_FreeValue(ctx, fs->resolve);
+    JS_FreeValue(ctx, fs->reject);
+    JS_FreeValue(ctx, fs->promiseObj);
+    fs->resolve = JS_UNDEFINED;
+    fs->reject = JS_UNDEFINED;
+    fs->promiseObj = JS_UNDEFINED;
+    return throwCodedError(ctx, "resource_exhausted", "PBKDF2 queue is full");
+  }
+  return promise;
+}
+
+JSValue jsRsaEncryptFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 2) return throwCodedError(ctx, "invalid_argument", "rsaEncrypt requires data and PEM key");
+  std::string data, pem;
+  JSValue err = cryptoBytesArg(ctx, argv[0], data);
+  if (!JS_IsUndefined(err)) return err;
+  RSA* rsa = nullptr;
+  if (JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
+    JSValue mv = JS_GetPropertyStr(ctx, argv[1], "modulus");
+    JSValue ev = JS_GetPropertyStr(ctx, argv[1], "exponent");
+    std::string modulus, exponent;
+    bool ok = bytesOfJsValue(ctx, mv, modulus) && bytesOfJsValue(ctx, ev, exponent);
+    JS_FreeValue(ctx, mv); JS_FreeValue(ctx, ev);
+    if (ok && !modulus.empty() && !exponent.empty()) {
+      rsa = RSA_new();
+      BIGNUM* n = BN_bin2bn(reinterpret_cast<const unsigned char*>(modulus.data()),
+                            static_cast<int>(modulus.size()), nullptr);
+      BIGNUM* e = BN_bin2bn(reinterpret_cast<const unsigned char*>(exponent.data()),
+                            static_cast<int>(exponent.size()), nullptr);
+      if (!rsa || !n || !e || RSA_set0_key(rsa, n, e, nullptr) != 1) {
+        if (rsa) RSA_free(rsa); else { BN_free(n); BN_free(e); }
+        rsa = nullptr;
+      }
+    }
+  } else {
+    pem = jsToStd(ctx, argv[1]);
+    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+    rsa = bio ? PEM_read_bio_RSA_PUBKEY(bio, nullptr, nullptr, nullptr) : nullptr;
+    if (!rsa && bio) {
+      BIO_reset(bio);
+      rsa = PEM_read_bio_RSAPublicKey(bio, nullptr, nullptr, nullptr);
+    }
+    if (bio) BIO_free(bio);
+  }
+  /* The Telegram key format is an RSA public modulus/exponent pair. */
+  if (!rsa) return throwCodedError(ctx, "invalid_argument", "invalid RSA public key");
+  int max = RSA_size(rsa) - 11;
+  if (static_cast<int>(data.size()) > max) {
+    RSA_free(rsa);
+    return throwCodedError(ctx, "invalid_argument", "RSA input is too large");
+  }
+  std::vector<unsigned char> out(static_cast<size_t>(RSA_size(rsa)));
+  int n = RSA_public_encrypt(static_cast<int>(data.size()),
+                             reinterpret_cast<const unsigned char*>(data.data()), out.data(), rsa,
+                             RSA_PKCS1_PADDING);
+  RSA_free(rsa);
+  if (n <= 0) return throwCodedError(ctx, "crypto_error", "RSA encryption failed");
+  return JS_NewUint8ArrayCopy(ctx, out.data(), static_cast<size_t>(n));
+}
+
+JSValue jsRsaPublicKeyFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 1) return throwCodedError(ctx, "invalid_argument", "rsaPublicKey requires a PEM key");
+  const std::string pem = jsToStd(ctx, argv[0]);
+  BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+  RSA* rsa = bio ? PEM_read_bio_RSA_PUBKEY(bio, nullptr, nullptr, nullptr) : nullptr;
+  if (!rsa && bio) {
+    BIO_reset(bio);
+    rsa = PEM_read_bio_RSAPublicKey(bio, nullptr, nullptr, nullptr);
+  }
+  if (bio) BIO_free(bio);
+  if (!rsa) return throwCodedError(ctx, "invalid_argument", "invalid RSA public key");
+  const BIGNUM* modulus = nullptr;
+  const BIGNUM* exponent = nullptr;
+  RSA_get0_key(rsa, &modulus, &exponent, nullptr);
+  if (!modulus || !exponent) {
+    RSA_free(rsa);
+    return throwCodedError(ctx, "invalid_argument", "RSA public key has no modulus or exponent");
+  }
+  std::vector<unsigned char> n(static_cast<size_t>(BN_num_bytes(modulus)));
+  std::vector<unsigned char> e(static_cast<size_t>(BN_num_bytes(exponent)));
+  BN_bn2bin(modulus, n.data());
+  BN_bn2bin(exponent, e.data());
+  RSA_free(rsa);
+  JSValue result = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, result, "modulus", JS_NewUint8ArrayCopy(ctx, n.data(), n.size()));
+  JS_SetPropertyStr(ctx, result, "exponent", JS_NewUint8ArrayCopy(ctx, e.data(), e.size()));
+  return result;
+}
+
+JSValue jsGzipFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, bool ungzip) {
+  if (argc < 1) return throwCodedError(ctx, "invalid_argument", "gzip input is required");
+  std::string input;
+  JSValue err = cryptoBytesArg(ctx, argv[0], input);
+  if (!JS_IsUndefined(err)) return err;
+  if (input.size() > 16 * 1024 * 1024) return throwCodedError(ctx, "invalid_argument", "gzip input is too large");
+  if (!ungzip) {
+    uLongf bound = compressBound(static_cast<uLong>(input.size()));
+    std::vector<unsigned char> out(static_cast<size_t>(bound) + 18);
+    z_stream z{};
+    if (deflateInit2(&z, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+      return throwCodedError(ctx, "crypto_error", "gzip initialization failed");
+    }
+    z.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+    z.avail_in = static_cast<uInt>(input.size());
+    z.next_out = out.data();
+    z.avail_out = static_cast<uInt>(out.size());
+    int rc = deflate(&z, Z_FINISH);
+    deflateEnd(&z);
+    if (rc != Z_STREAM_END) return throwCodedError(ctx, "crypto_error", "gzip failed");
+    out.resize(z.total_out);
+    return JS_NewUint8ArrayCopy(ctx, out.data(), out.size());
+  }
+  std::vector<unsigned char> out(std::max<size_t>(1024, input.size() * 2));
+  for (;;) {
+    z_stream z{};
+    if (inflateInit2(&z, 15 + 16) != Z_OK) return throwCodedError(ctx, "crypto_error", "gunzip initialization failed");
+    z.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+    z.avail_in = static_cast<uInt>(input.size());
+    z.next_out = out.data();
+    z.avail_out = static_cast<uInt>(out.size());
+    int rc = inflate(&z, Z_FINISH);
+    size_t produced = z.total_out;
+    inflateEnd(&z);
+    if (rc == Z_STREAM_END) {
+      out.resize(produced);
+      return JS_NewUint8ArrayCopy(ctx, out.data(), out.size());
+    }
+    if (rc == Z_BUF_ERROR && out.size() < 16 * 1024 * 1024) {
+      out.resize(std::min<size_t>(out.size() * 2, 16 * 1024 * 1024));
+      continue;
+    }
+    return throwCodedError(ctx, "crypto_error", "gunzip failed or output is too large");
+  }
+}
+JSValue jsGzipFn(JSContext* ctx, JSValueConst thisV, int argc, JSValueConst* argv) {
+  return jsGzipFn(ctx, thisV, argc, argv, false);
+}
+JSValue jsGunzipFn(JSContext* ctx, JSValueConst thisV, int argc, JSValueConst* argv) {
+  return jsGzipFn(ctx, thisV, argc, argv, true);
+}
+
+static JSClassID kJsSocketClassId = 0;
+
+std::string socketErrorMessage(const boost::system::error_code& ec) {
+  return ec ? ec.message() : std::string("socket closed");
+}
+
+JsSocketState* socketFromThis(JSContext* ctx, JSValueConst thisV) {
+  if (!JS_IsObject(thisV) || kJsSocketClassId == 0) return nullptr;
+  return static_cast<JsSocketState*>(JS_GetOpaque2(ctx, thisV, kJsSocketClassId));
+}
+
+void startSocketReader(const std::shared_ptr<JsSocketState>& state) {
+  if (!state || state->readerStarted.exchange(true)) return;
+  constexpr size_t kSocketBufferLimit = 1024 * 1024;
+  std::thread([state]() {
+    std::array<char, 16384> buffer{};
+    while (!state->closed.load()) {
+      size_t available = 0;
+      {
+        std::unique_lock<std::mutex> lock(state->pauseMutex);
+        state->pauseCondition.wait(lock, [&]() {
+          return state->closed.load() || state->pendingBytes.load() < kSocketBufferLimit;
+        });
+        if (state->closed.load()) return;
+        available = kSocketBufferLimit - state->pendingBytes.load();
+      }
+      boost::system::error_code ec;
+      size_t n = state->socket->read_some(
+          boost::asio::buffer(buffer, std::min(buffer.size(), available)), ec);
+      if (n > 0) {
+        state->pendingBytes.fetch_add(n);
+        if (auto owner = state->owner.lock()) {
+          owner->enqueueSocketEvent({state, nullptr, std::string(buffer.data(), n), {}, false});
+        }
+      }
+      if (ec) {
+        state->closed.store(true);
+        if (auto owner = state->owner.lock()) {
+          owner->enqueueSocketEvent({state, nullptr, {},
+                                     ec == boost::asio::error::eof ? std::string() : ec.message(),
+                                     true});
+        }
+        return;
+      }
+    }
+  }).detach();
+}
+
+JSValue jsSocketCloseFn(JSContext* ctx, JSValueConst thisV, int, JSValueConst*) {
+  auto* state = socketFromThis(ctx, thisV);
+  if (!state) return throwCodedError(ctx, "invalid_socket", "invalid socket");
+  state->closeNative();
+  if (!state->closeNotified.exchange(true) && !JS_IsUndefined(state->onClose)) {
+    JSValue r = JS_Call(ctx, state->onClose, JS_UNDEFINED, 0, nullptr);
+    JS_FreeValue(ctx, r);
+  }
+  return JS_UNDEFINED;
+}
+
+JSValue jsSocketWriteFn(JSContext* ctx, JSValueConst thisV, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  auto* state = socketFromThis(ctx, thisV);
+  if (!impl || !state) return throwCodedError(ctx, "invalid_socket", "invalid socket");
+  if (argc < 1) return throwCodedError(ctx, "invalid_argument", "write data is required");
+  std::string data;
+  if (!bytesOfJsValue(ctx, argv[0], data) || data.size() > 1024 * 1024) {
+    return throwCodedError(ctx, "invalid_argument", "write data must be at most 1 MiB of bytes");
+  }
+  if (state->closed.load()) return throwCodedError(ctx, "socket_closed", "socket is closed");
+  if (state->pendingWriteBytes.fetch_add(data.size()) + data.size() > 1024 * 1024) {
+    state->pendingWriteBytes.fetch_sub(data.size());
+    return throwCodedError(ctx, "backpressure", "socket write buffer is full");
+  }
+  JSValue resolving[2];
+  JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+  auto fs = std::make_shared<JsFetchState>();
+  fs->resolve = resolving[0];
+  fs->reject = resolving[1];
+  fs->promiseObj = JS_DupValue(ctx, promise);
+  fs->ownerCall = impl->activeCall.load();
+  {
+    std::lock_guard<std::mutex> lock(impl->fetchMutex);
+    fs->id = impl->nextFetchId++;
+    impl->fetches.push_back(fs);
+  }
+  std::weak_ptr<PluginJsRuntime::Impl> weakOwner = impl->weak_from_this();
+  std::weak_ptr<JsFetchState> weakFetch = fs;
+  fs->resumeFn = [weakOwner, weakFetch](const Json::Value& result) {
+    if (auto owner = weakOwner.lock()) {
+      if (auto fetch = weakFetch.lock()) {
+        if (!owner->shuttingDown.load()) owner->enqueueResume(fetch, result);
+      }
+    }
+  };
+  auto socket = state->socket;
+  std::thread([state, socket, data = std::move(data), fs]() {
+    std::lock_guard<std::mutex> lock(state->writeMutex);
+    boost::system::error_code ec;
+    boost::asio::write(*socket, boost::asio::buffer(data), ec);
+    state->pendingWriteBytes.fetch_sub(data.size());
+    Json::Value result(Json::objectValue);
+    if (ec) {
+      result["error"] = ec.message();
+      state->closeNative();
+      if (auto owner = state->owner.lock()) {
+        owner->enqueueSocketEvent({state, nullptr, {}, ec.message(), true});
+      }
+    } else {
+      result["__write_ok"] = true;
+    }
+    fs->resume(result);
+  }).detach();
+  return promise;
+}
+
+JSValue jsSocketReadFn(JSContext* ctx, JSValueConst thisV, int, JSValueConst*) {
+  auto* state = socketFromThis(ctx, thisV);
+  if (!state) return throwCodedError(ctx, "invalid_socket", "invalid socket");
+  JSValue resolving[2];
+  JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+  if (!state->buffered.empty()) {
+    std::string data = std::move(state->buffered.front());
+    state->buffered.pop_front();
+    state->bufferedBytes -= data.size();
+    state->pendingBytes.fetch_sub(data.size());
+    state->pauseCondition.notify_all();
+    JSValue value = JS_NewUint8ArrayCopy(ctx, reinterpret_cast<const uint8_t*>(data.data()), data.size());
+    JSValue r = JS_Call(ctx, resolving[0], JS_UNDEFINED, 1, &value);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, value);
+    JS_FreeValue(ctx, resolving[0]);
+    JS_FreeValue(ctx, resolving[1]);
+    return promise;
+  }
+  if (state->closed.load()) {
+    JSValue value = JS_NULL;
+    JSValue r = JS_Call(ctx, resolving[0], JS_UNDEFINED, 1, &value);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, resolving[0]);
+    JS_FreeValue(ctx, resolving[1]);
+    return promise;
+  }
+  if (!JS_IsUndefined(state->readResolve)) {
+    JS_FreeValue(ctx, resolving[0]);
+    JS_FreeValue(ctx, resolving[1]);
+    JS_FreeValue(ctx, promise);
+    return throwCodedError(ctx, "invalid_state", "only one pending read is allowed");
+  }
+  state->readResolve = resolving[0];
+  state->readReject = resolving[1];
+  return promise;
+}
+
+JSValue jsSocketOnDataFn(JSContext* ctx, JSValueConst thisV, int argc, JSValueConst* argv) {
+  auto* state = socketFromThis(ctx, thisV);
+  if (!state) return throwCodedError(ctx, "invalid_socket", "invalid socket");
+  if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
+    return throwCodedError(ctx, "invalid_argument", "onData callback is required");
+  }
+  if (!JS_IsUndefined(state->onData)) JS_FreeValue(ctx, state->onData);
+  state->onData = JS_DupValue(ctx, argv[0]);
+  return JS_UNDEFINED;
+}
+
+JSValue jsSocketOnErrorFn(JSContext* ctx, JSValueConst thisV, int argc, JSValueConst* argv) {
+  auto* state = socketFromThis(ctx, thisV);
+  if (!state || argc < 1 || !JS_IsFunction(ctx, argv[0])) {
+    return throwCodedError(ctx, "invalid_argument", "onError callback is required");
+  }
+  if (!JS_IsUndefined(state->onError)) JS_FreeValue(ctx, state->onError);
+  state->onError = JS_DupValue(ctx, argv[0]);
+  return JS_UNDEFINED;
+}
+
+JSValue jsSocketOnCloseFn(JSContext* ctx, JSValueConst thisV, int argc, JSValueConst* argv) {
+  auto* state = socketFromThis(ctx, thisV);
+  if (!state || argc < 1 || !JS_IsFunction(ctx, argv[0])) {
+    return throwCodedError(ctx, "invalid_argument", "onClose callback is required");
+  }
+  if (!JS_IsUndefined(state->onClose)) JS_FreeValue(ctx, state->onClose);
+  state->onClose = JS_DupValue(ctx, argv[0]);
+  return JS_UNDEFINED;
+}
+
+JSValue makeSocketObject(JSContext* ctx, const std::shared_ptr<JsSocketState>& state) {
+  JSValue obj = JS_NewObjectClass(ctx, kJsSocketClassId);
+  if (JS_IsException(obj)) return obj;
+  JS_SetOpaque(obj, state.get());
+  JS_SetPropertyStr(ctx, obj, "write", JS_NewCFunction(ctx, jsSocketWriteFn, "write", 1));
+  JS_SetPropertyStr(ctx, obj, "read", JS_NewCFunction(ctx, jsSocketReadFn, "read", 0));
+  JS_SetPropertyStr(ctx, obj, "onData", JS_NewCFunction(ctx, jsSocketOnDataFn, "onData", 1));
+  JS_SetPropertyStr(ctx, obj, "onError", JS_NewCFunction(ctx, jsSocketOnErrorFn, "onError", 1));
+  JS_SetPropertyStr(ctx, obj, "onClose", JS_NewCFunction(ctx, jsSocketOnCloseFn, "onClose", 1));
+  JS_SetPropertyStr(ctx, obj, "close", JS_NewCFunction(ctx, jsSocketCloseFn, "close", 0));
+  return obj;
+}
+
+JSValue jsNetConnectFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl || !impl->services.granted.outboundFetch) {
+    return throwCodedError(ctx, "capability_denied", "capability 'outbound_fetch' not granted");
+  }
+  if (argc < 1 || !JS_IsObject(argv[0])) {
+    return throwCodedError(ctx, "invalid_argument", "net.connect requires an options object");
+  }
+  JSValue hv = JS_GetPropertyStr(ctx, argv[0], "host");
+  JSValue pv = JS_GetPropertyStr(ctx, argv[0], "port");
+  std::string host = jsToStd(ctx, hv);
+  int port = static_cast<int>(jsInt(ctx, pv, -1));
+  JS_FreeValue(ctx, hv);
+  JS_FreeValue(ctx, pv);
+  if (host.empty() || host.size() > 253 || port < 1 || port > 65535 ||
+      !hostAllowed(host, impl->services.netAllowlist) ||
+      (!impl->services.allowPrivate && isPrivateHostLiteral(host))) {
+    return throwCodedError(ctx, "network_denied", "socket target is not allowed");
+  }
+  int timeoutMs = impl->services.defaultFetchTimeoutMs;
+  JSValue tv = JS_GetPropertyStr(ctx, argv[0], "timeoutMs");
+  if (JS_IsNumber(tv)) timeoutMs = static_cast<int>(jsInt(ctx, tv, timeoutMs));
+  JS_FreeValue(ctx, tv);
+  timeoutMs = std::max(1, std::min(timeoutMs, 120000));
+  std::string proxyHost;
+  int proxyPort = 0;
+  std::string proxyType;
+  JSValue proxy = JS_GetPropertyStr(ctx, argv[0], "proxy");
+  if (JS_IsObject(proxy) && !JS_IsNull(proxy)) {
+    JSValue pHv = JS_GetPropertyStr(ctx, proxy, "host");
+    JSValue pPv = JS_GetPropertyStr(ctx, proxy, "port");
+    JSValue pTv = JS_GetPropertyStr(ctx, proxy, "type");
+    proxyHost = jsToStd(ctx, pHv);
+    proxyPort = static_cast<int>(jsInt(ctx, pPv, -1));
+    proxyType = toLower(jsToStd(ctx, pTv));
+    JS_FreeValue(ctx, pHv); JS_FreeValue(ctx, pPv); JS_FreeValue(ctx, pTv);
+  }
+  JS_FreeValue(ctx, proxy);
+  if (!proxyHost.empty() && (proxyPort < 1 || proxyPort > 65535 ||
+      (proxyType != "http" && proxyType != "http_connect" &&
+       proxyType != "socks5" && proxyType != "mtproxy") ||
+      !hostAllowed(proxyHost, impl->services.netAllowlist) ||
+      (!impl->services.allowPrivate && isPrivateHostLiteral(proxyHost)))) {
+    return throwCodedError(ctx, "network_denied", "socket proxy is not allowed");
+  }
+  {
+    std::lock_guard<std::mutex> lock(impl->socketMutex);
+    if (static_cast<int>(impl->sockets.size() + impl->pendingConnects.size()) >=
+        impl->services.maxSockets) {
+      return throwCodedError(ctx, "resource_exhausted", "plugin socket limit reached");
+    }
+  }
+  JSValue resolving[2];
+  JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+  auto connect = std::make_shared<JsConnectState>();
+  connect->resolve = resolving[0]; connect->reject = resolving[1]; connect->owner = impl->weak_from_this();
+  {
+    std::lock_guard<std::mutex> lock(impl->socketMutex);
+    impl->pendingConnects.push_back(connect);
+  }
+  auto weakOwner = impl->weak_from_this();
+  std::thread([connect, weakOwner, host, port, proxyHost, proxyPort, timeoutMs]() {
+    try {
+      auto started = std::chrono::steady_clock::now();
+      auto expired = [&]() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - started)
+                   .count() >= timeoutMs;
+      };
+      std::shared_ptr<boost::asio::ip::tcp::socket> socket;
+      auto io = std::make_shared<boost::asio::io_context>();
+      socket = std::make_shared<boost::asio::ip::tcp::socket>(*io);
+      boost::asio::ip::tcp::resolver resolver(*io);
+      boost::system::error_code ec;
+      if (expired()) throw std::runtime_error("socket connect timeout");
+      auto results = resolver.resolve(proxyHost.empty() ? host : proxyHost,
+                                      std::to_string(proxyHost.empty() ? port : proxyPort), ec);
+      if (ec) throw std::runtime_error(ec.message());
+      if (expired()) throw std::runtime_error("socket connect timeout");
+      boost::asio::connect(*socket, results, ec);
+      if (ec) throw std::runtime_error(ec.message());
+      if (expired()) throw std::runtime_error("socket connect timeout");
+      if (!proxyHost.empty() && (proxyType == "http" || proxyType == "http_connect")) {
+        std::string request = "CONNECT " + host + ":" + std::to_string(port) +
+                              " HTTP/1.1\r\nHost: " + host + ":" + std::to_string(port) +
+                              "\r\nConnection: keep-alive\r\n\r\n";
+        boost::asio::write(*socket, boost::asio::buffer(request), ec);
+        if (ec) throw std::runtime_error(ec.message());
+        std::string head; std::array<char, 1024> b{};
+        while (head.find("\r\n\r\n") == std::string::npos && head.size() < 65536) {
+          if (expired()) throw std::runtime_error("socket proxy handshake timeout");
+          size_t n = socket->read_some(boost::asio::buffer(b), ec);
+          if (ec) throw std::runtime_error(ec.message());
+          head.append(b.data(), n);
+        }
+        if (head.size() >= 65536 || head.find(" 200 ") == std::string::npos) {
+          throw std::runtime_error("proxy CONNECT rejected");
+        }
+      }
+      if (auto owner = weakOwner.lock()) {
+        auto state = std::make_shared<JsSocketState>();
+        state->owner = weakOwner; state->io = io; state->socket = socket;
+        state->generation = owner->socketGeneration;
+        owner->enqueueSocketEvent({state, connect, {}, {}, false});
+      }
+    } catch (const std::exception& e) {
+      if (auto owner = weakOwner.lock()) owner->enqueueSocketEvent({nullptr, connect, {}, e.what(), true});
+    }
+  }).detach();
+  return promise;
+}
+
+void pumpSocketEvents(PluginJsRuntime::Impl* impl) {
+  std::vector<JsSocketEvent> events;
+  {
+    std::lock_guard<std::mutex> lock(impl->socketEventMutex);
+    events.swap(impl->pendingSocketEvents);
+  }
+  JSContext* ctx = impl->ctx;
+  for (auto& event : events) {
+    if (event.connect) {
+      auto connect = event.connect;
+      if (connect->done.exchange(true)) continue;
+      if (event.socket && event.error.empty() && event.socket->generation == impl->socketGeneration && !impl->shuttingDown.load()) {
+        {
+          std::lock_guard<std::mutex> lock(impl->socketMutex);
+          impl->sockets.push_back(event.socket);
+        }
+        startSocketReader(event.socket);
+        JSValue obj = makeSocketObject(ctx, event.socket);
+        JSValue r = JS_Call(ctx, connect->resolve, JS_UNDEFINED, 1, &obj);
+        JS_FreeValue(ctx, r); JS_FreeValue(ctx, obj);
+      } else {
+        JSValue e = JS_NewError(ctx);
+        JS_SetPropertyStr(ctx, e, "message", JS_NewString(ctx, event.error.empty() ? "socket closed" : event.error.c_str()));
+        JS_SetPropertyStr(ctx, e, "code", JS_NewString(ctx, "socket_error"));
+        JSValue r = JS_Call(ctx, connect->reject, JS_UNDEFINED, 1, &e);
+        JS_FreeValue(ctx, r); JS_FreeValue(ctx, e);
+      }
+      JS_FreeValue(ctx, connect->resolve); JS_FreeValue(ctx, connect->reject);
+      connect->resolve = JS_UNDEFINED; connect->reject = JS_UNDEFINED;
+      {
+        std::lock_guard<std::mutex> lock(impl->socketMutex);
+        for (auto it = impl->pendingConnects.begin(); it != impl->pendingConnects.end(); ++it) {
+          if (it->get() == connect.get()) {
+            impl->pendingConnects.erase(it);
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    auto state = event.socket;
+    if (!state || state->generation != impl->socketGeneration) continue;
+    if (!event.data.empty()) {
+      if (!JS_IsUndefined(state->readResolve)) {
+        JSValue value = JS_NewUint8ArrayCopy(ctx, reinterpret_cast<const uint8_t*>(event.data.data()), event.data.size());
+        JSValue r = JS_Call(ctx, state->readResolve, JS_UNDEFINED, 1, &value);
+        JS_FreeValue(ctx, r); JS_FreeValue(ctx, value);
+        JS_FreeValue(ctx, state->readResolve); JS_FreeValue(ctx, state->readReject);
+        state->readResolve = JS_UNDEFINED; state->readReject = JS_UNDEFINED;
+        state->pendingBytes.fetch_sub(event.data.size());
+        state->pauseCondition.notify_all();
+      } else if (!JS_IsUndefined(state->onData)) {
+        JSValue value = JS_NewUint8ArrayCopy(ctx, reinterpret_cast<const uint8_t*>(event.data.data()), event.data.size());
+        JSValue r = JS_Call(ctx, state->onData, JS_UNDEFINED, 1, &value);
+        JS_FreeValue(ctx, r); JS_FreeValue(ctx, value);
+        state->pendingBytes.fetch_sub(event.data.size());
+        state->pauseCondition.notify_all();
+      } else {
+        state->bufferedBytes += event.data.size();
+        state->buffered.push_back(std::move(event.data));
+      }
+    }
+    if (event.eof) {
+      state->closed.store(true);
+      if (!state->closeNotified.exchange(true)) {
+        if (!event.error.empty() && !JS_IsUndefined(state->onError)) {
+          JSValue e = JS_NewError(ctx);
+          JS_SetPropertyStr(ctx, e, "message", JS_NewString(ctx, event.error.c_str()));
+          JSValue r = JS_Call(ctx, state->onError, JS_UNDEFINED, 1, &e);
+          JS_FreeValue(ctx, r); JS_FreeValue(ctx, e);
+        }
+        if (!JS_IsUndefined(state->onClose)) {
+          JSValue r = JS_Call(ctx, state->onClose, JS_UNDEFINED, 0, nullptr);
+          JS_FreeValue(ctx, r);
+        }
+      }
+      if (!JS_IsUndefined(state->readResolve)) {
+        JSValue value = JS_NULL;
+        JSValue r = JS_Call(ctx, state->readResolve, JS_UNDEFINED, 1, &value);
+        JS_FreeValue(ctx, r); JS_FreeValue(ctx, state->readResolve); JS_FreeValue(ctx, state->readReject);
+        state->readResolve = JS_UNDEFINED; state->readReject = JS_UNDEFINED;
+      }
+    }
+  }
+}
+
 JSValue jsLogFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
@@ -1523,12 +2388,15 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   // thread completing after the runtime was orphaned/finalized must drop the
   // result instead of dereferencing freed Impl memory.
   std::weak_ptr<PluginJsRuntime::Impl> weakOwner = impl->weak_from_this();
-  fs->resumeFn = [weakOwner, fs](const Json::Value& result) {
+  std::weak_ptr<JsFetchState> weakFetch = fs;
+  fs->resumeFn = [weakOwner, weakFetch](const Json::Value& result) {
     // Runs on the host fetch thread: marshal completion onto the JS thread via
     // the runtime owner callback.
     if (auto owner = weakOwner.lock()) {
-      if (owner->shuttingDown.load()) return;
-      owner->enqueueResume(fs, result);
+      if (auto fetch = weakFetch.lock()) {
+        if (owner->shuttingDown.load()) return;
+        owner->enqueueResume(fetch, result);
+      }
     }
   };
   // Clamp the fetch timeout to the active call deadline (hook phases have
@@ -1592,7 +2460,27 @@ void resumeFetch(PluginJsRuntime::Impl* impl, std::shared_ptr<JsFetchState> fs,
     if (remaining < roundBudget) roundBudget = remaining;
   }
   int64_t prev = beginDeadline(impl, static_cast<int>(roundBudget));
-  if (res.isObject() && res.isMember("error")) {
+  if (res.isObject() && res.isMember("__bytes_b64") && res["__bytes_b64"].isString()) {
+    try {
+      const std::string bytes = base64Decode(res["__bytes_b64"].asString());
+      JSValue value = JS_NewUint8ArrayCopy(
+          ctx, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+      JSValue r = JS_Call(ctx, fs->resolve, JS_UNDEFINED, 1, &value);
+      JS_FreeValue(ctx, r);
+      JS_FreeValue(ctx, value);
+    } catch (...) {
+      JSValue e = JS_NewError(ctx);
+      JS_SetPropertyStr(ctx, e, "message", JS_NewString(ctx, "invalid crypto result"));
+      JS_SetPropertyStr(ctx, e, "code", JS_NewString(ctx, "crypto_error"));
+      JSValue r = JS_Call(ctx, fs->reject, JS_UNDEFINED, 1, &e);
+      JS_FreeValue(ctx, r);
+      JS_FreeValue(ctx, e);
+    }
+  } else if (res.isObject() && res.isMember("__write_ok")) {
+    JSValue value = JS_UNDEFINED;
+    JSValue r = JS_Call(ctx, fs->resolve, JS_UNDEFINED, 1, &value);
+    JS_FreeValue(ctx, r);
+  } else if (res.isObject() && res.isMember("error")) {
     JSValue e = JS_NewError(ctx);
     JS_SetPropertyStr(ctx, e, "message", JS_NewString(ctx, res["error"].asString().c_str()));
     JS_SetPropertyStr(ctx, e, "code", JS_NewString(ctx, "fetch_error"));
@@ -2108,10 +2996,16 @@ JSValue jsPluginCall(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
   const char* target = JS_ToCString(ctx, argv[0]);
   const char* method = JS_ToCString(ctx, argv[1]);
   Json::Value args = argc >= 3 ? jsToJson(ctx, argv[2]) : Json::Value(Json::nullValue);
+  int timeoutMs = 0;
+  if (argc >= 4 && JS_IsObject(argv[3]) && !JS_IsNull(argv[3])) {
+    JSValue tv = JS_GetPropertyStr(ctx, argv[3], "timeoutMs");
+    if (JS_IsNumber(tv)) timeoutMs = static_cast<int>(jsInt(ctx, tv, 0));
+    JS_FreeValue(ctx, tv);
+  }
   std::string code, message;
   Json::Value result = impl->services.pluginCall
                            ? impl->services.pluginCall(target ? target : "", method ? method : "",
-                                                       args, code, message)
+                                                       args, timeoutMs, code, message)
                            : Json::Value(Json::nullValue);
   if (target) JS_FreeCString(ctx, target);
   if (method) JS_FreeCString(ctx, method);
@@ -2167,7 +3061,7 @@ JSModuleDef* moduleLoader(JSContext* ctx, const char* moduleName, void* opaque,
     JSModuleDef* m = JS_NewCModule(ctx, "matrixrouter", matrixrouterModuleInit);
     if (!m) return nullptr;
     static const char* kExports[] = {"fetch", "kv", "requestKv", "log", "plugin",
-                                     "metric", "config", "secret", "timer",
+                                     "metric", "config", "secret", "timer", "net", "crypto",
                                      "ctx", "host", "registerRoute",
                                      "registerFrontend", "defineProvider"};
     for (const char* exp : kExports) JS_AddModuleExport(ctx, m, exp);
@@ -2207,6 +3101,31 @@ int matrixrouterModuleInit(JSContext* ctx, JSModuleDef* m) {
   if (auto* impl = implOf(ctx)) impl->mutatedInCall.store(true);
   auto set = [&](const char* name, JSValue fn) { JS_SetModuleExport(ctx, m, name, fn); };
   set("fetch", JS_NewCFunction(ctx, jsFetchFn, "fetch", 2));
+  if (kJsSocketClassId == 0) JS_NewClassID(&kJsSocketClassId);
+  JSClassDef socketClass{"matrixrouter_socket", nullptr};
+  JS_NewClass(implOf(ctx)->rt, kJsSocketClassId, &socketClass);
+  JSValue netObj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, netObj, "connect", JS_NewCFunction(ctx, jsNetConnectFn, "connect", 1));
+  set("net", netObj);
+  JSValue cryptoObj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, cryptoObj, "randomBytes", JS_NewCFunction(ctx, jsRandomBytesFn, "randomBytes", 1));
+  JS_SetPropertyStr(ctx, cryptoObj, "md5", JS_NewCFunction(ctx, jsMd5Fn, "md5", 1));
+  JS_SetPropertyStr(ctx, cryptoObj, "sha1", JS_NewCFunction(ctx, jsSha1Fn, "sha1", 1));
+  JS_SetPropertyStr(ctx, cryptoObj, "sha256", JS_NewCFunction(ctx, jsSha256Fn, "sha256", 1));
+  JS_SetPropertyStr(ctx, cryptoObj, "sha384", JS_NewCFunction(ctx, jsSha384Fn, "sha384", 1));
+  JS_SetPropertyStr(ctx, cryptoObj, "sha512", JS_NewCFunction(ctx, jsSha512Fn, "sha512", 1));
+  JS_SetPropertyStr(ctx, cryptoObj, "hmacSha1", JS_NewCFunction(ctx, jsHmacSha1Fn, "hmacSha1", 2));
+  JS_SetPropertyStr(ctx, cryptoObj, "hmacSha256", JS_NewCFunction(ctx, jsHmacSha256Fn, "hmacSha256", 2));
+  JS_SetPropertyStr(ctx, cryptoObj, "hmacSha512", JS_NewCFunction(ctx, jsHmacSha512Fn, "hmacSha512", 2));
+  JS_SetPropertyStr(ctx, cryptoObj, "aesCtr", JS_NewCFunction(ctx, jsAesCtrFn, "aesCtr", 3));
+  JS_SetPropertyStr(ctx, cryptoObj, "aesIgeEncrypt", JS_NewCFunction(ctx, jsAesIgeEncryptFn, "aesIgeEncrypt", 3));
+  JS_SetPropertyStr(ctx, cryptoObj, "aesIgeDecrypt", JS_NewCFunction(ctx, jsAesIgeDecryptFn, "aesIgeDecrypt", 3));
+  JS_SetPropertyStr(ctx, cryptoObj, "pbkdf2Sha512", JS_NewCFunction(ctx, jsPbkdf2Sha512Fn, "pbkdf2Sha512", 4));
+  JS_SetPropertyStr(ctx, cryptoObj, "rsaEncrypt", JS_NewCFunction(ctx, jsRsaEncryptFn, "rsaEncrypt", 2));
+  JS_SetPropertyStr(ctx, cryptoObj, "rsaPublicKey", JS_NewCFunction(ctx, jsRsaPublicKeyFn, "rsaPublicKey", 1));
+  JS_SetPropertyStr(ctx, cryptoObj, "gzip", JS_NewCFunction(ctx, jsGzipFn, "gzip", 1));
+  JS_SetPropertyStr(ctx, cryptoObj, "gunzip", JS_NewCFunction(ctx, jsGunzipFn, "gunzip", 1));
+  set("crypto", cryptoObj);
   JSValue pluginObj = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, pluginObj, "call", JS_NewCFunction(ctx, jsPluginCall, "call", 3));
   set("plugin", pluginObj);
@@ -2664,6 +3583,7 @@ void PluginJsRuntime::pumpPendingResumes() {
   impl_->retryArmed.store(false);
   impl_->wakeupRetryCount.store(0);
   if (!impl_->ctx || !impl_->loaded || impl_->shuttingDown.load()) return;
+  pumpSocketEvents(impl_.get());
   // A settle is awaiting a fetch on this worker: leave every fetch alone;
   // settleCallResult resumes the ones its own call owns, and anything else
   // stays queued for the next fire-and-forget pump or call.
@@ -2811,6 +3731,43 @@ static void freeJsOnOwnerThread(PluginJsRuntime::Impl* impl) {
       impl->providerDefs.reset();
     }
     impl->clearSecretRefs();
+    ++impl->socketGeneration;
+    {
+      std::lock_guard<std::mutex> lock(impl->socketMutex);
+      for (auto& socket : impl->sockets) {
+        if (!JS_IsUndefined(socket->readResolve)) JS_FreeValue(impl->ctx, socket->readResolve);
+        if (!JS_IsUndefined(socket->readReject)) JS_FreeValue(impl->ctx, socket->readReject);
+        if (!JS_IsUndefined(socket->onData)) JS_FreeValue(impl->ctx, socket->onData);
+        if (!JS_IsUndefined(socket->onError)) JS_FreeValue(impl->ctx, socket->onError);
+        if (!JS_IsUndefined(socket->onClose)) JS_FreeValue(impl->ctx, socket->onClose);
+        socket->readResolve = JS_UNDEFINED;
+        socket->readReject = JS_UNDEFINED;
+        socket->onData = JS_UNDEFINED;
+        socket->onError = JS_UNDEFINED;
+        socket->onClose = JS_UNDEFINED;
+        socket->closeNative();
+      }
+      impl->sockets.clear();
+      for (auto& connect : impl->pendingConnects) {
+        if (!JS_IsUndefined(connect->resolve)) JS_FreeValue(impl->ctx, connect->resolve);
+        if (!JS_IsUndefined(connect->reject)) JS_FreeValue(impl->ctx, connect->reject);
+        connect->resolve = JS_UNDEFINED;
+        connect->reject = JS_UNDEFINED;
+      }
+      impl->pendingConnects.clear();
+    }
+    {
+      std::lock_guard<std::mutex> lock(impl->socketEventMutex);
+      for (auto& event : impl->pendingSocketEvents) {
+        if (event.connect) {
+          if (!JS_IsUndefined(event.connect->resolve)) JS_FreeValue(impl->ctx, event.connect->resolve);
+          if (!JS_IsUndefined(event.connect->reject)) JS_FreeValue(impl->ctx, event.connect->reject);
+          event.connect->resolve = JS_UNDEFINED;
+          event.connect->reject = JS_UNDEFINED;
+        }
+      }
+      impl->pendingSocketEvents.clear();
+    }
     {
       std::lock_guard<std::mutex> lock(impl->fetchMutex);
       for (auto& f : impl->fetches) {

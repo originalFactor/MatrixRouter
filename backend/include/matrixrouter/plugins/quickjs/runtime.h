@@ -57,6 +57,7 @@ struct QuickJsHostServices {
   int jsTimeoutMs = 500;
   int loadTimeoutMs = 5000;
   int defaultFetchTimeoutMs = 10000;
+  int maxSockets = 8;
   int routeRateLimitPerMinute = 60;
   size_t routeMaxBodyBytes = 1024 * 1024;
 
@@ -81,8 +82,10 @@ struct QuickJsHostServices {
   // host.* calls; magic: 0 usageSummary, 1 getUser, 2 listProviderAccounts,
   // 3 getProviderAccount, 4 reportCheckin, 5 reportBalance.
   std::function<Json::Value(int magic, const Json::Value& args)> hostCall;
+  // timeoutMs is zero when the JS caller omitted options.timeoutMs. The host clamps
+  // non-zero values to its configured ceiling before invoking the target plugin.
   std::function<Json::Value(const std::string& pluginId, const std::string& method,
-                            const Json::Value& args, std::string& errorCode,
+                            const Json::Value& args, int timeoutMs, std::string& errorCode,
                             std::string& errorMessage)> pluginCall;
 };
 

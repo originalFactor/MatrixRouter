@@ -122,6 +122,8 @@ struct PluginsConfig {
   int js_memory_mb = 64;
   int js_stack_kb = 1024;
   int js_fetch_timeout_ms = 10000;
+  int plugin_call_max_timeout_ms = 120000;
+  int max_sockets_per_plugin = 8;
   size_t kv_max_bytes = 4 * 1024 * 1024;
   int timer_poll_ms = 250;
   bool timer_catch_up = false;

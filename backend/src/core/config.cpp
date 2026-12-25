@@ -225,6 +225,10 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
   p.js_stack_kb = static_cast<int>(jsonInt64(j, "js_stack_kb", p.js_stack_kb));
   p.js_fetch_timeout_ms =
       static_cast<int>(jsonInt64(j, "js_fetch_timeout_ms", p.js_fetch_timeout_ms));
+  p.plugin_call_max_timeout_ms = static_cast<int>(
+      jsonInt64(j, "plugin_call_max_timeout_ms", p.plugin_call_max_timeout_ms));
+  p.max_sockets_per_plugin = static_cast<int>(
+      jsonInt64(j, "max_sockets_per_plugin", p.max_sockets_per_plugin));
   p.kv_max_bytes = static_cast<size_t>(jsonInt64(j, "kv_max_bytes", p.kv_max_bytes));
   p.timer_poll_ms = static_cast<int>(jsonInt64(j, "timer_poll_ms", p.timer_poll_ms));
   p.timer_catch_up = jsonBool(j, "timer_catch_up", p.timer_catch_up);
@@ -241,6 +245,12 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
     throw ConfigError("plugins.observation_fail_policy must be fail_open or fail_closed");
   }
   if (p.js_timeout_ms < 1) throw ConfigError("plugins.js_timeout_ms must be >= 1");
+  if (p.plugin_call_max_timeout_ms < 1) {
+    throw ConfigError("plugins.plugin_call_max_timeout_ms must be >= 1");
+  }
+  if (p.max_sockets_per_plugin < 1) {
+    throw ConfigError("plugins.max_sockets_per_plugin must be >= 1");
+  }
   if (p.circuit_breaker_seconds < 1) {
     throw ConfigError("plugins.circuit_breaker_seconds must be >= 1");
   }
@@ -793,6 +803,8 @@ Json::Value Config::toJson() const {
   root["plugins"]["slow_hook_warn_ms"] = plugins.slow_hook_warn_ms;
   root["plugins"]["timeout_ms"] = plugins.timeout_ms;
   root["plugins"]["js_timeout_ms"] = plugins.js_timeout_ms;
+  root["plugins"]["plugin_call_max_timeout_ms"] = plugins.plugin_call_max_timeout_ms;
+  root["plugins"]["max_sockets_per_plugin"] = plugins.max_sockets_per_plugin;
   root["plugins"]["circuit_breaker_seconds"] = plugins.circuit_breaker_seconds;
   root["plugins"]["error_budget"] = plugins.error_budget;
   root["plugins"]["max_quickjs_plugins"] = plugins.max_quickjs_plugins;

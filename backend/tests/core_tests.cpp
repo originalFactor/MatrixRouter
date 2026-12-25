@@ -188,7 +188,7 @@ void testConfig() {
   {
     std::ofstream out(path);
     out << R"({"port":8999,"threads":6,"gateway":{"default_max_attempts":4,"capability_marker_ttl_seconds":120},)"
-        << R"("plugins":{"enabled":true,"allow":[{"id":"p1","path":"x.dll","granted_capabilities":["log","metrics","outbound_fetch"]}]}})";
+        << R"("plugins":{"enabled":true,"plugin_call_max_timeout_ms":90000,"max_sockets_per_plugin":12,"allow":[{"id":"p1","path":"x.dll","granted_capabilities":["log","metrics","outbound_fetch"]}]}})";
   }
   Config cfg = Config::load(path);
   CHECK_EQ(cfg.port, 8999);
@@ -196,10 +196,14 @@ void testConfig() {
   CHECK_EQ(cfg.gateway.default_max_attempts, 4);
   CHECK_EQ(cfg.gateway.capability_marker_ttl_seconds, 120);
   CHECK(cfg.plugins.enabled);
+  CHECK_EQ(cfg.plugins.plugin_call_max_timeout_ms, 90000);
+  CHECK_EQ(cfg.plugins.max_sockets_per_plugin, 12);
   CHECK_EQ(cfg.plugins.entries.size(), static_cast<size_t>(1));
   CHECK_EQ(cfg.plugins.entries[0].granted_capabilities, UINT32_MAX);
   CHECK_EQ(cfg.plugins.entries[0].granted_capabilities_v2, UINT32_MAX);
   CHECK_EQ(jsonInt64(cfg.toJson(), "port", 0), static_cast<int64_t>(8999));
+  CHECK_EQ(jsonInt64(cfg.toJson()["plugins"], "plugin_call_max_timeout_ms", 0), 90000);
+  CHECK_EQ(jsonInt64(cfg.toJson()["plugins"], "max_sockets_per_plugin", 0), 12);
   CHECK(cfg.unknown_keys.empty());
   std::filesystem::remove(path);
 
@@ -1852,7 +1856,49 @@ void testQuickJsPlugins() {
     mgr->shutdown();
   }
 
-  // 10. Checkin-demo example package loads and its task handler runs (fetch to a
+  // 10. Crypto host APIs expose fixed algorithms and keep PBKDF2 off the JS worker.
+  {
+    Fixture f;
+    const std::string js =
+        "import { crypto } from \"matrixrouter\";\n"
+        "export async function onRequest(req) {\n"
+        "  const data = new Uint8Array(16);\n"
+        "  const key = new Uint8Array(32);\n"
+        "  const iv = new Uint8Array(32);\n"
+        "  for (let i = 0; i < data.length; ++i) data[i] = i;\n"
+        "  const encrypted = crypto.aesIgeEncrypt(data, key, iv);\n"
+        "  const decrypted = crypto.aesIgeDecrypt(encrypted, key, iv);\n"
+        "  const digest = Array.from(crypto.sha256(\"abc\")).join(\",\");\n"
+        "  const derived = await crypto.pbkdf2Sha512(\"password\", \"salt\", 1, 64);\n"
+        "  return { headers: { \"x-aes\": String(Array.from(decrypted).join(\",\") === Array.from(data).join(\",\")), \"x-sha\": digest, \"x-pbkdf\": String(derived.length) } };\n"
+        "}\n";
+    auto mgr = loadJsPlugin(f, "qjs-crypto", js, {"request_header_modify"}, 2000);
+    CHECK(mgr->hasPlugins());
+    auto state = std::make_shared<PluginRequestState>();
+    PluginRequestMeta meta;
+    meta.requestId = "crypto-1";
+    meta.model = "m";
+    meta.protocol = "openai_chat";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(!d.abort);
+    bool aesOk = false;
+    bool pbkdfOk = false;
+    bool shaOk = false;
+    for (const auto& op : d.headerOps) {
+      if (op.name == "x-aes" && op.value == "true") aesOk = true;
+      if (op.name == "x-pbkdf" && op.value == "64") pbkdfOk = true;
+      if (op.name == "x-sha" && op.value ==
+          "186,120,22,191,143,1,207,234,65,65,64,222,93,174,34,35,176,3,97,163,150,23,122,156,180,16,255,97,242,0,21,173") {
+        shaOk = true;
+      }
+    }
+    CHECK(aesOk);
+    CHECK(pbkdfOk);
+    CHECK(shaOk);
+    mgr->shutdown();
+  }
+
+  // 11. Checkin-demo example package loads and its task handler runs (fetch to a
   //     closed port fails retryably, so the outcome is ok=false retryable=true).
   {
     Fixture f;
@@ -1887,7 +1933,7 @@ void testQuickJsPlugins() {
     mgr.shutdown();
   }
 
-  // 11. Capability gating: a hook whose phase capability is not granted is skipped.
+  // 12. Capability gating: a hook whose phase capability is not granted is skipped.
   {
     Fixture f;
     const std::string js =
@@ -1903,7 +1949,7 @@ void testQuickJsPlugins() {
     mgr->shutdown();
   }
 
-  // 12. Secret references are opaque tokens: a hand-forged ref object cannot
+  // 13. Secret references are opaque tokens: a hand-forged ref object cannot
   //     resolve the task-provided provider key (or any secret).
   {
     Fixture f;
@@ -1938,7 +1984,7 @@ void testQuickJsPlugins() {
     mgr->shutdown();
   }
 
-  // 13. Admin allowlist is authoritative; manifest list cannot widen it and
+  // 14. Admin allowlist is authoritative; manifest list cannot widen it and
   //     private hosts are denied unless allow_private is granted by admin.
   {
     Fixture f;
@@ -1976,7 +2022,7 @@ void testQuickJsPlugins() {
     mgr->shutdown();
   }
 
-  // 14. Frontend assets: only files inside the declared assetsDir with admin
+  // 15. Frontend assets: only files inside the declared assetsDir with admin
   //     capability; package root files are never served.
   {
     Fixture f;
