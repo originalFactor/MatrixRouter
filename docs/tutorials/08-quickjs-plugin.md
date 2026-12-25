@@ -30,7 +30,7 @@
 
 ## 2. 配置账户签到/余额参数
 
-在供应商账户 `nonsecret_config` 写入（与旧 sidecar 兼容）：
+在供应商 `task_config` 写入（旧 `nonsecret_config` 作为兼容回退仍可读取）：
 
 ```json
 {

@@ -70,7 +70,7 @@ Features:
 - **Streaming** — Chat/Responses/Anthropic SSE plus Responses WebSocket (`/v1/responses`, multiplexed via `stream_id` lanes); egress always streams from upstream and non-streaming ingress aggregates IR events; bounded queues, byte/chunk caps and client-liveness cancellation.
 - **Prepaid wallet accounting** — integer micro-unit money, append-only ledger and idempotent terminal settlement.
 - **Persistent sessions and auto compaction** — stateful and stateless requests are both recorded; compaction is triggered solely by IR item count with a four-level fallback chain (Responses compaction trigger, `/responses/compact`, cross-provider summary model, local pack), persistent cache and manual compaction; session commit runs in a SQLite savepoint so it cannot lose billing.
-- **Provider key pool** — AES-256-GCM encrypted keys, health tracking, routing, cooldowns and pre-commit retries.
+- **Provider key pool** — layered config (global < templates < provider < key; templates hold common config while providers/keys override protocols, models, `base_urls` and auth style); `/v1/models` aggregates effective models; AES-256-GCM encrypted keys, health tracking, priority/direct-protocol/failure/weighted routing, cooldowns, 404/405 protocol-level isolation and bounded pre-commit retries.
 - **QuickJS plugins** — embedded quickjs-ng tier-2 plugin runtime (check-in example `plugins/examples/checkin-demo`) sharing the unified extension interface and capability grants with native ABI v1 plugins; the Node sidecar process was removed.
 - **Native plugins** — in-process C ABI v1 plugins with capability flags, allowlist/SHA-256 checks and synchronous hooks.
 - **SMTP and email registration** — libcurl (OpenSSL backend) asynchronous SMTP delivery queue, admin test-mail endpoint and open email-verification registration (disabled by default; domain allowlist, expiry and rate limits).
@@ -142,7 +142,7 @@ Extract the zip, set `MATRIXROUTER_ADMIN_PASSWORD`, then run:
 
 Open `http://127.0.0.1:8080/` for the homepage, or `http://127.0.0.1:8080/dashboard` and sign in as `admin`.
 
-1. Configure a provider template/account/key in **Providers & Keys**.
+1. Configure provider templates (common config), providers (template list/base URLs/protocols/models) and keys (optional per-key protocol/model/URL/auth overrides) in **Providers & Keys**.
 2. Add a price version in **Pricing** and (optionally) a routing policy in **Routing**.
 3. Create a user in **Users & Wallet**, accept the invite link, top up the wallet, and create a gateway API key; or configure SMTP and enable email-code self-registration in **Settings**.
 4. Call `/v1/chat/completions`, `/v1/responses` (including WebSocket Upgrade) or `/v1/messages`.
@@ -155,8 +155,8 @@ See [`docs/deployment.md`](docs/deployment.md) for configuration, master key rot
 ## Testing
 
 ```powershell
-ctest --test-dir build --output-on-failure     # backend unit/integration (1287 checks)
-node scripts\e2e_test.mjs                      # live e2e: protocols, SSE, WS, accounting, sessions, QuickJS/native plugins
+ctest --test-dir build --output-on-failure     # backend unit/integration tests
+node scripts\e2e_test.mjs                      # live e2e: protocols, SSE, WS, accounting, sessions, layered routing, QuickJS/native plugins
 ```
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>

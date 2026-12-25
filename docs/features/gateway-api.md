@@ -39,10 +39,12 @@
 请求在进入执行前经过三层检查，任一层不满足即返回协议化错误（通常 400）：
 
 1. **语义字段校验**：显式拒绝无法等价表达的参数（如 Chat `n>1`、Responses `background`、`conversation` 等），不会静默丢弃。完整拒绝规则见 `docs/protocol-matrix.md`。
-2. **模板能力位**（`provider_templates.capabilities_json`）：流式需 `streaming`，工具需 `tools`，`json_object` 需 `json_mode`，`json_schema` 需 `json_schema`，图片需 `vision`，reasoning 控制需 `reasoning`，Responses WS 上游需 `websocket`。路由阶段按能力过滤候选。
+2. **生效能力位**（全局 < 模板 < 供应商 < 密钥分层合并的 `capabilities`）：流式需 `streaming`（兼容旧键 `stream`），工具需 `tools`，`json_object` 需 `json_mode`，`json_schema` 需 `json_schema`，图片需 `vision`，reasoning 控制需 `reasoning`，Responses WS 上游需 `websocket`。路由阶段按能力与生效模型过滤候选。
 3. **协议表达能力**（`protocolSupportsRequirements`）：停止序列不能发往 Responses 上游；`json_object`、音频输入不能发往 Anthropic 上游；内置工具仅允许与客户端同协议上游。
 
-无可用候选返回 503 `no_candidate`。
+无可用候选时：存在 `active` 供应商则返回 400 `unsupported_capability`（能力/参数/模型过滤无匹配），否则返回 503 `no_candidate`。
+
+`GET /v1/models` 聚合所有 `active` 供应商下 `active` 密钥的生效模型列表（密钥 `models` 非空时覆盖供应商 `models`，包含可解析的别名），去重排序；空模型列表表示不限制路由但不额外枚举任意模型名。
 
 ## 5. 流式响应
 
@@ -65,13 +67,15 @@
 | HTTP | `code` | 触发 |
 |---|---|---|
 | 400 | `invalid_request` / `invalid_json` | 请求体非法或被拒绝的语义字段 |
+| 400 | `unsupported_capability` | 存在 active 供应商但没有匹配能力/参数/模型过滤的候选 |
 | 400 | `price_not_configured` | 模型没有生效的价格版本 |
+| 404 | `model_unavailable` | 上游返回 404 且无其他可用协议/候选 |
 | 401 | `invalid_api_key` | key 无效/停用/用户停用 |
 | 402 | `insufficient_balance` | 可用余额不足预留额 |
 | 403 | `user_disabled` | 用户已停用 |
 | 400 | `previous_response_not_found` | `previous_response_id` 无法解析（缺失或已过期） |
 | 429 | `rate_limit_exceeded` / `concurrency_limit_exceeded` | 超过用户每分钟配额或并发上限 |
-| 503 | `no_candidate` | 无可用候选（能力/冷却/无 key） |
+| 503 | `no_candidate` | 无可用候选（没有任何 active 供应商） |
 | 502/504 | 上游相关 | 候选耗尽，返回最后一个错误的协议化映射 |
 
 错误码全集见 `docs/state-machine.md`。失败 attempt 仍记录在 `request_attempts`。

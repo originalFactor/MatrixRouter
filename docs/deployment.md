@@ -60,12 +60,12 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 | 配置 | 默认 | 说明 |
 |---|---|---|
 | `listen` / `port` / `threads` | `127.0.0.1` / `8080` / `4` | Drogon 监听地址、端口、IO 线程数；环境变量 `MR_LISTEN`、`MR_PORT`、`MR_THREADS` 可覆盖 |
-| `database` | `data/matrixrouter.db` | SQLite 路径（`MR_DB` 可覆盖）；启动时自动执行内嵌迁移 |
+| `database` | `data/matrixrouter.db` | SQLite 路径（`MR_DB` 可覆盖）；启动时自动执行内嵌迁移，存在待执行迁移时会先在同目录自动备份为 `<db>.bak-<毫秒时间戳>-<随机hex>` |
 | `master_key_env` / `master_key_file` | `MATRIXROUTER_MASTER_KEY` / `data/master.key` | 主密钥来源：环境变量优先，其次文件，均不存在时自动生成密钥文件 |
 | `previous_master_keys` | `[]` | 密钥轮换期间保留的旧密钥（环境变量 `MATRIXROUTER_PREVIOUS_MASTER_KEYS`，逗号分隔） |
 | `ca_bundle_path` / `insecure_skip_tls_verify` | 空 / `false` | 上游 HTTPS CA 与校验开关（后者仅测试用）；Windows 未配置时自动载入系统 `ROOT`/`CA` 证书库 |
 | `log_level` | `info` | `trace|debug|info|warn|error|fatal` |
-| `gateway.*` | 见示例 | 请求体/缓冲/上游 chunk 上限、连接/TTFT/空闲/总超时、worker 线程、并发上限、默认重试次数、预留下限、key 冷却与失败阈值、WS 回退、SSE 队列上限 |
+| `gateway.*` | 见示例 | 请求体/缓冲/上游 chunk 上限、连接/TTFT/空闲/总超时、worker 线程、并发上限、默认重试次数与重试退避（`retry_backoff_ms` 默认 0、`retry_backoff_multiplier` 默认 2.0、`retry_max_backoff_ms` 默认 5000）、协议级故障隔离 TTL（`protocol_failure_ttl_seconds` 默认 60，404/405 仅隔离 `(key, protocol)`）、预留下限、key 冷却与失败阈值、WS 回退、SSE 队列上限 |
 | `session.*` | `enabled=true, ttl_hours=24, max_items=80, keep_recent_items=20` | 会话开关、TTL、清理周期；压缩仅按 IR item 数量触发，含四级降级链、摘要/compact 供应商选择、pack 上限、缓存 TTL、超时与最大轮数（详见 `docs/features/sessions.md`） |
 | `admin.*` | 见示例 | 管理会话 TTL、邀请 TTL、首次管理员用户名/密码环境变量名、登录与 API 限流 |
 | `accounting.catalog_url` | `https://pi.dev/api/models` | 价格目录来源；`POST /api/price-versions/sync-catalog` 从此 URL 拉取并按最长匹配去重写入价格版本 |
@@ -92,7 +92,7 @@ SMTP、开放注册与自动压缩配置保存在 SQLite `system_settings` 表�
   1. 生成新密钥：设置 `MATRIXROUTER_MASTER_KEY=<new-base64>`（或替换 `master.key`）。
   2. 把旧密钥放入 `previous_master_keys`（或 `MATRIXROUTER_PREVIOUS_MASTER_KEYS`），重启网关；旧密文仍可解密，新写入使用新密钥。
   3. 本版本没有在线批量重加密接口；要完成全量迁移，请在 **Providers & Keys** 重新录入密钥，随后从 `previous_master_keys` 移除旧密钥并重启。
-- **备份**：建议先停止网关（或使用 `sqlite3 data/matrixrouter.db ".backup backup.db"` 做一致性备份），同时备份数据库与主密钥（文件或环境变量值）。数据库中的供应商密钥密文离开主密钥不可用；审计、账务与 usage 记录不包含明文密钥。
+- **备份**：建议先停止网关（或使用 `sqlite3 data/matrixrouter.db ".backup backup.db"` 做一致性备份），同时备份数据库与主密钥（文件或环境变量值）。数据库中的供应商密钥密文离开主密钥不可用；审计、账务与 usage 记录不包含明文密钥。升级时若存在待执行迁移，网关会在同目录自动生成 `<database>.bak-<毫秒时间戳>-<随机hex>` 备份（内存库除外）。
 - **恢复**：停止网关，恢复数据库文件与对应主密钥（若使用环境变量则设置相同值），启动后检查 `/health` 与管理员登录。旧备份中的会话可能已过期，清理定时器会自动删除过期会话，不影响 billing/usage/audit。
 - **会话数据保留**：默认 24 小时 TTL；删除会话只删除 `sessions` 与 `session_messages`，不删除账务、usage 与审计记录。需要保留更久时调整 `session.ttl_hours` 并自行制定备份策略。
 
@@ -101,7 +101,7 @@ SMTP、开放注册与自动压缩配置保存在 SQLite `system_settings` 表�
 Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删除。签到/余额逻辑由 QuickJS 插件承载（示例 `plugins/examples/checkin-demo/`）。
 
 1. `plugins.enabled=true`，在 `plugins.allow[]` 加入目录 `plugins/examples/checkin-demo` 并授予能力（`outbound_fetch, persistent_kv, timers, provider_context, secrets, log, config_schema, route_register, frontend_assets` 等）。
-2. 供应商账户 `nonsecret_config.sidecar.checkin/balance` 配置保持兼容（URL/方法/headers/body/`response_path`/`scale`）。
+2. 供应商账户任务配置使用新字段 `task_config`（最新结构；旧 `nonsecret_config.sidecar.checkin/balance` 仍作为兼容回退读取）。
 3. 任务由网关内置调度器（每 5s）执行并写回 `provider_accounts` 余额/签到时间；任务记录在 `plugin_task`，通过 `/api/plugin-tasks` 查看。
 4. 旧表 `sidecar_tasks/sidecar_state` 保留只读不再写入，可按需 `DELETE FROM sidecar_tasks`。
 5. 旧配置文件中的 `sidecar` 段会被记为未知 key 警告并忽略，不阻断启动；请删除该段。
@@ -131,7 +131,7 @@ Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删�
 - 常见问题：
   - `price_not_configured`：未配置生效中的价格版本或模型不匹配 `model_pattern`。
   - `insufficient_balance`：钱包余额低于预留估算（`default_output_tokens` 与输出单价决定预留量），需在 **Users & Wallet** 充值。
-  - `unsupported_capability` / `unsupported_parameter`：跨协议不支持的字段或模板缺少对应能力位（如 `vision`、`json_schema`、`tools`），检查模板 `capabilities`。
+  - `unsupported_capability` / `unsupported_parameter`：跨协议不支持的字段或生效配置缺少对应能力位（如 `vision`、`json_schema`、`tools`），检查模板/供应商/密钥分层 `capabilities`。
   - 插件任务失败：查看 `/api/plugin-tasks` 的 `last_error` 与插件加载日志。
 
 ## 10. 配置版本与回滚

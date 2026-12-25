@@ -58,38 +58,49 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 
 ## 4. 供应商模板、账户与密钥
 
-**模板 `provider-templates`**：描述上游协议、地址、鉴权方式、模型映射与能力位。
+配置按 **全局 < 模板 < 供应商 < 密钥** 分层：对象递归深度合并，数组与标量整体替换；`base_urls`/`protocols`/`models`/`auth_style` 按各自继承链解析。完整规则见 `docs/features/providers.md`。
+
+**模板 `provider-templates`**：只保存公共配置（请求头、能力、模型映射、超时、重试、压缩）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET/POST | `/api/provider-templates` | 列表/创建，Body `{name, protocol, base_url, auth_style?, model_mapping?, capabilities?, nonsecret_headers?}` |
+| GET/POST | `/api/provider-templates` | 列表/创建，Body `{name, headers?\|nonsecret_headers?, capabilities?, model_mapping?, timeouts?, retry?, compaction?, config?}` |
 | GET/PATCH/DELETE | `/api/provider-templates/{id}` | 查看/更新/删除 |
 
-- `protocol`：`openai_chat`、`openai_responses`、`anthropic_messages`。
-- `auth_style`：`bearer`（默认）、`x-api-key` 风格等；`nonsecret_headers` 为 `{header: value}`。
-- `capabilities` 形如 `{"streaming":true,"tools":true,"json_mode":true,"json_schema":false,"reasoning":false,"vision":false,"websocket":false,"native_compaction":false,"max_context_tokens":128000,"models":["gpt-4o"]}`，缺省 `streaming/tools/json_mode=true`，其余 false。语义见 `docs/protocol-matrix.md`。
+- 新形态模板不再需要 `protocol`/`base_url`/`auth_style`；旧请求 Body 中仍可传入这些字段（以及旧 `capabilities.models`）用于双读兼容，响应中同名字段保留为只读兼容字段；运行时不再从模板差异字段选择协议/地址/鉴权。
+- `capabilities` 形如 `{"stream":true,"tools":true,"json_mode":true,"json_schema":false,"reasoning":false,"vision":false,"websocket":false,"native_compaction":false,"max_context_tokens":128000}`（`stream` 与 `streaming` 均可，`streaming` 为准）；缺省 `streaming/tools/json_mode=true`，其余 false。语义见 `docs/protocol-matrix.md`。模型列表不再放在模板能力中。
 - `model_mapping`：`{"client-model":"upstream-model"}`，未命中原样透传。
+- `timeouts`：`{connect_ms?, ttft_ms?, idle_ms?, total_ms?}`（非负整数，0 表示沿用上层）；`retry`：`{max_attempts?, backoff_ms?, backoff_multiplier?, max_backoff_ms?}`（`max_attempts` 1..20，倍率 1..10）；`compaction`：压缩覆盖项（`max_items`、`keep_recent_items`、`summary_model`、`summary_provider`、`cache_ttl_hours` 等，见 `docs/features/sessions.md`）。
+- 也可直接传 `config` 对象（上述键的集合），与单字段参数合并后保存。
 
-**账户 `provider-accounts`**：模板下的具体上游实例，带优先级/权重与状态。
+**账户 `provider-accounts`**：供应商层级，拥有有序模板列表、上游地址列表、默认协议/模型、任务配置与路由属性。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/provider-accounts?template_id=` | 账户列表（可带 `template_name`/`protocol`） |
-| POST | `/api/provider-accounts` | 创建，Body `{template_id, name, endpoint?, priority?, weight?, status?, nonsecret_config?}` |
-| GET/PATCH/DELETE | `/api/provider-accounts/{id}` | 查看/更新/删除 |
+| GET | `/api/provider-accounts?template_id=` | 账户列表（含 `template_ids`/`template_names`/`base_urls`/`protocols`/`models`/`task_config`/`config` 等） |
+| POST | `/api/provider-accounts` | 创建，新 Body `{name, template_ids?, base_urls, auth_style?, protocols?, models?, task_config?, config?, priority?, weight?, status?}`；兼容旧 Body `{template_id, name, endpoint?, priority?, weight?, status?, nonsecret_config?}` |
+| GET/PATCH/DELETE | `/api/provider-accounts/{id}` | 查看（含 `keys`、`templates`、`template`）/更新/删除 |
 | POST | `/api/provider-accounts/{id}/tasks` | 入队插件任务，Body `{type:"checkin"|"balance", plugin_id?, idempotency_key?}`；无可用插件返回 404 `plugin_task_unavailable` |
 
+- `template_ids` 按顺序深度合并（后者覆盖前者），可为空；`base_urls` 为有序回退地址列表（至少一项，如 `["https://api.example.com/v1","https://backup.example.com/v1"]`）；`auth_style` 为 `bearer`（默认）或 `x-api-key`。
+- `protocols` 为默认协议顺序（`chat`/`responses`/`messages`，兼容旧名 `openai_chat`/`openai_responses`/`anthropic_messages`），空数组时继承全局默认 `chat,responses,messages`。
+- `models` 为模型过滤数组：字符串或 `{"name":"alias","upstream":"upstream-model"}`；空数组表示不限制；非空时限制路由并参与 `/v1/models` 聚合（按生效密钥/供应商模型去重排序）。
+- `config` 为层级覆盖对象（`headers`/`capabilities`/`model_mapping`/`timeouts`/`retry`/`compaction`），深度合并到模板层之上。
+- `task_config` 用于插件（签到/余额）任务配置，形如 `{"sidecar":{"checkin":{"enabled":true,"interval_minutes":1440,"url":"https://...","method":"POST","headers":{},"body":{},"response_path":"data.checkin","scale":1}}}`（`balance` 同构，也兼容平铺 `task_config.checkin`；旧 `nonsecret_config` 作为兼容回退读取）。`enabled=true` 时由插件任务调度器按 `interval_minutes` 自动入队，否则仅能手动 `POST .../tasks`。字段见 `docs/features/plugins-quickjs.md`。
 - `priority` 缺省 100（数值越小优先级越高），`weight` 缺省 1，`status` 缺省 `active`（另有 `disabled`）。
-- `nonsecret_config` 用于插件（签到/余额）任务配置，形如 `{"sidecar":{"checkin":{"enabled":true,"interval_minutes":1440,"url":"https://...","method":"POST","headers":{},"body":{},"response_path":"data.checkin","scale":1}}}`（`balance` 同构，也兼容平铺 `nonsecret_config.checkin`）。`enabled=true` 时由插件任务调度器按 `interval_minutes` 自动入队，否则仅能手动 `POST .../tasks`。字段见 `docs/features/plugins-quickjs.md`。
+- 旧形态转换：`template_id` → `template_ids` 单项；`endpoint` → 单元素 `base_urls`（`endpoint` 优先于模板旧 `base_url`）；旧模板的 `protocol`/`base_url`/`auth_style`/`model_mapping`/`capabilities.models` 会复制到供应商字段。PATCH 使用旧 `template_id` 切换模板时同样转换差异字段与模型列表。
 
 **密钥 `provider-keys`**：明文仅在创建时提交，服务端以主密钥 AES-256-GCM 加密，界面仅显示短前缀。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET/POST | `/api/provider-accounts/{account_id}/keys` | 列出/创建密钥，Body `{secret, name?, weight?}` |
-| PATCH/DELETE | `/api/provider-keys/{key_id}` | 更新 `{status?, weight?}`/删除 |
+| GET/POST | `/api/provider-accounts/{account_id}/keys` | 列出（含每 key `protocols`/`models`/`base_url`/`auth_style`/`config`/`protocol_health`）/创建，Body `{secret, name?, weight?, protocols?, models?, base_url?, auth_style?, config?}` |
+| PATCH/DELETE | `/api/provider-keys/{key_id}` | 更新 `{name?, status?, weight?, protocols?, models?, base_url?, auth_style?, config?}`/删除 |
 
-密钥 `status`：`active`、`cooldown`、`invalid`、`disabled`。
+- 密钥覆盖字段：`protocols`（空数组继承供应商默认顺序）、`models`（空数组继承供应商列表，非空时完全覆盖）、`base_url`（空/null 继承供应商 `base_urls`）、`auth_style`（空/null 继承供应商）、`config`（深度合并到供应商生效配置之上）。
+- PATCH 传入 `base_url: null` 或 `auth_style: null` 清除覆盖；未提供的字段保持不变。
+- 密钥覆盖的模型过滤在路由阶段强制执行；`/v1/models` 仅聚合生效模型的并集。
+- 密钥 `status`：`active`、`cooldown`、`invalid`、`disabled`。`protocol_health` 为当前 TTL 内不可用的协议映射 `{protocol: unavailable_until}`（404/405 协议级故障隔离，不表示密钥失效）。
 
 ## 5. 路由策略
 
@@ -98,13 +109,13 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | GET/POST | `/api/routing-policies` | 列表/创建，Body `{name, scope?, user_id?, model_pattern?, strategy?, max_attempts?, config?, enabled?}` |
 | GET/PATCH/DELETE | `/api/routing-policies/{id}` | 查看/更新/删除 |
 
-- `scope`：`global`（默认）或 `user`（指定 `user_id`，作用域最具体优先）。
-- `model_pattern`：模型匹配（`*` 通配），缺省 `*`。
-- `strategy`：`priority_weighted`（默认，按账户优先级与权重选候选）。
-- `max_attempts`：单请求最大上游尝试次数（缺省取 `gateway.default_max_attempts`，默认 3）。
-- `config`：策略扩展 JSON（如候选过滤开关、重试参数），随策略保存并在路由时读取。
+- `scope`：`global`、`user`、`model` 或 `user_model`（作用域优先级 `user_model` > `user` > `model` > `global`）。
+- `model_pattern`：模型匹配（`*` 通配；`model`/`user_model` 作用域生效），缺省 `*`。
+- `strategy`：`priority_weighted`（默认；按优先级、直连协议偏好、连续失败次数与 `account.weight × key.weight` 加权随机选择候选）。
+- `max_attempts`：单请求最大上游尝试次数（缺省取 `gateway.default_max_attempts`，默认 3；无显式策略时可由生效模板 `retry.max_attempts` 覆盖）。
+- `config`：策略扩展 JSON（如 `allowed_protocols`、`allowed_accounts`、`exclude_accounts`），随策略保存并在路由时读取。
 
-候选选择顺序：作用域最具体的策略 → 能力/模型过滤 → 账户优先级 → 同优先级权重随机 → key 池（active、未冷却）内权重随机。规则细节见 `docs/features/routing.md`。
+候选选择顺序：作用域最具体的策略 → 能力/模型过滤 → 供应商优先级升序 → 同优先级直连协议优先 → 连续失败次数更少优先 → 同组内按 `account.weight × key.weight` 加权随机。具体规则见 `docs/features/routing.md`。
 
 ## 6. 计费定价
 

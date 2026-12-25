@@ -9,7 +9,7 @@
 | [`protocol.md`](protocol.md) | 统一 IR、三协议入口/出口、跨协议转换、Responses WebSocket |
 | [`routing.md`](routing.md) | 候选选择、重试与提交边界、冷却与失效、并发与限流 |
 | [`billing.md`](billing.md) | 预付钱包、只追加账本、预留/结算、usage 来源、价格版本 |
-| [`providers.md`](providers.md) | 供应商模板/账户/密钥池、加密存储、能力位、上游传输 |
+| [`providers.md`](providers.md) | 分层供应商配置（全局 < 模板 < 供应商 < 密钥）、模板/供应商/密钥字段、模型聚合、加密存储、健康追踪、迁移与上游传输 |
 | [`sessions.md`](sessions.md) | 会话续接、压缩规则、TTL 与删除、`previous_response_id` |
 | [`plugins-quickjs.md`](plugins-quickjs.md) | QuickJS 插件运行时、包格式、能力清单、JS 宿主 API、线程模型与签到示例（取代原 sidecar） |
 | [`plugins.md`](plugins.md) | 原生 C ABI v1 插件：能力位、加载校验、钩子、fail 策略 |

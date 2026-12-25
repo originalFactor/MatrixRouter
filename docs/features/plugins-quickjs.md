@@ -105,14 +105,15 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
   - `balance_micros = Math.round(numeric * scale)`；`currency = parsed.currency || parsed.balance_currency || config.currency`；
   - 签到成功 `checked_in=true`；返回 `{ok, retryable, httpStatus, result, error}`；
   - 路由 `GET /p-checkin-demo/api/last-checkin` 读取 `kv` 中最近结果；`web/index.html` 作为 iframe 前端入口。
-- 宿主调度器 `runPluginTaskScheduler`（`backend/src/plugins/scheduler.cpp`）每 5s 领取到期 `plugin_task`，在插件 JS 线程执行 `onPluginTask`，成功后把 `balance_micros/currency/checked_in` 写回 `provider_accounts`（`balance_micros/balance_currency/last_checkin_at/last_balance_at`）；可重试失败按 `min(300, 5*attempts²)` 秒退避（最多 `plugins.max_task_attempts`，默认 5）；同时扫描 `nonsecret_config.sidecar.<type>`（或 `nonsecret_config.<type>`）中 `enabled` 的配置按 `interval_minutes` 分桶去重入队（替代原 sidecar 调度）。
+- 宿主调度器 `runPluginTaskScheduler`（`backend/src/plugins/scheduler.cpp`）每 5s 领取到期 `plugin_task`，在插件 JS 线程执行 `onPluginTask`，成功后把 `balance_micros/currency/checked_in` 写回 `provider_accounts`（`balance_micros/balance_currency/last_checkin_at/last_balance_at`）；可重试失败按 `min(300, 5*attempts²)` 秒退避（最多 `plugins.max_task_attempts`，默认 5）；同时扫描 `task_config.sidecar.<type>`（或 `task_config.<type>`，旧 `nonsecret_config` 作为兼容回退）中 `enabled` 的配置按 `interval_minutes` 分桶去重入队（替代原 sidecar 调度）。
+- 任务快照字段：`task_type`、`account_id`、`provider_id`、`key_id`、`provider_key_id`、`auth_style`、`template_protocol`、`template_base_url`、`inbound_protocol`、`outbound_protocol`、`url`、`method`、`headers`、`body`、`response_path`、`scale`、`currency`。其中 `template_protocol`/`template_base_url` 保留旧字段名但值为分层生效配置的实际出站协议与基地址（URL 经脱敏）；`provider_id` 为供应商账户 id，`key_id`/`provider_key_id` 为选中的密钥 id（不透明），`inbound_protocol`/`outbound_protocol` 均为生效协议。快照在入库/下发前深度脱敏，不含任何密钥明文（鉴权通过宿主注入的 `task.auth_value` 句柄完成）。
 
 **迁移步骤**（从旧 sidecar 升级）：
 
 1. 删除 sidecar 进程与 systemd/supervisor 单元，删除 `MATRIXROUTER_SIDECAR_TOKEN` 等环境变量。
 2. 从配置文件中删除 `sidecar` 段（旧段会被记为未知 key 警告并忽略，不阻断启动）。
 3. 在 `plugins.enabled=true` 下把 `plugins/examples/checkin-demo` 目录加入 `plugins.allow[]`，授予所需能力。
-4. 保留供应商账户 `nonsecret_config.sidecar.checkin/balance` 配置（兼容原结构）。
+4. 供应商账户任务配置建议使用新字段 `task_config`（旧 `nonsecret_config.sidecar.checkin/balance` 仍兼容回退读取）。
 5. 旧表 `sidecar_tasks/sidecar_state` 不再写入；确认无需历史后可 `DELETE FROM sidecar_tasks`。
 6. 管理后台 **Sidecar** 页面移除，任务改在 **Plugins** 页面查看/取消（`/api/plugin-tasks`）。
 

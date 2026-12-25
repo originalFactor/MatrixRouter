@@ -16,44 +16,49 @@ AUTH="Authorization: Bearer $TOKEN"
 
 ## 2. 创建供应商模板
 
-以 OpenAI Chat 上游为例：
+模板只保存公共配置（请求头、能力、模型映射、超时、重试、压缩）。以 OpenAI 上游为例：
 
 ```bash
 curl -s $BASE/api/provider-templates -H "$AUTH" -H 'Content-Type: application/json' -d '{
-  "name": "OpenAI Chat",
-  "protocol": "openai_chat",
-  "base_url": "https://api.openai.com",
-  "auth_style": "bearer",
+  "name": "OpenAI common",
   "model_mapping": {"gpt-4o": "gpt-4o-2024-08-06"},
   "capabilities": {
     "streaming": true, "tools": true, "json_mode": true,
     "json_schema": true, "reasoning": false, "vision": false,
     "max_context_tokens": 128000
-  }
+  },
+  "timeouts": {"connect_ms": 5000},
+  "retry": {"backoff_ms": 100, "backoff_multiplier": 2.0, "max_backoff_ms": 2000}
 }'
 ```
 
-记录返回的 `id`。`capabilities` 缺省为 `streaming/tools/json_mode=true`，其余 false；能力位决定路由阶段会过滤哪些候选，语义见 [`docs/features/providers.md`](../features/providers.md)。
+记录返回的 `id`。`capabilities` 缺省为 `streaming/tools/json_mode=true`，其余 false；能力位与超时/重试/压缩按「全局 < 模板 < 供应商 < 密钥」深度合并，详见 [`docs/features/providers.md`](../features/providers.md)。
 
-Anthropic 上游模板示例：`protocol: "anthropic_messages"`、`base_url: "https://api.anthropic.com"`、`auth_style: "x-api-key"`。
+## 3. 创建供应商并录入密钥
 
-## 3. 创建账户并录入密钥
+协议、基地址、鉴权方式与模型都在供应商层级配置（可同时引用多个模板并覆盖配置）：
 
 ```bash
 TPL_ID=<上一步返回的模板 id>
 
 curl -s $BASE/api/provider-accounts -H "$AUTH" -H 'Content-Type: application/json' -d '{
-  "template_id": "'$TPL_ID'",
   "name": "openai-main",
+  "template_ids": ["'$TPL_ID'"],
+  "base_urls": ["https://api.openai.com/v1"],
+  "auth_style": "bearer",
+  "protocols": ["chat", "responses"],
+  "models": ["gpt-4o", "gpt-4o-mini"],
   "priority": 100,
   "weight": 1
 }'
 ```
 
-记录账户 `id`，然后录入密钥（明文仅提交一次，响应只返回前缀）：
+Anthropic 供应商示例：`base_urls: ["https://api.anthropic.com/v1"]`、`auth_style: "x-api-key"`、`protocols: ["messages"]`、`models: ["claude-sonnet-4"]`。`models` 支持字符串或 `{"name":"alias","upstream":"upstream-model"}`，空数组表示不限制；`base_urls` 按顺序回退。旧形态 `template_id`/`endpoint` 仍被管理 API 兼容转换为新字段。
+
+记录供应商 `id`，然后录入密钥（明文仅提交一次，响应只返回前缀）；密钥可覆盖 `protocols`/`models`/`base_url`/`auth_style`/`config`，留空继承供应商：
 
 ```bash
-ACC_ID=<账户 id>
+ACC_ID=<供应商 id>
 
 curl -s $BASE/api/provider-accounts/$ACC_ID/keys -H "$AUTH" -H 'Content-Type: application/json' -d '{
   "secret": "sk-proj-...",
@@ -62,7 +67,7 @@ curl -s $BASE/api/provider-accounts/$ACC_ID/keys -H "$AUTH" -H 'Content-Type: ap
 }'
 ```
 
-密钥以主密钥 AES-256-GCM 加密存储，状态初始 `active`。轮换与多 key 见 [`docs/features/providers.md`](../features/providers.md)。
+密钥以主密钥 AES-256-GCM 加密存储，状态初始 `active`。轮换、多 key 与按密钥协议/模型覆盖见 [`docs/features/providers.md`](../features/providers.md)。
 
 ## 4. 创建价格版本
 

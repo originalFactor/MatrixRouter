@@ -21,7 +21,7 @@
 - `countContextItems` 对发往上游的 IR input item 逐项计数：message、reasoning、function_call、function_call_output、builtin tool call/output、compaction、unknown 均计为 1 条，与字节大小、角色、类型无关；instructions 与工具定义不计入 input item。
 - 仅当 `item_count > max_items` 时触发压缩；保留末尾 `keep_recent_items` 条不压缩，其余前缀按滑动窗口重建为 1 条压缩 item。
 - 切割边界不会拆散工具调用/结果对（`function_call` ↔ `function_call_output`、内建工具调用 ↔ 输出）；若边界落在配对中间会向更晚位置扩展。
-- 配置优先级：全局 `session.*` < 模板能力 `capabilities.compaction`（或 `capabilities.max_items` / `capabilities.compaction_max_items`）< 账号 `nonsecret_config.compaction`（或 `nonsecret_config.max_items` / `nonsecret_config.compaction_max_items`）。
+- 配置优先级：全局 `session.*` 与运行时 `/api/compaction-config` < 模板 `config.compaction`（兼容旧 `capabilities.compaction` / `capabilities.max_items` / `capabilities.compaction_max_items`）< 供应商 `config.compaction` < 密钥 `config.compaction`（同一层对象内单字段覆盖，未提供字段沿用上层）。
 - 旧配置键 `session.compaction_threshold_tokens`、`session.keep_recent_tokens`、`session.summary_snippet_chars` 已移除：加载时忽略并在启动日志输出警告（`config.deprecated_keys`），不再影响压缩行为。
 
 ## 3. 四级压缩链
@@ -29,11 +29,11 @@
 每轮压缩按固定顺序尝试，每一级都可独立开关；前一级失败（网络失败、非 2xx、响应无法解析、空内容等）自动降级到下一级：
 
 1. **a. Responses 原生 compaction trigger**
-   - 仅当当前上游协议为 `openai_responses` 且模板 capability `native_compaction: true` 时启用；非 Responses 或未声明该能力时跳过 a/b 两级。
+   - 仅当当前上游协议为 `openai_responses` 且生效配置 capability `native_compaction: true` 时启用；非 Responses 或未声明该能力时跳过 a/b 两级。
    - 向当前 Responses 上游发送独立的非流式 `/responses` 辅助请求，在待压缩 segment 末尾追加 `{"type":"compaction_trigger"}`，要求响应 `output` 中包含 `type=compaction` item，并保留其 `id` / `encrypted_content`。
    - 生成的 compaction item 在 Responses 上游编码时原样保留；跨协议（Chat/Anthropic）或需要文本摘要时，将 compaction item 降级为摘要文本 item。
 2. **b. `/responses/compact` 端点**
-   - 仅在 Responses 上游且模板声明 `native_compaction: true` 时启用；请求路径由 `compact_endpoint_path` 配置（默认 `/responses/compact`，自动处理 base 以 `/v1` 结尾与路径重复拼接）。
+   - 仅在 Responses 上游且生效配置声明 `native_compaction: true` 时启用；请求路径由 `compact_endpoint_path` 配置（默认 `/responses/compact`，自动处理 base 以 `/v1` 结尾与路径重复拼接）。
    - 请求使用 Responses 格式（不带 trigger），响应 `output` 解析为 compaction item 或文本摘要。
    - `compact_endpoint_provider` 可独立于当前请求供应商指定账号 ID、模板 ID/名称（或 `account:` / `template:` 前缀）；留空则跟随当前请求供应商。
 3. **c. Summary 摘要模型**
