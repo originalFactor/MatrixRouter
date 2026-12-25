@@ -1,11 +1,30 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
-import { api, parseJsonText } from "../api";
+import { api } from "../api";
 import type { ProviderTemplate } from "../types/api";
 import { t } from "../i18n";
 import { toast } from "../store";
 import { confirmDialog } from "../lib/confirm";
+import {
+  capabilitiesCodec,
+  cloneJson,
+  createJsonField,
+  firstError,
+  headersCodec,
+  headerNameError,
+  headerValueError,
+  modelMappingCodec,
+  nonEmptyStringError,
+  retryCodec,
+  timeoutsCodec,
+  type CapabilitiesForm,
+  type JsonFieldController,
+  type JsonObject,
+  type KeyValueState,
+  type RetryForm,
+  type TimeoutsForm,
+} from "../lib/jsonForms";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -26,48 +45,48 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Textarea } from "@/components/ui/textarea";
+import AdvancedJsonField from "../components/AdvancedJsonField.vue";
+import CapabilitiesFields from "../components/CapabilitiesFields.vue";
+import KeyValueEditor from "../components/KeyValueEditor.vue";
+import RetryFields from "../components/RetryFields.vue";
 import StatusBadge from "../components/StatusBadge.vue";
+import TimeoutsFields from "../components/TimeoutsFields.vue";
 
 interface TemplateForm {
   id: string;
   name: string;
-  model_mapping: string;
-  capabilities: string;
-  nonsecret_headers: string;
-  timeouts: string;
-  retry: string;
+  capabilities: JsonFieldController<CapabilitiesForm, JsonObject>;
+  model_mapping: JsonFieldController<KeyValueState, JsonObject>;
+  nonsecret_headers: JsonFieldController<KeyValueState, JsonObject>;
+  timeouts: JsonFieldController<TimeoutsForm, JsonObject>;
+  retry: JsonFieldController<RetryForm, JsonObject>;
   compaction_max_items: string | number;
   compaction_keep_recent: string | number;
   compaction_summary_model: string;
   compaction_cache_ttl_hours: string | number;
+  compaction_unknown: JsonObject;
 }
-
-const DEFAULT_CAPABILITIES = '{"stream":true,"tools":true,"vision":false}';
 
 function blankForm(): TemplateForm {
   return {
     id: "",
     name: "",
-    model_mapping: "{}",
-    capabilities: DEFAULT_CAPABILITIES,
-    nonsecret_headers: "{}",
-    timeouts: "{}",
-    retry: "{}",
+    capabilities: createJsonField(capabilitiesCodec, {}),
+    model_mapping: createJsonField(modelMappingCodec, {}),
+    nonsecret_headers: createJsonField(headersCodec, {}),
+    timeouts: createJsonField(timeoutsCodec, {}),
+    retry: createJsonField(retryCodec, {}),
     compaction_max_items: "",
     compaction_keep_recent: "",
     compaction_summary_model: "",
     compaction_cache_ttl_hours: "",
+    compaction_unknown: {},
   };
 }
 
 const templates = ref<ProviderTemplate[]>([]);
 const busy = ref(false);
 const tplForm = reactive<TemplateForm>(blankForm());
-
-function jsonText(value: unknown): string {
-  return JSON.stringify(value && typeof value === "object" ? value : {}, null, 2);
-}
 
 function summaryText(value: unknown): string {
   if (!value || typeof value !== "object" || Array.isArray(value)) return "-";
@@ -102,50 +121,89 @@ function resetTemplateForm(): void {
 function editTemplate(tpl: ProviderTemplate): void {
   const compaction = (tpl.compaction || {}) as Record<string, unknown>;
   const asText = (v: unknown): string => (v === null || v === undefined ? "" : String(v));
+  const {
+    max_items,
+    keep_recent_items,
+    summary_model,
+    cache_ttl_hours,
+    ...unknownCompaction
+  } = compaction;
   Object.assign(tplForm, {
     id: tpl.id,
     name: tpl.name,
-    model_mapping: jsonText(tpl.model_mapping),
-    capabilities: jsonText(tpl.capabilities),
-    nonsecret_headers: jsonText(tpl.nonsecret_headers || tpl.headers),
-    timeouts: jsonText(tpl.timeouts),
-    retry: jsonText(tpl.retry),
-    compaction_max_items: asText(compaction.max_items),
-    compaction_keep_recent: asText(compaction.keep_recent_items),
-    compaction_summary_model: asText(compaction.summary_model),
-    compaction_cache_ttl_hours: asText(compaction.cache_ttl_hours),
+    compaction_max_items: asText(max_items),
+    compaction_keep_recent: asText(keep_recent_items),
+    compaction_summary_model: asText(summary_model),
+    compaction_cache_ttl_hours: asText(cache_ttl_hours),
+    compaction_unknown: cloneJson(unknownCompaction),
   });
+  tplForm.capabilities.load(tpl.capabilities || {});
+  tplForm.model_mapping.load(tpl.model_mapping || {});
+  tplForm.nonsecret_headers.load(tpl.nonsecret_headers || tpl.headers || {});
+  tplForm.timeouts.load(tpl.timeouts || {});
+  tplForm.retry.load(tpl.retry || {});
+}
+
+function buildCompaction(): JsonObject {
+  const compaction: JsonObject = cloneJson(tplForm.compaction_unknown || {});
+  const maxItems = optionalInt(
+    tplForm.compaction_max_items,
+    t("providers.compactionMaxItems"),
+  );
+  if (maxItems !== undefined) {
+    if (maxItems < 2) throw new Error(t("forms.integerMin", { min: 2 }));
+    compaction.max_items = maxItems;
+  }
+  const keepRecent = optionalInt(
+    tplForm.compaction_keep_recent,
+    t("providers.compactionKeepRecent"),
+  );
+  if (keepRecent !== undefined) {
+    if (keepRecent < 0) throw new Error(t("forms.integerMin", { min: 0 }));
+    compaction.keep_recent_items = keepRecent;
+  }
+  if (
+    maxItems !== undefined &&
+    keepRecent !== undefined &&
+    keepRecent >= maxItems
+  ) {
+    throw new Error(t("forms.compactionKeepLess"));
+  }
+  const summaryModel = String(tplForm.compaction_summary_model ?? "").trim();
+  if (summaryModel) compaction.summary_model = summaryModel;
+  const cacheTtl = optionalInt(
+    tplForm.compaction_cache_ttl_hours,
+    t("providers.compactionCacheTtlHours"),
+  );
+  if (cacheTtl !== undefined) {
+    if (cacheTtl < 1) throw new Error(t("forms.integerMin", { min: 1 }));
+    compaction.cache_ttl_hours = cacheTtl;
+  }
+  return compaction;
 }
 
 async function saveTemplate(): Promise<void> {
+  const fieldError = firstError([
+    tplForm.capabilities.validate(),
+    tplForm.model_mapping.validate(),
+    tplForm.nonsecret_headers.validate(),
+    tplForm.timeouts.validate(),
+    tplForm.retry.validate(),
+  ]);
+  if (fieldError) {
+    toast(fieldError, "error");
+    return;
+  }
   busy.value = true;
   try {
-    const compaction: Record<string, unknown> = {};
-    const maxItems = optionalInt(
-      tplForm.compaction_max_items,
-      t("providers.compactionMaxItems"),
-    );
-    if (maxItems !== undefined) compaction.max_items = maxItems;
-    const keepRecent = optionalInt(
-      tplForm.compaction_keep_recent,
-      t("providers.compactionKeepRecent"),
-    );
-    if (keepRecent !== undefined) compaction.keep_recent_items = keepRecent;
-    const summaryModel = String(tplForm.compaction_summary_model ?? "").trim();
-    if (summaryModel) compaction.summary_model = summaryModel;
-    const cacheTtl = optionalInt(
-      tplForm.compaction_cache_ttl_hours,
-      t("providers.compactionCacheTtlHours"),
-    );
-    if (cacheTtl !== undefined) compaction.cache_ttl_hours = cacheTtl;
-
+    const compaction = buildCompaction();
     const body = {
       name: tplForm.name.trim(),
-      model_mapping: parseJsonText(tplForm.model_mapping, {}),
-      capabilities: parseJsonText(tplForm.capabilities, {}),
-      nonsecret_headers: parseJsonText(tplForm.nonsecret_headers, {}),
-      timeouts: parseJsonText(tplForm.timeouts, {}),
-      retry: parseJsonText(tplForm.retry, {}),
+      model_mapping: tplForm.model_mapping.serialize(),
+      capabilities: tplForm.capabilities.serialize(),
+      nonsecret_headers: tplForm.nonsecret_headers.serialize(),
+      timeouts: tplForm.timeouts.serialize(),
+      retry: tplForm.retry.serialize(),
       compaction,
     };
     if (!body.name) throw new Error(t("providers.templateRequired"));
@@ -278,50 +336,83 @@ onMounted(load);
                 required
               />
             </div>
-            <div class="grid gap-2">
-              <Label for="tpl-capabilities">{{ t("providers.capabilitiesLabel") }}</Label>
-              <Textarea
-                id="tpl-capabilities"
-                v-model="tplForm.capabilities"
-                rows="3"
-                class="font-mono text-xs"
-              />
+          </div>
+
+          <div class="grid gap-4 xl:grid-cols-2">
+            <div class="rounded-lg border p-3 xl:col-span-2">
+              <AdvancedJsonField
+                :controller="tplForm.capabilities"
+                :label="t('providers.capabilitiesLabel')"
+                :hint="t('providers.capabilitiesHint')"
+                :rows="10"
+              >
+                <CapabilitiesFields
+                  :form="tplForm.capabilities.form"
+                  id-prefix="tpl-capabilities"
+                />
+              </AdvancedJsonField>
             </div>
-            <div class="grid gap-2">
-              <Label for="tpl-model-mapping">{{ t("providers.modelMapping") }}</Label>
-              <Textarea
-                id="tpl-model-mapping"
-                v-model="tplForm.model_mapping"
-                rows="3"
-                class="font-mono text-xs"
-              />
+
+            <div class="rounded-lg border p-3">
+              <AdvancedJsonField
+                :controller="tplForm.model_mapping"
+                :label="t('providers.modelMapping')"
+                :hint="t('providers.modelMappingHint')"
+                :rows="6"
+              >
+                <KeyValueEditor
+                  v-model="tplForm.model_mapping.form.rows"
+                  string-only
+                  require-value
+                  :key-label="t('providers.modelMappingKey')"
+                  :value-label="t('providers.modelMappingValue')"
+                  :key-placeholder="t('providers.modelMappingKeyPlaceholder')"
+                  :value-placeholder="t('providers.modelMappingValuePlaceholder')"
+                  :validate-value="nonEmptyStringError"
+                />
+              </AdvancedJsonField>
             </div>
-            <div class="grid gap-2">
-              <Label for="tpl-headers">{{ t("providers.nonsecretHeaders") }}</Label>
-              <Textarea
-                id="tpl-headers"
-                v-model="tplForm.nonsecret_headers"
-                rows="3"
-                class="font-mono text-xs"
-              />
+
+            <div class="rounded-lg border p-3">
+              <AdvancedJsonField
+                :controller="tplForm.nonsecret_headers"
+                :label="t('providers.nonsecretHeaders')"
+                :hint="t('providers.nonsecretHeadersHint')"
+                :rows="6"
+              >
+                <KeyValueEditor
+                  v-model="tplForm.nonsecret_headers.form.rows"
+                  string-only
+                  :key-label="t('forms.key')"
+                  :value-label="t('forms.value')"
+                  :key-placeholder="t('providers.headerNamePlaceholder')"
+                  :value-placeholder="t('providers.headerValuePlaceholder')"
+                  :validate-key="headerNameError"
+                  :validate-value="headerValueError"
+                />
+              </AdvancedJsonField>
             </div>
-            <div class="grid gap-2">
-              <Label for="tpl-timeouts">{{ t("providers.timeoutsLabel") }}</Label>
-              <Textarea
-                id="tpl-timeouts"
-                v-model="tplForm.timeouts"
-                rows="3"
-                class="font-mono text-xs"
-              />
+
+            <div class="rounded-lg border p-3">
+              <AdvancedJsonField
+                :controller="tplForm.timeouts"
+                :label="t('providers.timeoutsLabel')"
+                :hint="t('providers.timeoutsHint')"
+                :rows="6"
+              >
+                <TimeoutsFields :form="tplForm.timeouts.form" id-prefix="tpl-timeouts" />
+              </AdvancedJsonField>
             </div>
-            <div class="grid gap-2">
-              <Label for="tpl-retry">{{ t("providers.retryLabel") }}</Label>
-              <Textarea
-                id="tpl-retry"
-                v-model="tplForm.retry"
-                rows="3"
-                class="font-mono text-xs"
-              />
+
+            <div class="rounded-lg border p-3">
+              <AdvancedJsonField
+                :controller="tplForm.retry"
+                :label="t('providers.retryLabel')"
+                :hint="t('providers.retryHint')"
+                :rows="6"
+              >
+                <RetryFields :form="tplForm.retry.form" id-prefix="tpl-retry" />
+              </AdvancedJsonField>
             </div>
           </div>
 
@@ -376,6 +467,16 @@ onMounted(load);
                 />
               </div>
             </div>
+            <p
+              v-if="Object.keys(tplForm.compaction_unknown).length"
+              class="text-xs text-muted-foreground"
+            >
+              {{
+                t("forms.preservedUnknown", {
+                  count: Object.keys(tplForm.compaction_unknown).length,
+                })
+              }}
+            </p>
           </div>
 
           <div class="flex flex-wrap gap-2">

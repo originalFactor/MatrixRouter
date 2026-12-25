@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
+import AdvancedJsonField from "../components/AdvancedJsonField.vue";
 import TagListEditor from "../components/TagListEditor.vue";
 import KeyValueEditor from "../components/KeyValueEditor.vue";
 import ModelListEditor from "../components/ModelListEditor.vue";
 import {
+  capabilitiesCodec,
+  createJsonField,
   headerNameError,
   headerValueError,
   keyValueFromJson,
@@ -151,6 +154,48 @@ describe("KeyValueEditor", () => {
     const emitted = wrapper.emitted("update:modelValue")!.at(-1)![0] as KeyValueRow[];
     expect(emitted[0].type).toBe("string");
     expect(emitted[1].type).toBe("boolean");
+  });
+});
+
+describe("AdvancedJsonField", () => {
+  it("syncs form <-> JSON and blocks invalid JSON until fixed", async () => {
+    const controller = createJsonField(capabilitiesCodec, {
+      stream: false,
+      tools: false,
+      extra: 1,
+    });
+    const wrapper = mount(AdvancedJsonField, {
+      props: { controller, label: "Capabilities" },
+      slots: {
+        default: "<div class='form-slot'>form fields</div>",
+      },
+    });
+    expect(wrapper.find(".form-slot").exists()).toBe(true);
+    expect(wrapper.find("textarea").exists()).toBe(false);
+
+    const toggle = wrapper.find("button");
+    await toggle.trigger("click");
+    expect(wrapper.find(".form-slot").exists()).toBe(false);
+    const textarea = wrapper.find("textarea");
+    expect(JSON.parse((textarea.element as HTMLTextAreaElement).value)).toEqual({
+      streaming: false,
+      tools: false,
+      extra: 1,
+    });
+
+    await textarea.setValue("{broken");
+    await toggle.trigger("click");
+    expect(wrapper.find("textarea").exists()).toBe(true);
+    expect(textarea.attributes("aria-invalid")).toBe("true");
+    expect(controller.mode).toBe("json");
+    expect(wrapper.text()).toContain("Invalid JSON");
+
+    await textarea.setValue(JSON.stringify({ vision: true, custom: 2 }));
+    await toggle.trigger("click");
+    expect(wrapper.find(".form-slot").exists()).toBe(true);
+    expect(controller.mode).toBe("form");
+    expect(controller.form.vision).toBe(true);
+    expect(controller.serialize()).toEqual({ vision: true, custom: 2 });
   });
 });
 
