@@ -145,7 +145,7 @@ Open `http://127.0.0.1:8080/` for the homepage, or `http://127.0.0.1:8080/dashbo
 
 1. Configure shared headers, timeouts, retries and all context compaction settings in **Templates**. In **Providers**, enter base URLs and add keys with their protocols and authentication. List upstream IDs in the model list. For mappings, **Replace** hides the upstream name in `/v1/models` and **Alias** lists both names.
 2. Add a price version in **Pricing** and (optionally) a routing policy in **Routing**.
-3. Create a user in **Users & Wallet**, accept the invite link, top up the wallet, and create a gateway API key; or configure SMTP and enable email-code self-registration in **Settings**.
+3. Create a user in **Users & Wallet** and copy the invite link, then top up the wallet. The invited user activates the account and creates the gateway API key in **My Account**; or configure SMTP and enable email-code self-registration in **Settings**.
 4. Call `/v1/chat/completions`, `/v1/responses` (including WebSocket Upgrade) or `/v1/messages`.
 
 See [`docs/deployment.md`](docs/deployment.md) for configuration, master key rotation, backup/restore, plugin operations.

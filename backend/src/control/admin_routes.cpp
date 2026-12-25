@@ -980,11 +980,6 @@ void registerAdminUserRoutes() {
         Json::Value out(Json::objectValue);
         out["user"] = userToJson(*user);
         out["wallet"] = walletJson(state.accounting->getWallet(userId));
-        Json::Value keys(Json::arrayValue);
-        for (const auto& c : state.identity->listCredentials(userId)) {
-          keys.append(credentialJson(c));
-        }
-        out["api_keys"] = keys;
         if (auto q = state.providers->getQuotaPolicyForUser(userId)) {
           out["quota"] = quotaPolicyToJson(*q);
         } else {
@@ -1036,6 +1031,11 @@ void registerAdminUserRoutes() {
           auto user = state.identity->findUserById(userId);
           if (!user) {
             reply(errorResponse(404, "not_found", "User not found"));
+            return;
+          }
+          if (user->status != "invited") {
+            reply(errorResponse(409, "invite_not_allowed",
+                                "Initialized users cannot receive a new invite link"));
             return;
           }
           Json::Value body = bodyJson(req);
@@ -1141,80 +1141,6 @@ void registerAdminUserRoutes() {
         reply(jsonResponse(200, out));
       },
       {drogon::Get});
-
-  drogon::app().registerHandler(
-      "/api/users/{1}/api-keys",
-      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
-         const std::string& userId) {
-        HttpCallback reply = std::move(cb);
-        auto actor = requireAdmin(req, reply);
-        if (!actor) return;
-        AppState& state = appState();
-        if (!state.identity->findUserById(userId)) {
-          reply(errorResponse(404, "not_found", "User not found"));
-          return;
-        }
-        Json::Value out(Json::objectValue);
-        Json::Value arr(Json::arrayValue);
-        for (const auto& c : state.identity->listCredentials(userId)) arr.append(credentialJson(c));
-        out["keys"] = arr;
-        reply(jsonResponse(200, out));
-      },
-      {drogon::Get});
-
-  drogon::app().registerHandler(
-      "/api/users/{1}/api-keys",
-      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
-         const std::string& userId) {
-        HttpCallback reply = std::move(cb);
-        auto actor = requireAdmin(req, reply);
-        if (!actor) return;
-        try {
-          AppState& state = appState();
-          if (!state.identity->findUserById(userId)) {
-            throw ApiError(404, "not_found", "User not found");
-          }
-          Json::Value body = bodyJson(req);
-          std::string label = reqStr(body, "label", "default");
-          auto key = generateApiKey();
-          auto cred = state.identity->createCredential(userId, label, key.hash, key.prefix);
-          Json::Value detail(Json::objectValue);
-          detail["credential_id"] = cred.id;
-          detail["prefix"] = cred.prefix;
-          detail["user_id"] = userId;
-          state.audit->record("admin", actor->id, "api_key_created", "user_credential", cred.id,
-                              dumpJson(detail));
-          Json::Value out(Json::objectValue);
-          out["key"] = key.fullKey;
-          out["credential"] = credentialJson(cred);
-          reply(jsonResponse(201, out));
-        } catch (const ApiError& e) {
-          reply(errorResponse(e.status, e.code, e.what()));
-        } catch (const std::exception&) {
-          reply(errorResponse(500, "internal_error", "Internal error"));
-        }
-      },
-      {drogon::Post});
-
-  drogon::app().registerHandler(
-      "/api/users/{1}/api-keys/{2}",
-      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
-         const std::string& userId, const std::string& keyId) {
-        HttpCallback reply = std::move(cb);
-        auto actor = requireAdmin(req, reply);
-        if (!actor) return;
-        AppState& state = appState();
-        if (!state.identity->revokeCredential(userId, keyId)) {
-          reply(errorResponse(404, "not_found", "API key not found"));
-          return;
-        }
-        state.audit->record("admin", actor->id, "api_key_revoked", "user_credential", keyId,
-                            "{}");
-        Json::Value out(Json::objectValue);
-        out["ok"] = true;
-        reply(jsonResponse(200, out));
-      },
-      {drogon::Delete});
 
   drogon::app().registerHandler(
       "/api/users/{1}/sessions/revoke",

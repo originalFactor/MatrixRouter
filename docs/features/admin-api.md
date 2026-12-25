@@ -46,12 +46,10 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | GET | `/api/users` | 用户列表 |
 | POST | `/api/users` | 创建用户，Body `{username, role?, invite_ttl_hours?}`；返回一次性邀请 token（仅此次） |
 | GET/PATCH/DELETE | `/api/users/{user_id}` | 查看/更新（`role`、`status`）/删除用户 |
-| POST | `/api/users/{user_id}/invites` | 重新生成邀请，Body `{invite_ttl_hours?}` |
+| POST | `/api/users/{user_id}/invites` | 仅对状态为 `invited` 的用户重新生成邀请，Body `{invite_ttl_hours?}`；已激活用户返回 `409 invite_not_allowed` |
 | POST | `/api/users/{user_id}/wallet/adjust` | 钱包调整，Body `{amount_micros, note?}`；正数充值、负数扣减 |
 | GET | `/api/users/{user_id}/ledger` | 用户钱包分录 |
 | GET | `/api/users/{user_id}/billing` | 用户扣费记录 |
-| GET/POST | `/api/users/{user_id}/api-keys` | 列出/创建该用户的网关 API key，Body `{label?}` |
-| DELETE | `/api/users/{user_id}/api-keys/{key_id}` | 吊销 API key |
 | GET/POST | `/api/users/{user_id}/quota` | 查看/设置配额，Body `{max_concurrent?, max_requests_per_minute?}` |
 | GET/DELETE | `/api/users/{user_id}/sessions` | 列出/删除该用户全部会话 |
 | POST | `/api/users/{user_id}/sessions/revoke` | 撤销该用户所有管理会话 |

@@ -213,12 +213,12 @@ onMounted(load);
     <Card>
       <CardContent>
         <Tabs v-model="tab" class="gap-4">
-          <TabsList class="max-w-full overflow-x-auto">
-            <TabsTrigger value="ledger">{{ t("account.tab.ledger") }}</TabsTrigger>
-            <TabsTrigger value="billing">{{ t("account.tab.billing") }}</TabsTrigger>
-            <TabsTrigger value="usage">{{ t("account.tab.usage") }}</TabsTrigger>
-            <TabsTrigger value="requests">{{ t("account.tab.requests") }}</TabsTrigger>
-            <TabsTrigger value="sessions">{{ t("account.tab.sessions") }}</TabsTrigger>
+          <TabsList class="w-full max-w-full overflow-x-auto overflow-y-hidden">
+            <TabsTrigger class="flex-none" value="ledger">{{ t("account.tab.ledger") }}</TabsTrigger>
+            <TabsTrigger class="flex-none" value="billing">{{ t("account.tab.billing") }}</TabsTrigger>
+            <TabsTrigger class="flex-none" value="usage">{{ t("account.tab.usage") }}</TabsTrigger>
+            <TabsTrigger class="flex-none" value="requests">{{ t("account.tab.requests") }}</TabsTrigger>
+            <TabsTrigger class="flex-none" value="sessions">{{ t("account.tab.sessions") }}</TabsTrigger>
           </TabsList>
 
           <TabsContent value="ledger" class="rounded-lg border">

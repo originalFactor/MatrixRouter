@@ -58,7 +58,7 @@ curl -s $BASE/api/me/api-keys -H "Authorization: Bearer $USER_TOKEN" \
 
 响应中的 `key`（形如 `mr_<12hex>_<40hex>`）**只显示一次**，请立即保存。服务端只存 SHA-256 哈希与前缀。
 
-管理员也可代为创建：`POST /api/users/{user_id}/api-keys`。
+管理员不能代为创建或吊销用户的网关 API key。
 
 ## 5. 配额（可选）
 

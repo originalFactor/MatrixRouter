@@ -56,7 +56,6 @@ const secretResult = ref<{ title: string; value: string } | null>(null);
 
 const createForm = reactive({ username: "", role: "user" });
 const adjustForm = reactive({ amount: "", note: "", idempotencyKey: "" });
-const keyLabel = ref("default");
 const quotaForm = reactive({ max_concurrent: 8, max_requests_per_minute: 300 });
 
 const selected = computed<UserDetailUser | UserRow | undefined>(
@@ -174,35 +173,6 @@ async function adjustWallet(): Promise<void> {
     adjustForm.note = "";
     adjustForm.idempotencyKey = "";
   }, t("users.walletAdjusted"));
-}
-
-async function createApiKey(): Promise<void> {
-  busy.value = true;
-  try {
-    const res = await api<{ key: string }>(`/api/users/${selectedId.value}/api-keys`, {
-      method: "POST",
-      body: { label: keyLabel.value || "default" },
-    });
-    secretResult.value = { title: t("users.newKeyTitle"), value: res.key };
-    toast(t("users.keyCreated"), "success");
-    await loadDetail();
-  } catch (e: any) {
-    toast(e.message, "error");
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function revokeApiKey(keyId: string): Promise<void> {
-  const ok = await confirmDialog({
-    title: t("users.revokeKeyConfirm"),
-    confirmText: t("users.revoke"),
-  });
-  if (!ok) return;
-  await run(
-    () => api(`/api/users/${selectedId.value}/api-keys/${keyId}`, { method: "DELETE" }),
-    t("users.keyRevoked"),
-  );
 }
 
 async function toggleStatus(): Promise<void> {
@@ -350,7 +320,13 @@ onMounted(async () => {
         <CardDescription class="font-mono text-xs">{{ selected.id }}</CardDescription>
         <CardAction>
           <div class="flex flex-wrap justify-end gap-2">
-            <Button variant="outline" size="sm" :disabled="busy" @click="regenerateInvite">
+            <Button
+              v-if="selected.status === 'invited'"
+              variant="outline"
+              size="sm"
+              :disabled="busy"
+              @click="regenerateInvite"
+            >
               {{ t("users.newInviteLink") }}
             </Button>
             <Button variant="outline" size="sm" :disabled="busy" @click="toggleStatus">
@@ -427,59 +403,6 @@ onMounted(async () => {
                   <Button type="submit" :disabled="busy">{{ t("users.applyAdjustment") }}</Button>
                 </div>
               </form>
-            </section>
-
-            <section class="grid gap-3 rounded-lg border p-4">
-              <h3 class="font-medium">{{ t("users.gatewayApiKeys") }}</h3>
-              <form class="flex flex-wrap items-end gap-3" @submit.prevent="createApiKey">
-                <div class="grid min-w-52 gap-2">
-                  <Label for="user-key-label">{{ t("common.label") }}</Label>
-                  <Input
-                    id="user-key-label"
-                    v-model="keyLabel"
-                    :placeholder="t('users.keyLabelPlaceholder')"
-                  />
-                </div>
-                <Button type="submit" variant="outline" :disabled="busy">
-                  {{ t("users.createApiKey") }}
-                </Button>
-              </form>
-              <div class="rounded-lg border">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>{{ t("common.label") }}</TableHead>
-                      <TableHead>{{ t("common.prefix") }}</TableHead>
-                      <TableHead>{{ t("common.status") }}</TableHead>
-                      <TableHead>{{ t("common.lastUsed") }}</TableHead>
-                      <TableHead class="text-right"></TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    <TableRow v-for="k in detail?.api_keys || []" :key="k.id">
-                      <TableCell>{{ k.label }}</TableCell>
-                      <TableCell class="font-mono text-xs">{{ k.prefix }}</TableCell>
-                      <TableCell>
-                        <StatusBadge :status="k.status" :label="enumLabel('status', k.status)" />
-                      </TableCell>
-                      <TableCell>{{ k.last_used_at ? fmtTime(k.last_used_at) : "-" }}</TableCell>
-                      <TableCell class="text-right">
-                        <Button
-                          v-if="k.status === 'active'"
-                          variant="destructive"
-                          size="sm"
-                          @click="revokeApiKey(k.id)"
-                        >
-                          {{ t("users.revoke") }}
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                    <TableEmpty v-if="!(detail?.api_keys || []).length" :colspan="5">
-                      {{ t("users.noApiKeys") }}
-                    </TableEmpty>
-                  </TableBody>
-                </Table>
-              </div>
             </section>
 
             <section class="grid gap-3 rounded-lg border p-4">
