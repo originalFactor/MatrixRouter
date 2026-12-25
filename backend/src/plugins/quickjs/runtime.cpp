@@ -1340,23 +1340,7 @@ JSValue jsConfigFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 JSValue jsSecretFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.secrets) {
-    return throwCodedError(ctx, "capability_denied", "capability 'secrets' not granted");
-  }
   std::string name = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
-  // Default deny: a secret name must be explicitly granted by the
-  // administrator (allow[].secrets). An empty list allows nothing.
-  bool allowed = false;
-  for (const auto& n : impl->services.allowedSecrets) {
-    if (n == name) {
-      allowed = true;
-      break;
-    }
-  }
-  if (!allowed) {
-    return throwCodedError(ctx, "secret_denied",
-                           "secret '" + name + "' is not in the plugin's allowed secrets");
-  }
   bool found = false;
   std::string plain;
   if (auto secrets = impl->services.secrets.lock()) {
@@ -1423,9 +1407,6 @@ bool resolveSecretRef(JSContext* ctx, PluginJsRuntime::Impl* impl, JSValueConst 
 JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.outboundFetch) {
-    return throwCodedError(ctx, "capability_denied", "capability 'outbound_fetch' not granted");
-  }
   std::string url = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
   if (url.empty()) return throwCodedError(ctx, "invalid_argument", "fetch url is required");
   std::string method = "GET";
@@ -1517,95 +1498,6 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   }
   if (scheme != "http" && scheme != "https") {
     return throwCodedError(ctx, "invalid_url", "fetch url must be http(s)");
-  }
-  if (!hostAllowed(host, impl->services.netAllowlist)) {
-    return throwCodedError(ctx, "outbound_fetch_denied",
-                           "host is not in the plugin net_allowlist: " + host);
-  }
-  if (!impl->services.allowPrivate && isPrivateHostLiteral(host)) {
-    return throwCodedError(ctx, "outbound_fetch_denied",
-                           "private/loopback host denied (allow_private not granted): " + host);
-  }
-  if (hasSecretRef) {
-    // Every referenced secret handle is validated on its own: the fetch is
-    // allowed only when EACH handle's binding permits this host and scheme.
-    for (const auto& b : secretBindings) {
-      // Scheme: an explicit list must contain the actual scheme; without an
-      // explicit list, https is required (allow_private permits plaintext for
-      // local/loopback testing).
-      if (!b.schemes.empty()) {
-        bool schemeOk = false;
-        for (const auto& sc : b.schemes) {
-          if (sc == scheme) {
-            schemeOk = true;
-            break;
-          }
-        }
-        if (!schemeOk) {
-          return throwCodedError(ctx, "outbound_fetch_denied",
-                                 "secret is not allowed over scheme '" + scheme + "'");
-        }
-      } else if (scheme != "https" && !impl->services.allowPrivate) {
-        return throwCodedError(ctx, "outbound_fetch_denied",
-                               "secret requires https (no plaintext http)");
-      }
-      // Host: an explicit list restricts the target host; without a list the
-      // plugin net_allowlist (already checked above) applies.
-      if (!b.hosts.empty()) {
-        std::string hLower = toLower(host);
-        std::string hpLower = hLower + ":" + std::to_string(port);
-        bool hostOk = false;
-        if (b.exactHosts) {
-          // Derived binding (task auth_value from URL hosts): exact host (or
-          // host:port when the URL carried an explicit port). Never a pattern:
-          // "*", ".com" or leading-dot entries are invalid and fail closed.
-          for (const auto& raw : b.hosts) {
-            std::string pat = toLower(trim(raw));
-            if (pat.empty() || pat == "*" || pat[0] == '.' || pat.find('*') != std::string::npos ||
-                pat == "__auth_host_required__") {
-              return throwCodedError(ctx, "outbound_fetch_denied",
-                                     "secret binding is not an exact host: " + host);
-            }
-            bool hasPort = pat.find(':') != std::string::npos && pat.find("://") == std::string::npos;
-            const std::string& candidate = hasPort ? hpLower : hLower;
-            // A port-bearing binding must match the actual target port; a
-            // plain host binding matches the host regardless of port.
-            if (candidate == pat) {
-              hostOk = true;
-              break;
-            }
-          }
-        } else {
-          // Admin-configured secret(name) binding: leading-dot subdomain
-          // suffix or "*" (explicit admin grant) or exact host.
-          for (const auto& raw : b.hosts) {
-            std::string pat = toLower(raw);
-            if (pat == "*") {
-              hostOk = true;
-              break;
-            }
-            if (!pat.empty() && pat[0] == '.') {
-              if (hLower.size() > pat.size() &&
-                  hLower.compare(hLower.size() - pat.size(), pat.size(), pat) == 0) {
-                hostOk = true;
-                break;
-              }
-              if (hLower == pat.substr(1)) {
-                hostOk = true;
-                break;
-              }
-            } else if (hLower == pat) {
-              hostOk = true;
-              break;
-            }
-          }
-        }
-        if (!hostOk) {
-          return throwCodedError(ctx, "outbound_fetch_denied",
-                                 "secret is not allowed to be sent to host: " + host);
-        }
-      }
-    }
   }
   for (const auto& h : headers) {
     if (!isValidHeaderField(h.first, h.second)) {

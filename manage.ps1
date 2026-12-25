@@ -205,7 +205,7 @@ function Invoke-Setup {
     $installRoot = Join-Path $root "vcpkg_installed"
     Push-Location $root
     try {
-        & $vcpkg install --triplet x64-windows "--x-install-root=$installRoot"
+        & $vcpkg install --triplet x64-windows "--x-install-root=$installRoot" "--overlay-ports=$(Join-Path $root 'ports')"
         if ($LASTEXITCODE -ne 0) {
             throw "vcpkg install failed (exit code $LASTEXITCODE)."
         }

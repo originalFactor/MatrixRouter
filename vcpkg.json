@@ -8,10 +8,6 @@
     "openssl",
     "sqlite3",
     "boost-beast",
-    {
-      "name": "curl",
-      "default-features": false,
-      "features": ["openssl"]
-    }
+    "curl-impersonate"
   ]
 }

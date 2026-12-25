@@ -1,0 +1,7 @@
+{
+  "name": "curl-impersonate",
+  "version-string": "2.5.0",
+  "description": "libcurl with browser TLS and HTTP impersonation profiles",
+  "homepage": "https://github.com/lexiforest/curl-impersonate",
+  "license": "MIT"
+}

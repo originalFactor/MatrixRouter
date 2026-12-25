@@ -1,4 +1,5 @@
-<a id="readme-top"></a>
+<- The **Plugins** admin page accepts QuickJS ZIP packages containing `manifest.json` and `index.js`, or native plugin DLLs. Installed packages are persisted and activated in the current process. Native plugins can also be hot-unloaded from the admin page. Use `plugin-sdk/scripts/package_native.ps1` to create an uploadable native package.
+a id="readme-top"></a>
 
 **English** | [简体中文](README.md)
 
@@ -72,10 +73,11 @@ Features:
 - **Persistent sessions and auto compaction** — After `max_items` is exceeded, `target_ratio` guides how much history to retain. Set `max_ratio` to force further compression. Native compaction, the current provider’s `/responses/compact` and summarization share `timeout_ms`. Summaries and local packs retain their full text. Set `max_requests` to rotate upstream IDs independently while keeping the client session stable. Persistent caching, manual compaction and SQLite savepoint isolation are supported.
 - **Provider key pool** — Providers share base URLs, routing weight and model mappings across keys. A populated provider model list applies to the entire pool. Otherwise each key uses its own list or discovers models from upstream. Keys have independent protocols and authentication, AES-256-GCM encryption, health tracking, cooldowns, protocol-level isolation and bounded pre-commit retries. Higher provider weights go first.
 - **Model catalog and custom routes** — The catalog can independently expose `provider/model` provider models and `model` automatically aggregated models. Custom IDs can target one or more provider or aggregated models, with selection based on provider priority, session stickiness, health and weight.
-- **QuickJS plugins** — embedded quickjs-ng tier-2 plugin runtime with a generic check-in example at `plugins/examples/checkin-demo` and a preset adapter extracted from magpie-autocompact at `plugins/builtin/magpie-presets`. It shares the unified extension interface and capability grants with native ABI v1 plugins. Choose a plugin for each provider account’s check-in and balance tasks, then fill in its preset and credentials. Save the account to run tasks manually or on a schedule. See the [plugin tutorial](docs/tutorials/08-quickjs-plugin.md).
-- **Native plugins** — in-process C ABI v1 plugins with capability flags, allowlist/SHA-256 checks and synchronous hooks.
+- **QuickJS plugins** — embedded quickjs-ng plugin runtime with a generic check-in example at `plugins/examples/checkin-demo` and a preset adapter extracted from magpie-autocompact at `plugins/builtin/magpie-presets`. Plugin fetch uses `libcurl-impersonate` with a Chrome fingerprint for outbound HTTP requests. Plugins are enabled by default, and configuration only needs to list each plugin path. Choose a plugin for each provider account’s check-in and balance tasks, then fill in its preset and credentials. Save the account to run tasks manually or on a schedule. See the [plugin tutorial](docs/tutorials/08-quickjs-plugin.md).
+- Plugin task forms support string inputs and enum selects, with separate check-in inputs stored for each provider API key. When check-in is enabled, the task runs independently for every active key.
+- **Native plugins** — in-process C ABI v1 plugins with optional SHA-256 verification and synchronous hooks.
 - **Plugin-to-plugin APIs** — QuickJS and native plugins can expose JSON APIs to one another after both sides receive the `plugin_api` capability. QuickJS callers use `plugin.call(pluginId, method, args)`, while native callers use `gw_host_api_v2::plugin_call`. See [`docs/features/plugins.md`](docs/features/plugins.md).
-- **SMTP and email registration** — libcurl (OpenSSL backend) asynchronous SMTP delivery queue, admin test-mail endpoint and open email-verification registration (disabled by default; domain allowlist, expiry and rate limits).
+- **SMTP and email registration** — curl-impersonate asynchronous SMTP delivery queue, admin test-mail endpoint and open email-verification registration (disabled by default; domain allowlist, expiry and rate limits).
 - **Embedded admin console** — Vue 3 SPA served at the root path (`/dashboard`) with 24-hour charts. On desktop, global error notifications appear in the lower-right corner of the viewport. Settings, provider tasks and overrides, templates, and routing lists use accordion cards. Open one card per group or select its heading again to collapse it. Switching cards preserves draft input. Submitting a form reveals the first invalid configuration section.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -90,7 +92,7 @@ Features:
 - [Boost.Beast](https://www.boost.org/doc/libs/latest/libs/beast/doc/html/index.html)（上游 HTTP/WebSocket）
 - [SQLite](https://www.sqlite.org/)
 - [JsonCpp](https://github.com/open-source-parsers/jsoncpp)
-- [libcurl](https://curl.se/libcurl/) (SMTP, OpenSSL backend)
+- [curl-impersonate](https://github.com/lexiforest/curl-impersonate) (plugin fetch and SMTP)
 - [Vue 3](https://vuejs.org/) + [Vite 6](https://vite.dev/)
 - [Node.js](https://nodejs.org/) (e2e tests)
 
@@ -106,7 +108,7 @@ Features:
 - Ninja
 - Python 3 (required at CMake configure time for asset/migration generators)
 - Node.js ≥ 20
-- vcpkg dependencies under `vcpkg_installed/x64-windows` (`drogon`, `openssl`, `sqlite3`, `boost-beast`, `curl` with the `openssl` backend)
+- vcpkg dependencies under `vcpkg_installed/x64-windows` (`drogon`, `openssl`, `sqlite3`, `boost-beast`, and the repository overlay port for `curl-impersonate`)
 - QuickJS runtime sources: the repository pins `third_party/quickjs-ng` as a git submodule (v0.18.0; `.gitmodules` points at the quickjs-ng upstream). Run `git submodule update --init --recursive` after a fresh checkout; if the directory is missing, CMake configure falls back to cloning the same tag through FetchContent (requires network access). See `docs/deployment.md`.
 
 ### Installation
