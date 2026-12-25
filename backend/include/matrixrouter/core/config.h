@@ -44,13 +44,11 @@ struct GatewayConfig {
 // IR context items (see countContextItems); token thresholds are retired.
 struct CompactionConfig {
   int max_items = 80;
-  int keep_recent_items = 20;
+  double target_ratio = 0.5;
+  std::optional<double> max_ratio;
   bool native_trigger_enabled = true;
   bool compact_endpoint_enabled = true;
   std::string compact_endpoint_path = "/responses/compact";
-  // Optional provider (account id / template id / template name) for the
-  // compact endpoint. Empty keeps the current request provider.
-  std::string compact_endpoint_provider;
   bool summary_enabled = true;
   std::string summary_model;
   // Optional provider selector for the summary call (cross-provider).
@@ -58,14 +56,10 @@ struct CompactionConfig {
   std::string summary_prompt =
       "Summarize the following conversation concisely for continued context. "
       "Keep key facts, decisions, tool results and open tasks.\n\n{conversation}";
-  int summary_max_chars = 2000;
   bool pack_enabled = true;
-  int pack_item_max_chars = 400;
-  int pack_total_max_chars = 8000;
   int cache_ttl_hours = 24;
-  int summary_timeout_ms = 15000;
-  int compact_timeout_ms = 15000;
-  int max_rounds = 16;
+  int timeout_ms = 15000;
+  int max_requests = 0;
 };
 
 struct SessionConfig {
@@ -176,5 +170,8 @@ struct Config {
 };
 
 void validateCompactionConfig(const CompactionConfig& cfg);
+void normalizeCompactionFields(Json::Value& fields);
+void applyCompactionFields(CompactionConfig& cfg, const Json::Value& fields);
+Json::Value compactionFields(const CompactionConfig& cfg);
 
 } // namespace mr

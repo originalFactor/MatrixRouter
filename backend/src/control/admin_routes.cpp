@@ -2805,8 +2805,8 @@ void registerAdminSettingsRoutes() {
           state.audit->record("admin", actor->id, "compaction_config_updated",
                               "system_setting", "compaction_config", dumpJson(snapshot));
           logInfo("compaction configuration updated (max_items=" +
-                  std::to_string(saved.max_items) + ", keep_recent_items=" +
-                  std::to_string(saved.keep_recent_items) + ")");
+                  std::to_string(saved.max_items) + ", target_ratio=" +
+                  std::to_string(saved.target_ratio) + ")");
           reply(jsonResponse(200, snapshot));
         } catch (const ApiError& e) {
           reply(errorResponse(e.status, e.code, e.what()));

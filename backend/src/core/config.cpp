@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <type_traits>
 
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/plugins/extension.h"
@@ -161,66 +162,21 @@ void loadSession(const Json::Value& j, SessionConfig& s) {
   s.ttl_hours = static_cast<int>(jsonInt64(j, "ttl_hours", s.ttl_hours));
   s.cleanup_interval_seconds =
       static_cast<int>(jsonInt64(j, "cleanup_interval_seconds", s.cleanup_interval_seconds));
-  CompactionConfig& c = s.compaction;
-  c.max_items = static_cast<int>(jsonInt64(j, "max_items", c.max_items));
-  c.keep_recent_items = static_cast<int>(jsonInt64(j, "keep_recent_items", c.keep_recent_items));
-  c.native_trigger_enabled =
-      jsonBool(j, "native_trigger_enabled", c.native_trigger_enabled);
-  c.compact_endpoint_enabled =
-      jsonBool(j, "compact_endpoint_enabled", c.compact_endpoint_enabled);
-  c.compact_endpoint_path =
-      jsonString(j, "compact_endpoint_path", c.compact_endpoint_path);
-  c.compact_endpoint_provider =
-      jsonString(j, "compact_endpoint_provider", c.compact_endpoint_provider);
-  c.summary_enabled = jsonBool(j, "summary_enabled", c.summary_enabled);
-  c.summary_model = jsonString(j, "summary_model", c.summary_model);
-  c.summary_provider = jsonString(j, "summary_provider", c.summary_provider);
-  c.summary_prompt = jsonString(j, "summary_prompt", c.summary_prompt);
-  c.summary_max_chars = static_cast<int>(jsonInt64(j, "summary_max_chars", c.summary_max_chars));
-  c.pack_enabled = jsonBool(j, "pack_enabled", c.pack_enabled);
-  c.pack_item_max_chars =
-      static_cast<int>(jsonInt64(j, "pack_item_max_chars", c.pack_item_max_chars));
-  c.pack_total_max_chars =
-      static_cast<int>(jsonInt64(j, "pack_total_max_chars", c.pack_total_max_chars));
-  c.cache_ttl_hours = static_cast<int>(jsonInt64(j, "cache_ttl_hours", c.cache_ttl_hours));
-  c.summary_timeout_ms =
-      static_cast<int>(jsonInt64(j, "summary_timeout_ms", c.summary_timeout_ms));
-  c.compact_timeout_ms =
-      static_cast<int>(jsonInt64(j, "compact_timeout_ms", c.compact_timeout_ms));
-  c.max_rounds = static_cast<int>(jsonInt64(j, "max_rounds", c.max_rounds));
+  applyCompactionFields(s.compaction, j);
 }
 
 void validateCompactionConfigImpl(const CompactionConfig& c) {
   if (c.max_items < 2) throw ConfigError("session.max_items must be >= 2");
-  if (c.keep_recent_items < 0) {
-    throw ConfigError("session.keep_recent_items must be >= 0");
-  }
-  if (c.keep_recent_items >= c.max_items) {
-    throw ConfigError("session.keep_recent_items must be < session.max_items");
-  }
-  if (c.pack_item_max_chars < 16) {
-    throw ConfigError("session.pack_item_max_chars must be >= 16");
-  }
-  if (c.pack_total_max_chars < c.pack_item_max_chars ||
-      c.pack_total_max_chars > 10000000) {
-    throw ConfigError(
-        "session.pack_total_max_chars must be >= pack_item_max_chars and <= 10000000");
-  }
-  if (c.summary_max_chars < 16 || c.summary_max_chars > 1000000) {
-    throw ConfigError("session.summary_max_chars must be in 16..1000000");
-  }
+  if (!(c.target_ratio > 0 && c.target_ratio <= 1))
+    throw ConfigError("session.target_ratio must be in (0, 1]");
+  if (c.max_ratio && !(*c.max_ratio > 0 && *c.max_ratio <= 1))
+    throw ConfigError("session.max_ratio must be in (0, 1]");
   if (c.cache_ttl_hours < 1 || c.cache_ttl_hours > 876000) {
     throw ConfigError("session.cache_ttl_hours must be in 1..876000");
   }
-  if (c.summary_timeout_ms < 100 || c.summary_timeout_ms > 600000) {
-    throw ConfigError("session.summary_timeout_ms must be in 100..600000");
-  }
-  if (c.compact_timeout_ms < 100 || c.compact_timeout_ms > 600000) {
-    throw ConfigError("session.compact_timeout_ms must be in 100..600000");
-  }
-  if (c.max_rounds < 1 || c.max_rounds > 64) {
-    throw ConfigError("session.max_rounds must be in 1..64");
-  }
+  if (c.timeout_ms < 100 || c.timeout_ms > 600000)
+    throw ConfigError("session.timeout_ms must be in 100..600000");
+  if (c.max_requests < 0) throw ConfigError("session.max_requests must be >= 0");
   if (c.summary_prompt.size() > 64 * 1024) {
     throw ConfigError("session.summary_prompt must be <= 65536 bytes");
   }
@@ -230,12 +186,8 @@ void validateCompactionConfigImpl(const CompactionConfig& c) {
         c.compact_endpoint_path.find('\0') != std::string::npos) {
       throw ConfigError("session.compact_endpoint_path contains invalid characters");
     }
-    if (!startsWith(c.compact_endpoint_path, "/") &&
-        !startsWith(c.compact_endpoint_path, "http://") &&
-        !startsWith(c.compact_endpoint_path, "https://")) {
-      throw ConfigError(
-          "session.compact_endpoint_path must start with '/' or http(s)://");
-    }
+    if (!startsWith(c.compact_endpoint_path, "/") || startsWith(c.compact_endpoint_path, "//"))
+      throw ConfigError("session.compact_endpoint_path must be a provider-relative path");
   }
   if (c.compact_endpoint_path.empty()) {
     throw ConfigError("session.compact_endpoint_path must not be empty");
@@ -499,6 +451,75 @@ void loadRetention(const Json::Value& j, RetentionConfig& r) {
 
 } // namespace
 
+void normalizeCompactionFields(Json::Value& j) {
+  if (!j.isObject()) return;
+  if (!j.isMember("timeout_ms")) {
+    if (j.isMember("compact_timeout_ms")) j["timeout_ms"] = j["compact_timeout_ms"];
+    else if (j.isMember("summary_timeout_ms")) j["timeout_ms"] = j["summary_timeout_ms"];
+  }
+  for (const auto* name : {"compact_timeout_ms", "summary_timeout_ms", "max_rounds",
+                           "keep_recent_items", "summary_max_chars", "pack_item_max_chars",
+                           "pack_total_max_chars", "compact_endpoint_provider"}) {
+    j.removeMember(name);
+  }
+}
+
+void applyCompactionFields(CompactionConfig& cfg, const Json::Value& fields) {
+  if (!fields.isObject()) return;
+  auto j = fields;
+  normalizeCompactionFields(j);
+  auto assign = [&](const char* key, auto& value) {
+    if (!j.isMember(key)) return;
+    const auto& v = j[key];
+    using T = std::decay_t<decltype(value)>;
+    if constexpr (std::is_same_v<T, int>) {
+      if (v.isInt()) { value = v.asInt(); return; }
+    } else if constexpr (std::is_same_v<T, bool>) {
+      if (v.isBool()) { value = v.asBool(); return; }
+    } else if constexpr (std::is_same_v<T, std::string>) {
+      if (v.isString()) { value = v.asString(); return; }
+    } else {
+      if (v.isNumeric()) { value = v.asDouble(); return; }
+    }
+    throw ConfigError(std::string("Invalid type for session.") + key);
+  };
+  assign("max_items", cfg.max_items);
+  assign("timeout_ms", cfg.timeout_ms);
+  assign("max_requests", cfg.max_requests);
+  assign("cache_ttl_hours", cfg.cache_ttl_hours);
+  assign("native_trigger_enabled", cfg.native_trigger_enabled);
+  assign("compact_endpoint_enabled", cfg.compact_endpoint_enabled);
+  assign("summary_enabled", cfg.summary_enabled);
+  assign("pack_enabled", cfg.pack_enabled);
+  assign("compact_endpoint_path", cfg.compact_endpoint_path);
+  assign("summary_model", cfg.summary_model);
+  assign("summary_provider", cfg.summary_provider);
+  assign("summary_prompt", cfg.summary_prompt);
+  assign("target_ratio", cfg.target_ratio);
+  if (j.isMember("max_ratio") && j["max_ratio"].isNull()) cfg.max_ratio.reset();
+  else assign("max_ratio", cfg.max_ratio);
+  validateCompactionConfig(cfg);
+}
+
+Json::Value compactionFields(const CompactionConfig& cfg) {
+  Json::Value j(Json::objectValue);
+  j["max_items"] = cfg.max_items;
+  j["timeout_ms"] = cfg.timeout_ms;
+  j["max_requests"] = cfg.max_requests;
+  j["cache_ttl_hours"] = cfg.cache_ttl_hours;
+  j["native_trigger_enabled"] = cfg.native_trigger_enabled;
+  j["compact_endpoint_enabled"] = cfg.compact_endpoint_enabled;
+  j["summary_enabled"] = cfg.summary_enabled;
+  j["pack_enabled"] = cfg.pack_enabled;
+  j["compact_endpoint_path"] = cfg.compact_endpoint_path;
+  j["summary_model"] = cfg.summary_model;
+  j["summary_provider"] = cfg.summary_provider;
+  j["summary_prompt"] = cfg.summary_prompt;
+  j["target_ratio"] = cfg.target_ratio;
+  j["max_ratio"] = cfg.max_ratio ? Json::Value(*cfg.max_ratio) : Json::Value();
+  return j;
+}
+
 void validateCompactionConfig(const CompactionConfig& cfg) {
   validateCompactionConfigImpl(cfg);
 }
@@ -591,6 +612,7 @@ Config Config::load(const std::string& path) {
                   "gateway.", cfg.unknown_keys);
   warnUnknownKeys(root["session"],
                   {"enabled", "ttl_hours", "cleanup_interval_seconds", "max_items",
+                   "target_ratio", "max_ratio", "timeout_ms", "max_requests",
                    "keep_recent_items", "native_trigger_enabled", "compact_endpoint_enabled",
                    "compact_endpoint_path", "compact_endpoint_provider", "summary_enabled",
                    "summary_model", "summary_provider", "summary_prompt", "summary_max_chars",
@@ -749,28 +771,10 @@ Json::Value Config::toJson() const {
   gw["max_sse_queue_chunks"] = gateway.max_sse_queue_chunks;
   root["gateway"] = gw;
 
-  Json::Value sess(Json::objectValue);
+  Json::Value sess = compactionFields(session.compaction);
   sess["enabled"] = session.enabled;
   sess["ttl_hours"] = session.ttl_hours;
   sess["cleanup_interval_seconds"] = session.cleanup_interval_seconds;
-  sess["max_items"] = session.compaction.max_items;
-  sess["keep_recent_items"] = session.compaction.keep_recent_items;
-  sess["native_trigger_enabled"] = session.compaction.native_trigger_enabled;
-  sess["compact_endpoint_enabled"] = session.compaction.compact_endpoint_enabled;
-  sess["compact_endpoint_path"] = session.compaction.compact_endpoint_path;
-  sess["compact_endpoint_provider"] = session.compaction.compact_endpoint_provider;
-  sess["summary_enabled"] = session.compaction.summary_enabled;
-  sess["summary_model"] = session.compaction.summary_model;
-  sess["summary_provider"] = session.compaction.summary_provider;
-  sess["summary_prompt"] = session.compaction.summary_prompt;
-  sess["summary_max_chars"] = session.compaction.summary_max_chars;
-  sess["pack_enabled"] = session.compaction.pack_enabled;
-  sess["pack_item_max_chars"] = session.compaction.pack_item_max_chars;
-  sess["pack_total_max_chars"] = session.compaction.pack_total_max_chars;
-  sess["cache_ttl_hours"] = session.compaction.cache_ttl_hours;
-  sess["summary_timeout_ms"] = session.compaction.summary_timeout_ms;
-  sess["compact_timeout_ms"] = session.compaction.compact_timeout_ms;
-  sess["max_rounds"] = session.compaction.max_rounds;
   root["session"] = sess;
 
   root["accounting"]["default_currency"] = accounting.default_currency;

@@ -5546,25 +5546,13 @@ IRItem testMessageItem(const std::string& text, const std::string& role = "user"
   return item;
 }
 
-size_t testUtf8Chars(const std::string& s) {
-  size_t n = 0;
-  for (unsigned char c : s) {
-    if ((c & 0xC0) != 0x80) ++n;
-  }
-  return n;
-}
-
-CompactionConfig testPackOnlyConfig(int maxItems, int keepRecent) {
+CompactionConfig testPackOnlyConfig(int maxItems) {
   CompactionConfig cfg;
   cfg.max_items = maxItems;
-  cfg.keep_recent_items = keepRecent;
   cfg.native_trigger_enabled = false;
   cfg.compact_endpoint_enabled = false;
   cfg.summary_enabled = false;
   cfg.pack_enabled = true;
-  cfg.pack_item_max_chars = 200;
-  cfg.pack_total_max_chars = 2000;
-  cfg.max_rounds = 16;
   return cfg;
 }
 
@@ -5600,7 +5588,6 @@ void testCompaction() {
     CHECK_EQ(countContextItems(mixed), 6);
     CompactionConfig cfg;
     cfg.max_items = 5;
-    cfg.keep_recent_items = 2;
     CHECK(shouldCompactContext(mixed, cfg));
     cfg.max_items = 6;
     CHECK(!shouldCompactContext(mixed, cfg));
@@ -5648,7 +5635,7 @@ void testCompaction() {
 
   // 3. Cache hit / miss (prefix rewrite) and hit still over limit.
   {
-    CompactionConfig cfg = testPackOnlyConfig(4, 1);
+    CompactionConfig cfg = testPackOnlyConfig(4);
     std::vector<IRItem> originals;
     for (int i = 0; i < 6; ++i) {
       originals.push_back(testMessageItem("m" + std::to_string(i)));
@@ -5724,11 +5711,9 @@ void testCompaction() {
     CHECK(!exactPlan.cacheHit);
   }
 
-  // 4. Sliding-window termination: strictly decreasing working size, bounded
-  // rounds, adaptive chunking, cache covers the compressed prefix.
+  // A single prefix reaches the target even for long histories.
   {
-    CompactionConfig cfg = testPackOnlyConfig(4, 1);
-    cfg.max_rounds = 8;
+    CompactionConfig cfg = testPackOnlyConfig(4);
     cfg.summary_enabled = true;
     std::vector<IRItem> items;
     for (int i = 0; i < 100; ++i) {
@@ -5747,9 +5732,13 @@ void testCompaction() {
     CHECK(!plan.failOpen);
     CHECK(plan.rebuilt);
     CHECK(plan.afterItems <= cfg.max_items);
-    CHECK(plan.rounds <= cfg.max_rounds);
-    CHECK_EQ(calls, plan.rounds);
-    CHECK(plan.rounds >= 1);
+    CHECK_EQ(plan.afterItems, 2);
+    CHECK_EQ(calls, 1);
+    cfg.target_ratio = 1;
+    CHECK_EQ(chooseCompactionCut(items, cfg), 97);
+    cfg.max_ratio = 0.75;
+    CHECK_EQ(chooseCompactionCut(items, cfg), 99);
+    CHECK_EQ(items.back().role, std::string("user"));
     CHECK(lastSegment >= 2);
     CHECK_EQ(plan.lastLevel, CompactionLevel::Summary);
     CHECK(plan.cacheUpdate.has_value());
@@ -5764,14 +5753,10 @@ void testCompaction() {
   {
     CompactionConfig cfg;
     cfg.max_items = 2;
-    cfg.keep_recent_items = 0;
     cfg.native_trigger_enabled = true;
     cfg.compact_endpoint_enabled = true;
     cfg.summary_enabled = true;
     cfg.pack_enabled = true;
-    cfg.max_rounds = 4;
-    cfg.pack_item_max_chars = 80;
-    cfg.pack_total_max_chars = 400;
     std::vector<IRItem> items = {testMessageItem("a"), testMessageItem("b"),
                                  testMessageItem("c")};
     std::vector<std::string> calls;
@@ -5886,12 +5871,9 @@ void testCompaction() {
     CHECK_EQ(calls.size(), static_cast<size_t>(3));
   }
 
-  // 6. Pack fallback: tool call/result pair never split, per-item cap,
-  // total cap respected.
+  // Packing keeps every character and tool pairs stay together.
   {
-    CompactionConfig cfg = testPackOnlyConfig(10, 2);
-    cfg.pack_item_max_chars = 40;
-    cfg.pack_total_max_chars = 160;
+    CompactionConfig cfg = testPackOnlyConfig(10);
     std::vector<IRItem> items;
     items.push_back(testMessageItem("intro"));
     IRItem call;
@@ -5906,45 +5888,22 @@ void testCompaction() {
     out.output = "tool-result-output-text";
     items.push_back(out);
     items.push_back(testMessageItem("later"));
-    auto packed = packItems(items, cfg);
+    const std::string longText(25000, 'x');
+    items.push_back(testMessageItem(longText));
+    auto packed = packItems(items);
     CHECK(packed.has_value());
     if (packed) {
       CHECK_EQ(packed->type, IRItemType::Message);
       std::string text = packed->parts[0].text;
-      CHECK(testUtf8Chars(text) <= static_cast<size_t>(cfg.pack_total_max_chars));
-      bool hasCall = text.find("lookup") != std::string::npos;
-      bool hasResult = text.find("tool-result-output-text") != std::string::npos ||
-                       text.find("pair1") != std::string::npos;
-      CHECK(hasCall == hasResult);
-      bool first = true;
-      for (const auto& line : split(text, '\n')) {
-        if (first) {
-          first = false;
-          continue; // transcript header, not an item line
-        }
-        CHECK(testUtf8Chars(line) <= static_cast<size_t>(cfg.pack_item_max_chars));
-      }
-    }
-
-    // Tight total budget: pair unit does not fit, so both call and result are
-    // omitted together while the newest small message is retained.
-    CompactionConfig tight = cfg;
-    tight.pack_total_max_chars = static_cast<int>(
-        testUtf8Chars("[Gateway compacted summary of earlier conversation]") + 1 +
-        testUtf8Chars("[user] later") + 2);
-    auto packedTight = packItems(items, tight);
-    CHECK(packedTight.has_value());
-    if (packedTight) {
-      std::string text = packedTight->parts[0].text;
-      CHECK(testUtf8Chars(text) <= static_cast<size_t>(tight.pack_total_max_chars));
-      CHECK(text.find("lookup") == std::string::npos);
-      CHECK(text.find("pair1") == std::string::npos);
-      CHECK(text.find("later") != std::string::npos);
+      CHECK(text.find(longText) != std::string::npos);
+      CHECK(text.find("intro") != std::string::npos);
+      CHECK(text.find("lookup") != std::string::npos);
+      CHECK(text.find("tool-result-output-text") != std::string::npos);
     }
 
     // Wrong-oriented boundary never splits a pair.
     std::vector<IRItem> pairTail = {testMessageItem("x"), call, out};
-    int cut = chooseCompactionCut(pairTail, 1);
+    int cut = chooseCompactionCut(pairTail, cfg);
     CHECK(cut == 1 || cut == 2 || cut == 3);
     CHECK(!(cut == 2)); // cut between call and output would split the pair
   }
@@ -6096,7 +6055,7 @@ void testCompaction() {
     Config cfg = Config::load(path);
     CHECK_EQ(cfg.deprecated_keys.size(), static_cast<size_t>(3));
     CHECK_EQ(cfg.session.compaction.max_items, 12);
-    CHECK_EQ(cfg.session.compaction.keep_recent_items, 3);
+    CHECK_EQ(cfg.session.compaction.target_ratio, 0.5);
     CHECK_EQ(cfg.session.compaction.summary_model, std::string("summary-model"));
     CHECK_EQ(cfg.session.compaction.cache_ttl_hours, 6);
     CHECK(cfg.unknown_keys.empty());
@@ -6107,11 +6066,11 @@ void testCompaction() {
 
     // Account/template overrides: account wins over template.
     CompactionConfig base;
-    Json::Value tpl = parseJson(R"({"compaction":{"max_items":30,"keep_recent_items":5}})");
-    Json::Value acct = parseJson(R"({"compaction":{"max_items":20,"keep_recent_items":4}})");
-    applyCompactionOverrides(base, tpl, acct);
+    Json::Value tpl = parseJson(R"({"compaction":{"max_items":30,"target_ratio":0.5}})");
+    Json::Value acct = parseJson(R"({"compaction":{"max_items":20,"target_ratio":0.4}})");
+    applyEffectiveCompactionConfig(base, deepMergeJson(tpl, acct));
     CHECK_EQ(base.max_items, 20);
-    CHECK_EQ(base.keep_recent_items, 4);
+    CHECK_EQ(base.target_ratio, 0.4);
 
     // Stateless session id derivation includes user id and header priority.
     std::vector<IRItem> one = {testMessageItem("hello")};
@@ -6140,19 +6099,21 @@ void testCompaction() {
     CHECK_EQ(loadedDefault.max_items, defaults.max_items);
     Json::Value input(Json::objectValue);
     input["max_items"] = 16;
-    input["keep_recent_items"] = 5;
+    input["max_ratio"] = 0.75;
+    input["max_requests"] = 2;
     input["summary_model"] = "sum-m";
     input["cache_ttl_hours"] = 2;
     CompactionConfig saved = settings.saveCompactionConfig(input, defaults);
     CHECK_EQ(saved.max_items, 16);
-    CHECK_EQ(saved.keep_recent_items, 5);
+    CHECK(saved.max_ratio == 0.75);
+    CHECK_EQ(saved.max_requests, 2);
     CHECK_EQ(saved.summary_model, std::string("sum-m"));
     CompactionConfig reloaded = settings.getCompactionConfig(defaults);
     CHECK_EQ(reloaded.max_items, 16);
     CHECK_EQ(reloaded.cache_ttl_hours, 2);
     Json::Value bad(Json::objectValue);
     bad["max_items"] = 4;
-    bad["keep_recent_items"] = 4;
+    bad["target_ratio"] = 0;
     CHECK_API_ERROR(settings.saveCompactionConfig(bad, defaults), "invalid_argument");
   }
 
@@ -6233,7 +6194,7 @@ void testProviderLayeringAndRouting() {
   tplA.capabilitiesJson = R"({"stream":true,"tools":true,"vision":false})";
   tplA.modelMappingJson = R"({"aliasA":"up-a","shared":"tplA"})";
   tplA.configJson =
-      R"({"compaction":{"max_items":30,"keep_recent_items":10},"timeouts":{"connect_ms":111},"retry":{"backoff_ms":5}})";
+      R"({"compaction":{"max_items":30,"target_ratio":0.7},"timeouts":{"connect_ms":111},"retry":{"backoff_ms":5}})";
   tplA = providers.createTemplate(tplA);
 
   ProviderTemplate tplB;
@@ -6241,7 +6202,7 @@ void testProviderLayeringAndRouting() {
   tplB.nonsecretHeadersJson = R"({"X-Order":"b","X-B":"b"})";
   tplB.capabilitiesJson = R"({"vision":true})";
   tplB.modelMappingJson = R"({"shared":"tplB","aliasB":"up-b"})";
-  tplB.configJson = R"({"compaction":{"keep_recent_items":5}})";
+  tplB.configJson = R"({"compaction":{"target_ratio":0.5}})";
   tplB = providers.createTemplate(tplB);
 
   ProviderAccount prov;
@@ -6290,7 +6251,7 @@ void testProviderLayeringAndRouting() {
   CompactionConfig cc;
   applyEffectiveCompactionConfig(cc, effChat.config);
   CHECK_EQ(cc.max_items, 24);
-  CHECK_EQ(cc.keep_recent_items, 5);
+  CHECK_EQ(cc.target_ratio, 0.5);
   CHECK_EQ(effChat.config["timeouts"]["connect_ms"].asInt(), 111);
   CHECK_EQ(effChat.config["retry"]["backoff_ms"].asInt(), 5);
   CHECK_EQ(effChat.models.size(), static_cast<size_t>(4));

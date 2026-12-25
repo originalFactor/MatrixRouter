@@ -330,127 +330,12 @@ std::string buildUpstreamUrl(const Candidate& cand) {
 std::string joinEndpointUrl(const std::string& baseIn, const std::string& pathIn) {
   std::string base = trim(baseIn);
   std::string path = trim(pathIn);
-  if (startsWith(path, "http://") || startsWith(path, "https://")) return path;
   while (!base.empty() && base.back() == '/') base.pop_back();
   if (path.empty()) return base;
   if (path[0] != '/') path = "/" + path;
   if (endsWith(base, path)) return base;
   if (endsWith(base, "/v1") && startsWith(path, "/v1/")) return base + path.substr(3);
   return base + path;
-}
-
-std::optional<Candidate> resolveProviderCandidate(SqliteDb& db, const Config& cfg,
-                                                  const MasterKey& masterKey,
-                                                  const std::string& selectorRaw,
-                                                  const std::string& requestedModel,
-                                                  const std::string& now) {
-  std::string selector = trim(selectorRaw);
-  if (selector.empty()) return std::nullopt;
-  bool accountOnly = false;
-  bool templateOnly = false;
-  std::string value = selector;
-  if (startsWith(selector, "account:")) {
-    accountOnly = true;
-    value = trim(selector.substr(8));
-  } else if (startsWith(selector, "template:")) {
-    templateOnly = true;
-    value = trim(selector.substr(9));
-  }
-  if (value.empty()) return std::nullopt;
-
-  ProviderStore store(db);
-  auto catalog = getProviderCatalog(db, cfg);
-  auto allKeys = store.listAllKeys();
-  std::map<std::string, std::vector<ProviderKey>> keysByAccount;
-  for (const auto& k : allKeys) keysByAccount[k.accountId].push_back(k);
-
-  for (const auto& account : catalog->accounts) {
-    if (account.status != "active") continue;
-    bool match = false;
-    if (accountOnly) {
-      match = account.id == value;
-    } else {
-      std::vector<std::string> templateIds = account.templateIds;
-      if (templateIds.empty() && !account.templateId.empty())
-        templateIds.push_back(account.templateId);
-      bool templateMatch = false;
-      for (const auto& tid : templateIds) {
-        if (tid == value) {
-          templateMatch = true;
-          break;
-        }
-        auto tit = catalog->templates.find(tid);
-        if (tit != catalog->templates.end() && tit->second.name == value) {
-          templateMatch = true;
-          break;
-        }
-      }
-      if (templateOnly) match = templateMatch;
-      else match = account.id == value || account.name == value || templateMatch;
-    }
-    if (!match) continue;
-    auto kit = keysByAccount.find(account.id);
-    if (kit == keysByAccount.end()) continue;
-    for (const auto& k : kit->second) {
-      if (k.status != "active") continue;
-      if (!k.cooldownUntil.empty() && k.cooldownUntil > now) continue;
-      auto effIt = catalog->keys.find(k.id);
-      if (effIt == catalog->keys.end()) continue;
-      const EffectiveProviderConfig& eff = effIt->second;
-      if (eff.baseUrls.empty()) continue;
-      // Prefer a Responses protocol for compaction endpoint targets; otherwise
-      // use the first parseable effective protocol.
-      size_t chosenIdx = eff.protocols.size();
-      for (size_t i = 0; i < eff.protocols.size(); ++i) {
-        Protocol wire;
-        if (parseProtocolChoice(eff.protocols[i], wire) && wire == Protocol::OpenAIResponses) {
-          chosenIdx = i;
-          break;
-        }
-      }
-      if (chosenIdx == eff.protocols.size()) {
-        for (size_t i = 0; i < eff.protocols.size(); ++i) {
-          Protocol wire;
-          if (parseProtocolChoice(eff.protocols[i], wire)) {
-            chosenIdx = i;
-            break;
-          }
-        }
-      }
-      if (chosenIdx == eff.protocols.size()) continue;
-      Protocol proto = Protocol::OpenAIChat;
-      parseProtocolChoice(eff.protocols[chosenIdx], proto);
-      try {
-        (void)masterKey.decrypt(k.keyCiphertext);
-      } catch (...) {
-        continue;
-      }
-      Candidate c;
-      c.tpl = eff.materializedTemplate;
-      c.tpl.baseUrl = eff.baseUrls.front();
-      c.tpl.authStyle = eff.authStyle;
-      c.tpl.protocol = eff.protocols[chosenIdx];
-      c.account = account;
-      c.key = k;
-      c.upstreamModel = mapModelForTemplate(eff.modelMapping, requestedModel);
-      c.protocol = proto;
-      c.protocolId = eff.protocols[chosenIdx];
-      c.inboundProtocol = proto;
-      c.directProtocol = true;
-      c.protocolChoices = eff.protocols;
-      for (const auto& choice : eff.protocols) {
-        Protocol wire = Protocol::OpenAIChat;
-        if (!parseProtocolChoice(choice, wire)) continue;
-        c.protocolWires.push_back(wire);
-      }
-      if (c.protocolWires.empty()) c.protocolWires.push_back(proto);
-      c.baseUrls = eff.baseUrls;
-      c.authStyle = eff.authStyle;
-      c.useWebSocket = false;
-      return c;
-    }
-  }
-  return std::nullopt;
 }
 
 bool resolveProviderSelector(SqliteDb& db, const std::string& selectorRaw,
@@ -1011,7 +896,7 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
             buildResponsesCompactionBody(requestTemplate, segment, pc.upstreamModel, true);
         std::string url = buildUpstreamUrl(pc);
         UpstreamJsonResult resp =
-            requestJsonUpstream(cfg_, pc, secret, url, body, ccfg.compact_timeout_ms);
+            requestJsonUpstream(cfg_, pc, secret, url, body, ccfg.timeout_ms);
         if (!resp.transportOk) {
           if (probe) {
             markers.mark(pc.account.id, pc.key.id, pc.upstreamModel, pc.protocolId,
@@ -1073,18 +958,10 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
     };
   }
 
-  // Level b: Responses compact endpoint. Provider can be overridden
-  // independently of the current request provider.
-  ops.compactEndpoint = [this, ccfg, requestTemplate, primary](
+  // Level b uses the selected Responses provider and its current key.
+  ops.compactEndpoint = [this, ccfg, requestTemplate, target = primary](
                             const std::vector<IRItem>& segment) -> std::optional<IRItem> {
     try {
-      std::optional<Candidate> target;
-      if (!trim(ccfg.compact_endpoint_provider).empty()) {
-        target = resolveProviderCandidate(db_, cfg_, masterKey_, ccfg.compact_endpoint_provider,
-                                          requestTemplate.model, nowIso());
-      } else if (primary) {
-        target = *primary;
-      }
       if (!target || target->protocol != Protocol::OpenAIResponses) return std::nullopt;
       std::string secret = masterKey_.decrypt(target->key.keyCiphertext);
       std::string base = activeBaseUrl(*target);
@@ -1092,7 +969,7 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
       Json::Value body =
           buildResponsesCompactionBody(requestTemplate, segment, target->upstreamModel, false);
       UpstreamJsonResult resp =
-          requestJsonUpstream(cfg_, *target, secret, url, body, ccfg.compact_timeout_ms);
+          requestJsonUpstream(cfg_, *target, secret, url, body, ccfg.timeout_ms);
       if (!resp.transportOk || resp.status < 200 || resp.status >= 300) return std::nullopt;
       return parseCompactionResponseOutput(resp.body, false);
     } catch (...) {
@@ -1113,10 +990,7 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
         return std::nullopt;
       }
     }
-    int transcriptBudget = std::max(
-        4000, std::min(200000, std::max(1, ccfg.pack_total_max_chars) * 8));
-    int perItem = std::max(64, ccfg.pack_item_max_chars * 4);
-    std::string transcript = renderItemsTranscript(segment, perItem, transcriptBudget);
+    std::string transcript = renderItemsTranscript(segment);
     if (transcript.empty()) transcript = "(empty conversation segment)";
     std::string prompt = ccfg.summary_prompt.empty()
                              ? "Summarize the following conversation concisely:\n\n{conversation}"
@@ -1145,8 +1019,6 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
     body["model"] = ccfg.summary_model;
     body["stream"] = false;
     body["messages"] = messages;
-    body["max_tokens"] =
-        std::max(64, std::min(4096, std::max(16, ccfg.summary_max_chars) / 3));
 
     GatewayRequest summaryReq;
     summaryReq.protocol = Protocol::OpenAIChat;
@@ -1156,7 +1028,7 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
     summaryReq.skipCompaction = true;
     summaryReq.skipSession = true;
     summaryReq.skipConcurrency = true;
-    summaryReq.timeoutMs = ccfg.summary_timeout_ms;
+    summaryReq.timeoutMs = ccfg.timeout_ms;
     summaryReq.forceAccountId = forceAccountId;
     summaryReq.forceTemplateId = forceTemplateId;
 
@@ -1190,7 +1062,6 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
     }
     content = trim(content);
     if (content.empty()) return std::nullopt;
-    content = utf8Truncate(content, static_cast<size_t>(std::max(1, ccfg.summary_max_chars)));
     return makeCompactedTextItem(content);
   };
 
@@ -1670,8 +1541,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
                 " rebuilt=" + (compaction.rebuilt ? "true" : "false") + " level=" +
                 compactionLevelName(compaction.lastLevel) + " before=" +
                 std::to_string(compaction.beforeItems) + " after=" +
-                std::to_string(compaction.afterItems) + " rounds=" +
-                std::to_string(compaction.rounds));
+                std::to_string(compaction.afterItems));
       }
       if (compaction.cacheUpdate && sessionsEnabled && !sessionId.empty()) {
         CompactionCacheEntry entry = *compaction.cacheUpdate;
@@ -3358,8 +3228,12 @@ GatewayExecutor::ManualCompactionResult GatewayExecutor::compactSessionManually(
 
   CompactionOperators ops = buildCompactionOperators(
       ccfg, session->userId, credentialId, requestTemplate, primary);
-  int cut = chooseCompactionCut(items, ccfg.keep_recent_items);
-  if (cut < 2) cut = std::min<int>(2, static_cast<int>(items.size()));
+  int cut = chooseCompactionCut(items, ccfg);
+  if (cut < 2) {
+    result.ok = true;
+    result.level = "none";
+    return result;
+  }
   std::vector<IRItem> segment(items.begin(), items.begin() + cut);
   SegmentCompressionResult seg =
       compressSegment(segment, ccfg, responsesLevelsAllowed, ops);

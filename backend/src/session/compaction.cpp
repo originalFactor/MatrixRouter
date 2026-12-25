@@ -10,20 +10,6 @@ namespace {
 
 constexpr const char* kCompactionMarker = "matrixrouter.compaction";
 
-size_t utf8CharCount(const std::string& s) {
-  size_t count = 0;
-  for (unsigned char c : s) {
-    if ((c & 0xC0) != 0x80) ++count;
-  }
-  return count;
-}
-
-std::string truncateChars(const std::string& s, size_t maxChars) {
-  if (utf8CharCount(s) <= maxChars) return s;
-  if (maxChars <= 3) return utf8Truncate(s, maxChars);
-  return utf8Truncate(s, maxChars - 3) + "...";
-}
-
 std::string joinStrings(const std::vector<std::string>& parts, const std::string& sep) {
   std::string out;
   for (size_t i = 0; i < parts.size(); ++i) {
@@ -93,7 +79,7 @@ std::string itemText(const IRItem& item) {
   return "";
 }
 
-std::string renderItemLine(const IRItem& item, size_t perItemMaxChars) {
+std::string renderItemLine(const IRItem& item) {
   std::string line;
   switch (item.type) {
     case IRItemType::Message: {
@@ -133,7 +119,7 @@ std::string renderItemLine(const IRItem& item, size_t perItemMaxChars) {
   for (char& c : line) {
     if (c == '\n' || c == '\r') c = ' ';
   }
-  return truncateChars(line, perItemMaxChars);
+  return line;
 }
 
 Json::Value normalizePartJson(const IRPart& p) {
@@ -254,33 +240,21 @@ std::string callIdOf(const IRItem& item) {
   return item.id;
 }
 
-bool isBoundarySafe(const std::vector<IRItem>& items, size_t cut) {
-  if (cut == 0 || cut >= items.size()) return true;
-  std::set<std::string> prefixCalls;
-  std::set<std::string> prefixResults;
-  std::set<std::string> suffixCalls;
-  std::set<std::string> suffixResults;
+// A boundary inside any call/result span would split the tool exchange.
+std::vector<bool> safeBoundaries(const std::vector<IRItem>& items) {
+  std::map<std::string, size_t> last;
   for (size_t i = 0; i < items.size(); ++i) {
-    std::string id = callIdOf(items[i]);
-    if (id.empty()) continue;
-    bool call = items[i].type == IRItemType::FunctionCall ||
-                items[i].type == IRItemType::BuiltinToolCall;
-    auto& set = i < cut ? (call ? prefixCalls : prefixResults)
-                        : (call ? suffixCalls : suffixResults);
-    set.insert(id);
+    auto id = callIdOf(items[i]);
+    if (!id.empty()) last[id] = i;
   }
-  // A pair is unsafe if its call and result straddle the boundary in either
-  // direction.
-  for (const auto& id : prefixCalls) {
-    if (suffixResults.count(id)) {
-      // Only unsafe if the matching result is not already in the prefix.
-      if (!prefixResults.count(id)) return false;
-    }
+  std::vector<bool> safe(items.size() + 1, true);
+  size_t end = 0;
+  for (size_t i = 0; i < items.size(); ++i) {
+    auto id = callIdOf(items[i]);
+    if (!id.empty()) end = std::max(end, last.at(id));
+    safe[i + 1] = i >= end;
   }
-  for (const auto& id : suffixCalls) {
-    if (prefixResults.count(id) && !suffixResults.count(id)) return false;
-  }
-  return true;
+  return safe;
 }
 
 } // namespace
@@ -317,14 +291,40 @@ bool shouldCompactContext(const std::vector<IRItem>& items, const CompactionConf
   return countContextItems(items) > cfg.max_items;
 }
 
-int chooseCompactionCut(const std::vector<IRItem>& items, int keepRecentItems) {
-  if (items.size() <= 1) return 0;
-  int keep = std::max(0, keepRecentItems);
-  if (keep >= static_cast<int>(items.size())) keep = static_cast<int>(items.size()) - 1;
-  size_t cut = items.size() - static_cast<size_t>(keep);
-  if (cut < 2) cut = std::min<size_t>(2, items.size());
-  while (cut < items.size() && !isBoundarySafe(items, cut)) ++cut;
-  return static_cast<int>(cut);
+int chooseCompactionCut(const std::vector<IRItem>& items, const CompactionConfig& cfg) {
+  const int count = countContextItems(items);
+  if (count < 2) return 0;
+  const auto budget = [&](double ratio) {
+    return std::max(1, static_cast<int>(cfg.max_items * ratio));
+  };
+  // Reserve one slot for the compressed prefix. Prefer whole user turns.
+  const auto safe = safeBoundaries(items);
+  const int target = budget(cfg.target_ratio);
+  const int last = count - (items.back().role == "user" ? 1 : 0);
+  int whole = 0;
+  int partial = 0;
+  for (int i = std::max(2, count + 1 - cfg.max_items); i <= last && i < count; ++i) {
+    const bool user = items[i].role == "user";
+    const bool afterTool = items[i - 1].type == IRItemType::FunctionCallOutput ||
+                           items[i - 1].type == IRItemType::BuiltinToolOutput;
+    if ((!user && !afterTool) || !safe[i]) continue;
+    if (user && count - i + 1 <= target) {
+      whole = i;
+      break;
+    }
+    if (afterTool && !partial && count - i + 1 <= target) partial = i;
+    if (user) whole = i;
+  }
+  int cut = whole;
+  if (partial && (!whole || count - whole + 1 > target)) cut = partial;
+  if (!cut) {
+    cut = std::clamp(count + 1 - target, 2, count);
+    cut = std::min(cut, last);
+    while (cut < last && !safe[cut]) ++cut;
+  }
+  if (cfg.max_ratio && count - cut + 1 > budget(*cfg.max_ratio)) cut = last;
+  if (cut < 2 || !safe[cut]) return 0;
+  return cut;
 }
 
 Json::Value canonicalizeIRItem(const IRItem& item) { return normalizeItemJson(item); }
@@ -343,105 +343,21 @@ std::string hashItemPrefix(const std::vector<IRItem>& items, size_t count) {
   return sha256Hex(data);
 }
 
-std::string renderItemsTranscript(const std::vector<IRItem>& items, int itemMaxChars,
-                                  int totalMaxChars) {
-  size_t perItem = itemMaxChars > 0 ? static_cast<size_t>(itemMaxChars) : static_cast<size_t>(400);
-  size_t budget = totalMaxChars > 0 ? static_cast<size_t>(totalMaxChars) : static_cast<size_t>(-1);
+std::string renderItemsTranscript(const std::vector<IRItem>& items) {
   std::string out;
   for (const auto& item : items) {
-    std::string line = renderItemLine(item, perItem);
+    auto line = renderItemLine(item);
     if (line.empty()) continue;
-    if (!out.empty()) {
-      if (utf8CharCount(out) + 1 > budget) break;
-      out += "\n";
-    }
-    if (utf8CharCount(out) + utf8CharCount(line) > budget) {
-      size_t remaining = budget > utf8CharCount(out) ? budget - utf8CharCount(out) : 0;
-      if (remaining > 0) out += truncateChars(line, remaining);
-      break;
-    }
+    if (!out.empty()) out += "\n";
     out += line;
   }
   return out;
 }
 
-std::optional<IRItem> packItems(const std::vector<IRItem>& items, const CompactionConfig& cfg) {
+std::optional<IRItem> packItems(const std::vector<IRItem>& items) {
   if (items.empty()) return std::nullopt;
-  const size_t perItem = static_cast<size_t>(std::max(16, cfg.pack_item_max_chars));
-  const size_t totalBudget = static_cast<size_t>(std::max(64, cfg.pack_total_max_chars));
-  const std::string header = "[Gateway compacted summary of earlier conversation]";
-
-  std::vector<std::string> lines;
-  lines.reserve(items.size());
-  for (const auto& item : items) lines.push_back(renderItemLine(item, perItem));
-
-  // Group tool calls with their matching results so packing never includes one
-  // without the other.
-  std::map<std::string, std::vector<size_t>> toolGroups;
-  for (size_t i = 0; i < items.size(); ++i) {
-    std::string id = callIdOf(items[i]);
-    if (!id.empty()) toolGroups[id].push_back(i);
-  }
-  struct Unit {
-    std::vector<size_t> indices;
-    size_t chars = 0;
-  };
-  std::vector<Unit> units;
-  std::vector<bool> used(items.size(), false);
-  for (size_t i = 0; i < items.size(); ++i) {
-    if (used[i]) continue;
-    Unit unit;
-    std::string id = callIdOf(items[i]);
-    if (!id.empty()) {
-      for (size_t idx : toolGroups[id]) {
-        if (used[idx]) continue;
-        used[idx] = true;
-        unit.indices.push_back(idx);
-        unit.chars += utf8CharCount(lines[idx]) + 1;
-      }
-    } else {
-      used[i] = true;
-      unit.indices.push_back(i);
-      unit.chars += utf8CharCount(lines[i]) + 1;
-    }
-    if (unit.chars > 0) --unit.chars;
-    units.push_back(std::move(unit));
-  }
-
-  if (utf8CharCount(header) >= totalBudget) {
-    return makeCompactedTextItem(truncateChars(header, totalBudget));
-  }
-
-  // Fill from the newest units backwards so the most recent context survives
-  // when the segment is too large for the total budget.
-  size_t remaining = totalBudget - utf8CharCount(header) - 1; // newline after header
-  std::vector<bool> selected(units.size(), false);
-  for (size_t ui = units.size(); ui > 0; --ui) {
-    const Unit& unit = units[ui - 1];
-    size_t cost = unit.chars + 1; // separator newline
-    if (cost <= remaining) {
-      selected[ui - 1] = true;
-      remaining -= cost;
-    }
-  }
-
-  std::vector<size_t> selectedIndices;
-  for (size_t ui = 0; ui < units.size(); ++ui) {
-    if (!selected[ui]) continue;
-    for (size_t idx : units[ui].indices) selectedIndices.push_back(idx);
-  }
-  std::sort(selectedIndices.begin(), selectedIndices.end());
-
-  std::string out = header;
-  if (!selectedIndices.empty()) {
-    out += "\n";
-    for (size_t k = 0; k < selectedIndices.size(); ++k) {
-      if (k) out += "\n";
-      out += lines[selectedIndices[k]];
-    }
-  }
-  if (utf8CharCount(out) > totalBudget) out = truncateChars(out, totalBudget);
-  return makeCompactedTextItem(out);
+  return makeCompactedTextItem("[Gateway compacted summary of earlier conversation]\n" +
+                               renderItemsTranscript(items));
 }
 
 void markCompactedItem(IRItem& item) {
@@ -491,9 +407,7 @@ SegmentCompressionResult compressSegment(const std::vector<IRItem>& items,
       if (item.type == IRItemType::Compaction && item.text.empty()) {
         // Keep a readable textual fallback so non-Responses upstreams can
         // degrade the compaction item to a summary text item later.
-        std::string fallback =
-            renderItemsTranscript(items, std::max(16, cfg.pack_item_max_chars),
-                                  std::max(64, cfg.pack_total_max_chars));
+        std::string fallback = renderItemsTranscript(items);
         if (fallback.empty()) fallback = "[Earlier conversation was compacted]";
         item.text = fallback;
       }
@@ -522,7 +436,7 @@ SegmentCompressionResult compressSegment(const std::vector<IRItem>& items,
     return result;
   }
   if (cfg.pack_enabled) {
-    auto packed = packItems(items, cfg);
+    auto packed = packItems(items);
     if (packed.has_value()) {
       result.ok = true;
       result.level = CompactionLevel::Pack;
@@ -606,39 +520,6 @@ int CompactionCacheStore::cleanupExpired(const std::string& nowIsoValue) {
       {SqlValue::text(nowIsoValue)}));
 }
 
-void applyCompactionOverrides(CompactionConfig& cfg, const Json::Value& templateCaps,
-                              const Json::Value& accountConfig) {
-  auto applyOne = [&](const Json::Value& obj) {
-    if (!obj.isObject()) return;
-    const Json::Value* source = &obj;
-    Json::Value nested;
-    if (obj["compaction"].isObject()) {
-      nested = obj["compaction"];
-      source = &nested;
-    }
-    std::optional<int> maxItems;
-    std::optional<int> keepRecent;
-    if (source->isMember("max_items") && (*source)["max_items"].isIntegral()) {
-      maxItems = static_cast<int>((*source)["max_items"].asInt64());
-    } else if (obj.isMember("compaction_max_items") && obj["compaction_max_items"].isIntegral()) {
-      maxItems = static_cast<int>(obj["compaction_max_items"].asInt64());
-    }
-    if (source->isMember("keep_recent_items") && (*source)["keep_recent_items"].isIntegral()) {
-      keepRecent = static_cast<int>((*source)["keep_recent_items"].asInt64());
-    } else if (obj.isMember("compaction_keep_recent_items") &&
-               obj["compaction_keep_recent_items"].isIntegral()) {
-      keepRecent = static_cast<int>(obj["compaction_keep_recent_items"].asInt64());
-    }
-    if (maxItems.has_value() && *maxItems >= 2) cfg.max_items = *maxItems;
-    if (keepRecent.has_value() && *keepRecent >= 0) cfg.keep_recent_items = *keepRecent;
-    if (cfg.keep_recent_items >= cfg.max_items) {
-      cfg.keep_recent_items = std::max(0, cfg.max_items - 1);
-    }
-  };
-  applyOne(templateCaps);
-  applyOne(accountConfig);
-}
-
 std::string deriveStatelessSessionId(const std::string& userId, const std::string& model,
                                      const std::vector<IRItem>& input,
                                      const std::map<std::string, std::string>& headers,
@@ -666,7 +547,7 @@ std::string deriveStatelessSessionId(const std::string& userId, const std::strin
 CompactionPlanResult planAndApplyCompaction(
     const std::vector<IRItem>& originalItems,
     const std::optional<CompactionCacheEntry>& cache, const CompactionConfig& cfg,
-    bool responsesLevelsAllowed, const CompactionOperators& ops, int maxRounds) {
+    bool responsesLevelsAllowed, const CompactionOperators& ops) {
   CompactionPlanResult result;
   result.beforeItems = countContextItems(originalItems);
   result.items = originalItems;
@@ -707,112 +588,33 @@ CompactionPlanResult planAndApplyCompaction(
     return result;
   }
 
-  const int effectiveKeep =
-      std::max(0, std::min(cfg.keep_recent_items, std::max(0, cfg.max_items - 1)));
-  const int roundLimit = maxRounds > 0 ? maxRounds : std::max(1, cfg.max_rounds);
-  IRItem finalCompressedItem;
-  CompactionLevel lastLevel = result.lastLevel;
-  int rounds = 0;
-  bool anyCompressed = false;
-
-  while (working.size() > static_cast<size_t>(cfg.max_items)) {
-    if (rounds >= roundLimit) break;
-    int need = static_cast<int>(working.size()) - cfg.max_items;
-    int remainingRounds = roundLimit - rounds;
-    size_t cut = working.size() - static_cast<size_t>(effectiveKeep);
-    if (cut < 2) cut = std::min<size_t>(2, working.size());
-    size_t chunk = std::min<size_t>(cut, static_cast<size_t>(std::max(2, cfg.max_items)));
-    size_t minChunk =
-        static_cast<size_t>((need + remainingRounds - 1) / remainingRounds) + 1;
-    if (minChunk > chunk) chunk = std::min(cut, minChunk);
-    if (chunk < 2) chunk = std::min<size_t>(working.size(), 2);
-    while (chunk < working.size() && !isBoundarySafe(working, chunk)) ++chunk;
-    if (chunk > working.size()) chunk = working.size();
-    if (chunk < 2) break;
-
-    std::vector<IRItem> segment(working.begin(),
-                                working.begin() + static_cast<std::ptrdiff_t>(chunk));
-    SegmentCompressionResult seg =
-        compressSegment(segment, cfg, responsesLevelsAllowed, ops);
-    ++rounds;
-    result.rounds = rounds;
-    if (!seg.ok) {
-      result.failOpen = true;
-      result.rebuilt = false;
-      result.cacheUpdate.reset();
-      result.items = originalItems;
-      result.afterItems = countContextItems(originalItems);
-      result.warning = seg.warning.empty() ? "all compaction levels failed" : seg.warning;
-      return result;
-    }
-    std::vector<IRItem> nextWorking;
-    nextWorking.reserve(working.size() - chunk + 1);
-    nextWorking.push_back(seg.item);
-    nextWorking.insert(nextWorking.end(),
-                       working.begin() + static_cast<std::ptrdiff_t>(chunk), working.end());
-    working = std::move(nextWorking);
-    if (hasPrefixCompressed) {
-      covered += static_cast<int>(chunk) - 1;
-    } else {
-      covered = static_cast<int>(chunk);
-    }
-    hasPrefixCompressed = true;
-    anyCompressed = true;
-    lastLevel = seg.level;
-    finalCompressedItem = std::move(seg.item);
+  const int cut = chooseCompactionCut(working, cfg);
+  if (cut < 2) {
+    result.failOpen = true;
+    result.warning = "no safe compaction boundary";
+    return result;
   }
-
-  if (working.size() > static_cast<size_t>(cfg.max_items)) {
-    // Cost guard: round cap reached. Compress the remaining prefix with the
-    // local pack fallback (one call, no network) to guarantee the item count
-    // bound and termination.
-    size_t cut = working.size() - static_cast<size_t>(effectiveKeep);
-    if (cut < 2) cut = std::min<size_t>(2, working.size());
-    while (cut < working.size() && !isBoundarySafe(working, cut)) ++cut;
-    std::vector<IRItem> segment(working.begin(),
-                                working.begin() + static_cast<std::ptrdiff_t>(cut));
-    auto packed = packItems(segment, cfg);
-    if (!packed.has_value()) {
-      result.failOpen = true;
-      result.rebuilt = false;
-      result.cacheUpdate.reset();
-      result.items = originalItems;
-      result.afterItems = countContextItems(originalItems);
-      result.warning = "round limit reached and pack fallback failed";
-      return result;
-    }
-    std::vector<IRItem> nextWorking;
-    nextWorking.reserve(working.size() - cut + 1);
-    nextWorking.push_back(*packed);
-    nextWorking.insert(nextWorking.end(),
-                       working.begin() + static_cast<std::ptrdiff_t>(cut), working.end());
-    working = std::move(nextWorking);
-    if (hasPrefixCompressed) {
-      covered += static_cast<int>(cut) - 1;
-    } else {
-      covered = static_cast<int>(cut);
-    }
-    hasPrefixCompressed = true;
-    anyCompressed = true;
-    lastLevel = CompactionLevel::Pack;
-    finalCompressedItem = std::move(*packed);
-    if (result.warning.empty()) result.warning = "round limit reached; pack fallback used";
+  std::vector<IRItem> prefix(working.begin(), working.begin() + cut);
+  auto segment = compressSegment(prefix, cfg, responsesLevelsAllowed, ops);
+  if (!segment.ok) {
+    result.failOpen = true;
+    result.warning = segment.warning;
+    return result;
   }
-
-  result.items = std::move(working);
+  result.items.clear();
+  result.items.push_back(segment.item);
+  result.items.insert(result.items.end(), working.begin() + cut, working.end());
   result.afterItems = countContextItems(result.items);
-  result.lastLevel = lastLevel;
-  result.rebuilt = anyCompressed;
-  if (anyCompressed && !result.items.empty()) {
-    CompactionCacheEntry update;
-    update.replacedCount = covered;
-    update.prefixHash = hashItemPrefix(originalItems, static_cast<size_t>(covered));
-    update.compressedItem = finalCompressedItem;
-    update.level = compactionLevelName(lastLevel);
-    result.replacedCount = update.replacedCount;
-    result.prefixHash = update.prefixHash;
-    result.cacheUpdate = std::move(update);
-  }
+  result.lastLevel = segment.level;
+  result.rebuilt = true;
+  result.replacedCount = hasPrefixCompressed ? covered + cut - 1 : cut;
+  result.prefixHash = hashItemPrefix(originalItems, result.replacedCount);
+  CompactionCacheEntry update;
+  update.replacedCount = result.replacedCount;
+  update.prefixHash = result.prefixHash;
+  update.compressedItem = std::move(segment.item);
+  update.level = compactionLevelName(result.lastLevel);
+  result.cacheUpdate = std::move(update);
   return result;
 }
 

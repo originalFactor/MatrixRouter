@@ -68,6 +68,7 @@ void validateHeaders(const Json::Value& headers) {
 
 std::string cleanLayerConfig(const std::string& json, bool provider) {
   auto cfg = parseJsonOrObject(json, "config");
+  if (cfg.isMember("compaction")) normalizeCompactionFields(cfg["compaction"]);
   if (!provider) cfg.removeMember("model_mapping");
   if (cfg.isMember("capabilities") && cfg["capabilities"].isObject()) {
     cfg["capabilities"].removeMember("models");
@@ -139,19 +140,11 @@ void validateLayerConfig(const Json::Value& cfg) {
     }
   }
   if (cfg["compaction"].isObject()) {
-    const auto& c = cfg["compaction"];
-    if (c.isMember("max_items") &&
-        (!c["max_items"].isIntegral() || c["max_items"].asInt64() < 2)) {
-      throw ApiError(400, "invalid_argument", "compaction.max_items must be >= 2");
-    }
-    if (c.isMember("keep_recent_items") &&
-        (!c["keep_recent_items"].isIntegral() || c["keep_recent_items"].asInt64() < 0)) {
-      throw ApiError(400, "invalid_argument", "compaction.keep_recent_items must be >= 0");
-    }
-    if (c.isMember("max_items") && c.isMember("keep_recent_items") &&
-        c["keep_recent_items"].asInt64() >= c["max_items"].asInt64()) {
-      throw ApiError(400, "invalid_argument",
-                     "compaction.keep_recent_items must be < max_items");
+    try {
+      CompactionConfig defaults;
+      applyCompactionFields(defaults, cfg["compaction"]);
+    } catch (const ConfigError& e) {
+      throw ApiError(400, "invalid_argument", e.what());
     }
   }
 }
@@ -234,6 +227,7 @@ Json::Value canonicalTemplateConfig(ProviderTemplate t) {
     cfg["capabilities"].removeMember("models");
   }
   cfg.removeMember("model_mapping");
+  if (cfg.isMember("compaction")) normalizeCompactionFields(cfg["compaction"]);
   cfg["capabilities"].removeMember("max_context_tokens");
   cfg["headers"] = cfg["headers"].isObject() ? cfg["headers"] : Json::Value(Json::objectValue);
   cfg["capabilities"] =
@@ -272,6 +266,7 @@ void applyTemplateConfig(ProviderTemplate& t, const std::optional<SqlRow>& cfgRo
     cfg["capabilities"] = Json::Value(Json::objectValue);
   else if (cfg["capabilities"].isObject()) cfg["capabilities"].removeMember("models");
   cfg.removeMember("model_mapping");
+  if (cfg.isMember("compaction")) normalizeCompactionFields(cfg["compaction"]);
   cfg["capabilities"].removeMember("max_context_tokens");
   t.configJson = dumpJson(cfg);
   t.nonsecretHeadersJson = dumpJson(cfg["headers"]);

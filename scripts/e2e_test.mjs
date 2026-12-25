@@ -876,7 +876,7 @@ async function main() {
         headers: { "X-Layer-Template": "1" },
         timeouts: { connect_ms: 5000 },
         retry: { max_attempts: 2, backoff_ms: 1 },
-        compaction: { max_items: 50, keep_recent_items: 10 },
+        compaction: { max_items: 50, target_ratio: 0.5 },
       });
       ok(!layerTpl.protocol && !layerTpl.base_url, "new-shape template omits protocol/base_url");
       eq(layerTpl.headers?.["X-Layer-Template"], "1", "template headers persisted");
@@ -1046,14 +1046,14 @@ async function main() {
     {
       const cmpDefaults = await adminReq(base, adminToken, "GET", "/api/compaction-config");
       eq(cmpDefaults.max_items, 80, "compaction default max_items");
-      eq(cmpDefaults.keep_recent_items, 20, "compaction default keep_recent_items");
+      eq(cmpDefaults.target_ratio, 0.5, "compaction default target_ratio");
       ok(cmpDefaults.summary_prompt.includes("{conversation}"), "compaction default summary prompt template");
       const cmpBad = await apiFetch(base, "/api/compaction-config", {
         method: "PUT",
         headers: { Authorization: `Bearer ${adminToken}` },
-        body: { max_items: 4, keep_recent_items: 4 },
+        body: { max_items: 4, target_ratio: 1.1 },
       });
-      eq(cmpBad.status, 400, "compaction config rejects keep_recent_items >= max_items");
+      eq(cmpBad.status, 400, "compaction config rejects target_ratio > 1");
       eq(cmpBad.json?.error?.code, "invalid_argument", "compaction config validation error code");
       const setCompaction = async (patch) => {
         const res = await apiFetch(base, "/api/compaction-config", {
@@ -1086,17 +1086,15 @@ async function main() {
         // turn2 hits it, turn3 rewrites a prefix item and rebuilds + overwrites.
         await setCompaction({
           max_items: 4,
-          keep_recent_items: 1,
+          target_ratio: 0.5,
           native_trigger_enabled: true,
           compact_endpoint_enabled: true,
           summary_enabled: false,
           summary_model: "",
           summary_provider: "",
           pack_enabled: true,
-          pack_item_max_chars: 120,
-          pack_total_max_chars: 600,
           cache_ttl_hours: 24,
-          max_rounds: 16,
+          max_requests: 0,
         });
         mock.state.failNativeTrigger = false;
         mock.state.failCompactEndpoint = false;
@@ -1182,14 +1180,14 @@ async function main() {
         eq(cmpTurn3.headers.get("x-matrixrouter-session-id"), cmpStSession, "first-item session derivation survives prefix rewrite");
         const cmpTurn3Up = mock.state.requests.slice(cmpIdx);
         eq(cmpTurn3Up.length, 1, "prefix rewrite rebuild runs locally and makes one upstream call");
-        eq(cmpTurn3Up[0].body.messages.length, 3, "sliding-window rebuild compresses enough to fit max_items");
+        eq(cmpTurn3Up[0].body.messages.length, 2, "rebuild reaches target_ratio");
         const cmpDetail3 = await adminReq(base, adminToken, "GET", `/api/sessions/${cmpStSession}`);
         ok(cmpDetail3.compaction_cache, "rebuilt cache present");
         eq(cmpDetail3.compaction_cache.level, "pack", "rebuilt cache level pack");
-        eq(cmpDetail3.compaction_cache.replaced_count, 7, "sliding-window rebuild expands replaced_count");
+        eq(cmpDetail3.compaction_cache.replaced_count, 8, "prefix rebuild expands replaced_count");
         ok(cmpDetail3.compaction_cache.prefix_hash !== cmpPrefix1, "prefix rewrite overwrites cache with new prefix hash");
         const cmpActive3 = cmpDetail3.messages.filter((m) => m.active);
-        eq(cmpActive3.length, 4, "rebuilt active context + assistant rows");
+        eq(cmpActive3.length, 3, "rebuilt active context + assistant rows");
         eq(cmpActive3[0].source, "gateway_summary", "rebuilt compacted item remains first");
         ok(
           cmpActive3.every((m, i) => i === 0 || m.seq > cmpActive3[i - 1].seq),
@@ -1199,19 +1197,16 @@ async function main() {
         // 6b-2. Responses levels a/b/c/d + fail-open.
         await setCompaction({
           max_items: 4,
-          keep_recent_items: 1,
+          target_ratio: 0.5,
           native_trigger_enabled: true,
           compact_endpoint_enabled: true,
           summary_enabled: true,
           summary_model: "summary-model",
           summary_provider: cmpSummaryAcct.id,
           summary_prompt: cmpDefaults.summary_prompt,
-          summary_max_chars: 500,
           pack_enabled: true,
-          pack_item_max_chars: 120,
-          pack_total_max_chars: 600,
           cache_ttl_hours: 24,
-          max_rounds: 16,
+          max_requests: 0,
         });
         const cmpRespInput = (tag) => [0, 1, 2, 3, 4].map((i) => `${tag}-${i}`);
 
@@ -1347,7 +1342,7 @@ async function main() {
         // sent uncompressed, request succeeds and no cache entry is written.
         await setCompaction({
           max_items: 4,
-          keep_recent_items: 1,
+          target_ratio: 0.5,
           native_trigger_enabled: true,
           compact_endpoint_enabled: true,
           summary_enabled: true,
@@ -1355,7 +1350,7 @@ async function main() {
           summary_provider: cmpSummaryAcct.id,
           pack_enabled: false,
           cache_ttl_hours: 24,
-          max_rounds: 16,
+          max_requests: 0,
         });
         mock.state.failNativeTrigger = true;
         mock.state.failCompactEndpoint = true;
@@ -1391,19 +1386,16 @@ async function main() {
         // fallback to /responses/compact; subsequent request skips trigger.
         await setCompaction({
           max_items: 4,
-          keep_recent_items: 1,
+          target_ratio: 0.5,
           native_trigger_enabled: true,
           compact_endpoint_enabled: true,
           summary_enabled: true,
           summary_model: "summary-model",
           summary_provider: cmpSummaryAcct.id,
           summary_prompt: cmpDefaults.summary_prompt,
-          summary_max_chars: 500,
           pack_enabled: true,
-          pack_item_max_chars: 120,
-          pack_total_max_chars: 600,
           cache_ttl_hours: 24,
-          max_rounds: 16,
+          max_requests: 0,
         });
         mock.state.rejectNativeTrigger = true;
         cmpIdx = mock.state.requests.length;
@@ -1480,17 +1472,15 @@ async function main() {
         // rows with compacted item first and persists cache/audit.
         await setCompaction({
           max_items: 100,
-          keep_recent_items: 2,
+          target_ratio: 0.03,
           native_trigger_enabled: false,
           compact_endpoint_enabled: false,
           summary_enabled: false,
           summary_model: "",
           summary_provider: "",
           pack_enabled: true,
-          pack_item_max_chars: 100,
-          pack_total_max_chars: 600,
           cache_ttl_hours: 24,
-          max_rounds: 16,
+          max_requests: 0,
         });
         const cmpManualFirst = await apiFetch(base, "/v1/chat/completions", {
           method: "POST",
@@ -1569,7 +1559,7 @@ async function main() {
       }
       const cmpRestored = await adminReq(base, adminToken, "GET", "/api/compaction-config");
       eq(cmpRestored.max_items, 80, "compaction config restored max_items");
-      eq(cmpRestored.keep_recent_items, 20, "compaction config restored keep_recent_items");
+      eq(cmpRestored.target_ratio, 0.5, "compaction config restored target_ratio");
       console.log("[e2e] compaction ok");
     }
 

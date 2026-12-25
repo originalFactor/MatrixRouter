@@ -364,53 +364,8 @@ Json::Value buildGlobalProviderConfig(const Config& cfg, const CompactionConfig&
 }
 
 void applyEffectiveCompactionConfig(CompactionConfig& cfg, const Json::Value& effectiveConfig) {
-  auto applyObject = [&](const Json::Value& src) {
-    if (!src.isObject()) return;
-    auto setInt = [&](const char* key, int minVal, int maxVal, int& dst) {
-      if (!src.isMember(key)) return;
-      const auto& v = src[key];
-      if (!v.isIntegral()) return;
-      int n = static_cast<int>(v.asInt64());
-      if (n < minVal || n > maxVal) return;
-      dst = n;
-    };
-    auto setBool = [&](const char* key, bool& dst) {
-      if (src.isMember(key) && src[key].isBool()) dst = src[key].asBool();
-    };
-    auto setStr = [&](const char* key, std::string& dst) {
-      if (src.isMember(key) && src[key].isString()) dst = src[key].asString();
-    };
-    setInt("max_items", 2, 100000, cfg.max_items);
-    setInt("keep_recent_items", 0, 99999, cfg.keep_recent_items);
-    if (cfg.keep_recent_items >= cfg.max_items)
-      cfg.keep_recent_items = std::max(0, cfg.max_items - 1);
-    setBool("native_trigger_enabled", cfg.native_trigger_enabled);
-    setBool("compact_endpoint_enabled", cfg.compact_endpoint_enabled);
-    setStr("compact_endpoint_path", cfg.compact_endpoint_path);
-    setStr("compact_endpoint_provider", cfg.compact_endpoint_provider);
-    setBool("summary_enabled", cfg.summary_enabled);
-    setStr("summary_model", cfg.summary_model);
-    setStr("summary_provider", cfg.summary_provider);
-    setStr("summary_prompt", cfg.summary_prompt);
-    setInt("summary_max_chars", 16, 1000000, cfg.summary_max_chars);
-    setBool("pack_enabled", cfg.pack_enabled);
-    setInt("pack_item_max_chars", 16, 1000000, cfg.pack_item_max_chars);
-    setInt("pack_total_max_chars", 16, 10000000, cfg.pack_total_max_chars);
-    setInt("cache_ttl_hours", 1, 876000, cfg.cache_ttl_hours);
-    setInt("summary_timeout_ms", 100, 600000, cfg.summary_timeout_ms);
-    setInt("compact_timeout_ms", 100, 600000, cfg.compact_timeout_ms);
-    setInt("max_rounds", 1, 64, cfg.max_rounds);
-    if (cfg.pack_total_max_chars < cfg.pack_item_max_chars)
-      cfg.pack_total_max_chars = cfg.pack_item_max_chars;
-  };
-  if (effectiveConfig.isObject()) {
-    // Legacy capability-layer compaction overrides first, then canonical
-    // "compaction" object (last wins).
-    if (effectiveConfig["capabilities"].isObject()) {
-      applyObject(effectiveConfig["capabilities"]["compaction"]);
-    }
-    applyObject(effectiveConfig["compaction"]);
-  }
+  if (!effectiveConfig.isObject()) return;
+  applyCompactionFields(cfg, effectiveConfig["compaction"]);
 }
 
 void bumpProviderCatalogGeneration() {
