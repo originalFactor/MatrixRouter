@@ -45,6 +45,9 @@ struct Candidate {
   size_t baseUrlIndex = 0;
   std::string authStyle = "bearer";
   bool useWebSocket = false;
+  // Per-request adaptive fallback state (not part of routing identity).
+  bool forceHttp = false;
+  bool forceNonStream = false;
 };
 
 struct RouteSelection {

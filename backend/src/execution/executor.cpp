@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -22,6 +23,7 @@
 #include "matrixrouter/protocol/stream.h"
 #include "matrixrouter/provider/config.h"
 #include "matrixrouter/provider/store.h"
+#include "matrixrouter/routing/capability_markers.h"
 #include "matrixrouter/routing/router.h"
 #include "matrixrouter/routing/upstream_errors.h"
 #include "matrixrouter/session/compaction.h"
@@ -491,9 +493,17 @@ bool resolveProviderSelector(SqliteDb& db, const std::string& selectorRaw,
   return false;
 }
 
-std::optional<Json::Value> postJsonUpstream(const Config& cfg, const Candidate& cand,
-                                            const std::string& secret, const std::string& url,
-                                            const Json::Value& body, int timeoutMs) {
+struct PostJsonResult {
+  bool transportOk = false;
+  int status = 0;
+  Json::Value body;
+  std::string errorBody;
+};
+
+PostJsonResult postJsonUpstream(const Config& cfg, const Candidate& cand,
+                                const std::string& secret, const std::string& url,
+                                const Json::Value& body, int timeoutMs) {
+  PostJsonResult result;
   TransportOptions opts;
   int timeout = std::max(100, timeoutMs);
   opts.connectTimeoutMs = std::min(cfg.gateway.connect_timeout_ms, timeout);
@@ -536,16 +546,25 @@ std::optional<Json::Value> postJsonUpstream(const Config& cfg, const Candidate& 
   std::string ec, em;
   bool sentBody = false;
   int64_t deadline = steadyNowMs() + timeout;
-  if (!conn.openHttp(ureq, ec, em, sentBody, timeout, deadline)) return std::nullopt;
-  int status = conn.statusCode();
-  if (status < 200 || status >= 300) return std::nullopt;
-  std::string responseBody;
+  if (!conn.openHttp(ureq, ec, em, sentBody, timeout, deadline)) return result;
+  result.transportOk = true;
+  result.status = conn.statusCode();
   std::string rerr;
-  ReadResult rr = conn.readAll(responseBody, cfg.gateway.max_upstream_response_bytes, timeout, rerr);
-  if (rr != ReadResult::Eof) return std::nullopt;
-  Json::Value parsed;
-  if (!tryParseJson(responseBody, parsed)) return std::nullopt;
-  return parsed;
+  if (result.status < 200 || result.status >= 300) {
+    conn.readAll(result.errorBody, 8192, timeout, rerr);
+    return result;
+  }
+  std::string responseBody;
+  ReadResult rr =
+      conn.readAll(responseBody, cfg.gateway.max_upstream_response_bytes, timeout, rerr);
+  if (rr != ReadResult::Eof) {
+    result.transportOk = false;
+    return result;
+  }
+  if (!tryParseJson(responseBody, result.body)) {
+    result.body = Json::Value(Json::objectValue);
+  }
+  return result;
 }
 
 Json::Value buildResponsesCompactionBody(const IRRequest& requestTemplate,
@@ -617,6 +636,39 @@ std::string categoryForHttpStatus(int status) {
 bool httpStatusRetryable(int status) {
   return status == 401 || status == 403 || status == 404 || status == 408 || status == 429 ||
          status == 500 || status == 502 || status == 503 || status == 504;
+}
+
+std::string categoryForUpstreamError(const UpstreamErrorInfo& info) {
+  switch (info.errorClass) {
+    case UpstreamErrorClass::Retryable:
+    case UpstreamErrorClass::Auth:
+      return categoryForHttpStatus(info.httpStatus);
+    case UpstreamErrorClass::ProtocolUnavailable:
+      return info.httpStatus == 404 ? "model_unavailable" : "protocol_unavailable";
+    case UpstreamErrorClass::CapabilityRejection:
+      return "capability_rejection";
+    case UpstreamErrorClass::ClientInvalid:
+      return "invalid_request";
+    case UpstreamErrorClass::AmbiguousInvalid:
+      return "ambiguous_invalid";
+  }
+  return "upstream_error";
+}
+
+std::string keyLogLabel(const ProviderKey& key) {
+  if (!key.keyPrefix.empty()) return sanitizeForLog(key.keyPrefix, 32);
+  return key.id.empty() ? std::string("unknown") : key.id.substr(0, 8);
+}
+
+std::string candidateFingerprint(const Candidate& c) {
+  std::string auth = c.authStyle.empty() ? c.tpl.authStyle : c.authStyle;
+  return capabilityFingerprint(c.baseUrls, c.protocolChoices, c.key.keyCiphertext, auth);
+}
+
+std::string markerLogFields(const Candidate& c) {
+  return "provider=" + c.account.id + " key=" + keyLogLabel(c.key) +
+         " model=" + sanitizeForLog(c.upstreamModel, 80) +
+         " protocol=" + sanitizeForLog(c.protocolId, 40);
 }
 
 std::string sessionTitle(const IRRequest& req) {
@@ -815,6 +867,8 @@ void GatewayExecutor::runRetentionCleanup() {
   sessions.cleanupExpired(nowIso());
   CompactionCacheStore cacheStore(db_);
   cacheStore.cleanupExpired(nowIso());
+  CapabilityMarkerStore markerStore(db_);
+  markerStore.cleanupExpired(nowIso());
   auto cutoffFor = [](int days) -> std::string {
     return isoFromMs(nowMs() - static_cast<int64_t>(days) * 86400000LL);
   };
@@ -894,14 +948,88 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
                             const std::vector<IRItem>& segment)
         -> std::optional<IRItem> {
       try {
+        const std::string fp = candidateFingerprint(pc);
+        CapabilityMarkerStore markers(db_);
+        const int ttl = cfg_.gateway.capability_marker_ttl_seconds;
+        CapabilityMarkerCheck mc =
+            markers.check(pc.account.id, pc.key.id, pc.upstreamModel, pc.protocolId,
+                          "native_compaction", fp, nowIso(), ttl);
+        bool probe = false;
+        if (mc.state == CapabilityMarkerState::Active) {
+          logInfo("capability_marker_hit feature=native_compaction " + markerLogFields(pc));
+          logInfo("fallback_trigger feature=native_compaction action=compact_endpoint " +
+                  markerLogFields(pc));
+          return std::nullopt;
+        }
+        if (mc.state == CapabilityMarkerState::Probe) {
+          probe = true;
+          logInfo("capability_marker_probe_start feature=native_compaction " +
+                  markerLogFields(pc));
+        } else if (mc.configChanged) {
+          logInfo("capability_marker_invalidated feature=native_compaction " +
+                  markerLogFields(pc));
+        }
         std::string secret = masterKey_.decrypt(pc.key.keyCiphertext);
         Json::Value body =
             buildResponsesCompactionBody(requestTemplate, segment, pc.upstreamModel, true);
         std::string url = buildUpstreamUrl(pc, false);
-        auto resp =
+        PostJsonResult resp =
             postJsonUpstream(cfg_, pc, secret, url, body, ccfg.compact_timeout_ms);
-        if (!resp) return std::nullopt;
-        return parseCompactionResponseOutput(*resp, true);
+        if (!resp.transportOk) {
+          if (probe) {
+            markers.mark(pc.account.id, pc.key.id, pc.upstreamModel, pc.protocolId,
+                         "native_compaction", fp, ttl, "native compaction transport failure");
+            logInfo("capability_marker_probe_failure feature=native_compaction " +
+                    markerLogFields(pc));
+          }
+          return std::nullopt;
+        }
+        if (resp.status >= 200 && resp.status < 300) {
+          auto parsed = parseCompactionResponseOutput(resp.body, true);
+          if (parsed.has_value()) {
+            if (probe) {
+              markers.clear(pc.account.id, pc.key.id, pc.upstreamModel, pc.protocolId,
+                           "native_compaction");
+              logInfo("capability_marker_probe_success feature=native_compaction " +
+                      markerLogFields(pc));
+              logInfo("capability_marker_cleared feature=native_compaction " +
+                      markerLogFields(pc));
+            }
+            return parsed;
+          }
+          if (probe) {
+            markers.mark(pc.account.id, pc.key.id, pc.upstreamModel, pc.protocolId,
+                         "native_compaction", fp, ttl, "native compaction response missing item");
+            logInfo("capability_marker_probe_failure feature=native_compaction " +
+                    markerLogFields(pc));
+          }
+          return std::nullopt;
+        }
+        UpstreamErrorInfo einfo = classifyUpstreamError(resp.status, resp.errorBody, secret);
+        bool learnable = (resp.status == 400 || resp.status == 404 || resp.status == 405 ||
+                          resp.status == 422) &&
+                         einfo.errorClass != UpstreamErrorClass::Retryable &&
+                         einfo.errorClass != UpstreamErrorClass::Auth &&
+                         einfo.errorClass != UpstreamErrorClass::ClientInvalid;
+        if (learnable) {
+          markers.mark(pc.account.id, pc.key.id, pc.upstreamModel, pc.protocolId,
+                       "native_compaction", fp, ttl, einfo.message);
+          logInfo("upstream_error class=capability_rejection feature=native_compaction status=" +
+                  std::to_string(resp.status) + " " + markerLogFields(pc));
+          logInfo("capability_marker_marked feature=native_compaction " + markerLogFields(pc));
+          logInfo("fallback_trigger feature=native_compaction action=compact_endpoint " +
+                  markerLogFields(pc));
+          if (probe) {
+            logInfo("capability_marker_probe_failure feature=native_compaction " +
+                    markerLogFields(pc));
+          }
+        } else if (probe) {
+          markers.mark(pc.account.id, pc.key.id, pc.upstreamModel, pc.protocolId,
+                       "native_compaction", fp, ttl, einfo.message);
+          logInfo("capability_marker_probe_failure feature=native_compaction " +
+                  markerLogFields(pc));
+        }
+        return std::nullopt;
       } catch (...) {
         return std::nullopt;
       }
@@ -926,10 +1054,10 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
       std::string url = joinEndpointUrl(base, ccfg.compact_endpoint_path);
       Json::Value body =
           buildResponsesCompactionBody(requestTemplate, segment, target->upstreamModel, false);
-      auto resp =
+      PostJsonResult resp =
           postJsonUpstream(cfg_, *target, secret, url, body, ccfg.compact_timeout_ms);
-      if (!resp) return std::nullopt;
-      return parseCompactionResponseOutput(*resp, false);
+      if (!resp.transportOk || resp.status < 200 || resp.status >= 300) return std::nullopt;
+      return parseCompactionResponseOutput(resp.body, false);
     } catch (...) {
       return std::nullopt;
     }
@@ -1044,11 +1172,12 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
   baseHeaders["X-MatrixRouter-Trace-Id"] = traceId;
 
   auto sendHttpError = [&](int status, const std::string& code, const std::string& message,
-                           const std::map<std::string, std::string>& extra = {}) {
+                           const std::map<std::string, std::string>& extra = {},
+                           const std::string& type = "") {
     HttpResult r;
     r.status = status;
     r.contentType = "application/json";
-    r.body = protocolErrorBody(protoName, status, message, code);
+    r.body = protocolErrorBody(protoName, status, message, code, type);
     r.headers = baseHeaders;
     for (const auto& kv : extra) r.headers[kv.first] = kv.second;
     finish(std::move(r));
@@ -1550,6 +1679,12 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
     std::string previousErrorCategory;
     int attemptNo = 0;
     std::vector<Candidate> retryQueue;
+    // Anti-abuse guards: at most one same-class adaptive fallback retry per
+    // request, and at most one alternative candidate for ambiguous 4xx.
+    std::set<std::string> fallbackUsed;
+    bool ambiguousCandidateTried = false;
+    CapabilityMarkerStore markerStore(db_);
+    const int markerTtl = cfg_.gateway.capability_marker_ttl_seconds;
     const int64_t globalRequestDeadlineMs = requestDeadlineMs;
 
     auto applyProtocolChoice = [&](Candidate& c, size_t idx) {
@@ -1557,7 +1692,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       if (idx < c.protocolWires.size()) c.protocol = c.protocolWires[idx];
       // Feature switches are not predicted; Responses WS clients try upstream
       // WS for Responses egress and fall back to HTTP/SSE on rejection.
-      c.useWebSocket = req.wsFrames && c.protocol == Protocol::OpenAIResponses;
+      c.useWebSocket =
+          req.wsFrames && !c.forceHttp && c.protocol == Protocol::OpenAIResponses;
     };
     auto enqueueBaseUrlFallback = [&](const Candidate& c) -> bool {
       if (c.baseUrlIndex + 1 >= c.baseUrls.size()) return false;
@@ -1704,11 +1840,55 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         continue;
       }
 
-      // Build upstream request. Egress is always streaming (SSE or Responses WS);
-      // non-streaming clients aggregate IR events and serialize once at the end.
+      const std::string candFp = candidateFingerprint(cand);
+      // Decide outbound transport and streaming mode from learned markers.
+      bool wsUpstream = cand.useWebSocket && !cand.forceHttp;
+      bool wsProbe = false;
+      if (wsUpstream) {
+        CapabilityMarkerCheck wmc = markerStore.check(
+            cand.account.id, cand.key.id, cand.upstreamModel, cand.protocolId, "websocket",
+            candFp, nowIso(), markerTtl);
+        if (wmc.state == CapabilityMarkerState::Active) {
+          logInfo("capability_marker_hit feature=websocket " + markerLogFields(cand));
+          if (cfg_.gateway.allow_ws_http_fallback) {
+            wsUpstream = false;
+            cand.useWebSocket = false;
+          } else {
+            previousErrorCategory = "capability_marker_ws_unavailable";
+            continue;
+          }
+        } else if (wmc.state == CapabilityMarkerState::Probe) {
+          wsProbe = true;
+          logInfo("capability_marker_probe_start feature=websocket " + markerLogFields(cand));
+        } else if (wmc.configChanged) {
+          logInfo("capability_marker_invalidated feature=websocket " + markerLogFields(cand));
+        }
+      }
+      bool useStream = true;
+      bool streamingProbe = false;
+      if (!wsUpstream) {
+        CapabilityMarkerCheck smc = markerStore.check(
+            cand.account.id, cand.key.id, cand.upstreamModel, cand.protocolId, "streaming",
+            candFp, nowIso(), markerTtl);
+        if (cand.forceNonStream) {
+          useStream = false;
+        } else if (smc.state == CapabilityMarkerState::Active) {
+          useStream = false;
+          logInfo("capability_marker_hit feature=streaming " + markerLogFields(cand));
+        } else if (smc.state == CapabilityMarkerState::Probe) {
+          useStream = true;
+          streamingProbe = true;
+          logInfo("capability_marker_probe_start feature=streaming " + markerLogFields(cand));
+        } else if (smc.configChanged) {
+          logInfo("capability_marker_invalidated feature=streaming " + markerLogFields(cand));
+        }
+      }
+
+      // Build upstream request. Default egress is streaming (SSE or Responses
+      // WS); learned markers or explicit fallback switch to non-streaming HTTP.
       Json::Value upBody;
       try {
-        upBody = encodeRequest(cand.protocol, effectiveReq, cand.upstreamModel, true);
+        upBody = encodeRequest(cand.protocol, effectiveReq, cand.upstreamModel, useStream);
       } catch (const ApiError& e) {
         failPreCommit(e.status, e.code, e.what(), e.code);
         return;
@@ -1720,7 +1900,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
 
       std::map<std::string, std::string> upHeaders;
       upHeaders["Content-Type"] = "application/json";
-      upHeaders["Accept"] = "text/event-stream";
+      upHeaders["Accept"] = useStream ? "text/event-stream" : "application/json";
       if ((cand.authStyle.empty() ? cand.tpl.authStyle : cand.authStyle) == "x-api-key") {
         upHeaders["x-api-key"] = secret;
       } else {
@@ -1766,7 +1946,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       // body/headers or short-circuit the request.
       const std::string activeBase =
           activeBaseUrl(cand, cand.baseUrls.empty() ? 0 : cand.baseUrlIndex);
-      std::string upstreamUrl = buildUpstreamUrl(cand, cand.useWebSocket);
+      std::string upstreamUrl = buildUpstreamUrl(cand, wsUpstream);
       std::string upstreamMethod = "POST";
       std::string upstreamBodyOverride;
       bool hasBodyOverride = false;
@@ -1859,7 +2039,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           } else {
             upstreamUrl = base + (startsWith(tmpl, "/") ? tmpl : "/" + tmpl);
           }
-          if (cand.useWebSocket) {
+          if (wsUpstream) {
             if (startsWith(upstreamUrl, "https://")) upstreamUrl = "wss://" + upstreamUrl.substr(8);
             else if (startsWith(upstreamUrl, "http://"))
               upstreamUrl = "ws://" + upstreamUrl.substr(7);
@@ -2098,7 +2278,6 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       // request deadline once per attempt.
       const int64_t requestDeadlineSteadyMs =
           steadyNowMs() + std::max<int64_t>(0, requestDeadlineMs - nowMs());
-      const bool wsUpstream = cand.useWebSocket;
       int httpStatus = 0;
       if (wsUpstream) {
         UpstreamRequest ureq;
@@ -2110,8 +2289,34 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
             std::min<int64_t>(candTtftMs, std::max<int64_t>(500, remMs)));
         if (!conn->upgradeWebSocket(ureq, ec, em, hsTimeout)) {
           bool cancelledByClient = ec == "cancelled" || (req.clientAlive && !req.clientAlive());
+          bool handshakeRejected = !cancelledByClient && ec == "websocket_handshake";
           bool canRetry = !cancelledByClient && nowMs() < requestDeadlineMs &&
                           attemptNo < maxAttempts;
+          if (handshakeRejected) {
+            markerStore.mark(cand.account.id, cand.key.id, cand.upstreamModel,
+                             cand.protocolId, "websocket", candFp, markerTtl, em);
+            logInfo("upstream_error class=capability_rejection feature=websocket status=0 " +
+                    markerLogFields(cand));
+            logInfo("capability_marker_marked feature=websocket " + markerLogFields(cand));
+            if (wsProbe) {
+              logInfo("capability_marker_probe_failure feature=websocket " +
+                      markerLogFields(cand));
+            }
+            if (canRetry && cfg_.gateway.allow_ws_http_fallback &&
+                !fallbackUsed.count("websocket")) {
+              fallbackUsed.insert("websocket");
+              Candidate next = cand;
+              next.forceHttp = true;
+              next.useWebSocket = false;
+              retryQueue.insert(retryQueue.begin(), std::move(next));
+              requestStore.finishAttempt(attemptId, "http_error", 0, "websocket_handshake",
+                                         em, false);
+              previousErrorCategory = "websocket_handshake";
+              logInfo("fallback_trigger feature=websocket action=http_sse " +
+                      markerLogFields(cand));
+              continue;
+            }
+          }
           if (canRetry) {
             bool variant = enqueueBaseUrlFallback(cand) || enqueueProtocolFallback(cand);
             if (variant || !remaining.empty() || !retryQueue.empty()) {
@@ -2227,15 +2432,108 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           int errReadTimeout = static_cast<int>(
               std::min<int64_t>(3000, std::max<int64_t>(500, remMs2)));
           conn->readAll(errBody, 8192, errReadTimeout, rerr);
-          std::string providerMsg = classifyUpstreamError(httpStatus, errBody, secret).message;
-          if (providerMsg.empty()) {
-            providerMsg = "Upstream provider returned HTTP " + std::to_string(httpStatus);
-          }
-          std::string cat = categoryForHttpStatus(httpStatus);
-          bool protocolLevelFailure = (httpStatus == 404 || httpStatus == 405);
-          bool authFailure = (httpStatus == 401 || httpStatus == 403);
+          UpstreamErrorInfo einfo = classifyUpstreamError(httpStatus, errBody, secret);
+          std::string providerMsg =
+              einfo.message.empty()
+                  ? ("Upstream provider returned HTTP " + std::to_string(httpStatus))
+                  : einfo.message;
+          std::string cat = categoryForUpstreamError(einfo);
+          bool protocolLevelFailure =
+              einfo.errorClass == UpstreamErrorClass::ProtocolUnavailable;
+          bool authFailure = einfo.errorClass == UpstreamErrorClass::Auth;
           requestStore.finishAttempt(attemptId, "http_error", httpStatus, cat, providerMsg,
                                      false);
+          auto finishRawUpstream = [&]() {
+            SettlementInput si;
+            si.requestStatus = "failed";
+            si.errorCategory = cat;
+            si.errorMessage = sanitizeForLog(providerMsg, 300);
+            si.clientStatusCode = httpStatus;
+            si.committed = false;
+            si.usageSource = "gateway_estimate";
+            si.gatewayEstimateJson = "{\"prompt_tokens\":0,\"completion_tokens\":0}";
+            si.billingMetadataJson = "{}";
+            si.attemptId = attemptId;
+            si.providerAccountId = cand.account.id;
+            si.providerKeyId = cand.key.id;
+            si.providerTemplateId = cand.tpl.id;
+            si.upstreamProtocol = upProto;
+            si.routePolicyId = selection.policy.id;
+            finalize(si, nullptr);
+            std::string code =
+                einfo.code.empty() ? std::string("upstream_rejected") : einfo.code;
+            sendHttpError(httpStatus, code, providerMsg, {}, einfo.type);
+          };
+          if (einfo.errorClass == UpstreamErrorClass::ClientInvalid) {
+            logInfo("upstream_error class=client_invalid status=" +
+                    std::to_string(httpStatus) + " " + markerLogFields(cand));
+            finishRawUpstream();
+            return;
+          }
+          if (einfo.errorClass == UpstreamErrorClass::AmbiguousInvalid) {
+            logInfo("upstream_error class=ambiguous_invalid status=" +
+                    std::to_string(httpStatus) + " " + markerLogFields(cand));
+            if (!ambiguousCandidateTried && attemptNo < maxAttempts &&
+                nowMs() < requestDeadlineMs) {
+              bool variant = enqueueProtocolFallback(cand);
+              if (variant || !remaining.empty() || !retryQueue.empty()) {
+                ambiguousCandidateTried = true;
+                previousErrorCategory = "ambiguous_invalid";
+                logInfo("fallback_trigger feature=ambiguous action=candidate_switch " +
+                        markerLogFields(cand));
+                continue;
+              }
+            }
+            finishRawUpstream();
+            return;
+          }
+          if (einfo.errorClass == UpstreamErrorClass::CapabilityRejection) {
+            const std::string feature = einfo.feature.empty() ? "unknown" : einfo.feature;
+            logInfo("upstream_error class=capability_rejection feature=" + feature +
+                    " status=" + std::to_string(httpStatus) + " " + markerLogFields(cand));
+            bool fallbackTriggered = false;
+            if (featureHasFallback(feature)) {
+              if (feature == "streaming" && useStream) {
+                markerStore.mark(cand.account.id, cand.key.id, cand.upstreamModel,
+                                 cand.protocolId, "streaming", candFp, markerTtl, providerMsg);
+                logInfo("capability_marker_marked feature=streaming " +
+                        markerLogFields(cand));
+                if (streamingProbe) {
+                  logInfo("capability_marker_probe_failure feature=streaming " +
+                          markerLogFields(cand));
+                }
+                if (!fallbackUsed.count("streaming") && attemptNo < maxAttempts &&
+                    nowMs() < requestDeadlineMs) {
+                  fallbackUsed.insert("streaming");
+                  Candidate next = cand;
+                  next.forceNonStream = true;
+                  retryQueue.insert(retryQueue.begin(), std::move(next));
+                  previousErrorCategory = "capability_rejection";
+                  logInfo("fallback_trigger feature=streaming action=non_stream " +
+                          markerLogFields(cand));
+                  fallbackTriggered = true;
+                }
+              } else if (feature == "native_compaction" || feature == "websocket") {
+                markerStore.mark(cand.account.id, cand.key.id, cand.upstreamModel,
+                                 cand.protocolId, feature, candFp, markerTtl, providerMsg);
+                logInfo("capability_marker_marked feature=" + feature + " " +
+                        markerLogFields(cand));
+              }
+            }
+            if (fallbackTriggered) continue;
+            bool canContinue = attemptNo < maxAttempts && nowMs() < requestDeadlineMs;
+            if (canContinue) {
+              bool variant = enqueueProtocolFallback(cand);
+              if (variant || !remaining.empty() || !retryQueue.empty()) {
+                previousErrorCategory = "capability_rejection";
+                logInfo("fallback_trigger feature=" + feature + " action=candidate_switch " +
+                        markerLogFields(cand));
+                continue;
+              }
+            }
+            finishRawUpstream();
+            return;
+          }
           if (protocolLevelFailure) {
             // Protocol-level failure (missing endpoint / method): isolate the
             // key+protocol with a TTL probe window; never blacklist the key.
@@ -2309,7 +2607,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           si.upstreamProtocol = upProto;
           si.routePolicyId = selection.policy.id;
           finalize(si, nullptr);
-          sendHttpError(clientStatus, code, providerMsg, extra);
+          sendHttpError(clientStatus, code, providerMsg, extra, einfo.type);
           return;
         }
       }
@@ -2722,6 +3020,34 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         }
         irResp.usage = lastMerged.usage;
         if (wsUpstream) conn->sendWebSocketClose();
+        if (wsUpstream) {
+          if (wsProbe) {
+            logInfo("capability_marker_probe_success feature=websocket " +
+                    markerLogFields(cand));
+          }
+          markerStore.clear(cand.account.id, cand.key.id, cand.upstreamModel, cand.protocolId,
+                            "websocket");
+          if (wsProbe) {
+            logInfo("capability_marker_cleared feature=websocket " + markerLogFields(cand));
+          }
+        }
+        if (streamingProbe) {
+          markerStore.clear(cand.account.id, cand.key.id, cand.upstreamModel, cand.protocolId,
+                            "streaming");
+          logInfo("capability_marker_probe_success feature=streaming " +
+                  markerLogFields(cand));
+          logInfo("capability_marker_cleared feature=streaming " + markerLogFields(cand));
+        }
+        std::string streamingMode = "native";
+        if (clientStreaming) {
+          if (fallbackResp.has_value()) streamingMode = "synthesized";
+        } else if (!fallbackResp.has_value() && !wsUpstream) {
+          streamingMode = "aggregated";
+        }
+        logInfo("request_path transport=" + std::string(wsUpstream ? "ws" : "http") +
+                " streaming_mode=" + streamingMode +
+                " client_stream=" + (clientStreaming ? "true" : "false") + " " +
+                markerLogFields(cand));
         requestStore.finishAttempt(attemptId, "succeeded", httpStatus, "", "", true);
         {
           ProviderStore ps(db_);
@@ -2802,6 +3128,13 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
             b["currency"] = "USD";
             return b;
           }();
+          // The snapshot keeps the historical "capabilities" key name but now
+          // describes the actual outbound path rather than predicted feature
+          // flags.
+          Json::Value capInfo(Json::objectValue);
+          capInfo["outbound_transport"] = wsUpstream ? "ws" : "http";
+          capInfo["streaming_mode"] = streamingMode;
+          summary["capabilities"] = capInfo;
           plugins_.invokePhase(ExtensionPhase::ResponseComplete, pstate, pmeta, completeCtx,
                                &summary);
         }
@@ -2861,6 +3194,16 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         clientErrorCode = errorCategory;
       }
       int errStatus = (errorCategory == "timeout" || errorCategory == "ttft_timeout") ? 504 : 502;
+      if (streamingProbe) {
+        markerStore.mark(cand.account.id, cand.key.id, cand.upstreamModel, cand.protocolId,
+                         "streaming", candFp, markerTtl, errorMessage);
+        logInfo("capability_marker_probe_failure feature=streaming " + markerLogFields(cand));
+      }
+      if (wsProbe) {
+        markerStore.mark(cand.account.id, cand.key.id, cand.upstreamModel, cand.protocolId,
+                         "websocket", candFp, markerTtl, errorMessage);
+        logInfo("capability_marker_probe_failure feature=websocket " + markerLogFields(cand));
+      }
       if (clientStreaming && !clientClosed && !encoderErrorEmitted) {
         if (!emitErrorFrame(errStatus, errorMessage, clientErrorCode)) clientClosed = true;
       }

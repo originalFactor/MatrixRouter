@@ -30,6 +30,7 @@
 #include "matrixrouter/mail/smtp.h"
 #include "matrixrouter/provider/config.h"
 #include "matrixrouter/provider/store.h"
+#include "matrixrouter/routing/capability_markers.h"
 #include "matrixrouter/session/store.h"
 #include "matrixrouter/plugins/plugin_store.h"
 #include "plugins/scheduler.h"
@@ -2826,6 +2827,77 @@ void registerAdminSettingsRoutes() {
         }
       },
       {drogon::Put});
+
+  drogon::app().registerHandler(
+      "/api/capability-markers",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          CapabilityMarkerStore store(*state.db);
+          std::map<std::string, std::string> accountNames;
+          for (const auto& a : state.providers->listAccounts()) accountNames[a.id] = a.name;
+          const std::string now = nowIso();
+          Json::Value markers(Json::arrayValue);
+          for (const auto& m : store.list()) {
+            Json::Value j(Json::objectValue);
+            j["id"] = m.id;
+            j["provider_account_id"] = m.accountId;
+            auto ait = accountNames.find(m.accountId);
+            j["provider_name"] =
+                ait == accountNames.end() ? std::string() : ait->second;
+            auto key = state.providers->getKey(m.keyId);
+            j["key_prefix"] = key ? key->keyPrefix : std::string();
+            j["model"] = m.model;
+            j["protocol"] = m.protocol;
+            j["feature"] = m.feature;
+            j["marked_at"] = m.markedAt;
+            j["expires_at"] = m.expiresAt;
+            j["probe_until"] = m.probeUntil.empty() ? Json::Value(Json::nullValue)
+                                                    : Json::Value(m.probeUntil);
+            j["last_error"] = m.lastError;
+            j["expired"] = m.expiresAt <= now;
+            markers.append(j);
+          }
+          Json::Value out(Json::objectValue);
+          out["markers"] = markers;
+          reply(jsonResponse(200, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/api/capability-markers/{1}",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& markerId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          CapabilityMarkerStore store(*state.db);
+          if (!store.clearById(markerId)) {
+            reply(errorResponse(404, "not_found", "Capability marker not found"));
+            return;
+          }
+          state.audit->record("admin", actor->id, "capability_marker_cleared",
+                              "capability_marker", markerId, "{}");
+          Json::Value out(Json::objectValue);
+          out["deleted"] = true;
+          reply(jsonResponse(200, out));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Delete});
 }
 
 } // namespace

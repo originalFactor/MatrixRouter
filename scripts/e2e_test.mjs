@@ -1367,6 +1367,96 @@ async function main() {
         mock.state.failNativeTrigger = false;
         mock.state.failCompactEndpoint = false;
         mock.state.failSummary = false;
+        mock.state.rejectNativeTrigger = false;
+
+        // 6b-2b. Native compaction capability rejection -> learned marker and
+        // fallback to /responses/compact; subsequent request skips trigger.
+        await setCompaction({
+          max_items: 4,
+          keep_recent_items: 1,
+          native_trigger_enabled: true,
+          compact_endpoint_enabled: true,
+          summary_enabled: true,
+          summary_model: "summary-model",
+          summary_provider: cmpSummaryAcct.id,
+          summary_prompt: cmpDefaults.summary_prompt,
+          summary_max_chars: 500,
+          pack_enabled: true,
+          pack_item_max_chars: 120,
+          pack_total_max_chars: 600,
+          cache_ttl_hours: 24,
+          max_rounds: 16,
+        });
+        mock.state.rejectNativeTrigger = true;
+        cmpIdx = mock.state.requests.length;
+        const cmpRejected = await apiFetch(base, "/v1/responses", {
+          method: "POST",
+          headers: bobAuth,
+          body: { model: "resp-model", input: cmpRespInput("reject-native") },
+        });
+        eq(cmpRejected.status, 200, `native trigger rejection falls back (${cmpRejected.text})`);
+        const cmpRejectedUp = mock.state.requests.slice(cmpIdx);
+        eq(
+          cmpRejectedUp.map((r) => r.path).join(","),
+          "/v1/responses,/v1/responses/compact,/v1/responses",
+          "rejected native trigger degrades to compact endpoint",
+        );
+        const cmpRejectedDetail = await adminReq(
+          base,
+          adminToken,
+          "GET",
+          `/api/sessions/${cmpRejected.headers.get("x-matrixrouter-session-id")}`,
+        );
+        eq(
+          cmpRejectedDetail.compaction_cache.level,
+          "compact_endpoint",
+          "rejected trigger cache level compact_endpoint",
+        );
+        const cmpMarkerList = await adminReq(base, adminToken, "GET", "/api/capability-markers");
+        const cmpMarker = cmpMarkerList.markers.find(
+          (m) => m.model === "resp-model" && m.protocol === "responses" && m.feature === "native_compaction",
+        );
+        ok(cmpMarker, "native compaction rejection learned a marker");
+        ok(cmpMarker?.expires_at && cmpMarker?.marked_at, "marker has timestamps");
+        ok(cmpMarker?.provider_name, "marker exposes provider name");
+        ok(
+          typeof cmpMarker?.key_prefix === "string" && !cmpMarker.key_prefix.includes("sk-e2e-key"),
+          "marker key prefix is masked",
+        );
+
+        // Second request uses the active marker: skips native trigger.
+        cmpIdx = mock.state.requests.length;
+        const cmpMarkerHit = await apiFetch(base, "/v1/responses", {
+          method: "POST",
+          headers: bobAuth,
+          body: { model: "resp-model", input: cmpRespInput("marker-hit") },
+        });
+        eq(cmpMarkerHit.status, 200, `marker hit request (${cmpMarkerHit.text})`);
+        eq(
+          mock.state.requests.slice(cmpIdx).map((r) => r.path).join(","),
+          "/v1/responses/compact,/v1/responses",
+          "active native_compaction marker skips trigger",
+        );
+        // Clear marker through admin API; next request probes trigger again.
+        const cmpClear = await apiFetch(base, `/api/capability-markers/${cmpMarker.id}`, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        });
+        eq(cmpClear.status, 200, "admin clears capability marker");
+        eq(cmpClear.json.deleted, true, "clear marker reports deleted");
+        cmpIdx = mock.state.requests.length;
+        const cmpAfterClear = await apiFetch(base, "/v1/responses", {
+          method: "POST",
+          headers: bobAuth,
+          body: { model: "resp-model", input: cmpRespInput("marker-cleared") },
+        });
+        eq(cmpAfterClear.status, 200, `marker cleared request (${cmpAfterClear.text})`);
+        eq(
+          mock.state.requests.slice(cmpIdx).map((r) => r.path).join(","),
+          "/v1/responses,/v1/responses/compact,/v1/responses",
+          "cleared marker re-attempts native trigger",
+        );
+        mock.state.rejectNativeTrigger = false;
 
         // 6b-3. Manual compaction API (admin "Compact now"): rewrites active
         // rows with compacted item first and persists cache/audit.
@@ -1452,6 +1542,7 @@ async function main() {
         mock.state.failNativeTrigger = false;
         mock.state.failCompactEndpoint = false;
         mock.state.failSummary = false;
+        mock.state.rejectNativeTrigger = false;
         await apiFetch(base, "/api/compaction-config", {
           method: "PUT",
           headers: { Authorization: `Bearer ${adminToken}` },
@@ -1601,6 +1692,339 @@ async function main() {
     ok(steerErr.includes("lane_a"), "unsupported event error carries stream_id");
     ws.close();
     console.log("[e2e] responses websocket ok");
+
+    // 7b. Learned WebSocket fallback: upstream WS upgrade rejected -> HTTP/SSE.
+    {
+      mock.state.rejectWebSocketUpgrade = true;
+      const wsAttemptsBefore = mock.state.wsUpgradeAttempts || 0;
+      const beforeWs = mock.state.requests.length;
+      const wsFallback = await wsConnect(mainPort, "/v1/responses", bobAuth);
+      wsFallback.sendText(
+        JSON.stringify({
+          type: "response.create",
+          stream_id: "wsfb",
+          model: "resp-model",
+          input: "ws fallback",
+        }),
+      );
+      const wsFbDone = await wsFallback.waitFor((m) => {
+        const j = parseFrame(m);
+        return j && j.type === "response.completed" && j.stream_id === "wsfb";
+      }, 10000);
+      const wsFbText = wsFallback.messages.join("\n");
+      ok(wsFbText.includes("response.output_text.delta"), "ws fallback still emits WS response events");
+      ok(wsFbText.includes("Hello from responses"), "ws fallback synthesized from HTTP/SSE upstream");
+      ok(
+        parseFrame(wsFbDone)?.response?.output_text?.includes("Hello from responses"),
+        "ws fallback completed response text",
+      );
+      const wsFbRequests = mock.state.requests.slice(beforeWs);
+      ok(
+        wsFbRequests.some((r) => r.websocket && r.websocketRejected),
+        "upstream WS upgrade was rejected",
+      );
+      ok(
+        wsFbRequests.some((r) => !r.websocket && r.path === "/v1/responses" && r.method === "POST"),
+        "fallback used HTTP POST /v1/responses",
+      );
+      eq(
+        (mock.state.wsUpgradeAttempts || 0) - wsAttemptsBefore,
+        1,
+        "one upstream WS upgrade attempt on first request",
+      );
+      const wsMarkerList = await adminReq(base, adminToken, "GET", "/api/capability-markers");
+      const wsMarker = wsMarkerList.markers.find(
+        (m) => m.model === "resp-model" && m.protocol === "responses" && m.feature === "websocket",
+      );
+      ok(wsMarker, "websocket rejection learned a marker");
+
+      // Second request must skip WS and go straight to HTTP/SSE.
+      const wsAttemptsBefore2 = mock.state.wsUpgradeAttempts || 0;
+      const beforeWs2 = mock.state.requests.length;
+      wsFallback.sendText(
+        JSON.stringify({
+          type: "response.create",
+          stream_id: "wsfb2",
+          model: "resp-model",
+          input: "ws fallback 2",
+        }),
+      );
+      await wsFallback.waitFor((m) => {
+        const j = parseFrame(m);
+        return j && j.type === "response.completed" && j.stream_id === "wsfb2";
+      }, 10000);
+      eq(
+        (mock.state.wsUpgradeAttempts || 0) - wsAttemptsBefore2,
+        0,
+        "second request skips upstream WS upgrade",
+      );
+      const wsFb2 = mock.state.requests.slice(beforeWs2);
+      ok(
+        wsFb2.some((r) => !r.websocket && r.path === "/v1/responses" && r.method === "POST"),
+        "second request directly uses HTTP/SSE",
+      );
+      wsFallback.close();
+      if (wsMarker) {
+        await apiFetch(base, `/api/capability-markers/${wsMarker.id}`, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        });
+      }
+      mock.state.rejectWebSocketUpgrade = false;
+      console.log("[e2e] websocket capability fallback ok");
+    }
+
+    // 7c. Passthrough + adaptive streaming/tool capability fallback + markers.
+    {
+      const mkCap = async (name, models, priority, secrets) => {
+        const tpl = await adminReq(base, adminToken, "POST", "/api/provider-templates", {
+          name,
+          protocol: "openai_chat",
+          base_url: `${mockBase}/v1`,
+          auth_style: "bearer",
+          capabilities: { models },
+          model_mapping: {},
+        });
+        const acct = await adminReq(base, adminToken, "POST", "/api/provider-accounts", {
+          template_id: tpl.id,
+          name: `${name}-acct`,
+          priority,
+          weight: 1,
+        });
+        for (let i = 0; i < secrets.length; i++) {
+          await adminReq(base, adminToken, "POST", `/api/provider-accounts/${acct.id}/keys`, {
+            name: `k${i + 1}`,
+            secret: secrets[i],
+          });
+        }
+        return { tpl, acct };
+      };
+
+      await mkCap(
+        "cap-stream",
+        ["stream-reject-model", "stream-reject-tools-model", "stream-only-model"],
+        5,
+        ["sk-e2e-key"],
+      );
+
+      // Stream rejection: same candidate retried non-stream once, then
+      // synthesized SSE. The rejection is learned and the second request goes
+      // straight to non-stream.
+      let capIdx = mock.state.requests.length;
+      const sr1 = await apiFetch(base, "/v1/chat/completions", {
+        method: "POST",
+        headers: bobAuth,
+        body: {
+          model: "stream-reject-model",
+          stream: true,
+          messages: [{ role: "user", content: "stream reject 1" }],
+        },
+      });
+      eq(sr1.status, 200, `stream rejection fallback status (${sr1.text})`);
+      ok(
+        (sr1.headers.get("content-type") || "").includes("text/event-stream"),
+        "stream rejection fallback returns SSE",
+      );
+      ok(sr1.text.includes("Hello from non-stream fallback"), "synthesized SSE carries text delta");
+      ok(sr1.text.includes('"finish_reason":"stop"'), "synthesized SSE carries finish reason");
+      ok(sr1.text.includes("[DONE]"), "synthesized SSE ends with [DONE]");
+      const sr1Up = mock.state.requests.slice(capIdx);
+      eq(sr1Up.length, 2, "stream rejection retries same candidate once");
+      eq(sr1Up[0].body.stream, true, "first attempt requested upstream stream=true");
+      eq(sr1Up[1].body.stream, false, "fallback attempt requested upstream stream=false");
+
+      const capMarkers1 = await adminReq(base, adminToken, "GET", "/api/capability-markers");
+      const srMarker = capMarkers1.markers.find(
+        (m) =>
+          m.model === "stream-reject-model" &&
+          m.protocol === "chat" &&
+          m.feature === "streaming",
+      );
+      ok(srMarker, "streaming capability rejection learned a marker");
+      ok(srMarker?.marked_at && srMarker?.expires_at, "streaming marker has timestamps");
+      ok(srMarker?.provider_name, "streaming marker exposes provider name");
+      ok(
+        typeof srMarker?.key_prefix === "string" && !srMarker.key_prefix.includes("sk-e2e-key"),
+        "streaming marker key prefix is masked",
+      );
+
+      capIdx = mock.state.requests.length;
+      const sr2 = await apiFetch(base, "/v1/chat/completions", {
+        method: "POST",
+        headers: bobAuth,
+        body: {
+          model: "stream-reject-model",
+          stream: true,
+          messages: [{ role: "user", content: "stream reject 2" }],
+        },
+      });
+      eq(sr2.status, 200, `second stream request status (${sr2.text})`);
+      ok(sr2.text.includes("Hello from non-stream fallback"), "second request synthesized SSE text");
+      const sr2Up = mock.state.requests.slice(capIdx);
+      eq(sr2Up.length, 1, "learned marker makes second request skip stream=true");
+      eq(sr2Up[0].body.stream, false, "second request directly uses non-stream upstream");
+
+      // Synthesized tool-call SSE chunks (Chat client, usage chunk requested).
+      capIdx = mock.state.requests.length;
+      const stChat = await apiFetch(base, "/v1/chat/completions", {
+        method: "POST",
+        headers: bobAuth,
+        body: {
+          model: "stream-reject-tools-model",
+          stream: true,
+          stream_options: { include_usage: true },
+          tools: [
+            {
+              type: "function",
+              function: {
+                name: "lookup",
+                parameters: { type: "object", properties: { q: { type: "string" } } },
+              },
+            },
+          ],
+          messages: [{ role: "user", content: "use tool" }],
+        },
+      });
+      eq(stChat.status, 200, `tool-call synthesized SSE status (${stChat.text})`);
+      ok(stChat.text.includes('"tool_calls"'), "synthesized Chat SSE carries tool_calls delta");
+      ok(stChat.text.includes('"id":"call_mock_tool"'), "synthesized tool call carries id");
+      ok(stChat.text.includes('"name":"lookup"'), "synthesized tool call carries name");
+      ok(stChat.text.includes('"finish_reason":"tool_calls"'), "synthesized tool finish reason");
+      ok(stChat.text.includes('"usage"'), "synthesized Chat SSE carries usage chunk");
+      ok(stChat.text.includes("[DONE]"), "synthesized Chat SSE ends with [DONE]");
+      eq(mock.state.requests.slice(capIdx).length, 2, "tool model rejection retried non-stream");
+
+      // Anthropic client streaming: marker active -> direct non-stream upstream,
+      // synthesized tool_use block carries id/name/input_json_delta.
+      capIdx = mock.state.requests.length;
+      const stAnth = await apiFetch(base, "/v1/messages", {
+        method: "POST",
+        headers: { ...bobAuth, "anthropic-version": "2023-06-01" },
+        body: {
+          model: "stream-reject-tools-model",
+          max_tokens: 64,
+          stream: true,
+          tools: [
+            {
+              name: "lookup",
+              description: "lookup",
+              input_schema: { type: "object", properties: { q: { type: "string" } } },
+            },
+          ],
+          messages: [{ role: "user", content: "use tool" }],
+        },
+      });
+      eq(stAnth.status, 200, `Anthropic synthesized tool SSE status (${stAnth.text})`);
+      ok(stAnth.text.includes("content_block_start"), "Anthropic synthesized SSE content_block_start");
+      ok(stAnth.text.includes('"type":"tool_use"'), "Anthropic synthesized SSE tool_use block");
+      ok(stAnth.text.includes('"id":"call_mock_tool"'), "Anthropic synthesized tool_use id");
+      ok(stAnth.text.includes('"name":"lookup"'), "Anthropic synthesized tool_use name");
+      ok(stAnth.text.includes("input_json_delta"), "Anthropic synthesized input_json_delta");
+      ok(stAnth.text.includes("message_stop"), "Anthropic synthesized SSE message_stop");
+      const stAnthUp = mock.state.requests.slice(capIdx);
+      eq(stAnthUp.length, 1, "active marker skips stream=true for Anthropic client");
+      eq(stAnthUp[0].body.stream, false, "Anthropic client uses non-stream upstream");
+
+      // Streaming-only upstream + non-streaming client aggregates to JSON.
+      capIdx = mock.state.requests.length;
+      const so = await apiFetch(base, "/v1/chat/completions", {
+        method: "POST",
+        headers: bobAuth,
+        body: {
+          model: "stream-only-model",
+          messages: [{ role: "user", content: "aggregate me" }],
+        },
+      });
+      eq(so.status, 200, `stream-only aggregate status (${so.text})`);
+      eq(so.json?.choices?.[0]?.message?.content, "Hello from mock", "stream-only upstream aggregated");
+      ok(so.json?.usage?.total_tokens === 15, "aggregated response keeps usage");
+      const soUp = mock.state.requests.slice(capIdx);
+      eq(soUp.length, 1, "stream-only aggregate uses one upstream call");
+      eq(soUp[0].body.stream, true, "gateway still requests upstream streaming");
+
+      // Tools rejection switches to the next candidate without a marker.
+      await mkCap("cap-tools-reject", ["tools-switch-model"], 1, ["sk-reject-tools"]);
+      await mkCap("cap-tools-ok", ["tools-switch-model"], 2, ["sk-e2e-key"]);
+      capIdx = mock.state.requests.length;
+      const ts = await apiFetch(base, "/v1/chat/completions", {
+        method: "POST",
+        headers: bobAuth,
+        body: {
+          model: "tools-switch-model",
+          messages: [{ role: "user", content: "switch tools" }],
+          tools: [
+            {
+              type: "function",
+              function: { name: "lookup", parameters: { type: "object" } },
+            },
+          ],
+        },
+      });
+      eq(ts.status, 200, `tools rejection candidate switch status (${ts.text})`);
+      eq(ts.json?.choices?.[0]?.message?.content, "Hello from mock", "second candidate served tools request");
+      const tsUp = mock.state.requests
+        .slice(capIdx)
+        .filter((r) => r.path === "/v1/chat/completions");
+      eq(tsUp.length, 2, "tools rejection switched candidates once");
+      eq(tsUp[0].headers.authorization, "Bearer sk-reject-tools", "first candidate rejected tools");
+      eq(tsUp[1].headers.authorization, "Bearer sk-e2e-key", "second candidate succeeded");
+      const capMarkersTools = await adminReq(base, adminToken, "GET", "/api/capability-markers");
+      ok(
+        !capMarkersTools.markers.some((m) => m.model === "tools-switch-model"),
+        "tools rejection does not learn a marker",
+      );
+
+      // All candidates reject: passthrough upstream status/message/code.
+      await mkCap("cap-all-reject", ["all-reject-model"], 1, ["sk-reject-tools", "sk-reject-tools2"]);
+      capIdx = mock.state.requests.length;
+      const allReject = await apiFetch(base, "/v1/chat/completions", {
+        method: "POST",
+        headers: bobAuth,
+        body: {
+          model: "all-reject-model",
+          messages: [{ role: "user", content: "all reject" }],
+          tools: [
+            {
+              type: "function",
+              function: { name: "lookup", parameters: { type: "object" } },
+            },
+          ],
+        },
+      });
+      eq(allReject.status, 400, "all-rejected request preserves upstream status");
+      eq(allReject.json?.error?.code, "tools_not_supported", "all-rejected preserves upstream code");
+      eq(
+        allReject.json?.error?.message,
+        "all-reject-model does not support tools",
+        "all-rejected preserves upstream message",
+      );
+      const allRejectUp = mock.state.requests
+        .slice(capIdx)
+        .filter((r) => r.path === "/v1/chat/completions");
+      eq(allRejectUp.length, 2, "all candidates were attempted once");
+      ok(
+        !allReject.json?.error?.message?.includes("No provider supports"),
+        "upstream rejection is not rewritten as gateway unsupported_capability",
+      );
+
+      // 429 rate limit: existing retry/cooldown path, no capability marker.
+      await mkCap("cap-rate-limit", ["rate-limit-model"], 1, ["sk-rate-limit"]);
+      capIdx = mock.state.requests.length;
+      const rl = await apiFetch(base, "/v1/chat/completions", {
+        method: "POST",
+        headers: bobAuth,
+        body: { model: "rate-limit-model", messages: [{ role: "user", content: "rate limit" }] },
+      });
+      eq(rl.status, 429, `rate limit status (${rl.text})`);
+      eq(rl.json?.error?.code, "upstream_rate_limited", "rate limit gateway code");
+      ok(mock.state.requests.slice(capIdx).length >= 1, "rate limit hit upstream");
+      const capMarkersRl = await adminReq(base, adminToken, "GET", "/api/capability-markers");
+      ok(
+        !capMarkersRl.markers.some((m) => m.model === "rate-limit-model"),
+        "429 rate limit does not create a capability marker",
+      );
+      console.log("[e2e] capability adaptive fallback ok");
+    }
 
     // 8. QuickJS plugin check-in/balance integration ------------------------
     await adminReq(base, adminToken, "PATCH", `/api/provider-accounts/${providers.chat.acct.id}`, {

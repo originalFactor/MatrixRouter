@@ -12,6 +12,7 @@
 #include <limits>
 #include <chrono>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -50,7 +51,9 @@
 #include "matrixrouter/protocol/stream.h"
 #include "matrixrouter/provider/config.h"
 #include "matrixrouter/provider/store.h"
+#include "matrixrouter/routing/capability_markers.h"
 #include "matrixrouter/routing/router.h"
+#include "matrixrouter/routing/upstream_errors.h"
 #include "matrixrouter/session/compaction.h"
 #include "matrixrouter/session/store.h"
 #include "matrixrouter/transport/upstream.h"
@@ -184,13 +187,14 @@ void testConfig() {
       (std::filesystem::temp_directory_path() / ("mr_test_" + randomHex(4) + ".json")).string();
   {
     std::ofstream out(path);
-    out << R"({"port":8999,"threads":6,"gateway":{"default_max_attempts":4},)"
+    out << R"({"port":8999,"threads":6,"gateway":{"default_max_attempts":4,"capability_marker_ttl_seconds":120},)"
         << R"("plugins":{"enabled":true,"allow":[{"id":"p1","path":"x.dll","granted_capabilities":["log","metrics","outbound_fetch"]}]}})";
   }
   Config cfg = Config::load(path);
   CHECK_EQ(cfg.port, 8999);
   CHECK_EQ(cfg.threads, 6);
   CHECK_EQ(cfg.gateway.default_max_attempts, 4);
+  CHECK_EQ(cfg.gateway.capability_marker_ttl_seconds, 120);
   CHECK(cfg.plugins.enabled);
   CHECK_EQ(cfg.plugins.entries.size(), static_cast<size_t>(1));
   CHECK(cfg.plugins.entries[0].granted_capabilities == ((1u << 0) | (1u << 1)));
@@ -6745,6 +6749,236 @@ void testProviderMigrationIdempotentAndBackup() {
   fs::remove_all(dir, ec);
 }
 
+void testCapabilityErrorClassification() {
+  auto err = classifyUpstreamError(
+      429, R"({"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit"}})");
+  CHECK(err.errorClass == UpstreamErrorClass::Retryable);
+  CHECK_EQ(err.code, std::string("rate_limit"));
+
+  err = classifyUpstreamError(500, R"({"error":{"message":"boom","type":"server_error"}})");
+  CHECK(err.errorClass == UpstreamErrorClass::Retryable);
+
+  err = classifyUpstreamError(401, R"({"error":{"message":"bad key","type":"authentication_error"}})");
+  CHECK(err.errorClass == UpstreamErrorClass::Auth);
+
+  err = classifyUpstreamError(
+      400, R"({"error":{"message":"stream is not supported for this model","param":"stream"}})");
+  CHECK(err.errorClass == UpstreamErrorClass::CapabilityRejection);
+  CHECK_EQ(err.feature, std::string("streaming"));
+  CHECK(featureHasFallback(err.feature));
+
+  err = classifyUpstreamError(
+      422, R"({"error":{"message":"Invalid value for 'stream': streaming is not allowed"}})");
+  CHECK(err.errorClass == UpstreamErrorClass::CapabilityRejection);
+  CHECK_EQ(err.feature, std::string("streaming"));
+
+  err = classifyUpstreamError(
+      400, R"({"error":{"message":"tools are not supported by this model","param":"tools"}})");
+  CHECK(err.errorClass == UpstreamErrorClass::CapabilityRejection);
+  CHECK_EQ(err.feature, std::string("tools"));
+  CHECK(!featureHasFallback(err.feature));
+
+  err = classifyUpstreamError(
+      400, R"({"error":{"message":"response_format json_schema is not supported"}})");
+  CHECK(err.errorClass == UpstreamErrorClass::CapabilityRejection);
+  CHECK_EQ(err.feature, std::string("json_schema"));
+
+  err = classifyUpstreamError(400, R"({"error":{"message":"Invalid JSON in request body"}})");
+  CHECK(err.errorClass == UpstreamErrorClass::ClientInvalid);
+
+  err = classifyUpstreamError(400, R"({"error":{"message":"messages must be an array"}})");
+  CHECK(err.errorClass == UpstreamErrorClass::ClientInvalid);
+
+  err = classifyUpstreamError(400, R"({"error":{"message":"opaque rejection"}})");
+  CHECK(err.errorClass == UpstreamErrorClass::AmbiguousInvalid);
+
+  err = classifyUpstreamError(404, R"({"error":{"message":"unknown path /v1/chat/completions"}})");
+  CHECK(err.errorClass == UpstreamErrorClass::ProtocolUnavailable);
+
+  err = classifyUpstreamError(
+      404, R"({"error":{"message":"compaction_trigger is not supported","param":"input"}})");
+  CHECK(err.errorClass == UpstreamErrorClass::CapabilityRejection);
+  CHECK_EQ(err.feature, std::string("native_compaction"));
+  CHECK(featureHasFallback(err.feature));
+
+  err = classifyUpstreamError(400, R"({"error":{"message":"bad key sk-very-secret"}})",
+                              "sk-very-secret");
+  CHECK(err.message.find("sk-very-secret") == std::string::npos);
+  CHECK(err.message.find("[redacted]") != std::string::npos);
+}
+
+void testCapabilityMarkers() {
+  Fixture f;
+  ProviderStore providers(f.db);
+  ProviderTemplate tpl;
+  tpl.name = "marker-tpl";
+  tpl.baseUrl = "http://example/v1";
+  tpl.protocol = "openai_chat";
+  tpl = providers.createTemplate(tpl);
+  ProviderAccount acct;
+  acct.name = "marker-acct";
+  acct.templateId = tpl.id;
+  acct.baseUrls = {"http://example/v1"};
+  acct.protocols = {"chat"};
+  acct = providers.createAccount(acct);
+  ProviderKey key1;
+  key1.accountId = acct.id;
+  key1.name = "k1";
+  key1.keyCiphertext = "cipher-1";
+  key1.keyPrefix = "sk-1...";
+  key1 = providers.createKey(key1);
+  ProviderKey key2;
+  key2.accountId = acct.id;
+  key2.name = "k2";
+  key2.keyCiphertext = "cipher-2";
+  key2.keyPrefix = "sk-2...";
+  key2 = providers.createKey(key2);
+
+  const std::string fp1 = capabilityFingerprint({"http://example/v1"}, {"chat"}, "cipher-1",
+                                                "bearer");
+  const std::string fp2 = capabilityFingerprint({"http://changed/v1"}, {"chat"}, "cipher-1",
+                                                "bearer");
+  CHECK(fp1 != fp2);
+
+  CapabilityMarkerStore store(f.db);
+  const std::string now = nowIso();
+  store.mark(acct.id, key1.id, "model-a", "chat", "streaming", fp1, 10, "stream rejected", now);
+  auto active = store.check(acct.id, key1.id, "model-a", "chat", "streaming", fp1,
+                            isoAfterSeconds(5), 10);
+  CHECK(active.state == CapabilityMarkerState::Active);
+  CHECK_EQ(active.marker.model, std::string("model-a"));
+  CHECK_EQ(active.marker.feature, std::string("streaming"));
+
+  // Granularity isolation: key, model, protocol and feature are distinct rows.
+  CHECK(store.check(acct.id, key2.id, "model-a", "chat", "streaming", fp1, now, 10).state ==
+        CapabilityMarkerState::Absent);
+  CHECK(store.check(acct.id, key1.id, "model-b", "chat", "streaming", fp1, now, 10).state ==
+        CapabilityMarkerState::Absent);
+  CHECK(store.check(acct.id, key1.id, "model-a", "responses", "streaming", fp1, now, 10).state ==
+        CapabilityMarkerState::Absent);
+  CHECK(store.check(acct.id, key1.id, "model-a", "chat", "websocket", fp1, now, 10).state ==
+        CapabilityMarkerState::Absent);
+
+  // Config fingerprint change invalidates (and lazily deletes) the marker.
+  auto changed = store.check(acct.id, key1.id, "model-a", "chat", "streaming", fp2,
+                             isoAfterSeconds(5), 10);
+  CHECK(changed.state == CapabilityMarkerState::Absent);
+  CHECK(changed.configChanged);
+  CHECK(store.list().empty());
+
+  // TTL expiry allows exactly one probe claim; concurrent callers see Active.
+  store.mark(acct.id, key1.id, "model-a", "chat", "streaming", fp1, 10, "stream rejected", now);
+  const std::string afterExpiry = isoAfterSeconds(20);
+  auto probe = store.check(acct.id, key1.id, "model-a", "chat", "streaming", fp1,
+                           afterExpiry, 10, 60);
+  CHECK(probe.state == CapabilityMarkerState::Probe);
+  auto concurrent = store.check(acct.id, key1.id, "model-a", "chat", "streaming", fp1,
+                                isoAfterSeconds(21), 10, 60);
+  CHECK(concurrent.state == CapabilityMarkerState::Active);
+  // Probe success clears the marker.
+  store.clear(acct.id, key1.id, "model-a", "chat", "streaming");
+  CHECK(store.check(acct.id, key1.id, "model-a", "chat", "streaming", fp1, afterExpiry, 10)
+            .state == CapabilityMarkerState::Absent);
+
+  // Probe failure renews the marker for another TTL.
+  store.mark(acct.id, key1.id, "model-a", "chat", "streaming", fp1, 10, "rejected", now);
+  probe = store.check(acct.id, key1.id, "model-a", "chat", "streaming", fp1,
+                      afterExpiry, 10, 60);
+  CHECK(probe.state == CapabilityMarkerState::Probe);
+  store.mark(acct.id, key1.id, "model-a", "chat", "streaming", fp1, 10, "rejected again",
+             afterExpiry);
+  CHECK(store.check(acct.id, key1.id, "model-a", "chat", "streaming", fp1,
+                    isoAfterSeconds(25), 10)
+            .state == CapabilityMarkerState::Active);
+  CHECK(store.check(acct.id, key1.id, "model-a", "chat", "streaming", fp1,
+                    isoAfterSeconds(90), 10, 60)
+            .state == CapabilityMarkerState::Probe);
+
+  auto listed = store.list();
+  CHECK_EQ(listed.size(), static_cast<size_t>(1));
+  if (!listed.empty()) {
+    CHECK(store.clearById(listed[0].id));
+    CHECK(!store.clearById(listed[0].id));
+  }
+}
+
+void testSynthesizedStreamEncoding() {
+  // Synthesized Anthropic SSE from IR events must carry the tool_use id/name
+  // learned at ItemStarted (not an empty name from the first args delta).
+  auto encodeAll = [](StreamEncoder& enc, const std::vector<IREvent>& events) {
+    std::string all;
+    for (const auto& ev : events) {
+      for (const auto& o : enc.encode(ev)) all += o.sse;
+    }
+    return all;
+  };
+  {
+    StreamEncoder enc(Protocol::AnthropicMessages, "claude", "req-1", "", false);
+    IREvent start;
+    start.type = IREventType::ResponseStarted;
+    IRItem call;
+    call.type = IRItemType::FunctionCall;
+    call.callId = "call_abc";
+    call.name = "lookup";
+    call.toolType = "function";
+    IREvent itemStarted;
+    itemStarted.type = IREventType::ItemStarted;
+    itemStarted.itemId = "fc_1";
+    itemStarted.item = call;
+    IREvent args;
+    args.type = IREventType::FunctionCallArgsDelta;
+    args.itemId = "fc_1";
+    args.delta = R"({"q":"x"})";
+    IREvent itemDone;
+    itemDone.type = IREventType::ItemCompleted;
+    itemDone.itemId = "fc_1";
+    itemDone.item = call;
+    itemDone.item.arguments = R"({"q":"x"})";
+    IREvent fin;
+    fin.type = IREventType::ResponseCompleted;
+    fin.stopReason = "tool_use";
+    std::string all =
+        encodeAll(enc, {start, itemStarted, args, itemDone, fin});
+    CHECK(all.find("content_block_start") != std::string::npos);
+    CHECK(all.find("\"type\":\"tool_use\"") != std::string::npos);
+    CHECK(all.find("\"id\":\"call_abc\"") != std::string::npos);
+    CHECK(all.find("\"name\":\"lookup\"") != std::string::npos);
+    CHECK(all.find("input_json_delta") != std::string::npos);
+    CHECK(all.find("message_stop") != std::string::npos);
+  }
+  // Chat synthesized SSE tool call chunks.
+  {
+    StreamEncoder enc(Protocol::OpenAIChat, "chat", "req-2", "", true);
+    IREvent start;
+    start.type = IREventType::ResponseStarted;
+    IRItem call;
+    call.type = IRItemType::FunctionCall;
+    call.callId = "call_xyz";
+    call.name = "lookup";
+    IREvent itemStarted;
+    itemStarted.type = IREventType::ItemStarted;
+    itemStarted.itemId = "fc_2";
+    itemStarted.item = call;
+    IREvent args;
+    args.type = IREventType::FunctionCallArgsDelta;
+    args.itemId = "fc_2";
+    args.delta = "{}";
+    IREvent fin;
+    fin.type = IREventType::ResponseCompleted;
+    fin.stopReason = "tool_use";
+    fin.usage.promptTokens = 3;
+    fin.usage.completionTokens = 2;
+    fin.usage.hasPrompt = true;
+    fin.usage.hasCompletion = true;
+    std::string all = encodeAll(enc, {start, itemStarted, args, fin});
+    CHECK(all.find("tool_calls") != std::string::npos);
+    CHECK(all.find("\"name\":\"lookup\"") != std::string::npos);
+    CHECK(all.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+    CHECK(all.find("\"usage\"") != std::string::npos);
+    CHECK(all.find("[DONE]") != std::string::npos);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -6782,6 +7016,9 @@ int main() {
     testProviderDeepMergeAndCapabilities();
     testProviderLayeringAndRouting();
     testProviderMigrationIdempotentAndBackup();
+    testCapabilityErrorClassification();
+    testCapabilityMarkers();
+    testSynthesizedStreamEncoding();
   } catch (const std::exception& e) {
     std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
     return 2;

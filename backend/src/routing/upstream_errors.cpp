@@ -124,6 +124,26 @@ bool hasStructuralClientError(const std::string& text) {
   return false;
 }
 
+bool explicitFeatureRejection(const std::string& text, const std::string& feature,
+                              const std::string& param) {
+  if (feature == "streaming") {
+    std::string lp = lowerCopy(trim(param));
+    if (lp == "stream" || lp == "stream_options" || lp == "streaming") return true;
+    static const char* kPhrases[] = {
+        "stream must be false",   "stream=false",         "stream: false",
+        "stream is not allowed",  "streaming is not allowed", "streaming not allowed",
+        "not allowed for this model", "invalid value for 'stream'",
+        "invalid value for \"stream\"", "invalid value for stream",
+        "stream parameter is not", "stream_options is not", "stream_options not",
+        "does not allow streaming", "does not allow stream",
+    };
+    for (const char* p : kPhrases) {
+      if (contains(text, p)) return true;
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 UpstreamErrorInfo classifyUpstreamError(int httpStatus, const std::string& body,
@@ -181,14 +201,15 @@ UpstreamErrorInfo classifyUpstreamError(int httpStatus, const std::string& body,
   std::string feature = detectFeature(combined);
   bool unsupported = hasUnsupportedPhrase(combined);
   bool structural = hasStructuralClientError(combined);
+  bool explicitFeature = explicitFeatureRejection(combined, feature, info.param);
 
   if (httpStatus == 400 || httpStatus == 404 || httpStatus == 409 || httpStatus == 422) {
     if (!feature.empty()) {
       // Structural client errors (unknown tool, invalid JSON, malformed schema)
       // are rejected by every upstream; do not mislabel them as capability
       // rejections unless the provider explicitly says the feature is
-      // unsupported.
-      if (structural && !unsupported) {
+      // unsupported or rejects the feature parameter itself.
+      if (structural && !unsupported && !explicitFeature) {
         info.errorClass = UpstreamErrorClass::ClientInvalid;
         return info;
       }

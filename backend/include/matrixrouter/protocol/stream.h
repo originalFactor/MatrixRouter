@@ -201,6 +201,8 @@ class StreamEncoder {
     std::string text;
     std::string signature;
     std::string arguments;
+    std::string callId;
+    std::string name;
     bool blockOpen = false;
   };
   std::map<std::string, AnthropicItemState> anthropicItems_;

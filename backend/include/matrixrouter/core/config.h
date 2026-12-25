@@ -28,6 +28,9 @@ struct GatewayConfig {
   double retry_backoff_multiplier = 2.0;
   int retry_max_backoff_ms = 5000;
   int protocol_failure_ttl_seconds = 60;
+  // Learned capability markers (streaming/websocket/native_compaction) expire
+  // after this TTL; an expired marker allows a single real-request probe.
+  int capability_marker_ttl_seconds = 86400;
   int default_output_tokens = 1024;
   int64_t reserve_floor_micros = 0;
   int cooldown_seconds = 30;

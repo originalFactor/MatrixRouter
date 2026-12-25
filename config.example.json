@@ -27,6 +27,7 @@
     "retry_backoff_multiplier": 2.0,
     "retry_max_backoff_ms": 5000,
     "protocol_failure_ttl_seconds": 60,
+    "capability_marker_ttl_seconds": 86400,
     "default_output_tokens": 1024,
     "reserve_floor_micros": 0,
     "cooldown_seconds": 30,

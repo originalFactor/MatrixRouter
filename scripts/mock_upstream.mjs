@@ -74,6 +74,10 @@ export function createMockUpstream(options = {}) {
     failNativeTrigger: false,
     failCompactEndpoint: false,
     failSummary: false,
+    // Capability-rejection / adaptive fallback switches.
+    rejectNativeTrigger: false,
+    rejectWebSocketUpgrade: false,
+    wsUpgradeAttempts: 0,
   };
 
   const server = http.createServer(async (req, res) => {
@@ -128,9 +132,108 @@ export function createMockUpstream(options = {}) {
 
     // OpenAI Chat Completions ----------------------------------------------
     if (url.pathname === "/v1/chat/completions" && req.method === "POST") {
-      if (req.headers.authorization !== `Bearer ${chatKey}`) {
+      const acceptedChatKeys = new Set([
+        chatKey,
+        "sk-reject-tools",
+        "sk-reject-tools2",
+        "sk-rate-limit",
+      ]);
+      if (!acceptedChatKeys.has(String(req.headers.authorization || "").replace(/^Bearer /, ""))) {
         return sendJson(res, 401, {
           error: { message: "bad bearer key", type: "authentication_error", code: "invalid_api_key" },
+        });
+      }
+      if (model === "rate-limit-model") {
+        return sendJson(res, 429, {
+          error: { message: "rate limit exceeded", type: "rate_limit_error", code: "rate_limit_exceeded" },
+        });
+      }
+      if (model === "stream-reject-model" || model === "stream-reject-tools-model") {
+        if (body.stream) {
+          return sendJson(res, 400, {
+            error: {
+              message: "stream is not supported for this model",
+              type: "invalid_request_error",
+              param: "stream",
+              code: "stream_unsupported",
+            },
+          });
+        }
+        const created = Math.floor(Date.now() / 1000);
+        if (model === "stream-reject-tools-model") {
+          return sendJson(res, 200, {
+            id: "chatcmpl-mock",
+            object: "chat.completion",
+            created,
+            model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "call_mock_tool",
+                      type: "function",
+                      function: { name: "lookup", arguments: '{"q":"x"}' },
+                    },
+                  ],
+                },
+                finish_reason: "tool_calls",
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          });
+        }
+        return sendJson(res, 200, {
+          id: "chatcmpl-mock",
+          object: "chat.completion",
+          created,
+          model,
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "Hello from non-stream fallback" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        });
+      }
+      if (model === "stream-only-model" && !body.stream) {
+        return sendJson(res, 400, {
+          error: {
+            message: "non-streaming is not supported for this model",
+            type: "invalid_request_error",
+            param: "stream",
+            code: "stream_required",
+          },
+        });
+      }
+      if (
+        model === "tools-switch-model" &&
+        req.headers.authorization === "Bearer sk-reject-tools" &&
+        Array.isArray(body.tools) &&
+        body.tools.length > 0
+      ) {
+        return sendJson(res, 400, {
+          error: {
+            message: "tools are not supported by this model",
+            type: "invalid_request_error",
+            param: "tools",
+            code: "tools_unsupported",
+          },
+        });
+      }
+      if (model === "all-reject-model") {
+        return sendJson(res, 400, {
+          error: {
+            message: "all-reject-model does not support tools",
+            type: "invalid_request_error",
+            param: "tools",
+            code: "tools_not_supported",
+          },
         });
       }
       if (model === "summary-model") {
@@ -238,6 +341,16 @@ export function createMockUpstream(options = {}) {
       const inputArr = Array.isArray(body?.input) ? body.input : [];
       const lastInput = inputArr.length ? inputArr[inputArr.length - 1] : null;
       if (lastInput && typeof lastInput === "object" && lastInput.type === "compaction_trigger") {
+        if (state.rejectNativeTrigger) {
+          return sendJson(res, 400, {
+            error: {
+              message: "compaction_trigger is not supported",
+              type: "invalid_request_error",
+              param: "input",
+              code: "compaction_trigger_unsupported",
+            },
+          });
+        }
         if (state.failNativeTrigger) {
           return sendJson(res, 500, {
             error: { message: "mock native trigger failure", type: "server_error", code: "mock_trigger_failure" },
@@ -407,7 +520,19 @@ export function createMockUpstream(options = {}) {
       headers: req.headers,
       body: null,
       websocket: true,
+      websocketRejected: Boolean(state.rejectWebSocketUpgrade),
     });
+    state.wsUpgradeAttempts = (state.wsUpgradeAttempts || 0) + 1;
+    if (state.rejectWebSocketUpgrade) {
+      socket.write(
+        "HTTP/1.1 400 Bad Request\r\n" +
+          "Content-Type: application/json\r\n" +
+          "Content-Length: 2\r\n" +
+          "Connection: close\r\n\r\n{}",
+      );
+      socket.end();
+      return;
+    }
     const key = req.headers["sec-websocket-key"] || "";
     const accept = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
     socket.write(

@@ -140,6 +140,8 @@ void loadGateway(const Json::Value& j, GatewayConfig& g) {
       static_cast<int>(jsonInt64(j, "retry_max_backoff_ms", g.retry_max_backoff_ms));
   g.protocol_failure_ttl_seconds = static_cast<int>(
       jsonInt64(j, "protocol_failure_ttl_seconds", g.protocol_failure_ttl_seconds));
+  g.capability_marker_ttl_seconds = static_cast<int>(
+      jsonInt64(j, "capability_marker_ttl_seconds", g.capability_marker_ttl_seconds));
   g.default_output_tokens =
       static_cast<int>(jsonInt64(j, "default_output_tokens", g.default_output_tokens));
   g.reserve_floor_micros = jsonInt64(j, "reserve_floor_micros", g.reserve_floor_micros);
@@ -582,7 +584,7 @@ Config Config::load(const std::string& path) {
                    "ttft_timeout_ms", "idle_timeout_ms", "worker_threads",
                    "max_concurrent_global", "max_concurrent_per_user", "default_max_attempts",
                    "retry_backoff_ms", "retry_backoff_multiplier", "retry_max_backoff_ms",
-                   "protocol_failure_ttl_seconds",
+                   "protocol_failure_ttl_seconds", "capability_marker_ttl_seconds",
                    "default_output_tokens", "reserve_floor_micros", "cooldown_seconds",
                    "cooldown_max_seconds", "key_max_consecutive_failures",
                    "allow_ws_http_fallback", "max_sse_queue_chunks"},
@@ -685,6 +687,10 @@ Config Config::load(const std::string& path) {
       cfg.gateway.protocol_failure_ttl_seconds > 86400) {
     throw ConfigError("gateway.protocol_failure_ttl_seconds must be in 1..86400");
   }
+  if (cfg.gateway.capability_marker_ttl_seconds < 1 ||
+      cfg.gateway.capability_marker_ttl_seconds > 2592000) {
+    throw ConfigError("gateway.capability_marker_ttl_seconds must be in 1..2592000");
+  }
   if (cfg.session.ttl_hours < 1) throw ConfigError("session.ttl_hours must be >= 1");
   try {
     validateCompactionConfig(cfg.session.compaction);
@@ -733,6 +739,7 @@ Json::Value Config::toJson() const {
   gw["retry_backoff_multiplier"] = gateway.retry_backoff_multiplier;
   gw["retry_max_backoff_ms"] = gateway.retry_max_backoff_ms;
   gw["protocol_failure_ttl_seconds"] = gateway.protocol_failure_ttl_seconds;
+  gw["capability_marker_ttl_seconds"] = gateway.capability_marker_ttl_seconds;
   gw["default_output_tokens"] = gateway.default_output_tokens;
   gw["reserve_floor_micros"] = static_cast<Json::Int64>(gateway.reserve_floor_micros);
   gw["cooldown_seconds"] = gateway.cooldown_seconds;

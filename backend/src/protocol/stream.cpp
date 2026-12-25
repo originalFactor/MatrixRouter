@@ -1840,6 +1840,10 @@ std::vector<StreamEncoder::Output> StreamEncoder::encodeAnthropic(const IREvent&
         // content block at a time.
         sawToolCall_ = true;
         st.kind = "tool_use";
+        st.callId = ev.item.callId.empty()
+                        ? (ev.item.id.empty() ? itemId : ev.item.id)
+                        : ev.item.callId;
+        st.name = ev.item.name;
       } else if (ev.item.type == IRItemType::Reasoning && !ev.item.redactedData.empty()) {
         Json::Value block(Json::objectValue);
         block["type"] = "redacted_thinking";
@@ -1900,8 +1904,8 @@ std::vector<StreamEncoder::Output> StreamEncoder::encodeAnthropic(const IREvent&
       if (st.blockIndex < 0) {
         Json::Value block(Json::objectValue);
         block["type"] = "tool_use";
-        block["id"] = itemId;
-        block["name"] = "";
+        block["id"] = st.callId.empty() ? itemId : st.callId;
+        block["name"] = st.name;
         block["input"] = Json::Value(Json::objectValue);
         startBlock(st, block);
         st.kind = "tool_use";
@@ -2015,8 +2019,11 @@ std::vector<StreamEncoder::Output> StreamEncoder::encodeAnthropic(const IREvent&
         if (st.blockIndex < 0) {
           Json::Value block(Json::objectValue);
           block["type"] = "tool_use";
-          block["id"] = item.callId.empty() ? (item.id.empty() ? itemId : item.id) : item.callId;
-          block["name"] = item.name;
+          block["id"] = !st.callId.empty()
+                            ? st.callId
+                            : (item.callId.empty() ? (item.id.empty() ? itemId : item.id)
+                                                   : item.callId);
+          block["name"] = !st.name.empty() ? st.name : item.name;
           block["input"] = Json::Value(Json::objectValue);
           startBlock(st, block);
           st.kind = "tool_use";
