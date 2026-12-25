@@ -68,7 +68,7 @@
     "api_rate_limit_per_minute": 600
   },
   "plugins": {
-    "enabled": false,
+    "enabled": true,
     "slow_hook_warn_ms": 50,
     "timeout_ms": 500,
     "js_timeout_ms": 500,

@@ -1,0 +1,1 @@
+ALTER TABLE plugin_installation ADD COLUMN managed INTEGER NOT NULL DEFAULT 1;

@@ -146,15 +146,22 @@ class PluginManager {
 
   // ---- Admin / management ------------------------------------------------
   Json::Value listPluginsJson() const;
-  // Reloads/unloads a QuickJS plugin by id. Native plugins cannot be unloaded
-  // or reloaded at runtime (decision #11). Returns false with message on error.
+  // Reloads a QuickJS plugin or unloads either plugin kind by id. Native
+  // plugins still cannot be reloaded at runtime. Returns false with message on error.
   bool reloadPlugin(const std::string& pluginId, std::string& errorMessage);
   bool unloadPlugin(const std::string& pluginId, std::string& errorMessage);
+  bool setPluginEnabled(const std::string& pluginId, bool enabled, std::string& errorMessage);
+  bool removePlugin(const std::string& pluginId, std::string& errorMessage);
   bool resetCircuit(const std::string& pluginId, std::string& errorMessage);
   // Merges the stored plugin_config with allow[] config and applies it to a
   // loaded QuickJS plugin (config_schema validated beforehand).
   bool updatePluginConfig(const std::string& pluginId, const Json::Value& config,
                           std::string& errorMessage);
+  // Installs an administrator-uploaded native DLL or QuickJS ZIP and activates
+  // it in the current process. The installed package is restored on startup.
+  bool installUploadedPackage(const std::string& sourcePath, const std::string& fileName,
+                              Json::Value& result, std::string& errorCode,
+                              std::string& errorMessage);
 
   // ---- Plugin routes (phase 2) -------------------------------------------
   std::vector<PluginRouteInfo> listRoutes() const;

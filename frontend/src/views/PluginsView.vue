@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
 import { RefreshCwIcon } from "@lucide/vue";
-import { api, fmtTime } from "../api";
+import { api, fmtTime, uploadPlugin } from "../api";
 import type { PluginInfo, PluginTask } from "../types/api";
 import { enumLabel, t } from "../i18n";
 import { toast } from "../store";
@@ -29,6 +29,8 @@ import StatusBadge from "../components/StatusBadge.vue";
 const plugins = ref<PluginInfo[]>([]);
 const tasks = ref<PluginTask[]>([]);
 const loading = ref(false);
+const installing = ref(false);
+const fileInput = ref<HTMLInputElement | null>(null);
 let timer: ReturnType<typeof setInterval> | null = null;
 
 async function load(): Promise<void> {
@@ -47,15 +49,24 @@ async function load(): Promise<void> {
   }
 }
 
-async function action(p: PluginInfo, kind: "reload" | "unload" | "reset-circuit"): Promise<void> {
+async function action(
+  p: PluginInfo,
+  kind: "reload" | "unload" | "reset-circuit" | "enable" | "disable",
+): Promise<void> {
   try {
     await api(`/api/plugins/${encodeURIComponent(p.id)}/${kind}`, { method: "POST" });
     const key =
       kind === "reload"
         ? "plugins.reloaded"
         : kind === "unload"
-          ? "plugins.unloaded"
-          : "plugins.circuitReset";
+          ? p.installed
+            ? "plugins.removed"
+            : "plugins.unloaded"
+          : kind === "enable"
+            ? "plugins.enabled"
+            : kind === "disable"
+              ? "plugins.disabled"
+              : "plugins.circuitReset";
     toast(t(key), "success");
     await load();
   } catch (e: any) {
@@ -75,6 +86,23 @@ async function cancelTask(task: PluginTask): Promise<void> {
   }
 }
 
+async function installSelected(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  installing.value = true;
+  try {
+    await uploadPlugin(file);
+    toast(t("plugins.installed"), "success");
+    await load();
+  } catch (e: any) {
+    toast(e.message, "error");
+  } finally {
+    installing.value = false;
+  }
+}
+
 onMounted(() => {
   load();
   timer = setInterval(load, 5000);
@@ -91,6 +119,10 @@ onUnmounted(() => {
         <CardTitle>{{ t("plugins.title") }}</CardTitle>
         <CardDescription>{{ t("plugins.subtitle") }}</CardDescription>
         <CardAction>
+          <input ref="fileInput" type="file" class="hidden" accept=".zip,.dll,.so,.dylib" @change="installSelected" />
+          <Button variant="outline" size="sm" :disabled="installing" @click="fileInput?.click()">
+            {{ installing ? t("plugins.installing") : t("plugins.install") }}
+          </Button>
           <Button variant="outline" size="sm" :disabled="loading" @click="load">
             <RefreshCwIcon :class="{ 'animate-spin': loading }" />
             {{ t("common.refresh") }}
@@ -158,11 +190,16 @@ onUnmounted(() => {
                       {{ t("plugins.reload") }}
                     </Button>
                     <Button
-                      v-if="p.kind === 'quickjs'"
                       variant="outline"
                       size="sm"
-                      @click="action(p, 'unload')"
+                      @click="action(p, p.enabled === false ? 'enable' : 'disable')"
                     >
+                      {{ t(p.enabled === false ? "plugins.enable" : "plugins.disable") }}
+                    </Button>
+                    <Button v-if="p.installed" variant="outline" size="sm" @click="action(p, 'unload')">
+                      {{ t("plugins.remove") }}
+                    </Button>
+                    <Button v-else variant="outline" size="sm" @click="action(p, 'unload')">
                       {{ t("plugins.unload") }}
                     </Button>
                     <Button variant="outline" size="sm" @click="action(p, 'reset-circuit')">

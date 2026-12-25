@@ -6,7 +6,7 @@
 
 | 组件 | 位置 | 说明 |
 |---|---|---|
-| 网关二进制 | `matrixrouter.exe` + 同目录运行库 DLL | Drogon/Trantor/OpenSSL/JsonCpp/SQLite/libcurl/zlib/brotli/c-ares |
+| 网关二进制 | `matrixrouter.exe` + 同目录运行库 DLL | Drogon/Trantor/OpenSSL/JsonCpp/SQLite/curl-impersonate/zlib/brotli/c-ares |
 | 插件目录 | `plugins/`（示例：`gw_example_c.dll`、`gw_example_cpp.dll`） | 原生动态库，按配置 allowlist 加载 |
 | 数据目录 | 默认 `data/` | `matrixrouter.db`（SQLite）与 `master.key`（首次启动生成） |
 | 配置 | `config.json`（参考 `config.example.json`） | 可用 `--config <path>` 或 `MR_CONFIG` 指定 |
@@ -69,8 +69,8 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 | `session.*` | `enabled=true, ttl_hours=24, max_items=80, target_ratio=0.5, max_ratio=null, max_requests=0, timeout_ms=15000` | 会话、压缩与上游会话轮换，详见[会话说明](features/sessions.md) |
 | `admin.*` | 见示例 | 管理会话 TTL、邀请 TTL、首次管理员用户名/密码环境变量名、登录与 API 限流 |
 | `accounting.catalog_url` | `https://pi.dev/api/models` | 价格目录来源；`POST /api/price-versions/sync-catalog` 从此 URL 拉取并按最长匹配去重写入价格版本 |
-| `plugins.*` | `enabled=false` | 插件总开关、超时/熔断/JS 运行时上限、KV 配额、路由限额、`allow[]` 白名单；详见 `docs/features/plugins-quickjs.md` |
-| `plugins.*` | `enabled=false` | 插件总开关、超时、慢 hook 告警阈值、观察 hook 失败策略（`fail_open|fail_closed`）、`allow` 列表 |
+| `plugins.*` | `enabled=true` | 插件总开关、超时/熔断/JS 运行时上限、KV 配额、路由限额、`allow[]` 加载列表。插件条目无需填写 capability、网络白名单或私网开关，详见 `docs/features/plugins-quickjs.md` |
+| `plugins.*` | `enabled=true` | 插件总开关、超时、慢 hook 告警阈值、观察 hook 失败策略（`fail_open|fail_closed`）、`allow` 列表 |
 | `retention.*` | `0`（永久保留） | `usage_days` / `billing_days` / `audit_days`，由清理定时器执行 |
 
 配置校验失败会拒绝启动并输出明确错误。
@@ -101,7 +101,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 
 Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删除。签到/余额逻辑由 QuickJS 插件承载。仓库包含通用示例 `plugins/examples/checkin-demo/` 和从 magpie-autocompact 提取的预设适配器 `plugins/builtin/magpie-presets/`。
 
-1. `plugins.enabled=true`，在 `plugins.allow[]` 加入目录 `plugins/builtin/magpie-presets` 或 `plugins/examples/checkin-demo` 并授予该清单声明的能力。预设适配器只需要 `outbound_fetch, provider_context, secrets, log`。
+1. `plugins.enabled=true`，在 `plugins.allow[]` 加入目录 `plugins/builtin/magpie-presets` 或 `plugins/examples/checkin-demo`。插件加载后直接拥有宿主提供的扩展 API，不需要声明 capability、网络白名单或私网访问开关。
 2. 供应商账户任务配置使用新字段 `task_config`（最新结构；旧 `nonsecret_config.sidecar.checkin/balance` 仍作为兼容回退读取）。
 3. 任务由网关内置调度器（每 5s）执行并写回 `provider_accounts` 余额/签到时间；任务记录在 `plugin_task`，通过 `/api/plugin-tasks` 查看。
 4. 旧表 `sidecar_tasks/sidecar_state` 保留只读不再写入，可按需 `DELETE FROM sidecar_tasks`。
@@ -111,9 +111,9 @@ Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删�
 
 ## 7. 插件部署
 
-- 在 `plugins.allow` 中逐项声明：`id`、`path`、`factory_id`、`sha256`（强烈建议填写，大小写不敏感）、`granted_capabilities`（`log`、`metrics`、`request_kv`、`candidate_select`、`request_header_modify`、`response_observe`）、可选 `config` 与 `fail_policy`。
-- 启动时加载并协商 ABI v1；请求能力超出授权、sha256 不匹配、ABI 不兼容、缺少必需 hook 等都会拒绝加载并记录审计（`plugin_load_failed` / `plugin_capability_denied`），失败原因持久化在 `plugin_state` 并在 **Plugins** 页面展示。
-- 原生插件与网关同进程运行，**capability 不是安全沙箱**：只加载可信来源的库，并保持 allowlist 与 sha256 校验；插件崩溃/死锁会影响网关进程。
+- 在 `plugins.allow` 中声明 `path`。文件路径可以附带 `id`，目录路径会自动发现其中的 QuickJS 包、ZIP 和 native DLL，并从插件描述符或 manifest 推导 ID。可选填写 `factory_id`、`sha256`、`config`、`fail_policy` 和 `priority`。旧的 capability、网络白名单和私网字段仍可读取，但不再参与运行时授权。
+- 启动时加载并协商 ABI v1。ABI 不兼容、sha256 不匹配、缺少必需 hook 等仍会拒绝加载并记录审计，失败原因持久化在 `plugin_state` 并在 **Plugins** 页面展示。
+- 原生插件与网关同进程运行，QuickJS 插件也可以访问宿主提供的完整插件 API。插件崩溃或死锁会影响网关进程，运行时仍保留线程、超时、队列和熔断控制以维持网关稳定性。
 - 插件变更需要重启网关生效；热路径 hook 超时由 `plugins.timeout_ms` 控制。
 
 ## 8. 安全加固与限流

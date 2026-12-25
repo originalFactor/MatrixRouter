@@ -61,10 +61,10 @@
 
 加载规则：
 
-- 仅加载 `plugins.allow[]` 白名单中的库；`plugins.enabled=false` 时全部不加载。
+- 加载 `plugins.allow[]` 中列出的文件。若 `path` 是普通目录，会自动发现其直接子目录中的 QuickJS 包和直接子文件中的 ZIP/DLL。`plugins.enabled=false` 时全部不加载。
 - hash 不匹配、请求能力超出授权、ABI 不符、工厂缺失 → 拒绝加载并记录审计事件，其他插件继续加载。
 - 策略类钩子（`on_request`、`on_upstream_select`）失败 **fail closed**（拒绝请求/按插件错误处理）；观察类钩子遵循 `fail_policy` 或全局 `observation_fail_policy`。
-- 只在启动/受控重启加载，**不提供热加载/热卸载**；禁用通过修改配置后重启完成并写审计。
+- 原生插件在启动时加载，也支持管理员热卸载。卸载会等待活动回调退出，再销毁实例并释放动态库。停用会保留插件路径和配置但不加载，启用时立即重新加载并写审计。
 - `slow_hook_warn_ms` 触发慢钩子告警，`timeout_ms` 为钩子超时预算。
 
 ## 4. 钩子

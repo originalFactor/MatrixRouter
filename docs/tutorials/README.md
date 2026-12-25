@@ -13,3 +13,4 @@
 | [`07-sessions-and-compaction.md`](07-sessions-and-compaction.md) | 多轮会话续接与自动压缩 |
 | [`08-quickjs-plugin.md`](08-quickjs-plugin.md) | 配置并运行 QuickJS 签到插件（替代 sidecar） |
 | [`09-plugins.md`](09-plugins.md) | 编写/启用 C 插件并用钩子修改请求头 |
+| [`10-plugin-install.md`](10-plugin-install.md) | 从管理后台上传并安装原生或 QuickJS 插件 |

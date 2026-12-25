@@ -49,6 +49,30 @@ export async function api<T = unknown>(path: string, { method = "GET", body }: A
   return data as T;
 }
 
+export async function uploadPlugin<T = unknown>(file: File): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch("/api/plugins/install", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "X-Plugin-Filename": file.name },
+      body: file,
+    });
+  } catch {
+    throw new ApiError(t("api.networkError"), 0, "network_error");
+  }
+  const text = await res.text();
+  let data: unknown = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  }
+  if (!res.ok) {
+    const err = ((data as { error?: { message?: string; code?: string } } | null)?.error) || {};
+    throw new ApiError(err.message || t("api.requestFailed", { status: res.status }), res.status, err.code || "");
+  }
+  return data as T;
+}
+
 export function fmtNumber(n: unknown): string {
   if (n === null || n === undefined || Number.isNaN(Number(n))) return "-";
   return Number(n).toLocaleString(localeTag());

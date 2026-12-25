@@ -111,7 +111,7 @@ struct PluginsConfig {
     std::vector<SecretSpec> secret_specs;
     std::string secret_env_prefix;    // optional env prefix override
   };
-  bool enabled = false;
+  bool enabled = true;
   int slow_hook_warn_ms = 50;
   int timeout_ms = 500;
   int js_timeout_ms = 500;

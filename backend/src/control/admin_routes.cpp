@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <fstream>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -244,6 +246,24 @@ Json::Value keyAdminJson(AppState& state, const ProviderKey& k) {
     health[entry.first] = entry.second;
   }
   j["protocol_health"] = health;
+  Json::Value configured(Json::objectValue);
+  if (!k.pluginTaskConfigCiphertext.empty() && state.masterKey) {
+    try {
+      Json::Value cfg;
+      if (tryParseJson(state.masterKey->decrypt(k.pluginTaskConfigCiphertext,
+                                                "provider_key_task:" + k.id), cfg) &&
+          cfg.isObject()) {
+        for (const auto& type : {"checkin", "balance"}) {
+          if (!cfg[type].isObject() || !cfg[type]["credentials"].isObject()) continue;
+          Json::Value names(Json::arrayValue);
+          for (const auto& name : cfg[type]["credentials"].getMemberNames()) names.append(name);
+          configured[type] = names;
+        }
+      }
+    } catch (...) {
+    }
+  }
+  j["configured_task_credentials"] = configured;
   return j;
 }
 
@@ -1572,6 +1592,11 @@ void registerAdminProviderRoutes() {
           k.keyCiphertext = state.masterKey->encrypt(secret, "provider_key");
           std::string prefix = secret.size() > 6 ? secret.substr(0, 6) + "..." : "***";
           k.keyPrefix = prefix;
+          if (body.isMember("task_config")) {
+            k.id = newId();
+            k.pluginTaskConfigCiphertext = buildProviderKeyTaskConfig(
+                state, k, "", jsonFieldToStr(body, "task_config", "{}"));
+          }
           k = state.providers->createKey(k);
           Json::Value detail(Json::objectValue);
           detail["provider_key_id"] = k.id;
@@ -1602,7 +1627,17 @@ void registerAdminProviderRoutes() {
           Json::Value body = bodyJson(req);
           ProviderKey k = *existing;
           applyKeyBody(body, k, false);
+          std::string taskCiphertext;
+          if (body.isMember("task_config")) {
+            taskCiphertext = buildProviderKeyTaskConfig(
+                state, k, existing->pluginTaskConfigCiphertext,
+                jsonFieldToStr(body, "task_config", "{}"));
+          }
           k = state.providers->updateKey(keyId, k);
+          if (!taskCiphertext.empty()) {
+            state.providers->updateKeyPluginTaskConfig(k.id, taskCiphertext);
+            k.pluginTaskConfigCiphertext = taskCiphertext;
+          }
           state.audit->record("admin", actor->id, "provider_key_updated", "provider_key", keyId,
                               dumpJson(keyToPublicJson(k)));
           reply(jsonResponse(200, keyAdminJson(state, k)));
@@ -2486,6 +2521,52 @@ void registerAdminInspectionRoutes() {
       {drogon::Get});
 
   drogon::app().registerHandler(
+      "/api/plugins/install",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          std::string fileName = req->getHeader("x-plugin-filename");
+          if (fileName.empty()) fileName = "plugin.zip";
+          fileName = std::filesystem::path(fileName).filename().string();
+          if (fileName.empty() || fileName.size() > 160) {
+            reply(errorResponse(400, "invalid_package", "Invalid plugin file name"));
+            return;
+          }
+          std::filesystem::path temp = std::filesystem::path(state.cfg.database).parent_path() /
+                                       ("plugin-upload-" + newId() + ".tmp");
+          {
+            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+            std::string body = bodyString(req);
+            if (!out || body.empty()) {
+              reply(errorResponse(400, "invalid_package", "Plugin upload is empty"));
+              return;
+            }
+            out.write(body.data(), static_cast<std::streamsize>(body.size()));
+          }
+          Json::Value installed;
+          std::string code, message;
+          bool ok = state.plugins->installUploadedPackage(temp.string(), fileName, installed,
+                                                          code, message);
+          std::error_code ec;
+          std::filesystem::remove(temp, ec);
+          if (!ok) {
+            reply(errorResponse(400, code.empty() ? "plugin_install_failed" : code,
+                                message.empty() ? "Plugin installation failed" : message));
+            return;
+          }
+          state.audit->record("admin", actor->id, "plugin_installed", "plugin",
+                              installed["id"].asString(), dumpJson(installed));
+          reply(jsonResponse(201, installed));
+        } catch (const std::exception& e) {
+          reply(errorResponse(500, "internal_error", sanitizeForLog(e.what(), 300)));
+        }
+      },
+      {drogon::Post});
+
+  drogon::app().registerHandler(
       "/api/plugin-tasks",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
@@ -2580,6 +2661,33 @@ void registerAdminInspectionRoutes() {
         reply(jsonResponse(200, out));
       },
       {drogon::Post});
+
+  for (const auto& operation : {std::string("enable"), std::string("disable")}) {
+    drogon::app().registerHandler(
+        "/api/plugins/{1}/" + operation,
+        [operation](const drogon::HttpRequestPtr& req,
+                    std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+                    const std::string& pluginId) {
+          HttpCallback reply = std::move(cb);
+          auto actor = requireAdmin(req, reply);
+          if (!actor) return;
+          std::string err;
+          bool enabled = operation == "enable";
+          if (!appState().plugins->setPluginEnabled(pluginId, enabled, err)) {
+            reply(errorResponse(400, "plugin_state_failed",
+                                err.empty() ? "Plugin state update failed" : err));
+            return;
+          }
+          appState().audit->record("admin", actor->id,
+                                   enabled ? "plugin_enabled" : "plugin_disabled", "plugin",
+                                   pluginId, "{}");
+          Json::Value out(Json::objectValue);
+          out["ok"] = true;
+          out["enabled"] = enabled;
+          reply(jsonResponse(200, out));
+        },
+        {drogon::Post});
+  }
 
   drogon::app().registerHandler(
       "/api/plugins/{1}/config",

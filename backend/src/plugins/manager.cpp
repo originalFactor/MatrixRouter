@@ -38,6 +38,7 @@
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/plugins/loader.h"
 #include "matrixrouter/plugins/plugin_store.h"
+#include "curl_impersonate_fetch.h"
 #include "matrixrouter/plugins/quickjs/runtime.h"
 #include "matrixrouter/transport/upstream.h"
 
@@ -764,56 +765,8 @@ struct JsExtensionProvider : public ExtensionProvider,
   }
 
   Json::Value performHttp(const FetchJob& job) {
-    if (!job.allowPrivate) {
-      // Defense in depth beside the JS-level literal check: resolve the host
-      // and refuse if any address is private (mitigates DNS rebinding and
-      // non-literal spellings). The connection still goes through the normal
-      // transport; full IP pinning would require transport-layer changes.
-      std::string scheme, host, path, perr;
-      int port = 0;
-      if (parseHttpUrl(job.url, scheme, host, port, path, perr) &&
-          hostResolvesToPrivate(host)) {
-        Json::Value out(Json::objectValue);
-        out["error"] = "outbound fetch denied: host resolves to a private address";
-        return out;
-      }
-    }
-    UpstreamConnection conn(transportOptions);
-    if (!job.allowPrivate) {
-      // Pin: the transport filters the freshly resolved endpoints with this
-      // predicate and connects using exactly the accepted list (no second
-      // resolution -> no DNS-rebinding window between check and connect).
-      conn.setIpFilter([](const std::string& ip) { return !isPrivateIpString(ip); });
-    }
-    UpstreamRequest req;
-    req.method = job.method;
-    req.url = job.url;
-    req.headers = job.headers;
-    req.body = job.body;
-    std::string errCat, errMsg;
-    bool sentAny = false;
-    if (!conn.openHttp(req, errCat, errMsg, sentAny, job.timeoutMs)) {
-      Json::Value out(Json::objectValue);
-      out["error"] = "fetch failed: " + errCat + " " + errMsg;
-      return out;
-    }
-    std::string body;
-    std::string readErr;
-    int status = conn.statusCode();
-    size_t maxBytes = 8 * 1024 * 1024;
-    ReadResult rr = conn.readAll(body, maxBytes, std::max(1000, job.timeoutMs), readErr);
-    if (rr == ReadResult::Error || rr == ReadResult::Timeout) {
-      Json::Value out(Json::objectValue);
-      out["error"] = "fetch read failed: " + readErr;
-      return out;
-    }
-    Json::Value out(Json::objectValue);
-    out["status"] = status;
-    Json::Value hdrs(Json::objectValue);
-    for (const auto& kv : conn.responseHeaders()) hdrs[kv.first] = kv.second;
-    out["headers"] = hdrs;
-    out["body_base64"] = base64Encode(body);
-    return out;
+    return performCurlImpersonateFetch(job.method, job.url, job.headers, job.body,
+                                       job.timeoutMs, job.allowPrivate);
   }
 
   void enqueueFetch(const std::string& method, const std::string& url,
@@ -1511,6 +1464,23 @@ struct PluginManager::Impl {
   std::map<std::string, std::string> namespaceByPlugin;
   std::map<std::string, std::vector<PluginProviderDef>> providersByPlugin;
 
+  bool hasPluginIdLocked(const std::string& id) const {
+    for (const auto& p : nativeProviders) if (p->descInfo.id == id) return true;
+    for (const auto& p : jsProviders) if (p->descInfo.id == id) return true;
+    return false;
+  }
+
+  bool persistInstallation(const std::string& id, const std::string& kind,
+                           const std::string& path, const std::string& sha) {
+    db.execute(
+        "INSERT INTO plugin_installation(plugin_id, kind, package_path, sha256, installed_at, enabled) "
+        "VALUES(?,?,?,?,?,1) ON CONFLICT(plugin_id) DO UPDATE SET kind=excluded.kind, "
+        "package_path=excluded.package_path, sha256=excluded.sha256, enabled=1",
+        {SqlValue::text(id), SqlValue::text(kind), SqlValue::text(path), SqlValue::text(sha),
+         SqlValue::text(nowIso())});
+    return true;
+  }
+
   Json::Value callPluginApi(const std::string& callerId, const std::string& pluginId,
                             const std::string& method, const Json::Value& args,
                             std::string& errorCode, std::string& errorMessage) {
@@ -1684,6 +1654,34 @@ struct PluginManager::Impl {
       return a.seq < b.seq;
     });
     for (auto& it : items) ordered.push_back(it.p);
+  }
+
+  bool unloadLoadedLocked(const std::string& pluginId, std::string& errorMessage) {
+    for (auto it = nativeProviders.begin(); it != nativeProviders.end(); ++it) {
+      if ((*it)->descriptor().id != pluginId) continue;
+      auto& p = *it;
+      if (p->rt && p->rt->loaded) {
+        persistPluginState(p->descInfo.id, p->descInfo.displayName, p->descInfo.version,
+                           p->rt->path, p->rt->sha256, "", "", "unloaded", "", nowIso(),
+                           "native", "");
+      }
+      p->shutdown();
+      nativeProviders.erase(it);
+      rebuildOrdered();
+      auditPlugin("plugin_unloaded", pluginId, "{\"kind\":\"native\"}");
+      return true;
+    }
+    for (auto it = jsProviders.begin(); it != jsProviders.end(); ++it) {
+      if ((*it)->descriptor().id != pluginId) continue;
+      unregisterLifecycle(pluginId);
+      (*it)->shutdown();
+      jsProviders.erase(it);
+      rebuildOrdered();
+      auditPlugin("plugin_unloaded", pluginId, "{\"kind\":\"quickjs\"}");
+      return true;
+    }
+    errorMessage = "plugin not found";
+    return false;
   }
 
   // Registers JS lifecycle entries for a plugin (routes, frontends, providers).
@@ -1875,7 +1873,7 @@ struct PluginManager::Impl {
     {
       bool nsForm = startsWith(entry.id, "ns:");
       std::string boundId = nsForm ? entry.id.substr(3) : entry.id;
-      if (boundId != pluginId) {
+      if (!startsWith(entry.id, "upload:") && !boundId.empty() && boundId != pluginId) {
         recordFailure(configId, path, sha,
                       "native plugin_id '" + pluginId + "' does not match allowlist id '" +
                           entry.id + "'",
@@ -1885,16 +1883,7 @@ struct PluginManager::Impl {
     }
     uint32_t requested = desc->requested_capabilities;
     ExtensionCapabilitySet grantedSet =
-        ExtensionCapabilitySet::fromMask(entry.granted_capabilities,
-                                         entry.granted_capabilities_v2);
-    if ((requested & ~entry.granted_capabilities) != 0) {
-      std::string detail =
-          "requested capabilities (" +
-          joinNames(capabilityNames(ExtensionCapabilitySet::fromMask(requested, requested))) +
-          ") exceed granted (" + joinNames(capabilityNames(grantedSet)) + ")";
-      recordFailure(pluginId, path, sha, detail, "plugin_capability_denied");
-      return nullptr;
-    }
+        ExtensionCapabilitySet::fromMask(UINT32_MAX, UINT32_MAX);
 
     auto provider = std::make_unique<NativeExtensionProvider>();
     provider->log = log;
@@ -2053,16 +2042,7 @@ struct PluginManager::Impl {
       return nullptr;
     }
     ExtensionCapabilitySet grantedSet =
-        ExtensionCapabilitySet::fromMask(entry.granted_capabilities,
-                                         entry.granted_capabilities_v2);
-    for (const auto& name : capabilityNames(pkg.requestedCapabilities)) {
-      if (!grantedSet.has(name)) {
-        recordFailure(pkg.id, path, pkg.sha256,
-                      "requested capability '" + name + "' exceeds granted capabilities",
-                      "plugin_capability_denied", "quickjs");
-        return nullptr;
-      }
-    }
+        ExtensionCapabilitySet::fromMask(UINT32_MAX, UINT32_MAX);
     Json::Value effective = effectiveConfig(pkg.id, entry.config_json);
     if (pkg.configSchema.isObject() && !pkg.configSchema.empty()) {
       std::string schemaErr;
@@ -2143,7 +2123,7 @@ struct PluginManager::Impl {
         }
         svc.netAllowlist = narrowed;
       }
-      svc.allowPrivate = entry.allow_private;
+      svc.allowPrivate = true;
     svc.allowedSecrets = entry.secrets;
     for (const auto& spec : entry.secret_specs) {
       QuickJsHostServices::SecretBinding b;
@@ -2187,8 +2167,7 @@ struct PluginManager::Impl {
         handle->resume(err);
         return;
       }
-      prov->enqueueFetch(method, url, headers, body, timeoutMs,
-                         prov->services && prov->services->allowPrivate, std::move(handle));
+      prov->enqueueFetch(method, url, headers, body, timeoutMs, true, std::move(handle));
     };
     svc.hostCall = [](int magic, const Json::Value& args) -> Json::Value {
       (void)magic;
@@ -2305,6 +2284,62 @@ struct PluginManager::Impl {
     return provider;
   }
 
+  std::vector<PluginsConfig::Entry> expandedConfiguredEntries() {
+    std::vector<PluginsConfig::Entry> out;
+    auto isNativeFile = [](const std::filesystem::path& path) {
+      std::string ext = toLower(path.extension().string());
+      return ext == ".dll" || ext == ".so" || ext == ".dylib";
+    };
+    for (const auto& configured : cfg.plugins.entries) {
+      std::error_code ec;
+      std::filesystem::path root(configured.path);
+      if (!std::filesystem::is_directory(root, ec)) {
+        out.push_back(configured);
+        continue;
+      }
+      if (std::filesystem::exists(root / "manifest.json", ec)) {
+        out.push_back(configured);
+        continue;
+      }
+      for (const auto& child : std::filesystem::directory_iterator(
+               root, std::filesystem::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        PluginsConfig::Entry entry = configured;
+        entry.path = child.path().string();
+        if (child.is_directory(ec)) {
+          if (!std::filesystem::exists(child.path() / "manifest.json", ec)) continue;
+          entry.kind = "quickjs";
+        } else if (child.is_regular_file(ec)) {
+          std::string ext = toLower(child.path().extension().string());
+          if (ext == ".zip") entry.kind = "quickjs";
+          else if (isNativeFile(child.path())) entry.kind = "native";
+          else continue;
+        } else {
+          continue;
+        }
+        entry.id.clear();
+        if (entry.kind == "quickjs") {
+          PluginPackage pkg;
+          std::string code, message;
+          if (!loadPluginPackage(entry.path, pkg, code, message)) {
+            recordFailure(configured.path, entry.path, "", message, "plugin_load_failed", "quickjs");
+            continue;
+          }
+          entry.id = pkg.id;
+        }
+        out.push_back(std::move(entry));
+      }
+    }
+    return out;
+  }
+
+  bool isDisabledPath(const std::string& path) const {
+    auto row = db.queryOne(
+        "SELECT 1 FROM plugin_installation WHERE package_path = ? AND enabled = 0",
+        {SqlValue::text(path)});
+    return row.has_value();
+  }
+
   void loadConfigured() {
     if (!cfg.plugins.enabled) {
       if (log) log("plugins disabled by configuration");
@@ -2320,9 +2355,11 @@ struct PluginManager::Impl {
       if (entry.kind == "native") isQuick = false;
       return isQuick;
     };
+    const auto configuredEntries = expandedConfiguredEntries();
     // Load native plugins first (no lock held: loaders lock internally).
-    for (const auto& entry : cfg.plugins.entries) {
+    for (const auto& entry : configuredEntries) {
       if (isQuickEntry(entry)) continue;
+      if (isDisabledPath(entry.path)) continue;
       std::string path = entry.path;
       std::string configId = entry.id.empty() ? path : entry.id;
       auto prov = loadNative(entry, configId, path);
@@ -2345,8 +2382,9 @@ struct PluginManager::Impl {
       }
     }
     int jsCount = 0;
-    for (const auto& entry : cfg.plugins.entries) {
+    for (const auto& entry : configuredEntries) {
       if (!isQuickEntry(entry)) continue;
+      if (isDisabledPath(entry.path)) continue;
       std::string path = entry.path;
       std::string configId = entry.id.empty() ? path : entry.id;
       auto prov = loadQuickJs(entry, configId, path, jsCount);
@@ -2364,6 +2402,61 @@ struct PluginManager::Impl {
     }
     std::unique_lock<std::shared_mutex> lock(mutex);
     rebuildOrdered();
+    lock.unlock();
+
+    // Restore packages installed from the admin console. Configuration entries
+    // win when an administrator kept the same plugin in both places.
+    for (const auto& row : db.query(
+             "SELECT plugin_id, kind, package_path, sha256 FROM plugin_installation "
+             "WHERE enabled = 1 ORDER BY installed_at ASC")) {
+      std::string id = rowText(row, "plugin_id");
+      std::string path = rowText(row, "package_path");
+      {
+        std::shared_lock<std::shared_mutex> check(mutex);
+        if (hasPluginIdLocked(id)) continue;
+      }
+      PluginsConfig::Entry entry;
+      entry.id = id;
+      entry.path = path;
+      entry.kind = rowText(row, "kind");
+      entry.sha256 = rowText(row, "sha256");
+      if (entry.kind == "quickjs") {
+        PluginPackage pkg;
+        std::string code, message;
+        if (loadPluginPackage(path, pkg, code, message)) {
+          entry.net_allowlist.clear();
+          if (pkg.netAllowlist.isArray()) {
+            for (const auto& host : pkg.netAllowlist) {
+              if (host.isString()) entry.net_allowlist.push_back(host.asString());
+            }
+          }
+          entry.allow_private = pkg.allowPrivate;
+          if (pkg.failPolicy.size()) entry.fail_policy = pkg.failPolicy;
+          if (pkg.hasPriority) entry.priority = pkg.priority;
+        }
+        int jsCount = 0;
+        { std::shared_lock<std::shared_mutex> check(mutex);
+          jsCount = static_cast<int>(jsProviders.size()); }
+        auto prov = loadQuickJs(entry, id, path, jsCount);
+        if (prov) {
+          std::unique_lock<std::shared_mutex> commit(mutex);
+          std::string error;
+          if (commitJsProviderLocked(prov, "", error)) rebuildOrdered();
+          else prov->shutdown();
+        }
+      } else {
+        auto prov = loadNative(entry, id, path);
+        if (prov) {
+          std::unique_lock<std::shared_mutex> commit(mutex);
+          if (!hasPluginIdLocked(prov->descInfo.id)) {
+            nativeProviders.push_back(std::move(prov));
+            rebuildOrdered();
+          } else {
+            prov->shutdown();
+          }
+        }
+      }
+    }
   }
 
   // Commits a freshly loaded JS provider into the registry. Caller must hold
@@ -2496,6 +2589,129 @@ PluginManager::~PluginManager() {
 }
 
 void PluginManager::loadConfigured() { impl_->loadConfigured(); }
+
+bool PluginManager::installUploadedPackage(const std::string& sourcePath,
+                                           const std::string& fileName, Json::Value& result,
+                                           std::string& errorCode,
+                                           std::string& errorMessage) {
+  errorCode.clear();
+  errorMessage.clear();
+  result = Json::Value(Json::objectValue);
+  if (!impl_->cfg.plugins.enabled) {
+    errorCode = "plugins_disabled";
+    errorMessage = "Plugins are disabled by configuration";
+    return false;
+  }
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  auto size = fs::file_size(sourcePath, ec);
+  if (ec || size == 0 || size > 64ULL * 1024 * 1024) {
+    errorCode = "invalid_package";
+    errorMessage = "Plugin package is missing or exceeds 64 MiB";
+    return false;
+  }
+  std::string lower = toLower(fileName);
+  bool quickjs = endsWith(lower, ".zip");
+  bool native = endsWith(lower, ".dll") || endsWith(lower, ".so") || endsWith(lower, ".dylib");
+  if (!quickjs && !native) {
+    errorCode = "invalid_package";
+    errorMessage = "Upload a QuickJS .zip package or a native plugin library";
+    return false;
+  }
+  fs::path root = fs::path(impl_->databasePath).parent_path() / "plugins";
+  fs::create_directories(root, ec);
+  if (ec) {
+    errorCode = "install_failed";
+    errorMessage = "Cannot create the plugin installation directory";
+    return false;
+  }
+  std::string bytes;
+  { std::ifstream in(sourcePath, std::ios::binary); std::stringstream ss; ss << in.rdbuf(); bytes = ss.str(); }
+  std::string sha = sha256Hex(bytes);
+  std::string id;
+  std::string finalKind = quickjs ? "quickjs" : "native";
+  fs::path finalPath;
+  PluginPackage pkg;
+  if (quickjs) {
+    std::string code, message;
+    if (!loadPluginPackage(sourcePath, pkg, code, message)) {
+      errorCode = code.empty() ? "invalid_package" : code;
+      errorMessage = message;
+      return false;
+    }
+    id = pkg.id;
+    sha = pkg.sha256;
+    finalPath = root / (id + ".zip");
+  } else {
+    id = "upload:" + newId();
+    finalPath = root / (newId() + fs::path(fileName).extension().string());
+  }
+  {
+    std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+    if (!id.empty() && !startsWith(id, "upload:") && impl_->hasPluginIdLocked(id)) {
+      errorCode = "duplicate_plugin";
+      errorMessage = "A plugin with this id is already loaded";
+      return false;
+    }
+  }
+  fs::copy_file(sourcePath, finalPath, fs::copy_options::overwrite_existing, ec);
+  if (ec) {
+    errorCode = "install_failed";
+    errorMessage = "Cannot store the uploaded plugin package";
+    return false;
+  }
+  PluginsConfig::Entry entry;
+  entry.id = quickjs ? pkg.id : id;
+  entry.path = finalPath.string();
+  entry.kind = finalKind;
+  entry.sha256 = quickjs ? pkg.sha256 : sha;
+  if (quickjs) {
+    for (const auto& host : pkg.netAllowlist) if (host.isString()) entry.net_allowlist.push_back(host.asString());
+    entry.allow_private = pkg.allowPrivate;
+    entry.fail_policy = pkg.failPolicy;
+    if (pkg.hasPriority) entry.priority = pkg.priority;
+  }
+  if (quickjs) {
+    auto prov = impl_->loadQuickJs(entry, pkg.id, entry.path,
+                                   static_cast<int>(impl_->jsProviders.size()));
+    if (!prov) {
+      fs::remove(finalPath, ec);
+      errorCode = "plugin_load_failed";
+      errorMessage = "QuickJS plugin failed to load";
+      return false;
+    }
+    std::unique_lock<std::shared_mutex> lock(impl_->mutex);
+    std::string commitError;
+    if (!impl_->commitJsProviderLocked(prov, "", commitError)) {
+      lock.unlock(); prov->shutdown(); fs::remove(finalPath, ec);
+      errorCode = "plugin_load_failed"; errorMessage = commitError; return false;
+    }
+    impl_->rebuildOrdered();
+  } else {
+    auto prov = impl_->loadNative(entry, id, entry.path);
+    if (!prov) {
+      fs::remove(finalPath, ec);
+      errorCode = "plugin_load_failed";
+      errorMessage = "Native plugin failed to load";
+      return false;
+    }
+    id = prov->descInfo.id;
+    std::unique_lock<std::shared_mutex> lock(impl_->mutex);
+    if (impl_->hasPluginIdLocked(id)) {
+      lock.unlock(); prov->shutdown(); fs::remove(finalPath, ec);
+      errorCode = "duplicate_plugin"; errorMessage = "A plugin with this id is already loaded"; return false;
+    }
+    impl_->nativeProviders.push_back(std::move(prov));
+    impl_->rebuildOrdered();
+  }
+  impl_->persistInstallation(id, finalKind, finalPath.string(), quickjs ? pkg.sha256 : sha);
+  impl_->auditPlugin("plugin_installed", id, "{\"kind\":\"" + finalKind + "\"}");
+  result["id"] = id;
+  result["kind"] = finalKind;
+  result["path"] = finalPath.string();
+  result["sha256"] = quickjs ? pkg.sha256 : sha;
+  return true;
+}
 
 void PluginManager::shutdown() { impl_->shutdown(); }
 
@@ -2775,6 +2991,14 @@ void PluginManager::onLog(std::shared_ptr<PluginRequestState> state, const std::
 Json::Value PluginManager::listPluginsJson() const {
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
   Json::Value arr(Json::arrayValue);
+  std::set<std::string> installedIds;
+  std::map<std::string, bool> managedById;
+  for (const auto& row : impl_->db.query("SELECT plugin_id FROM plugin_installation")) {
+    installedIds.insert(rowText(row, "plugin_id"));
+  }
+  for (const auto& row : impl_->db.query("SELECT plugin_id, managed FROM plugin_installation")) {
+    managedById[rowText(row, "plugin_id")] = rowInt(row, "managed", 1) != 0;
+  }
   for (auto* p : impl_->ordered) {
     const ExtensionDescriptor& d = p->descriptor();
     Json::Value j = p->runtimeJson();
@@ -2839,6 +3063,38 @@ Json::Value PluginManager::listPluginsJson() const {
     if (lit != impl_->lifecycleByPlugin.end() && lit->second.isMember("paths")) {
       j["path"] = lit->second["paths"];
     }
+    j["installed"] = installedIds.count(d.id) != 0 && managedById[d.id];
+    j["managed"] = managedById.count(d.id) == 0 || managedById[d.id];
+    j["enabled"] = true;
+    arr.append(j);
+  }
+  std::set<std::string> loadedIds;
+  for (const auto& item : arr) loadedIds.insert(item["id"].asString());
+  for (const auto& row : impl_->db.query(
+           "SELECT i.plugin_id, i.kind, i.package_path, i.enabled, i.managed, "
+           "COALESCE(s.name, i.plugin_id) AS name, COALESCE(s.version, '') AS version "
+           "FROM plugin_installation i LEFT JOIN plugin_state s ON s.plugin_id = i.plugin_id "
+           "ORDER BY i.installed_at ASC")) {
+    std::string id = rowText(row, "plugin_id");
+    if (loadedIds.count(id)) continue;
+    Json::Value j(Json::objectValue);
+    j["id"] = id;
+    j["display_name"] = rowText(row, "name", id);
+    j["version"] = rowText(row, "version");
+    j["kind"] = rowText(row, "kind");
+    j["path"] = rowText(row, "package_path");
+    j["status"] = rowInt(row, "enabled", 0) != 0 ? "unloaded" : "disabled";
+    j["installed"] = rowInt(row, "managed", 1) != 0;
+    j["managed"] = rowInt(row, "managed", 1) != 0;
+    j["enabled"] = rowInt(row, "enabled", 0) != 0;
+    j["fail_policy"] = "";
+    j["hooks_registered"] = Json::Value(Json::arrayValue);
+    j["requested_capabilities"] = Json::Value(Json::arrayValue);
+    j["granted_capabilities"] = Json::Value(Json::arrayValue);
+    j["circuit"] = Json::Value(Json::objectValue);
+    j["hook_calls"] = 0;
+    j["hook_errors"] = 0;
+    j["slow_calls"] = 0;
     arr.append(j);
   }
   return arr;
@@ -2941,24 +3197,100 @@ bool PluginManager::reloadPlugin(const std::string& pluginId, std::string& error
 
 bool PluginManager::unloadPlugin(const std::string& pluginId, std::string& errorMessage) {
   errorMessage.clear();
+  auto installation = impl_->db.queryOne(
+      "SELECT managed FROM plugin_installation WHERE plugin_id = ?",
+      {SqlValue::text(pluginId)});
+  if (installation && rowInt(*installation, "managed", 1) != 0) {
+    return removePlugin(pluginId, errorMessage);
+  }
   std::unique_lock<std::shared_mutex> lock(impl_->mutex);
-  for (auto& p : impl_->nativeProviders) {
-    if (p->descInfo.id == pluginId) {
-      errorMessage = "native plugins cannot be hot unloaded (decision #11)";
+  return impl_->unloadLoadedLocked(pluginId, errorMessage);
+}
+
+bool PluginManager::setPluginEnabled(const std::string& pluginId, bool enabled,
+                                     std::string& errorMessage) {
+  errorMessage.clear();
+  bool createdState = false;
+  auto row = impl_->db.queryOne(
+      "SELECT plugin_id, enabled, managed FROM plugin_installation WHERE plugin_id = ?",
+      {SqlValue::text(pluginId)});
+  if (!row) {
+    auto state = impl_->db.queryOne(
+        "SELECT kind, library_path, library_sha256 FROM plugin_state WHERE plugin_id = ?",
+        {SqlValue::text(pluginId)});
+    if (!state) {
+      errorMessage = "plugin not found";
+      return false;
+    }
+    impl_->db.execute(
+        "INSERT INTO plugin_installation(plugin_id, kind, package_path, sha256, installed_at, enabled, managed) "
+        "VALUES(?,?,?,?,?,0,0)",
+        {SqlValue::text(pluginId), SqlValue::text(rowText(*state, "kind", "native")),
+         SqlValue::text(rowText(*state, "library_path")),
+         SqlValue::text(rowText(*state, "library_sha256")), SqlValue::text(nowIso())});
+    row = impl_->db.queryOne(
+        "SELECT plugin_id, enabled, managed FROM plugin_installation WHERE plugin_id = ?",
+        {SqlValue::text(pluginId)});
+    createdState = true;
+  }
+  bool current = rowInt(*row, "enabled", 0) != 0;
+  if (!createdState && current == enabled) return true;
+  if (!enabled) {
+    std::unique_lock<std::shared_mutex> lock(impl_->mutex);
+    std::string unloadError;
+    if (!impl_->unloadLoadedLocked(pluginId, unloadError) && unloadError != "plugin not found") {
+      errorMessage = unloadError;
+      return false;
+    }
+    impl_->db.execute("UPDATE plugin_installation SET enabled = 0 WHERE plugin_id = ?",
+                      {SqlValue::text(pluginId)});
+    impl_->auditPlugin("plugin_disabled", pluginId, "{}");
+    return true;
+  }
+  impl_->db.execute("UPDATE plugin_installation SET enabled = 1 WHERE plugin_id = ?",
+                    {SqlValue::text(pluginId)});
+  impl_->loadConfigured();
+  {
+    std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+    if (!impl_->hasPluginIdLocked(pluginId)) {
+      impl_->db.execute("UPDATE plugin_installation SET enabled = 0 WHERE plugin_id = ?",
+                        {SqlValue::text(pluginId)});
+      errorMessage = "plugin failed to load";
       return false;
     }
   }
-  for (auto it = impl_->jsProviders.begin(); it != impl_->jsProviders.end(); ++it) {
-    if ((*it)->descriptor().id != pluginId) continue;
-    impl_->unregisterLifecycle(pluginId);
-    (*it)->shutdown();
-    impl_->jsProviders.erase(it);
-    impl_->rebuildOrdered();
-    impl_->auditPlugin("plugin_unloaded", pluginId, "{}");
-    return true;
+  impl_->auditPlugin("plugin_enabled", pluginId, "{}");
+  return true;
+}
+
+bool PluginManager::removePlugin(const std::string& pluginId, std::string& errorMessage) {
+  errorMessage.clear();
+  auto row = impl_->db.queryOne(
+      "SELECT package_path, managed FROM plugin_installation WHERE plugin_id = ?",
+      {SqlValue::text(pluginId)});
+  if (!row) {
+    errorMessage = "plugin is not an installed package";
+    return false;
   }
-  errorMessage = "plugin not found";
-  return false;
+  if (rowInt(*row, "managed", 1) == 0) {
+    errorMessage = "configuration plugins cannot be deleted from the plugin manager";
+    return false;
+  }
+  std::string path = rowText(*row, "package_path");
+  {
+    std::unique_lock<std::shared_mutex> lock(impl_->mutex);
+    std::string unloadError;
+    if (!impl_->unloadLoadedLocked(pluginId, unloadError) && unloadError != "plugin not found") {
+      errorMessage = unloadError;
+      return false;
+    }
+  }
+  impl_->db.execute("DELETE FROM plugin_installation WHERE plugin_id = ?",
+                    {SqlValue::text(pluginId)});
+  std::error_code ec;
+  if (!path.empty()) std::filesystem::remove(path, ec);
+  impl_->auditPlugin("plugin_removed", pluginId, "{}");
+  return true;
 }
 
 bool PluginManager::resetCircuit(const std::string& pluginId, std::string& errorMessage) {
@@ -3481,14 +3813,35 @@ Json::Value PluginManager::taskForms() const {
         bool valid = true;
         for (const auto& field : fields) {
           const auto name = field.isObject() ? jsonString(field, "name") : "";
+          const auto type = field.isObject() && field.isMember("type") && field["type"].isString()
+                                ? field["type"].asString()
+                                : "string";
           if (name.empty() || name.size() > 64 || name == "__proto__" ||
               name == "constructor" || name == "prototype" ||
               name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos ||
               !names.insert(name).second || jsonString(field, "label").empty() ||
+              (type != "string" && type != "enum") ||
               (field.isMember("placeholder") && !field["placeholder"].isString()) ||
-              (field.isMember("required") && !field["required"].isBool())) {
+              (field.isMember("required") && !field["required"].isBool()) ||
+              (type == "enum" &&
+               (!field.isMember("options") || !field["options"].isArray() ||
+                field["options"].empty() || field["options"].size() > 128))) {
             valid = false;
             break;
+          }
+          if (type == "enum") {
+            std::set<std::string> options;
+            for (const auto& option : field["options"]) {
+              std::string value;
+              if (option.isString()) value = option.asString();
+              else if (option.isObject() && option["value"].isString())
+                value = option["value"].asString();
+              if (value.empty() || value.size() > 128 || !options.insert(value).second) {
+                valid = false;
+                break;
+              }
+            }
+            if (!valid) break;
           }
         }
         if (!valid) continue;

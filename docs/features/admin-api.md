@@ -81,8 +81,9 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 - `models` 是上游模型 ID 字符串数组。填写后覆盖全池，清空后恢复各密钥的列表。
 - `model_mapping` 是独立字段，例如 `{"alias1":{"upstream":"m1","mode":"alias"},"alias2":{"upstream":"m2","mode":"replace"}}`。前者同时展示别名与上游名称，后者只展示别名。PATCH 时传 `{}` 清空映射。
 - `config` 提供 `headers`、`timeouts`、`retry` 和 `compaction` 覆盖项。
-- `GET /api/provider-accounts` 同时返回 `task_forms[任务类型][插件 ID]`。含 `fields` 的插件支持表单绑定，字段定义见 [QuickJS 插件说明](plugins-quickjs.md)。
-- 账户创建和更新时可传 `"task_config":{"checkin":{"plugin_id":"checkin-demo","credentials":{"authorization":"Bearer …"},"enabled":true,"interval_minutes":1440}}`。余额任务使用 `balance`。同一绑定下，空字符串或省略字段会保留已保存值，传 `null` 可删除可选凭据。响应中的 `configured_credentials` 仅列出已保存字段名。提交 `task_config` 会整体替换任务配置，省略某项任务即可解除该项绑定。
+- `GET /api/provider-accounts` 同时返回 `task_forms[任务类型][插件 ID]`。含 `fields` 的插件支持在 provider API key 编辑表单中填写任务输入。字段默认是字符串输入，可用 `type:"enum"` 和 `options` 注册枚举下拉框。字段定义见 [QuickJS 插件说明](plugins-quickjs.md)。
+- 账户创建和更新时可传 `"task_config":{"checkin":{"plugin_id":"checkin-demo","enabled":true,"interval_minutes":1440}}`。余额任务使用 `balance`。提交 `task_config` 会整体替换任务配置，省略某项任务即可解除该项绑定。任务输入值在 provider key 配置中提交。
+- provider key 创建或更新时可传 `"task_config":{"checkin":{"credentials":{"cookie":"…"}}}`。字段由账户当前选中的任务插件注册，值按 provider key 加密保存。响应中的 `configured_task_credentials` 只列出已保存字段名。启用签到后，每个 active provider key 都会独立执行签到。
 - 手动执行只需提交 `type`，指定冲突的 `plugin_id` 返回 400。定时任务使用相同的绑定，默认间隔为 360 分钟。旧版 URL 任务仍支持平铺和 `sidecar` 结构。
 - `weight` 默认为 1，数值越大越优先。`status` 可选 `active`（默认）或 `disabled`。
 
@@ -166,12 +167,16 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 |---|---|---|
 | GET | `/api/plugins` | 插件加载状态、指标、`kind/priority/hooks_registered/routes/providers/circuit/frontend` |
 | POST | `/api/plugins/{id}/reload` | 重载 QuickJS 插件（原生插件不支持，返回 400） |
-| POST | `/api/plugins/{id}/unload` | 卸载 QuickJS 插件（原生插件不支持） |
+| POST | `/api/plugins/{id}/unload` | 卸载已安装插件并删除文件，配置插件仅从当前进程卸载 |
+| POST | /api/plugins/{id}/enable | 启用插件并立即加载 |
+| POST | /api/plugins/{id}/disable | 停用插件并保持不加载 |
+| POST | /api/plugins/install | 上传并安装 QuickJS ZIP 或 native DLL |
+
 | POST | `/api/plugins/{id}/reset-circuit` | 重置插件熔断 |
 | POST | `/api/plugins/{id}/config` | 校验 `config_schema` 并保存插件配置 `{config:{...}}` |
 | GET | `/api/plugin-frontends` | 插件前端导航清单 `[{plugin_id, navLabel, navKey, icon, entry_path}]` |
 
-返回每个 allowlist 条目的加载结果（`loaded`、`error`、请求/授权能力位、hook 调用/错误/慢调用计数、熔断状态等）。原生插件仍只启动加载（不热卸载）；QuickJS 插件可 `reload/unload`。详见 `docs/features/plugins.md` 与 `docs/features/plugins-quickjs.md`。
+返回每个 allowlist 条目的加载结果（`loaded`、`error`、请求/授权能力位、hook 调用/错误/慢调用计数、熔断状态等）。安装插件支持 `enable/disable`。停用会保持安装记录但不加载，启用会重新加载。卸载已安装插件会删除安装文件和记录。原生插件不能热重载，QuickJS 插件可 `reload`。详见 `docs/features/plugins.md` 与 `docs/features/plugins-quickjs.md`。
 
 ## 10. 健康检查
 

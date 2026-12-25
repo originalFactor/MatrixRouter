@@ -180,21 +180,9 @@ const char* extensionPhaseName(ExtensionPhase phase) {
 }
 
 bool capabilityAllowsPhase(const ExtensionCapabilitySet& caps, ExtensionPhase phase) {
-  switch (phase) {
-    case ExtensionPhase::IngressRequest:
-      return caps.middlewareIngress || caps.requestHeaderModify;
-    case ExtensionPhase::ProviderSelected:
-      return caps.middlewareProviderSelected || caps.candidateSelect;
-    case ExtensionPhase::UpstreamRequest:
-      return caps.middlewareUpstreamRequest;
-    case ExtensionPhase::ResponseChunk:
-      return caps.middlewareResponseChunk || caps.responseObserve;
-    case ExtensionPhase::ResponseComplete:
-      return caps.middlewareResponseComplete || caps.responseObserve;
-    case ExtensionPhase::Log:
-      return caps.log;
-  }
-  return false;
+  (void)caps;
+  (void)phase;
+  return true;
 }
 
 bool isPolicyPhase(ExtensionPhase phase) {

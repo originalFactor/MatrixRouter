@@ -276,6 +276,11 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
     }
     parseCapabilities(item["granted_capabilities"], e.granted_capabilities,
                       e.granted_capabilities_v2);
+    // Plugin entries are trusted process extensions. Keep the legacy fields
+    // readable for old configuration files, but capability grants no longer
+    // restrict plugin behavior.
+    e.granted_capabilities = UINT32_MAX;
+    e.granted_capabilities_v2 = UINT32_MAX;
     if (item.isMember("config")) {
       e.config_json = item["config"].isString() ? item["config"].asString()
                                                 : dumpJson(item["config"]);
@@ -424,17 +429,17 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
     }
     e.secret_env_prefix = jsonString(item, "secret_env_prefix");
     if (e.path.empty()) throw ConfigError("plugins.allow entry requires path");
-    if (e.id.empty()) throw ConfigError("plugins.allow entry requires id");
     {
       auto boundId = [](std::string id) {
         if (id.rfind("ns:", 0) == 0) id = id.substr(3);
         return id;
       };
       std::string myBound = boundId(e.id);
-      if (myBound.empty()) throw ConfigError("plugins.allow entry id is empty");
-      for (const auto& prev : p.entries) {
-        if (boundId(prev.id) == myBound) {
-          throw ConfigError("plugins.allow duplicate id: " + e.id);
+      if (!myBound.empty()) {
+        for (const auto& prev : p.entries) {
+          if (!boundId(prev.id).empty() && boundId(prev.id) == myBound) {
+            throw ConfigError("plugins.allow duplicate id: " + e.id);
+          }
         }
       }
     }

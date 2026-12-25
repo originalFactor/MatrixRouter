@@ -1,6 +1,6 @@
 # QuickJS 插件与签到示例
 
-QuickJS（quickjs-ng）作为二级插件运行时内嵌在网关进程中，与原生 ABI v1 插件共用同一套内部扩展接口、能力授权与失败策略。Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删除；签到/余额逻辑迁为 QuickJS 插件示例 `plugins/examples/checkin-demo/`。
+QuickJS（quickjs-ng）作为插件运行时内嵌在网关进程中，与原生 ABI v1 插件共用同一套内部扩展接口与失败策略。插件默认启用，配置中只需列出加载路径。决策记录见 `docs/decisions.md` #16–#19。原生 ABI 见 `docs/features/plugins.md`。
 
 决策记录见 `docs/decisions.md` #16–#19。原生 ABI 见 `docs/features/plugins.md`。
 
@@ -25,7 +25,7 @@ QuickJS（quickjs-ng）作为二级插件运行时内嵌在网关进程中，与
 }
 ```
 
-- 校验：`id` 匹配 `[a-z0-9][a-z0-9._-]{1,63}`；`entry` 必须位于包内（拒绝 `..`/绝对路径/符号链接）；`allow[].sha256` 可选，对整包摘要（manifest + 文件名/内容哈希，**长度前缀规范编码**）校验；`capabilities` 必须在 `granted_capabilities` 之内，否则拒绝并写审计 `plugin_capability_denied`；`config_schema` 校验最终配置（`allow[].config` 与 `plugin_config` 管理配置合并）。
+- 校验：`id` 匹配 `[a-z0-9][a-z0-9._-]{1,63}`，`entry` 必须位于包内（拒绝 `..`、绝对路径和符号链接），`allow[].sha256` 可选校验整包摘要，`config_schema` 校验最终配置。
 - `.zip` 归档：条目上限 4096、总解压大小上限 64MiB、逐条校验 CRC32 与解压尺寸、拒绝重复条目与不安全路径。
 - 模块求值若返回被拒绝/未决 Promise（顶层 `throw`/`await`），加载失败并记录错误。
 - 每个插件独立 `JSRuntime` + `JSContext`：`JS_SetMemoryLimit`（`plugins.js_memory_mb`，默认 64）、`JS_SetMaxStackSize`、`JS_SetInterruptHandler`（超过 `plugins.js_timeout_ms` 即中止）。仅提供宿主模块 `"matrixrouter"` 与包内相对 `.js/.mjs` 模块，不加载 `std/`、`os/`，不允许外部网络 import。
@@ -34,7 +34,7 @@ QuickJS（quickjs-ng）作为二级插件运行时内嵌在网关进程中，与
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `plugins.enabled` | `false` | 总开关 |
+| `plugins.enabled` | `true` | 插件总开关 |
 | `plugins.timeout_ms` | `500` | 原生钩子超时/慢调用阈值 |
 | `plugins.js_timeout_ms` | `500` | QuickJS 钩子/导出函数执行超时 |
 | `plugins.slow_hook_warn_ms` | `50` | 慢钩子日志阈值 |
@@ -48,11 +48,11 @@ QuickJS（quickjs-ng）作为二级插件运行时内嵌在网关进程中，与
 | `plugins.route_rate_limit_per_minute` | `60` | 插件路由默认限流 |
 | `plugins.route_max_body_bytes` / `route_max_response_bytes` | `1MiB` / `1MiB` | 插件路由请求/响应上限 |
 | `plugins.observation_fail_policy` | `fail_open` | 观察钩子默认失败策略 |
-| `plugins.allow[]` | `[]` | 白名单：`id, path, sha256?, granted_capabilities, config, fail_policy, priority, kind, net_allowlist, allow_private, secrets` |
+| `plugins.allow[]` | `[]` | 插件加载列表，常用字段为 `id`、`path`、`kind`、`config`、`fail_policy` 和 `priority` |
 
 ## 3. 能力清单
 
-`log, metrics, request_kv, candidate_select, request_header_modify, response_observe`（与 ABI v1 位等价）以及 `middleware_ingress, middleware_provider_selected, middleware_upstream_request, middleware_response_chunk, middleware_response_complete, route_register, frontend_assets, provider_register, provider_custom_protocol, outbound_fetch, persistent_kv, timers, config_schema, secrets, provider_context, user_context`。未授权调用返回 JS 异常 `code="capability_denied"`（原生侧 `GW_ERR_DENIED`）。能力位**不是**安全沙箱。
+插件条目加载后可直接使用宿主提供的扩展 API。旧 capability 字段仍可读取，但不再作为运行时授权门控。能力位不是安全沙箱。
 
 ## 4. JS 宿主模块 `"matrixrouter"`
 
@@ -61,11 +61,11 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
          registerRoute, registerFrontend, defineProvider } from "matrixrouter";
 ```
 
-- `fetch(url, { method, headers, body, timeoutMs })`：宿主 `UpstreamConnection` 执行（不在 JS 线程阻塞），受**管理员** `allow[].net_allowlist` 约束（manifest `net_allowlist` 与之取真交集，只能收窄，不能放宽）；回环/私网地址需管理员授予 `allow_private`：字面量（含十进制/十六进制/八进制/短形式 IPv4、IPv4-mapped IPv6、`localhost.`）会检查；未授予 `allow_private` 时连接层对解析结果做 **IP pinning**——解析后按 `TransportOptions::ipFilter` 过滤端点（拒绝回环/私网/链路本地/CGNAT/组播/保留/文档等区间），仅连接被接受的地址列表，不再二次解析（无 DNS rebinding 检查—连接 TOCTOU）；超时会被钳制到当前调用剩余 deadline（≤120s）。返回 `{status, ok, headers, text(), json(), bytes()}`。
+- `fetch(url, { method, headers, body, timeoutMs })`：由宿主执行出站 HTTP 请求，不受插件网络白名单、私网开关或 secret 目标绑定限制，超时仍受当前调用 deadline 约束。
 - `kv.get/set/delete/list`：持久 KV（`plugin_kv`，需 `persistent_kv`）。
 - `requestKv.get/set/delete`：请求期 KV（需 `request_kv`，仅钩子内有效）。
 - `log.debug/info/warn/error`，`metric(name, value, labels?)`，`config(key?)`。
-- `secret(name)`：需 `secrets` 能力；**默认拒绝**——管理员 `allow[].secrets` 必须显式列出 name（否则 `secret_denied`，空名单不允许任何 secret）。`secrets` 条目可为字符串或 `{name, hosts?, scheme?/schemes?}`：配置了 `hosts` 时该 secret 只能发往这些 host（空=插件 net_allowlist），配置了 scheme 时只能走该 scheme；无 scheme 配置时默认只允许 `https`（`allow_private` 环境可用明文 http）。立即按名字解析（未配置抛 `secret_not_found`），返回**不透明句柄对象**（冻结空对象、无任何自有属性/Symbol，既不可枚举也不可读出任何 token）；宿主按该 JS 对象身份登记句柄，只有原对象本身能在 `fetch` 请求头/体中解析为明文，`JSON.stringify` 得 `{}`，`{...ref}` 等克隆/伪造对象一律 `secret_not_found`。任务 `auth_value` 同样以宿登记的不透明句柄下发给 JS（`callExportWithSecret` 注入第一个对象参数），并绑定到该任务的目标 host（任务快照中的 `url`/`template_base_url`，无目标 host 时拒绝发送）。`hosts`/scheme 按每个引用句柄独立校验（交集语义：任一不通过则整次 fetch 拒绝，不能通过并集/组合放宽）。同名的 `secret(name)` 复用同一句柄（并发句柄上限 256），在 `clearSecretTokens`（任务结束）/卸载时失效。
+- `secret(name)`：按插件 ID 从宿主 secret store 解析并返回不透明句柄。旧的 `secrets`、host 和 scheme 配置仍可读取，但不再限制插件使用或发送该句柄。
 - `timer.setTimeout/setInterval/clear/cron(expr, cb)`：宿主调度，重入时跳过并记 `timer_overlap`。`cron` 支持完整 5 字段 UTC cron（分/时/日/月/周，`*`、列表、范围、步长），表达式非法在注册时抛 `invalid_argument`；`*` 与 `*/1` 视为不限制，`*/n`（n>1）参与日/周 OR 规则。
 - `ctx`：当前调用上下文（`requestId, attemptNo, userId, model, protocol, stream, sessionId, provider?`），`user_context`/`provider_context` 门控。
 - `host.getUser/getUsageSummary/listProviderAccounts/getProviderAccount/reportCheckin/reportBalance`。
@@ -74,7 +74,7 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
 - `registerFrontend({navLabel, navKey, icon, assetsDir})`：托管 `/plugins/<id>/<assetsDir 内文件>`（需 `frontend_assets` 与**未撤销**的管理员会话；仅 `assetsDir` 内文件可读，包代码/manifest 永不暴露；响应 `Cache-Control: private, no-cache`，CSP 含 `base-uri 'none'; form-action 'none'; object-src 'none'`）。未调用时回退 manifest `frontend` 字段（仅当授予 `frontend_assets`）。管理端 iframe 使用 `sandbox="allow-scripts allow-forms"`（无 `allow-same-origin`），插件页为不透明源，不能以同源身份调用管理 API。
 - `defineProvider(def)`：阶段 4 自定义供应商定义。内置协议 id（`openai_chat/openai_responses/anthropic_messages`）保留不可占用（`reserved_protocol`）；`def.id` 会自动加上 `<pluginId>.` 命名空间前缀，模板协议引用该命名空间 id。模式 A `endpointTemplate` 与模式 B `buildRequest` 返回的 URL 必须与模板/账户 endpoint 同 scheme+host+port（否则 `plugin_provider_target_denied`）。
 
-**能力门控**（原生与 QuickJS 钩子同规则：未授予能力的钩子根本不被调用、不会收到 payload）：每个阶段除要求相应能力外还必须在授权集中（`capabilityAllowsPhase`）：`IngressRequest`（`middleware_ingress` 或 `request_header_modify`）、`ProviderSelected`（`middleware_provider_selected` 或 `candidate_select`）、`UpstreamRequest`（`middleware_upstream_request`）、`ResponseChunk`/`ResponseComplete`（`middleware_response_chunk`/`middleware_response_complete` 或 `response_observe`）、`Log`（`log`）。未授予能力的钩子**根本不会被调用**（不会收到 payload）。`UpstreamRequest` 阶段传给插件的 `headers` 已剔除 `authorization/x-api-key/api-key/proxy-authorization/cookie/set-cookie/x-goog-api-key/x-auth-token/x-access-token` 等凭据头；插件 `endpoint` patch 仅允许同 scheme+host+port（禁止改 host）。`method` 仅允许 GET/POST/PUT/PATCH/DELETE。决策字段按阶段与能力过滤：`abort` 需要该阶段 middleware 能力；`headers` 仅 ingress+`request_header_modify`；chunk 的 `drop`/`delta` 仅 `middleware_response_chunk`（仅 `response_observe` 的插件不能改写 chunk）；`shortCircuit` 校验 status 100–599 与 header 名/值（无 CRLF）。
+插件钩子按导出的函数和生命周期阶段调用，不再根据 capability grant 跳过阶段或过滤决策字段。请求头脱敏、endpoint 同源校验、HTTP 方法和响应头校验仍由协议处理层执行。
 
 **Middleware 导出约定**：模块命名导出 `onRequest / onProviderSelected / onUpstreamRequest / onResponseChunk / onResponseComplete / onLog`，或 `export default { middleware: { ingress, providerSelected, upstreamRequest, responseChunk, responseComplete, onLog }, hooks: {...} }`。返回值：`{continue: true}`、`{headers:{...}}`（`null` 表示删除，黑名单 header 报 `plugin_forbidden_header`）、`{abort: true, errorCode, errorMessage}`、`{drop: true}` / `{delta: "..."}`（ResponseChunk）、`{patch:{endpoint?, headers?, body?}}`（UpstreamRequest）、`{shortCircuit:{status, headers, body}}`（Ingress/Upstream）。
 
@@ -90,12 +90,12 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, ctx, host,
 
 - 启动：原生插件先加载，再加载 QuickJS 包（manifest → runtime → 执行入口 → 快照路由/前端/供应商登记 → 接入管线）。
 - 热重载/卸载仅限 QuickJS 插件：重载在锁外构建新实例；锁内 `commitJsProviderLocked` 在一个临界区替换该插件的 routes/providers/lifecycle（先全量校验再写入，冲突/失败时回滚旧注册并保留旧实例），成功后换入新实例并 `rebuildOrdered()`，旧实例在锁外 `shutdown()`。带路由/provider 的插件可正常重载。
-- 加载期绑定：package `id` 必须等于管理员 `allow[].id`（`ns:<id>` 形式也要求去掉 `ns:` 后等于 package id；`ns:` 只覆盖路由命名空间，不豁免身份绑定），否则 `plugin_id_mismatch`；重复 `id`（含 `foo` 与 `ns:foo`、native 与 native、native 与 QuickJS）的后一个插件被拒绝。插件任务无隐式 fallback：必须绑定 `plugin_id`，仅当恰有一个可处理该任务类型的插件时自动推断，否则入队返回 `plugin_id_required`。`POST /api/plugins/{id}/reload`、`POST /api/plugins/{id}/unload`（`requireAdmin`，写审计 `plugin_reloaded/plugin_unloaded`）；原生插件仍只启动加载（#11）。
+- 加载期绑定：如果 `allow[].id` 已填写，package `id` 必须与其相等（`ns:<id>` 形式也要求去掉 `ns:` 后等于 package id）。目录自动发现时从 package manifest 推导 ID，否则 `plugin_id_mismatch`；重复 `id`（含 `foo` 与 `ns:foo`、native 与 native、native 与 QuickJS）的后一个插件被拒绝。插件任务无隐式 fallback：必须绑定 `plugin_id`，仅当恰有一个可处理该任务类型的插件时自动推断，否则入队返回 `plugin_id_required`。`POST /api/plugins/{id}/reload`、`POST /api/plugins/{id}/unload`（`requireAdmin`，写审计 `plugin_reloaded/plugin_unloaded`）；原生插件支持 `unload`，但不能热重载。
 - 其它：`GET /api/plugins`（含 `kind, priority, hooks_registered, routes, providers, circuit, frontend`）、`POST /api/plugins/{id}/reset-circuit`、`POST /api/plugins/{id}/config`、`GET /api/plugin-frontends`、`GET /api/plugin-tasks`、`POST /api/plugin-tasks/{id}/cancel`、`POST /api/provider-accounts/{id}/tasks`（手动触发，body `{type, plugin_id?, idempotency_key?}`）。
 
 ## 7. 注册账户任务与凭据表单
 
-QuickJS 插件在 `manifest.json` 的 `task_forms` 中按任务类型注册字段，并导出 `onPluginTask(task)` 或同名函数 `checkin`、`balance`。控制台按已加载的插件和实际导出过滤选项。以下清单片段注册两个任务。
+QuickJS 插件在 `manifest.json` 的 `task_forms` 中按任务类型注册字段，并导出 `onPluginTask(task)` 或同名函数 `checkin`、`balance`。控制台按已加载的插件和实际导出过滤选项。签到和余额任务的字段会在每个 provider API key 的编辑表单中填写。字段默认是字符串输入，也可设置 `type: "enum"` 注册下拉枚举。枚举字段使用 `options: ["value"]`，也支持 `{ "value": "value", "label": "显示名" }`。
 
 ```json
 {
@@ -111,9 +111,9 @@ QuickJS 插件在 `manifest.json` 的 `task_forms` 中按任务类型注册字�
 }
 ```
 
-每项任务最多 32 个单行凭据字段，空数组表示该任务无需凭据。`name` 在同一表单内唯一，长度为 1 至 64 个字符，可用英文字母、数字、下划线和连字符，保留 `__proto__`、`constructor`、`prototype`。`label` 必填，`required` 默认为 `false`。
+每项任务最多 32 个字段，空数组表示该任务无需输入。`name` 在同一表单内唯一，长度为 1 至 64 个字符，可用英文字母、数字、下划线和连字符，保留 `__proto__`、`constructor`、`prototype`。`label` 必填，`required` 默认为 `false`。枚举字段的提交值必须出现在 `options` 中。
 
-宿主按账户、任务类型、插件 ID 加密保存凭据。任务队列记录绑定标识，执行前复核绑定和目标地址。插件用 `task.credentials.authorization` 等不透明引用作为 `fetch` 请求头的完整值。引用只在本次任务内有效，限账户首个基础地址的主机和端口，并受出站授权约束。插件自行决定路径、方法、请求体和结果解析。绑定任务可独立于供应商 API 密钥池运行。
+宿主按 provider key、任务类型和插件 ID 加密保存表单值。启用账户级签到任务后，调度器会为每个 active provider key 创建独立任务，并把该 key 的表单值放入插件上下文。任务队列记录账户绑定和 provider key，执行前复核绑定、key 状态和目标地址。插件用 `task.credentials.authorization` 等不透明引用作为 `fetch` 请求头的完整值。引用只在本次任务内有效，限账户首个基础地址的主机和端口，并受出站授权约束。插件自行决定路径、方法、请求体和结果解析。
 
 ```js
 import { fetch } from "matrixrouter";
@@ -149,7 +149,7 @@ export async function checkin(task) {
 
 1. 删除 sidecar 进程与 systemd/supervisor 单元，删除 `MATRIXROUTER_SIDECAR_TOKEN` 等环境变量。
 2. 从配置文件中删除 `sidecar` 段（旧段会被记为未知 key 警告并忽略，不阻断启动）。
-3. 在 `plugins.enabled=true` 下把 `plugins/examples/checkin-demo` 目录加入 `plugins.allow[]`，授予所需能力。
+3. 在 `plugins.enabled=true` 下把 `plugins/examples/checkin-demo` 目录加入 `plugins.allow[]`，只需填写插件 ID 和路径。
 4. 供应商账户任务配置建议使用新字段 `task_config`（旧 `nonsecret_config.sidecar.checkin/balance` 仍兼容回退读取）。
 5. 旧表 `sidecar_tasks/sidecar_state` 不再写入；确认无需历史后可 `DELETE FROM sidecar_tasks`。
 6. 管理后台 **Sidecar** 页面移除，任务改在 **Plugins** 页面查看/取消（`/api/plugin-tasks`）。
@@ -157,7 +157,7 @@ export async function checkin(task) {
 
 ## 已知加固缺口（低权限信任仍不满足）
 
-- `fetch` 的出站 IP pinning：只在未授予 `allow_private` 时启用（未启用时解析结果不限）；`allow_private` 仅管理员可授予。未配置 `hosts` 的 secret 仍可在存活期内发往插件 net_allowlist 内 host；未配置过期/任务绑定（任务结束或卸载时全部失效）。
+- 插件出站请求不再使用 `net_allowlist`、`allow_private` 或 secret host/scheme 绑定。运行时保留请求超时、队列和插件生命周期控制。
 - 脱敏为启发式（header 名含 auth/token/secret/key/credential/session/signature/password 等词即剔除；URL query 参数名含同类词即打码；userinfo 打码、fragment 移除），ctx `provider.endpoint/baseUrl` 与 provider reqCtx/transform ctx 同样脱敏。
 - 原生 C ABI `gw_host_api_v2` 多数函数仍为占位（`host.*` 在 JS 侧返回 null）；原生插件无法注册路由/前端资源。
 - `registerRoute` 的 `auth:"user"` 仅覆盖管理后台登录用户；`public` 档限流按调用方 IP 分桶。
