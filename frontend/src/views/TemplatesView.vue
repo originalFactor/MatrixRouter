@@ -8,7 +8,10 @@ import { toast } from "../store";
 import { confirmDialog } from "../lib/confirm";
 import {
   capabilitiesCodec,
-  cloneJson,
+  compactionFromJson,
+  serializeCompaction,
+  validateCompaction,
+  type CompactionForm,
   createJsonField,
   firstError,
   headersCodec,
@@ -47,6 +50,7 @@ import {
 } from "@/components/ui/table";
 import AdvancedJsonField from "../components/AdvancedJsonField.vue";
 import CapabilitiesFields from "../components/CapabilitiesFields.vue";
+import CompactionFields from "../components/CompactionFields.vue";
 import KeyValueEditor from "../components/KeyValueEditor.vue";
 import RetryFields from "../components/RetryFields.vue";
 import StatusBadge from "../components/StatusBadge.vue";
@@ -60,11 +64,7 @@ interface TemplateForm {
   nonsecret_headers: JsonFieldController<KeyValueState, JsonObject>;
   timeouts: JsonFieldController<TimeoutsForm, JsonObject>;
   retry: JsonFieldController<RetryForm, JsonObject>;
-  compaction_max_items: string | number;
-  compaction_keep_recent: string | number;
-  compaction_summary_model: string;
-  compaction_cache_ttl_hours: string | number;
-  compaction_unknown: JsonObject;
+  compaction: CompactionForm;
 }
 
 function blankForm(): TemplateForm {
@@ -76,11 +76,7 @@ function blankForm(): TemplateForm {
     nonsecret_headers: createJsonField(headersCodec, {}),
     timeouts: createJsonField(timeoutsCodec, {}),
     retry: createJsonField(retryCodec, {}),
-    compaction_max_items: "",
-    compaction_keep_recent: "",
-    compaction_summary_model: "",
-    compaction_cache_ttl_hours: "",
-    compaction_unknown: {},
+    compaction: compactionFromJson({}),
   };
 }
 
@@ -93,16 +89,6 @@ function summaryText(value: unknown): string {
   const keys = Object.keys(value as Record<string, unknown>);
   if (!keys.length) return "-";
   return JSON.stringify(value);
-}
-
-function optionalInt(value: string | number, field: string): number | undefined {
-  const s = String(value ?? "").trim();
-  if (!s) return undefined;
-  const n = Number(s);
-  if (!Number.isFinite(n) || !Number.isInteger(n)) {
-    throw new Error(t("providers.invalidNumber", { field }));
-  }
-  return n;
 }
 
 async function load(): Promise<void> {
@@ -119,23 +105,10 @@ function resetTemplateForm(): void {
 }
 
 function editTemplate(tpl: ProviderTemplate): void {
-  const compaction = (tpl.compaction || {}) as Record<string, unknown>;
-  const asText = (v: unknown): string => (v === null || v === undefined ? "" : String(v));
-  const {
-    max_items,
-    keep_recent_items,
-    summary_model,
-    cache_ttl_hours,
-    ...unknownCompaction
-  } = compaction;
   Object.assign(tplForm, {
     id: tpl.id,
     name: tpl.name,
-    compaction_max_items: asText(max_items),
-    compaction_keep_recent: asText(keep_recent_items),
-    compaction_summary_model: asText(summary_model),
-    compaction_cache_ttl_hours: asText(cache_ttl_hours),
-    compaction_unknown: cloneJson(unknownCompaction),
+    compaction: compactionFromJson(tpl.compaction),
   });
   tplForm.capabilities.load(tpl.capabilities || {});
   tplForm.model_mapping.load(tpl.model_mapping || {});
@@ -144,46 +117,9 @@ function editTemplate(tpl: ProviderTemplate): void {
   tplForm.retry.load(tpl.retry || {});
 }
 
-function buildCompaction(): JsonObject {
-  const compaction: JsonObject = cloneJson(tplForm.compaction_unknown || {});
-  const maxItems = optionalInt(
-    tplForm.compaction_max_items,
-    t("providers.compactionMaxItems"),
-  );
-  if (maxItems !== undefined) {
-    if (maxItems < 2) throw new Error(t("forms.integerMin", { min: 2 }));
-    compaction.max_items = maxItems;
-  }
-  const keepRecent = optionalInt(
-    tplForm.compaction_keep_recent,
-    t("providers.compactionKeepRecent"),
-  );
-  if (keepRecent !== undefined) {
-    if (keepRecent < 0) throw new Error(t("forms.integerMin", { min: 0 }));
-    compaction.keep_recent_items = keepRecent;
-  }
-  if (
-    maxItems !== undefined &&
-    keepRecent !== undefined &&
-    keepRecent >= maxItems
-  ) {
-    throw new Error(t("forms.compactionKeepLess"));
-  }
-  const summaryModel = String(tplForm.compaction_summary_model ?? "").trim();
-  if (summaryModel) compaction.summary_model = summaryModel;
-  const cacheTtl = optionalInt(
-    tplForm.compaction_cache_ttl_hours,
-    t("providers.compactionCacheTtlHours"),
-  );
-  if (cacheTtl !== undefined) {
-    if (cacheTtl < 1) throw new Error(t("forms.integerMin", { min: 1 }));
-    compaction.cache_ttl_hours = cacheTtl;
-  }
-  return compaction;
-}
-
 async function saveTemplate(): Promise<void> {
   const fieldError = firstError([
+    ...Object.values(validateCompaction(tplForm.compaction)),
     tplForm.capabilities.validate(),
     tplForm.model_mapping.validate(),
     tplForm.nonsecret_headers.validate(),
@@ -196,7 +132,7 @@ async function saveTemplate(): Promise<void> {
   }
   busy.value = true;
   try {
-    const compaction = buildCompaction();
+    const compaction = serializeCompaction(tplForm.compaction);
     const body = {
       name: tplForm.name.trim(),
       model_mapping: tplForm.model_mapping.serialize(),
@@ -421,62 +357,7 @@ onMounted(load);
               <h4 class="font-medium">{{ t("providers.compaction") }}</h4>
               <p class="text-xs text-muted-foreground">{{ t("providers.compactionHint") }}</p>
             </div>
-            <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-              <div class="grid gap-2">
-                <Label for="tpl-compaction-max">{{ t("providers.compactionMaxItems") }}</Label>
-                <Input
-                  id="tpl-compaction-max"
-                  v-model="tplForm.compaction_max_items"
-                  type="number"
-                  min="2"
-                  :placeholder="t('providers.inheritPlaceholder')"
-                />
-              </div>
-              <div class="grid gap-2">
-                <Label for="tpl-compaction-keep">
-                  {{ t("providers.compactionKeepRecent") }}
-                </Label>
-                <Input
-                  id="tpl-compaction-keep"
-                  v-model="tplForm.compaction_keep_recent"
-                  type="number"
-                  min="0"
-                  :placeholder="t('providers.inheritPlaceholder')"
-                />
-              </div>
-              <div class="grid gap-2">
-                <Label for="tpl-compaction-model">
-                  {{ t("providers.compactionSummaryModel") }}
-                </Label>
-                <Input
-                  id="tpl-compaction-model"
-                  v-model="tplForm.compaction_summary_model"
-                  :placeholder="t('providers.inheritPlaceholder')"
-                />
-              </div>
-              <div class="grid gap-2">
-                <Label for="tpl-compaction-ttl">
-                  {{ t("providers.compactionCacheTtlHours") }}
-                </Label>
-                <Input
-                  id="tpl-compaction-ttl"
-                  v-model="tplForm.compaction_cache_ttl_hours"
-                  type="number"
-                  min="1"
-                  :placeholder="t('providers.inheritPlaceholder')"
-                />
-              </div>
-            </div>
-            <p
-              v-if="Object.keys(tplForm.compaction_unknown).length"
-              class="text-xs text-muted-foreground"
-            >
-              {{
-                t("forms.preservedUnknown", {
-                  count: Object.keys(tplForm.compaction_unknown).length,
-                })
-              }}
-            </p>
+            <CompactionFields :form="tplForm.compaction" id-prefix="tpl-compaction" />
           </div>
 
           <div class="flex flex-wrap gap-2">
