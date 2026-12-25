@@ -34,9 +34,9 @@ stateDiagram-v2
 1. 校验网关 API key（hash 查找、active、用户 active）、请求体大小、JSON、协议与模型；按协议解析为统一请求（不支持的字段在此拒绝）。
 2. 生成 `request_id`、`trace_id`；解析价格版本（按模型最长匹配并校验生效 CRON，请求开始时绑定 `price_version_id`，后续费率变更不影响该请求）；估算预留额；检查用户并发配额与全局并发上限；在单个事务内：扣减可用余额（reserve 分录）、写 `request_records(status=reserved)`。
 3. 同步 `on_request` 插件 hooks（在 worker 线程执行，不在 Drogon event loop）；鉴权/策略类插件失败 fail-closed。插件可通过 `GW_CAP_REQUEST_HEADER_MODIFY` 追加/删除上游请求头，宿主拒绝修改 `authorization`、`x-api-key`、`host`、`content-length`、`cookie`。
-4. 生成候选：按用户路由策略（作用域最具体优先）→ 能力/模型过滤 → 账户优先级 → 同优先级按权重随机 → key 池（active、未冷却；同 key 权重随机）。候选只含账户/模板/key ID，不含明文 key。
+4. 生成候选：按用户路由策略（作用域最具体优先）→ 模型白名单/协议表达能力过滤（`capabilities` 旧功能开关不参与过滤）→ 账户优先级 → 同优先级按权重随机 → key 池（active、未冷却；同 key 权重随机）。候选只含账户/模板/key ID，不含明文 key。
 5. 同步 `on_upstream_select`（仅 `GW_CAP_CANDIDATE_SELECT` 可修改选择；索引必须 `< candidate_count`，否则按插件错误处理）。宿主验证插件不能扩大候选集或绕过策略。
-6. 自动压缩（按 IR context input item 数量 > `max_items` 触发，保留最近 `keep_recent_items`）：读取持久化压缩缓存，命中时复用 `[compressedItem] + 后缀`；未命中/仍超限时按安全边界执行四级降级链（a Responses `compaction_trigger` → b `/responses/compact` → c 摘要模型（内部走正常 executor 计费/限流/记录，禁止递归压缩）→ d 本地 pack），全部失败 fail-open 发送原始上下文。压缩结果覆盖写 `session_compaction_cache` 并记录级别/前后 item 数/命中或重建日志（不含明文）。
+6. 自动压缩（按 IR context input item 数量 > `max_items` 触发，保留最近 `keep_recent_items`）：读取持久化压缩缓存，命中时复用 `[compressedItem] + 后缀`；未命中/仍超限时按安全边界执行四级降级链（a Responses `compaction_trigger` → b `/responses/compact` → c 摘要模型（内部走正常 executor 计费/限流/记录，禁止递归压缩）→ d 本地 pack），全部失败 fail-open 发送原始上下文。a 级被上游明确拒绝时记录 `native_compaction` 学习标记并跳过后续探测；压缩结果覆盖写 `session_compaction_cache` 并记录级别/前后 item 数/命中或重建日志（不含明文）。
 7. 解密 key（AES-256-GCM），编码上游请求，创建 attempt；上游传输在 worker 线程执行。
 8. 上游返回 2xx 响应头：
    - 非流式：读取完整响应体（有上限），解析 usage，转换为客户端协议响应；记录 committed。
@@ -51,10 +51,12 @@ stateDiagram-v2
 ## 3. 重试与提交边界
 
 - **未提交**：仅在上游响应头/事件尚未对客户端可见之前允许切换候选。
-- 可重试错误：连接失败且请求体未发送、HTTP 408/429/500/502/503/504、401/403（key 标记 invalid/冷却）、404（模型/端点不可用）。
-- 不可重试：400/409/413/422、内容策略、请求体已完整发送后连接中断且未收到响应（避免重复执行/重复计费）、任何已提交后的故障。
-- 每个候选最多尝试一次；总尝试次数受策略 `max_attempts` 限制；候选耗尽返回最后一个错误的协议化 HTTP 错误。
-- 失败 attempt 也写入 `request_attempts`（含 HTTP 状态、错误类别、是否 committed）；错误类别：`auth`、`rate_limit`、`timeout`、`connect`、`upstream_5xx`、`upstream_4xx`、`invalid_request`、`content_policy`、`model_unavailable`、`stream_interrupted`、`cancelled`、`plugin_error`、`no_candidate`、`insufficient_balance`、`quota_exceeded`、`price_not_configured`。
+- 可重试错误：连接失败且请求体未发送、HTTP 408/429/500/502/503/504、401/403（key 标记 invalid/冷却）、无功能特征的 404/405（协议级隔离）。
+- 能力拒绝（4xx 明确表示参数/模型不支持某功能）：不重试同一路径；流式/WS/原生压缩走自适应 fallback 并记录学习标记，tools/json_schema/vision/reasoning 等在预算内切换下一候选，全部拒绝时透传上游原始状态码与文案。
+- 客户端非法请求（400/409/413/422 中结构/字段/上下文错误）：直接透传，不逐个候选尝试；不确定的 4xx 最多换候选试一次且不写标记。
+- 不可重试：内容策略、请求体已完整发送后连接中断且未收到响应（避免重复执行/重复计费）、任何已提交后的故障。
+- 每个候选默认尝试一次；流式/WS fallback 可在同一候选上追加一次受控重试（单请求同类 fallback 最多一次，且总尝试次数仍受 `max_attempts` 限制）；候选耗尽返回最后一个错误的协议化 HTTP 错误。
+- 失败 attempt 也写入 `request_attempts`（含 HTTP 状态、错误类别、是否 committed）；错误类别：`auth`、`rate_limit`、`timeout`、`connect`、`upstream_5xx`、`upstream_4xx`、`capability_rejection`、`ambiguous_invalid`、`websocket_handshake`、`invalid_request`、`content_policy`、`model_unavailable`、`stream_interrupted`、`cancelled`、`plugin_error`、`no_candidate`、`insufficient_balance`、`quota_exceeded`、`price_not_configured`。
 - 上游 429/5xx/401/403 设置 key 冷却（`cooldown_until`，尊重 `Retry-After`，上限 300 秒）；成功清除冷却与连续失败计数；连续失败达到阈值（默认 10）标记 `invalid`。
 
 ## 4. 取消、超时与关停
@@ -68,7 +70,7 @@ stateDiagram-v2
 
 - 只有终态为 `succeeded` 的请求才能提交 `sessions`/`session_messages`；失败、取消、部分失败不提交任何会话消息（准入阶段仅创建空会话行）。压缩/缓存与请求执行交互见 `docs/features/sessions.md`。
 - 无状态请求按客户端标识头或 `user_id + model + 首条消息` 派生 `st_<sha256>` 作为会话 ID，同样记录会话并可使用持久化压缩缓存。
-- 压缩触发只看 IR context input item 数量（`item_count > max_items`），保留最近 `keep_recent_items` 条；四级降级链为 a Responses 原生 trigger（仅 Responses 上游且模板 `native_compaction=true`）→ b `/responses/compact`（同前提）→ c 摘要模型 → d 本地 pack，全部失败 fail-open 发送原始上下文：
+- 压缩触发只看 IR context input item 数量（`item_count > max_items`），保留最近 `keep_recent_items` 条；四级降级链为 a Responses 原生 trigger（仅 Responses 上游且配置开启、未被 `native_compaction` 学习标记跳过）→ b `/responses/compact`（同前提，配置开启）→ c 摘要模型 → d 本地 pack，全部失败 fail-open 发送原始上下文：
   - 切割边界不拆散工具调用/结果对（边界向后扩展），pack 也不拆散配对；
   - 摘要/压缩 item 以 `source=gateway_summary` 写回，且**必须位于保留消息之前**（按新 seq 顺序重写活跃消息）；
   - 旧活跃消息置 `active=0` 并清空内容（减少敏感数据面）；压缩缓存位于 `session_compaction_cache`（每用户每会话一条、带 TTL），会话过期/删除时级联清理。

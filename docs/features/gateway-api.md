@@ -34,15 +34,15 @@
 
 请求失败（未成功终态）不会创建或更新会话消息。
 
-## 4. 能力与限制
+## 4. 能力透传、自适应降级与限制
 
-请求在进入执行前经过三层检查，任一层不满足即返回协议化错误（通常 400）：
+请求在进入执行前经过三层检查：
 
 1. **语义字段校验**：显式拒绝无法等价表达的参数（如 Chat `n>1`、Responses `background`、`conversation` 等），不会静默丢弃。完整拒绝规则见 `docs/protocol-matrix.md`。
-2. **生效能力位**（全局 < 模板 < 供应商 < 密钥分层合并的 `capabilities`）：流式需 `streaming`（兼容旧键 `stream`），工具需 `tools`，`json_object` 需 `json_mode`，`json_schema` 需 `json_schema`，图片需 `vision`，reasoning 控制需 `reasoning`，Responses WS 上游需 `websocket`。路由阶段按能力与生效模型过滤候选。
-3. **协议表达能力**（`protocolSupportsRequirements`）：停止序列不能发往 Responses 上游；`json_object`、音频输入不能发往 Anthropic 上游；内置工具仅允许与客户端同协议上游。
+2. **模型与协议表达能力**：按生效 `models` 列表（供应商/密钥层）与 `model_mapping` 过滤候选，并按 `protocolSupportsRequirements` 过滤无法表达请求参数的协议；`capabilities` 只保留可选 `models` 白名单与参考性 `max_context_tokens`，旧功能开关（`streaming`/`tools`/`json_mode`/`json_schema`/`vision`/`reasoning`/`websocket`/`native_compaction`）为惰性兼容键，不参与门控或排序。
+3. **自适应执行**：请求默认透传，不再预判上游能力。上游明确拒绝流式时同候选自动改 `stream=false` 重试一次并合成 SSE；上游 WS 升级被拒时回退 HTTP/SSE；原生压缩 trigger 被拒时降级到 `/responses/compact` → 摘要 → pack。流式/WS/原生压缩拒绝会按 `provider + key + model + protocol + feature` 学习 SQLite 标记（TTL 默认 24h，到期探测，配置变更失效）；tools/json_schema/vision/reasoning 等无降级功能不写标记，全部候选拒绝时透传上游原始状态码与错误文案。
 
-无可用候选时：存在 `active` 供应商则返回 400 `unsupported_capability`（能力/参数/模型过滤无匹配），否则返回 503 `no_candidate`。
+无可用候选时：存在 `active` 供应商则返回 400 `unsupported_capability`（模型白名单或协议表达能力过滤无匹配），否则返回 503 `no_candidate`。完整 fallback 表与标记机制见 `docs/protocol-matrix.md` 第 1 节。
 
 `GET /v1/models` 聚合所有 `active` 供应商下 `active` 密钥的生效模型列表（密钥 `models` 非空时覆盖供应商 `models`，包含可解析的别名），去重排序；空模型列表表示不限制路由但不额外枚举任意模型名。
 
@@ -53,7 +53,7 @@
 - Anthropic SSE：具名事件 `message_start` … `message_stop`。
 - Responses WebSocket：`response.create` 帧，支持 `stream_id` 多 lane（命名 lane 上限 32、in-flight 上限 16、同 lane FIFO）、per-response `sequence_number`、`error` 事件；`response.cancel` 取消当前响应。
 
-网关出口始终以流式方式调用上游（SSE 或上游 WebSocket），非流式入口只是将 IR 事件聚合后一次性序列化。
+网关默认以流式方式调用上游（SSE 或上游 WebSocket），非流式入口只是将 IR 事件聚合后一次性序列化。上游明确拒绝流式时，网关自动以非流式重试并（客户端流式时）合成合法 SSE（含 usage/finish_reason 与工具调用分片）；后续请求根据学习标记直接走非流式。完整降级规则见 `docs/protocol-matrix.md`。
 
 ## 6. 错误响应
 
@@ -67,7 +67,7 @@
 | HTTP | `code` | 触发 |
 |---|---|---|
 | 400 | `invalid_request` / `invalid_json` | 请求体非法或被拒绝的语义字段 |
-| 400 | `unsupported_capability` | 存在 active 供应商但没有匹配能力/参数/模型过滤的候选 |
+| 400 | `unsupported_capability` | 存在 active 供应商但没有匹配模型白名单/协议表达能力的候选 |
 | 400 | `price_not_configured` | 模型没有生效的价格版本 |
 | 404 | `model_unavailable` | 上游返回 404 且无其他可用协议/候选 |
 | 401 | `invalid_api_key` | key 无效/停用/用户停用 |
@@ -76,7 +76,7 @@
 | 400 | `previous_response_not_found` | `previous_response_id` 无法解析（缺失或已过期） |
 | 429 | `rate_limit_exceeded` / `concurrency_limit_exceeded` | 超过用户每分钟配额或并发上限 |
 | 503 | `no_candidate` | 无可用候选（没有任何 active 供应商） |
-| 502/504 | 上游相关 | 候选耗尽，返回最后一个错误的协议化映射 |
+| 502/504 | 上游相关 | 候选耗尽，返回最后一个错误的协议化映射；能力拒绝且全部候选拒绝时透传上游原始 4xx 状态码/文案 |
 
 错误码全集见 `docs/state-machine.md`。失败 attempt 仍记录在 `request_attempts`。
 

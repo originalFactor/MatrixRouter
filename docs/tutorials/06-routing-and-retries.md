@@ -37,7 +37,7 @@ curl -s $BASE/api/provider-accounts/<供应商 id>/keys -H "$AUTH" \
   -d '{"secret":"sk-2","name":"key-2","weight":2,"protocols":["responses"],"models":["gpt-4o"]}'
 ```
 
-优先级数值越小越优先；同优先级内直连协议优先、连续失败更少优先，再按 `account.weight × key.weight` 加权随机。只有高优先级候选不可用（冷却/协议故障 TTL/能力或模型不匹配）时才会用到低优先级。
+优先级数值越小越优先；同优先级内直连协议优先、连续失败更少优先，再按 `account.weight × key.weight` 加权随机。只有高优先级候选不可用（冷却/协议故障 TTL/模型或协议表达能力不匹配）时才会用到低优先级；`capabilities` 旧功能开关不再剔除候选。
 
 ## 2. 创建路由策略
 
@@ -70,7 +70,8 @@ curl -s $BASE/api/routing-policies -H "$AUTH" -H 'Content-Type: application/json
 ## 3. 理解冷却与重试
 
 - 未提交前可切换候选重试：连接失败（未发送请求体，按 `base_urls` 顺序回退并尝试下一协议）、HTTP 408/429/5xx（密钥级冷却/失败计数）、401/403（密钥标记 `invalid`）、404/405（仅 `(key, protocol)` 协议级故障 TTL，不标记密钥，继续尝试同候选下一协议/下一候选）。
-- 不可重试：400/409/413/422、内容策略、请求体已发送后连接中断、以及已向客户端输出内容后的任何故障。
+- 不可重试：客户端非法请求（400/409/413/422 中的结构/字段/上下文错误直接透传）、内容策略、请求体已发送后连接中断、以及已向客户端输出内容后的任何故障。
+- 能力拒绝（参数/模型不支持某功能）：不重试同一路径；流式/WS/原生压缩走自适应降级并学习标记，tools 等无降级功能换候选或透传上游原始错误，不写标记；不确定的 4xx 最多换候选试一次。学习标记 TTL 由 `gateway.capability_marker_ttl_seconds`（默认 24h）控制，可在 **系统设置 → 已学习不可用** 清除。
 - 429/5xx 将密钥冷却（尊重 `Retry-After`，上限 `gateway.cooldown_max_seconds`，默认 300s）；连续失败达到 `gateway.key_max_consecutive_failures`（默认 10）或 401/403 标记 `invalid`；协议级 TTL 由 `gateway.protocol_failure_ttl_seconds`（默认 60s）控制。
 - 成功请求清除密钥冷却与失败计数（并清除所用协议的故障记录）。
 

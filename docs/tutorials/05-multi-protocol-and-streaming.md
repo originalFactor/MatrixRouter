@@ -22,7 +22,7 @@ curl -N $BASE/v1/chat/completions \
   }'
 ```
 
-响应为 `data: {chunk}` 行，最后一个 chunk 后以 `data: [DONE]` 结束。网关出口始终以流式读取上游，非流式入口只是聚合后一次性返回。
+响应为 `data: {chunk}` 行，最后一个 chunk 后以 `data: [DONE]` 结束。网关默认以流式读取上游，非流式入口只是聚合后一次性返回。上游若以 4xx 明确拒绝 `stream=true`，网关会自动改非流式重试一次并合成为合法 SSE，同时记录 `streaming` 学习标记，后续请求直接走非流式。
 
 ## 2. Responses SSE 流式
 
@@ -73,7 +73,7 @@ ws.on("message", (data) => console.log(data.toString()));
 - `stream_id` 支持多 lane（命名 lane 上限 32、in-flight 上限 16、同 lane FIFO）；每个响应带 `sequence_number`。
 - `response.cancel` 取消当前响应；错误以 `error` 事件返回。
 - `previous_response_id` 可续接（`store=true` 跨连接，`store=false` 仅同连接；TTL 24h，上限 4096 条）；详见 [`docs/features/protocol.md`](../features/protocol.md) 与 [`docs/features/sessions.md`](../features/sessions.md)。
-- 上游是否使用 WebSocket 取决于模板 `capabilities.websocket` 与 `gateway.allow_ws_http_fallback`。
+- 上游是否使用 WebSocket 由目标协议决定（Responses 上游默认尝试 WS），不再依赖模板能力开关；握手/升级被拒时记录 `websocket` 学习标记并按 `gateway.allow_ws_http_fallback`（默认允许）回退 HTTP/SSE，后续请求直接走 HTTP/SSE。可在 **系统设置 → 已学习不可用** 或 `GET /api/capability-markers` 查看/清除标记。
 
 ## 5. 模型映射
 
@@ -81,4 +81,4 @@ ws.on("message", (data) => console.log(data.toString()));
 
 ## 6. 工具调用
 
-Chat 入门的 `tools` / `tool_choice` 需要上游模板 `capabilities.tools=true`，或使用 `json_object` / `json_schema` 时分别需要 `json_mode` / `json_schema`。跨协议工具调用由 IR 转换；内置工具（Responses 的 web_search 等、Anthropic server tools）只能路由到同协议上游。字段级映射见 [`docs/protocol-matrix.md`](../protocol-matrix.md)。
+Chat 入口的 `tools` / `tool_choice`、`json_object` / `json_schema` 等请求默认透传，不再需要上游模板声明 `capabilities.tools` / `json_mode` / `json_schema` 等开关（旧开关会被忽略）。跨协议工具调用由 IR 转换；内置工具（Responses 的 web_search 等、Anthropic server tools）只能路由到同协议上游。若上游明确拒绝 tools 等无降级功能，网关在尝试预算内切换下一候选，全部拒绝时透传上游原始错误，且不会写入学习标记。字段级映射见 [`docs/protocol-matrix.md`](../protocol-matrix.md)。

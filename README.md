@@ -68,8 +68,8 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 
 主要特性：
 
-- **跨协议转换** — 以 Responses item 模型为骨架的统一 IR（定义见 `backend/include/matrixrouter/protocol/ir.h`）；入口支持 Chat Completions（非流式/SSE）、Responses（非流式/SSE/WebSocket）、Anthropic Messages（非流式/SSE），出口支持 Chat（SSE）、Responses（SSE/WebSocket）、Anthropic（SSE）；对不支持的语义字段显式拒绝，并按能力门控。
-- **流式传输** — Chat/Responses/Anthropic SSE 与 Responses WebSocket（`/v1/responses`，多 `stream_id` lane）；网关出口始终以流式调用上游，非流式入口由 IR 事件聚合后一次性序列化；有界队列、字节/分块上限以及基于客户端存活的取消机制。
+- **跨协议转换** — 以 Responses item 模型为骨架的统一 IR（定义见 `backend/include/matrixrouter/protocol/ir.h`）；入口支持 Chat Completions（非流式/SSE）、Responses（非流式/SSE/WebSocket）、Anthropic Messages（非流式/SSE），出口支持 Chat（SSE）、Responses（SSE/WebSocket）、Anthropic（SSE）；对不支持的语义字段显式拒绝，请求默认透传、不再按能力开关预判门控。
+- **流式与自适应降级** — Chat/Responses/Anthropic SSE 与 Responses WebSocket（`/v1/responses`，多 `stream_id` lane）；出口默认流式调用上游，非流式入口由 IR 事件聚合后一次性序列化。上游拒绝 `stream=true` 时同候选自动改非流式重试一次并合成合法 SSE（含 usage/finish 与工具调用分片）；WS 升级被拒回退 HTTP/SSE；原生压缩 trigger 被拒降级到 `/responses/compact` → 摘要 → pack。学习标记（`provider+key+model+protocol+feature`，SQLite，默认 24h TTL，到期单次探测续期，配置指纹变化失效）可在后台「已学习不可用」查看/清除；有界队列、字节/分块上限以及基于客户端存活的取消机制。
 - **预付钱包计费** — 整数微单位金额、只追加账本和幂等的终态结算。
 - **持久会话与自动压缩** — 有状态/无状态请求均记录会话；压缩仅按 IR item 数量触发，支持四级降级链（Responses compaction trigger、`/responses/compact`、跨供应商摘要模型、pack 兜底）、持久化缓存与手动压缩；会话提交在 SQLite SAVEPOINT 中执行，因此不会丢失计费。
 - **供应商密钥池** — 全局 < 模板 < 供应商 < 密钥分层配置（模板只保存公共配置，供应商/密钥可覆盖协议、模型、`base_urls` 与鉴权方式）；`/v1/models` 按生效模型聚合；AES-256-GCM 加密密钥、健康状态追踪、按优先级/直连协议/连续失败/加权随机选路、冷却、404/405 协议级隔离与提交前有界重试。

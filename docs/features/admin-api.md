@@ -68,7 +68,7 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | GET/PATCH/DELETE | `/api/provider-templates/{id}` | 查看/更新/删除 |
 
 - 新形态模板不再需要 `protocol`/`base_url`/`auth_style`；旧请求 Body 中仍可传入这些字段（以及旧 `capabilities.models`）用于双读兼容，响应中同名字段保留为只读兼容字段；运行时不再从模板差异字段选择协议/地址/鉴权。
-- `capabilities` 形如 `{"stream":true,"tools":true,"json_mode":true,"json_schema":false,"reasoning":false,"vision":false,"websocket":false,"native_compaction":false,"max_context_tokens":128000}`（`stream` 与 `streaming` 均可，`streaming` 为准）；缺省 `streaming/tools/json_mode=true`，其余 false。语义见 `docs/protocol-matrix.md`。模型列表不再放在模板能力中。
+- `capabilities` 仅保留可选模型白名单 `models` 与参考性的 `max_context_tokens`，形如 `{"models":["m1"],"max_context_tokens":128000}`；`max_context_tokens` 不参与路由门控。旧功能开关（`stream`/`streaming`/`tools`/`json_mode`/`json_schema`/`reasoning`/`vision`/`websocket`/`native_compaction`）双读兼容、不报错但不生效。语义见 `docs/protocol-matrix.md`。模型列表不再放在模板能力中（历史 `capabilities.models` 在迁移时复制到供应商 `models`）。
 - `model_mapping`：`{"client-model":"upstream-model"}`，未命中原样透传。
 - `timeouts`：`{connect_ms?, ttft_ms?, idle_ms?, total_ms?}`（非负整数，0 表示沿用上层）；`retry`：`{max_attempts?, backoff_ms?, backoff_multiplier?, max_backoff_ms?}`（`max_attempts` 1..20，倍率 1..10）；`compaction`：压缩覆盖项（`max_items`、`keep_recent_items`、`summary_model`、`summary_provider`、`cache_ttl_hours` 等，见 `docs/features/sessions.md`）。
 - 也可直接传 `config` 对象（上述键的集合），与单字段参数合并后保存。
@@ -85,7 +85,7 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 - `template_ids` 按顺序深度合并（后者覆盖前者），可为空；`base_urls` 为有序回退地址列表（至少一项，如 `["https://api.example.com/v1","https://backup.example.com/v1"]`）；`auth_style` 为 `bearer`（默认）或 `x-api-key`。
 - `protocols` 为默认协议顺序（`chat`/`responses`/`messages`，兼容旧名 `openai_chat`/`openai_responses`/`anthropic_messages`），空数组时继承全局默认 `chat,responses,messages`。
 - `models` 为模型过滤数组：字符串或 `{"name":"alias","upstream":"upstream-model"}`；空数组表示不限制；非空时限制路由并参与 `/v1/models` 聚合（按生效密钥/供应商模型去重排序）。
-- `config` 为层级覆盖对象（`headers`/`capabilities`/`model_mapping`/`timeouts`/`retry`/`compaction`），深度合并到模板层之上。
+- `config` 为层级覆盖对象（`headers`/`capabilities`/`model_mapping`/`timeouts`/`retry`/`compaction`），深度合并到模板层之上；其中 `capabilities` 仅承载 `models` 白名单与参考性 `max_context_tokens`，旧功能开关忽略。
 - `task_config` 用于插件（签到/余额）任务配置，形如 `{"sidecar":{"checkin":{"enabled":true,"interval_minutes":1440,"url":"https://...","method":"POST","headers":{},"body":{},"response_path":"data.checkin","scale":1}}}`（`balance` 同构，也兼容平铺 `task_config.checkin`；旧 `nonsecret_config` 作为兼容回退读取）。`enabled=true` 时由插件任务调度器按 `interval_minutes` 自动入队，否则仅能手动 `POST .../tasks`。字段见 `docs/features/plugins-quickjs.md`。
 - `priority` 缺省 100（数值越小优先级越高），`weight` 缺省 1，`status` 缺省 `active`（另有 `disabled`）。
 - 旧形态转换：`template_id` → `template_ids` 单项；`endpoint` → 单元素 `base_urls`（`endpoint` 优先于模板旧 `base_url`）；旧模板的 `protocol`/`base_url`/`auth_style`/`model_mapping`/`capabilities.models` 会复制到供应商字段。PATCH 使用旧 `template_id` 切换模板时同样转换差异字段与模型列表。
@@ -115,7 +115,7 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 - `max_attempts`：单请求最大上游尝试次数（缺省取 `gateway.default_max_attempts`，默认 3；无显式策略时可由生效模板 `retry.max_attempts` 覆盖）。
 - `config`：策略扩展 JSON（如 `allowed_protocols`、`allowed_accounts`、`exclude_accounts`），随策略保存并在路由时读取。
 
-候选选择顺序：作用域最具体的策略 → 能力/模型过滤 → 供应商优先级升序 → 同优先级直连协议优先 → 连续失败次数更少优先 → 同组内按 `account.weight × key.weight` 加权随机。具体规则见 `docs/features/routing.md`。
+候选选择顺序：作用域最具体的策略 → 模型/协议表达能力过滤 → 供应商优先级升序 → 同优先级直连协议优先 → 连续失败次数更少优先 → 同组内按 `account.weight × key.weight` 加权随机。具体规则见 `docs/features/routing.md`。
 
 ## 6. 计费定价
 
@@ -160,6 +160,8 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | GET/DELETE | `/api/sessions/{id}` | 查看（含 `compaction_cache` 元数据）/删除会话（删除仅移除会话、消息与压缩缓存，不动账务） |
 | POST | `/api/sessions/{id}/compact` | 立即压缩会话（worker 线程执行；返回级别与前后 item 数，写审计 `session_compacted`） |
 | GET/PUT | `/api/compaction-config` | 获取/更新自动压缩运行时配置（写审计 `compaction_config_updated`） |
+| GET | `/api/capability-markers` | 已学习不可用能力标记列表：`{markers:[{id, provider_account_id, provider_name, key_prefix, model, protocol, feature, marked_at, expires_at, probe_until, last_error, expired}]}`；`key_prefix` 已脱敏，不返回密钥或请求正文 |
+| DELETE | `/api/capability-markers/{id}` | 手动清除一条学习标记（写审计 `capability_marker_cleared`，返回 `{deleted:true}`；不存在返回 404） |
 | GET | `/api/plugin-tasks?status=&plugin_id=&limit=` | 插件任务列表 |
 | POST | `/api/plugin-tasks/{id}/cancel` | 取消 pending/running 任务 |
 

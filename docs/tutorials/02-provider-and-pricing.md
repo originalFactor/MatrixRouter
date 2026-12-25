@@ -23,8 +23,7 @@ curl -s $BASE/api/provider-templates -H "$AUTH" -H 'Content-Type: application/js
   "name": "OpenAI common",
   "model_mapping": {"gpt-4o": "gpt-4o-2024-08-06"},
   "capabilities": {
-    "streaming": true, "tools": true, "json_mode": true,
-    "json_schema": true, "reasoning": false, "vision": false,
+    "models": ["gpt-4o"],
     "max_context_tokens": 128000
   },
   "timeouts": {"connect_ms": 5000},
@@ -32,7 +31,7 @@ curl -s $BASE/api/provider-templates -H "$AUTH" -H 'Content-Type: application/js
 }'
 ```
 
-记录返回的 `id`。`capabilities` 缺省为 `streaming/tools/json_mode=true`，其余 false；能力位与超时/重试/压缩按「全局 < 模板 < 供应商 < 密钥」深度合并，详见 [`docs/features/providers.md`](../features/providers.md)。
+记录返回的 `id`。`capabilities` 仅保留可选模型白名单 `models` 与参考性的 `max_context_tokens`（不参与路由门控）；旧功能开关（`streaming`/`tools`/`vision` 等）为惰性兼容键，保存不报错但不生效。超时/重试/压缩等配置按「全局 < 模板 < 供应商 < 密钥」深度合并，详见 [`docs/features/providers.md`](../features/providers.md)。
 
 ## 3. 创建供应商并录入密钥
 

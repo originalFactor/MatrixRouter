@@ -65,7 +65,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 | `previous_master_keys` | `[]` | 密钥轮换期间保留的旧密钥（环境变量 `MATRIXROUTER_PREVIOUS_MASTER_KEYS`，逗号分隔） |
 | `ca_bundle_path` / `insecure_skip_tls_verify` | 空 / `false` | 上游 HTTPS CA 与校验开关（后者仅测试用）；Windows 未配置时自动载入系统 `ROOT`/`CA` 证书库 |
 | `log_level` | `info` | `trace|debug|info|warn|error|fatal` |
-| `gateway.*` | 见示例 | 请求体/缓冲/上游 chunk 上限、连接/TTFT/空闲/总超时、worker 线程、并发上限、默认重试次数与重试退避（`retry_backoff_ms` 默认 0、`retry_backoff_multiplier` 默认 2.0、`retry_max_backoff_ms` 默认 5000）、协议级故障隔离 TTL（`protocol_failure_ttl_seconds` 默认 60，404/405 仅隔离 `(key, protocol)`）、预留下限、key 冷却与失败阈值、WS 回退、SSE 队列上限 |
+| `gateway.*` | 见示例 | 请求体/缓冲/上游 chunk 上限、连接/TTFT/空闲/总超时、worker 线程、并发上限、默认重试次数与重试退避（`retry_backoff_ms` 默认 0、`retry_backoff_multiplier` 默认 2.0、`retry_max_backoff_ms` 默认 5000）、协议级故障隔离 TTL（`protocol_failure_ttl_seconds` 默认 60，404/405 仅隔离 `(key, protocol)`）、学习标记 TTL（`capability_marker_ttl_seconds` 默认 86400，范围 1..2592000，到期允许一次真实请求探测）、预留下限、key 冷却与失败阈值、WS 回退（`allow_ws_http_fallback` 默认 true）、SSE 队列上限 |
 | `session.*` | `enabled=true, ttl_hours=24, max_items=80, keep_recent_items=20` | 会话开关、TTL、清理周期；压缩仅按 IR item 数量触发，含四级降级链、摘要/compact 供应商选择、pack 上限、缓存 TTL、超时与最大轮数（详见 `docs/features/sessions.md`） |
 | `admin.*` | 见示例 | 管理会话 TTL、邀请 TTL、首次管理员用户名/密码环境变量名、登录与 API 限流 |
 | `accounting.catalog_url` | `https://pi.dev/api/models` | 价格目录来源；`POST /api/price-versions/sync-catalog` 从此 URL 拉取并按最长匹配去重写入价格版本 |
@@ -77,7 +77,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 
 ### 运行时系统设置（SQLite `system_settings`）
 
-SMTP、开放注册与自动压缩配置保存在 SQLite `system_settings` 表中，通过管理员界面 **系统设置** 或 API（`GET/PUT /api/smtp-config`、`POST /api/smtp-config/test`、`GET/PUT /api/registration-config`、`GET/PUT /api/compaction-config`）修改；SMTP 与开放注册旧部署升级后默认保持关闭，自动压缩默认使用 `session.*` 配置值。
+- **学习标记（`capability_markers`）**：**系统设置 → 已学习不可用** 展示 SQLite `capability_markers` 表中的学习标记（TTL `gateway.capability_marker_ttl_seconds`），并可通过 `GET /api/capability-markers` / `DELETE /api/capability-markers/{id}` 查看与清除；标记随 provider/key/model/protocol/feature 隔离，配置指纹变化自动失效。
 
 - **SMTP**：`enabled`、`host`、`port`、`security`（`none|starttls|ssl`，默认 `starttls`）、`username`、`password`、`from_address`、`from_display_name`、`reply_to`、`connect_timeout_ms`、`send_timeout_ms`、`ca_certificate_pem`（可选自定义 CA 证书，保持证书校验开启）、`insecure_tls_skip_verify`（默认 `false`，仅管理员显式开启并在界面警示）。密码使用主密钥 AES-256-GCM 加密（上下文 `smtp_password`），API 与审计只返回 `password_configured` 布尔值；遇到 `self-signed certificate in certificate chain` 时请粘贴对应 CA 证书到 `ca_certificate_pem`，不建议跳过校验。AUTH 由 libcurl 自动协商 PLAIN/LOGIN。发件走独立有界队列与工作线程（满时拒绝并告警，失败指数退避重试最多 3 次，退出时限额排空/中止），不阻塞请求线程。
 - **开放注册**：`enabled`（默认 `false`）、`allowed_email_domains`（空=不限）、`code_ttl_seconds`（默认 `600`）、`resend_cooldown_seconds`（默认 `60`）、`email_hourly_limit`、`ip_hourly_limit`、`max_code_attempts`、`product_name`。验证码为 6 位数字（OpenSSL `RAND_bytes`），数据库只存主密钥 HMAC-SHA256 哈希；一次性、过期/尝试超限失效、新码覆盖旧码；发送限流与登录限流复用现有设施，已注册邮箱与未注册邮箱的发送接口响应一致。
@@ -126,12 +126,13 @@ Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删�
 ## 9. 监控与排障
 
 - `GET /health`：`status`、版本、`plugins_loaded`。
-- 管理 API：`/api/stats/summary`、`/api/stats/timeseries`（24h 折线图数据源，按本地时区显示）、`/api/requests/{id}`（attempts/usage/billing）、`/api/plugin-tasks`、`/api/plugins`、`/api/audit`、`/api/config-versions`。
-- 日志：标准输出/错误；请求错误信息经脱敏（上游密钥不会出现在错误或日志中）。
+- 管理 API：`/api/stats/summary`、`/api/stats/timeseries`（24h 折线图数据源，按本地时区显示）、`/api/requests/{id}`（attempts/usage/billing）、`/api/capability-markers`（已学习不可用标记，支持 `DELETE /api/capability-markers/{id}` 清除）、`/api/plugin-tasks`、`/api/plugins`、`/api/audit`、`/api/config-versions`。
+- 日志：标准输出/错误；请求错误信息经脱敏（上游密钥不会出现在错误或日志中）。能力透传/降级相关日志关键字：`upstream_error class=capability_rejection|client_invalid|ambiguous_invalid`、`fallback_trigger feature=streaming|websocket|native_compaction action=...`、`capability_marker_hit|marked|probe_start|probe_success|probe_failure|cleared|invalidated`、`request_path transport=ws|http streaming_mode=native|synthesized|aggregated`；不记录请求正文与密钥。
 - 常见问题：
   - `price_not_configured`：未配置生效中的价格版本或模型不匹配 `model_pattern`。
   - `insufficient_balance`：钱包余额低于预留估算（`default_output_tokens` 与输出单价决定预留量），需在 **Users & Wallet** 充值。
-  - `unsupported_capability` / `unsupported_parameter`：跨协议不支持的字段或生效配置缺少对应能力位（如 `vision`、`json_schema`、`tools`），检查模板/供应商/密钥分层 `capabilities`。
+  - `unsupported_capability` / `unsupported_parameter`：跨协议不支持的字段，或没有匹配生效模型白名单/协议表达能力的候选；能力开关不再参与门控，旧 `capabilities` 功能键会被忽略。检查供应商/密钥 `models`、`model_mapping` 与协议顺序。
+  - 上游反复拒绝流式/WS/原生压缩：在 **系统设置 → 已学习不可用** 查看标记（provider/脱敏密钥前缀/model/protocol/feature/标记与到期时间），确认上游能力后清除标记可触发重新探测；tools/json_schema/vision/reasoning 拒绝不会生成标记，查看日志 `upstream_error class=capability_rejection` 与请求 attempts。
   - 插件任务失败：查看 `/api/plugin-tasks` 的 `last_error` 与插件加载日志。
 
 ## 10. 配置版本与回滚

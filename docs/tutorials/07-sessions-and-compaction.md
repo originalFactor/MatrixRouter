@@ -48,8 +48,8 @@ curl -s $BASE/v1/chat/completions \
 
 每次压缩按固定顺序尝试四级降级链，前一级失败自动进入下一级：
 
-1. **Responses 原生 trigger**：仅当上游协议为 OpenAI Responses 且模板 capability `native_compaction: true` 时启用；在待压缩片段末尾注入 `compaction_trigger` 并取回 compaction item。
-2. **`/responses/compact` 端点**：同一前提（Responses + `native_compaction`）；可通过 `compact_endpoint_provider` 独立指定供应商。
+1. **Responses 原生 trigger**：上游协议为 OpenAI Responses 且 `native_trigger_enabled` 开启时尝试；在待压缩片段末尾注入 `compaction_trigger` 并取回 compaction item。被上游明确拒绝时记录 `native_compaction` 学习标记，后续请求直接跳过该级。
+2. **`/responses/compact` 端点**：同样要求 Responses 上游且 `compact_endpoint_enabled` 开启；可通过 `compact_endpoint_provider` 独立指定供应商。
 3. **摘要模型**：配置 `summary_model` 后，经正常 executor 计费/限流/请求记录路径调用（`summary_provider` 可跨供应商，超时 `summary_timeout_ms`），不会递归触发压缩。
 4. **本地 Pack 降级**：保留角色结构，不拆散工具调用/结果配对，按 `pack_item_max_chars` 与 `pack_total_max_chars` 截断并复检。
 

@@ -13,34 +13,30 @@
 `x-api-key: mr_...`。
 
 核心路径：入口适配器解析/校验 → IR Request → 路由/配额/插件 → 出口适配器按目标协议编码
-→ 上游流式解码为 IR 事件 → 入口适配器序列化回客户端协议。**出口始终按流式调用上游**
+→ 上游流式解码为 IR 事件 → 入口适配器序列化回客户端协议。**默认出口以流式调用上游**
 （SSE 或 Responses WebSocket）；非流式入口只是把 IR 事件聚合为 `IRResponse` 后一次性序列化，
-流式与非流式共用同一条转换链路。
+流式与非流式共用同一条转换链路。网关不再根据模板能力开关预判上游能力：请求默认透传，上游明确
+拒绝流式/WebSocket/原生压缩时走自适应降级并记录学习标记（见 1.1/1.2）。
 
-## 1. 能力位（分层生效的 `capabilities`）
+## 1. 能力透传、自适应降级与学习标记
+
+`capabilities` 仅保留可选的 `models` 白名单与参考性的 `max_context_tokens`：
 
 ```json
 {
-  "streaming": true,
-  "tools": true,
-  "json_mode": true,
-  "json_schema": false,
-  "reasoning": false,
-  "vision": false,
-  "websocket": false,
-  "native_compaction": false,
+  "models": ["gpt-4o"],
   "max_context_tokens": 128000
 }
 ```
 
-- 能力位按 **全局 < 模板 < 供应商 < 密钥** 分层深度合并（`stream` 与 `streaming` 均可，`streaming` 为准）；缺省 `streaming=true, tools=true, json_mode=true`，其余 false。模板只承载公共能力，模型列表由供应商/密钥 `models` 字段配置（字符串或 `{"name","upstream"}`；空=不限制，非空按映射后模型名过滤并参与 `/v1/models` 聚合）。
-- `native_compaction=true`（仅 `openai_responses` 上游有效）启用自动压缩的 a/b 两级（Responses `compaction_trigger` 与 `/responses/compact`）；未声明时跳过 a/b 直接进入摘要/pack，且跨协议编码时 `compaction` item 降级为摘要文本 item。
+- 旧能力开关（`streaming`/`stream`/`tools`/`json_mode`/`json_schema`/`reasoning`/`vision`/
+  `websocket`/`native_compaction`）是惰性兼容键：读取与保存不报错但不生效，不参与路由过滤或
+  候选排序；已应用迁移 `0002` 中保留的旧键同样无害。新配置不要再写入这些键。
+- 路由阶段只执行：模型匹配（供应商/密钥 `models` 与 `model_mapping`/`models[].upstream`，空列表
+  不限制）与协议表达能力约束（`protocolSupportsRequirements`）；`max_context_tokens` 仅作参考，
+  不参与门控。模板/供应商/密钥分层仍按 **全局 < 模板 < 供应商 < 密钥** 深度合并
+  `capabilities` 对象。
 - 分层配置 `model_mapping`（及 `models[].upstream`）：`{"client-model": "upstream-model"}`；未命中时原样传给上游。
-- 候选过滤：流式请求要求 `streaming`（兼容旧 `stream`）；含 tools/tool 结果要求 `tools`；`json_object` 要求
-  `json_mode`；`json_schema` 要求 `json_schema`；图片要求 `vision`；带 reasoning 控制参数要求
-  `reasoning`；Responses WebSocket 客户端在上游 `websocket=true` 且目标协议为
-  `openai_responses` 时使用上游 WebSocket，`allow_ws_http_fallback=true`（默认）时允许回退到
-  上游 HTTP/SSE（包括 Chat/Anthropic 上游），为 false 时要求存在可用的 Responses WebSocket 候选。
 - 协议表达能力约束（`protocolSupportsRequirements`）：
   - 停止序列（`stop`/`stop_sequences`）不能发往 Responses 上游，路由阶段过滤；
   - `json_object` 不能发往 Anthropic 上游（Anthropic 只表达 `output_config.format` 的
@@ -49,6 +45,33 @@
   - 内置工具（ Responses 的 web_search/file_search/...、Anthropic server tools、Chat
     custom tool 仍按函数/自定义工具处理）跨协议无等价物，仅允许与客户端协议相同的上游；
   - reasoning 控制参数按 IR 映射跨协议转换（见第 4 节），不再要求同协议。
+
+### 1.1 自适应降级与上游 4xx 分类
+
+| 场景 | 行为 |
+|---|---|
+| 客户端流式 + 上游明确拒绝 `stream=true`（4xx 能力拒绝） | 同一候选自动改 `stream=false` 重试一次（同类 fallback 每请求最多一次，仍受 `max_attempts` 约束）；成功后网关把非流式响应合成为合法 SSE（含 usage/finish_reason 与工具调用分片）；记录 `streaming` 标记，后续请求直接非流式。 |
+| 客户端非流式 + 上游只支持流式（默认出口仍请求 `stream=true`） | 上游 SSE 解码为 IR 事件后聚合为完整 JSON 响应，保留 usage。 |
+| Responses WS 客户端 + 上游 WS 握手/升级被拒 | 同候选回退 HTTP/SSE（`gateway.allow_ws_http_fallback=true` 时）；记录 `websocket` 标记，后续请求直接 HTTP/SSE。 |
+| 原生压缩 trigger 被拒（400/404/405/422 且非认证/限流/客户端非法） | 记录 `native_compaction` 标记并降级到 `/responses/compact`；后续请求直接跳过 trigger。 |
+| tools / json_schema / vision / reasoning 等无降级能力的功能被拒 | 不写标记、不剔除候选；在尝试预算内切换下一候选，全部拒绝时透传上游原始状态码与文案；仅日志记录拒绝分类。 |
+
+上游 4xx 分类（`classifyUpstreamError`）：
+
+- **能力拒绝**：参数/模型不支持某功能；不重试同一路径，可走对应 fallback（上表），否则在预算内切换下一候选；全部拒绝时透传上游原始 HTTP 状态码与错误文案，不包装为网关 `unsupported_capability`。
+- **客户端非法请求**（结构/字段非法、上下文超长等）：直接透传错误，不逐个候选尝试、不写标记。
+- **不确定的 4xx**：最多换候选试一次，不学习标记。
+- **401/403、408/429/5xx**：保持既有密钥失效/冷却/重试策略，不写能力标记。
+- **404/405 且无功能特征**：保持协议级故障隔离（仅隔离 `(key, protocol)`）。
+
+### 1.2 学习标记（`capability_markers`）
+
+- 粒度：`provider_account + key + model + protocol + feature`（可学习 feature：`streaming`、`websocket`、`native_compaction`）；持久化于 SQLite 表 `capability_markers`（迁移 `0009_capability_markers.sql`）。
+- TTL：`gateway.capability_marker_ttl_seconds` 默认 `86400`（范围 1..2592000）。到期后允许一次真实请求探测（`probe_until` 窗口默认 60s，并发请求看到 Active 走 fallback）：探测成功清除标记，失败续期 TTL。
+- 配置指纹：标记绑定 `base_urls` + 协议选项 + 密钥密文 + `auth_style` 的 SHA-256 指纹；地址/协议/密钥/鉴权变更时旧标记自动失效（懒删除）。
+- 管理：`GET /api/capability-markers` 查看（provider 名称、密钥前缀脱敏、model、protocol、feature、标记/到期时间、最近拒绝信息），`DELETE /api/capability-markers/{id}` 手动清除；后台 **系统设置 → 已学习不可用** 提供同样操作。
+- 防滥用：单请求同类 fallback 最多触发一次；总尝试次数仍受策略 `max_attempts` 约束；探测复用真实请求，不额外放大流量。
+- 可观测：日志记录 `upstream_error class=...`、`fallback_trigger ...`、`capability_marker_*` 与 `request_path transport=... streaming_mode=...`（不记录请求正文与密钥）。ResponseComplete 插件快照保留历史键名 `capabilities`，值改为实际路径信息：`{"outbound_transport":"ws|http","streaming_mode":"native|synthesized|aggregated"}`。
 
 ## 2. IR（中间表示）
 
@@ -205,10 +228,10 @@ budget 档位推断 effort。
   "type","code","message","param"}}`；请求校验错误走该事件，不关闭连接。握手鉴权失败发送
   `status=401` 错误事件后以 1008 关闭。连接最长 60 分钟，到期发送
   `websocket_connection_limit_reached` 并以 1000 关闭。
-- 上游 Responses WebSocket：当客户端为 Responses WS 且模板 `capabilities.websocket=true` 时，
-  上游以 `wss://.../responses` Upgrade，发送 `{"type":"response.create", ...}`（不带 `stream`），
-  读取同构 JSON 事件帧；否则回退上游 HTTP/SSE（默认允许，`allow_ws_http_fallback=false` 时
-  强制要求 WS 候选）。
+- 上游 Responses WebSocket：当客户端为 Responses WS 且目标协议为 `openai_responses` 时，
+  默认以 `wss://.../responses` Upgrade，发送 `{"type":"response.create", ...}`（不带 `stream`），
+  读取同构 JSON 事件帧。握手/升级被拒时学习 `websocket` 标记；`gateway.allow_ws_http_fallback=true`
+  （默认）时同候选回退上游 HTTP/SSE，后续请求按标记直接走 HTTP/SSE；为 false 时拒绝该候选。
 
 ## 6. 不支持/降级规则
 
@@ -223,5 +246,8 @@ budget 档位推断 effort。
 | Anthropic 采样参数 `temperature/top_p/top_k` | 接受但发往 Anthropic 上游时剥离（GA 2026-10-21 已移除） |
 | Anthropic 缺少 `max_tokens`（跨协议） | 出口补默认值 4096 |
 | Anthropic `json_object` | 协议表达能力不足，路由过滤 |
-| 非流式入口 | 上游仍按流式读取，聚合 IR 后输出一次 JSON |
+| 非流式入口 | 默认仍请求上游流式并聚合 IR 后输出一次 JSON；上游明确拒绝流式时自动改非流式重试并合成 SSE/聚合响应 |
+| 流式入口 + 上游拒绝流式 | 同候选自动改 `stream=false` 重试一次并合成合法 SSE（含 usage/finish 与工具调用分片），记录 `streaming` 标记 |
+| 上游仅流式 + 非流式入口 | 默认请求上游 `stream=true`，聚合 IR 事件后输出完整 JSON |
+| Responses WS 上游拒绝升级 | 记录 `websocket` 标记并回退 HTTP/SSE（`allow_ws_http_fallback` 控制） |
 | 响应状态缓存 | 进程内单节点缓存，不持久化；重启后旧 `previous_response_id` 返回 404/400 类错误 |

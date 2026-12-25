@@ -26,13 +26,13 @@ Global（配置 + 运行时压缩设置）
 |---|---|
 | `name` | 模板名称 |
 | `headers`（兼容 `nonsecret_headers`） | 非敏感固定请求头 `{header: value}` |
-| `capabilities` | 能力位 JSON（见下）；`stream` 与 `streaming` 均接受，`streaming` 为准 |
+| `capabilities` | 仅 `models` 白名单与参考性 `max_context_tokens`（见下）；旧功能开关为惰性键，不报错、不生效 |
 | `model_mapping` | `{"client-model":"upstream-model"}`，未命中原样透传 |
 | `timeouts` | `{connect_ms, ttft_ms, idle_ms, total_ms}`，`0` 表示沿用上层 |
 | `retry` | `{max_attempts, backoff_ms, backoff_multiplier, max_backoff_ms}`；`max_attempts` 范围 1..20 |
 | `compaction` | 上下文压缩覆盖项，如 `max_items`、`keep_recent_items`、`summary_model`、`summary_provider`、`cache_ttl_hours` 等（详见 `docs/features/sessions.md`） |
 
-- `capabilities` 缺省 `streaming=true, tools=true, json_mode=true`，其余（`json_schema`、`reasoning`、`vision`、`websocket`、`native_compaction`）为 `false`。历史 `capabilities.models` 已在迁移时复制到引用该模板的供应商 `models`；模板层不再承载模型过滤。
+- `capabilities` 仅保留可选模型白名单 `models` 与参考性的 `max_context_tokens`（如 `{"models":["m1"],"max_context_tokens":128000}`）；`max_context_tokens` 不参与路由门控。历史 `capabilities.models` 已在迁移时复制到引用该模板的供应商 `models`；模板层不再承载模型过滤。旧功能开关（`stream`/`streaming`/`tools`/`json_mode`/`json_schema`/`reasoning`/`vision`/`websocket`/`native_compaction`）双读兼容、不报错但不生效；已应用迁移 `0002` 中保留的旧键无害，无需手工清理。
 - 旧字段 `protocol`、`base_url`、`auth_style` 仅作为只读兼容字段保留（旧管理 API 请求仍可传入并创建/读取，迁移后运行时不再从模板差异字段取协议/地址/鉴权）；`models` 属于供应商/密钥层。
 
 ## 3. 供应商字段
@@ -82,7 +82,8 @@ Global（配置 + 运行时压缩设置）
 
 - 每次上游尝试记录结果到 `request_attempts`。
 - **密钥级失败**：401/403 将密钥标记为 `invalid`；429/5xx 设置密钥冷却（尊重 `Retry-After`，上限 `gateway.cooldown_max_seconds`）并累计连续失败，达到 `gateway.key_max_consecutive_failures`（默认 10）标记 `invalid`；408 可重试。
-- **协议级失败**：HTTP 404/405 视为端点/方法不可用，仅将 `(key, protocol)` 在 `gateway.protocol_failure_ttl_seconds`（默认 60s，范围 1..86400）内标记为不可用，**不会**把密钥标记为 `invalid` 或冷却；该密钥仍可通过其他协议使用，TTL 到期后自动恢复。
+- **协议级失败**：HTTP 404/405（无功能特征）视为端点/方法不可用，仅将 `(key, protocol)` 在 `gateway.protocol_failure_ttl_seconds`（默认 60s，范围 1..86400）内标记为不可用，**不会**把密钥标记为 `invalid` 或冷却；该密钥仍可通过其他协议使用，TTL 到期后自动恢复。
+- **能力拒绝与学习标记**：上游明确拒绝流式、WebSocket 升级或原生压缩时，按 `provider_account + key + model + protocol + feature` 持久化学习标记（SQLite `capability_markers`，TTL `gateway.capability_marker_ttl_seconds` 默认 24h，到期允许一次真实请求探测，配置指纹变化自动失效）；tools/json_schema/vision/reasoning 等无降级功能不写标记、不剔除候选。详见 `docs/features/routing.md` 与 `docs/protocol-matrix.md`。
 - 一次成功请求清除该密钥的冷却与连续失败计数（协议级故障记录在成功使用该协议时清除）。
 - 管理 API 的账户详情/密钥列表返回 `protocol_health` 映射（协议 → 不可用截止时间），后台密钥池也展示当前不可用协议。
 - 管理员可通过 `PATCH /api/provider-keys/{key_id}` 手动改状态或清除覆盖配置。
@@ -101,7 +102,7 @@ Global（配置 + 运行时压缩设置）
 ## 8. 上游传输
 
 - 出站使用独立传输层 `backend/src/transport/upstream.cpp`：OpenSSL + 阻塞 socket + `WorkerPool` + 有界队列，不使用 Drogon HttpClient 整包回调。
-- 出口始终以流式调用上游（SSE 或 Responses WebSocket）；非流式入口由 IR 事件聚合后序列化。
+- 默认以流式调用上游（SSE 或 Responses WebSocket），非流式入口由 IR 事件聚合后序列化；上游明确拒绝流式时自动改非流式重试一次（客户端流式则合成 SSE），上游拒绝 WS 升级时回退 HTTP/SSE，并记录学习标记。
 - TLS 校验系统 CA 或 `ca_bundle_path`；`insecure_skip_tls_verify=true` 仅测试使用。
 - 超时：全局 `gateway.*_timeout_ms` 开始，叠加分层 `timeouts`（`connect_ms`、`ttft_ms`、`idle_ms`、`total_ms`），单候选生效超时不会超过请求总截止时间。
 - 缓冲上限：`max_buffer_bytes`、`max_upstream_chunk_bytes`、`max_upstream_response_bytes`、`max_sse_queue_chunks`。详见 `docs/transport.md`。
