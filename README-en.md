@@ -155,7 +155,7 @@ See [`docs/deployment.md`](docs/deployment.md) for configuration, master key rot
 ## Testing
 
 ```powershell
-ctest --test-dir build --output-on-failure     # backend unit/integration (1275 checks)
+ctest --test-dir build --output-on-failure     # backend unit/integration (1287 checks)
 node scripts\e2e_test.mjs                      # live e2e: protocols, SSE, WS, accounting, sessions, QuickJS/native plugins
 ```
 

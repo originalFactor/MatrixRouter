@@ -171,7 +171,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 ## 测试
 
 ```powershell
-ctest --test-dir build --output-on-failure     # 后端单元/集成测试（1275 项检查）
+ctest --test-dir build --output-on-failure     # 后端单元/集成测试（1287 项检查）
 node scripts\e2e_test.mjs                      # 实时 e2e：协议、SSE、WS、计费、会话、QuickJS/原生插件
 ```
 

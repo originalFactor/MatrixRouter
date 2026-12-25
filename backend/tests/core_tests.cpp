@@ -4907,6 +4907,49 @@ void testMimeAndSettings() {
   SmtpConfig loaded = settings.getSmtpConfig(mk);
   CHECK_EQ(loaded.password, std::string("super-secret-smtp-password"));
   CHECK_EQ(loaded.host, std::string("smtp.example.com"));
+  // Custom CA PEM keeps verification on; explicit skip flag round-trips.
+  {
+    const std::string pem =
+        "-----BEGIN CERTIFICATE-----\r\nMIIBdummyCertificateData\r\n-----END CERTIFICATE-----";
+    Json::Value tlsBody(Json::objectValue);
+    tlsBody["ca_certificate_pem"] = pem;
+    tlsBody["insecure_tls_skip_verify"] = true;
+    SmtpConfig tlsCfg = settings.saveSmtpConfig(tlsBody, mk);
+    CHECK_EQ(tlsCfg.caCertificatePem, pem);
+    CHECK(tlsCfg.insecureSkipTlsVerify);
+    Json::Value tlsPub = SettingsStore::smtpConfigToPublicJson(tlsCfg);
+    CHECK_EQ(tlsPub["ca_certificate_pem"].asString(), pem);
+    CHECK(tlsPub["insecure_tls_skip_verify"].asBool());
+    SmtpConfig tlsLoaded = settings.getSmtpConfig(mk);
+    CHECK_EQ(tlsLoaded.caCertificatePem, pem);
+    CHECK(tlsLoaded.insecureSkipTlsVerify);
+    bool badPem = false;
+    try {
+      Json::Value bad(Json::objectValue);
+      bad["ca_certificate_pem"] = "not-a-certificate";
+      settings.saveSmtpConfig(bad, mk);
+    } catch (const ApiError& e) {
+      badPem = e.status == 400;
+    }
+    CHECK(badPem);
+    bool privateKeyRejected = false;
+    try {
+      Json::Value bad(Json::objectValue);
+      bad["ca_certificate_pem"] =
+          "-----BEGIN CERTIFICATE-----\r\nx\r\n-----END CERTIFICATE-----\r\n"
+          "-----BEGIN PRIVATE KEY-----\r\nsecret\r\n-----END PRIVATE KEY-----";
+      settings.saveSmtpConfig(bad, mk);
+    } catch (const ApiError& e) {
+      privateKeyRejected = e.status == 400;
+    }
+    CHECK(privateKeyRejected);
+    Json::Value reset(Json::objectValue);
+    reset["ca_certificate_pem"] = "";
+    reset["insecure_tls_skip_verify"] = false;
+    SmtpConfig resetCfg = settings.saveSmtpConfig(reset, mk);
+    CHECK(resetCfg.caCertificatePem.empty());
+    CHECK(!resetCfg.insecureSkipTlsVerify);
+  }
   // Updating without a password preserves the stored ciphertext.
   Json::Value update(Json::objectValue);
   update["host"] = "smtp2.example.com";

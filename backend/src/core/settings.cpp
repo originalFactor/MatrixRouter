@@ -91,6 +91,8 @@ SmtpConfig SettingsStore::getSmtpConfig(const MasterKey& masterKey) {
   cfg.replyTo = jsonString(j, "reply_to");
   cfg.connectTimeoutMs = static_cast<int>(jsonInt64(j, "connect_timeout_ms", 10000));
   cfg.sendTimeoutMs = static_cast<int>(jsonInt64(j, "send_timeout_ms", 30000));
+  cfg.caCertificatePem = jsonString(j, "ca_certificate_pem");
+  cfg.insecureSkipTlsVerify = jsonBool(j, "insecure_tls_skip_verify", false);
   return cfg;
 }
 
@@ -123,6 +125,21 @@ void SettingsStore::validateSmtpConfig(const SmtpConfig& cfg) {
   }
   if (!cfg.replyTo.empty() && !isValidEmailAddress(cfg.replyTo)) {
     throw ApiError(400, "invalid_argument", "reply_to must be a valid email address");
+  }
+  if (cfg.caCertificatePem.size() > 256 * 1024) {
+    throw ApiError(400, "invalid_argument", "ca_certificate_pem is too large");
+  }
+  if (!cfg.caCertificatePem.empty()) {
+    if (cfg.caCertificatePem.find('\0') != std::string::npos ||
+        cfg.caCertificatePem.find("PRIVATE KEY") != std::string::npos) {
+      throw ApiError(400, "invalid_argument",
+                     "ca_certificate_pem must contain certificates only");
+    }
+    if (cfg.caCertificatePem.find("-----BEGIN CERTIFICATE-----") == std::string::npos ||
+        cfg.caCertificatePem.find("-----END CERTIFICATE-----") == std::string::npos) {
+      throw ApiError(400, "invalid_argument",
+                     "ca_certificate_pem must be a PEM encoded X.509 certificate");
+    }
   }
   if (cfg.enabled) {
     if (cfg.host.empty()) {
@@ -159,6 +176,10 @@ SmtpConfig SettingsStore::saveSmtpConfig(const Json::Value& input, const MasterK
       static_cast<int>(jsonInt64(existing, "connect_timeout_ms", 10000)));
   cfg.sendTimeoutMs = jsonIntField(input, "send_timeout_ms",
                                    static_cast<int>(jsonInt64(existing, "send_timeout_ms", 30000)));
+  cfg.caCertificatePem = trim(jsonStringField(
+      input, "ca_certificate_pem", jsonString(existing, "ca_certificate_pem")));
+  cfg.insecureSkipTlsVerify = jsonBoolField(
+      input, "insecure_tls_skip_verify", jsonBool(existing, "insecure_tls_skip_verify", false));
 
   std::string passwordCiphertext = jsonString(existing, "password_ciphertext");
   bool clearPassword = jsonBoolField(input, "clear_password", false);
@@ -196,6 +217,8 @@ SmtpConfig SettingsStore::saveSmtpConfig(const Json::Value& input, const MasterK
   stored["reply_to"] = cfg.replyTo;
   stored["connect_timeout_ms"] = cfg.connectTimeoutMs;
   stored["send_timeout_ms"] = cfg.sendTimeoutMs;
+  stored["ca_certificate_pem"] = cfg.caCertificatePem;
+  stored["insecure_tls_skip_verify"] = cfg.insecureSkipTlsVerify;
   setJson("smtp_config", stored);
 
   // Return a decrypted copy for callers that immediately use it; public JSON
@@ -219,6 +242,8 @@ Json::Value SettingsStore::smtpConfigToPublicJson(const SmtpConfig& cfg) {
   j["reply_to"] = cfg.replyTo;
   j["connect_timeout_ms"] = cfg.connectTimeoutMs;
   j["send_timeout_ms"] = cfg.sendTimeoutMs;
+  j["ca_certificate_pem"] = cfg.caCertificatePem;
+  j["insecure_tls_skip_verify"] = cfg.insecureSkipTlsVerify;
   return j;
 }
 

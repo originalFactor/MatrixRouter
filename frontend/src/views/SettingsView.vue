@@ -37,6 +37,8 @@ interface SmtpConfigView {
   reply_to: string;
   connect_timeout_ms: number;
   send_timeout_ms: number;
+  ca_certificate_pem: string;
+  insecure_tls_skip_verify: boolean;
 }
 
 interface RegistrationConfigView {
@@ -77,6 +79,8 @@ const smtp = reactive({
   reply_to: "",
   connect_timeout_ms: 10000,
   send_timeout_ms: 30000,
+  ca_certificate_pem: "",
+  insecure_tls_skip_verify: false,
 });
 
 const testForm = reactive({ to: "" });
@@ -106,6 +110,8 @@ async function loadSmtp(): Promise<void> {
   smtp.reply_to = res.reply_to || "";
   smtp.connect_timeout_ms = res.connect_timeout_ms || 10000;
   smtp.send_timeout_ms = res.send_timeout_ms || 30000;
+  smtp.ca_certificate_pem = res.ca_certificate_pem || "";
+  smtp.insecure_tls_skip_verify = Boolean(res.insecure_tls_skip_verify);
 }
 
 async function loadRegistration(): Promise<void> {
@@ -148,6 +154,8 @@ async function saveSmtp(): Promise<void> {
       reply_to: smtp.reply_to.trim(),
       connect_timeout_ms: Number(smtp.connect_timeout_ms),
       send_timeout_ms: Number(smtp.send_timeout_ms),
+      ca_certificate_pem: smtp.ca_certificate_pem,
+      insecure_tls_skip_verify: smtp.insecure_tls_skip_verify,
     };
     if (smtp.password) body.password = smtp.password;
     const res = await api<SmtpConfigView>("/api/smtp-config", { method: "PUT", body });
@@ -323,6 +331,27 @@ onMounted(loadAll);
             <div class="grid gap-2">
               <Label for="smtp-send-timeout">{{ t("settings.sendTimeout") }}</Label>
               <Input id="smtp-send-timeout" v-model.number="smtp.send_timeout_ms" type="number" min="1000" max="300000" />
+            </div>
+            <div class="grid gap-2 md:col-span-2">
+              <Label for="smtp-ca-cert">{{ t("settings.caCert") }}</Label>
+              <Textarea
+                id="smtp-ca-cert"
+                v-model="smtp.ca_certificate_pem"
+                class="font-mono text-xs"
+                :placeholder="t('settings.caCertPlaceholder')"
+              />
+              <p class="text-xs text-muted-foreground">{{ t("settings.caCertHint") }}</p>
+            </div>
+            <div class="grid gap-2 md:col-span-2">
+              <div class="flex items-center gap-3">
+                <Switch id="smtp-skip-verify" v-model="smtp.insecure_tls_skip_verify" />
+                <Label for="smtp-skip-verify">{{ t("settings.skipTlsVerify") }}</Label>
+              </div>
+              <Alert v-if="smtp.insecure_tls_skip_verify" variant="destructive">
+                <CircleAlertIcon />
+                <AlertDescription>{{ t("settings.skipTlsVerifyWarning") }}</AlertDescription>
+              </Alert>
+              <p v-else class="text-xs text-muted-foreground">{{ t("settings.skipTlsVerifyWarning") }}</p>
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-3">

@@ -167,6 +167,7 @@ MailSendResult sendSmtpMessage(const SmtpConfig& cfg, const std::string& recipie
   std::string mailFrom = "<" + trim(cfg.fromAddress) + ">";
   curl_slist* rcpt = curl_slist_append(nullptr, ("<" + to + ">").c_str());
 
+  curl_blob caBlob{};
   UploadState upload;
   upload.data = &mimeMessage;
   upload.offset = 0;
@@ -176,11 +177,23 @@ MailSendResult sendSmtpMessage(const SmtpConfig& cfg, const std::string& recipie
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(cfg.connectTimeoutMs));
   curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(cfg.sendTimeoutMs));
-  // Certificate verification is always on and cannot be disabled.
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-  if (!cfg.caBundlePath.empty()) {
-    curl_easy_setopt(curl, CURLOPT_CAINFO, cfg.caBundlePath.c_str());
+  // Certificate verification is on by default. An administrator can either
+  // provide a custom CA PEM (verification stays on) or explicitly opt in to
+  // skipping verification; the latter is warned about in the admin UI.
+  if (cfg.insecureSkipTlsVerify) {
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+  } else {
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    if (!cfg.caCertificatePem.empty()) {
+      caBlob.data = const_cast<char*>(cfg.caCertificatePem.data());
+      caBlob.len = cfg.caCertificatePem.size();
+      caBlob.flags = CURL_BLOB_NOCOPY;
+      curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &caBlob);
+    } else if (!cfg.caBundlePath.empty()) {
+      curl_easy_setopt(curl, CURLOPT_CAINFO, cfg.caBundlePath.c_str());
+    }
   }
   if (cfg.security == "starttls") {
     curl_easy_setopt(curl, CURLOPT_USE_SSL, static_cast<long>(CURLUSESSL_ALL));

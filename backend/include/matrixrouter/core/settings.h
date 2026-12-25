@@ -24,6 +24,12 @@ struct SmtpConfig {
   std::string replyTo;
   int connectTimeoutMs = 10000;
   int sendTimeoutMs = 30000;
+  // Optional CA certificate chain in PEM format used to verify the SMTP
+  // server (keeps certificate verification enabled).
+  std::string caCertificatePem;
+  // Explicit admin opt-in to disable certificate verification. Defaults to
+  // false and is warned about in the admin UI.
+  bool insecureSkipTlsVerify = false;
   // Optional CA bundle path inherited from the gateway config (not persisted
   // in the DB settings row).
   std::string caBundlePath;

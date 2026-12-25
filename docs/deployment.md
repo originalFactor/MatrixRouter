@@ -79,7 +79,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 
 SMTP 与开放注册配置保存在 SQLite `system_settings` 表中，通过管理员界面 **系统设置** 或 API（`GET/PUT /api/smtp-config`、`POST /api/smtp-config/test`、`GET/PUT /api/registration-config`）修改；旧部署升级后默认保持关闭。
 
-- **SMTP**：`enabled`、`host`、`port`、`security`（`none|starttls|ssl`，默认 `starttls`）、`username`、`password`、`from_address`、`from_display_name`、`reply_to`、`connect_timeout_ms`、`send_timeout_ms`。密码使用主密钥 AES-256-GCM 加密（上下文 `smtp_password`），API 与审计只返回 `password_configured` 布尔值；TLS 证书校验始终开启且不可关闭。AUTH 由 libcurl 自动协商 PLAIN/LOGIN。发件走独立有界队列与工作线程（满时拒绝并告警，失败指数退避重试最多 3 次，退出时限额排空/中止），不阻塞请求线程。
+- **SMTP**：`enabled`、`host`、`port`、`security`（`none|starttls|ssl`，默认 `starttls`）、`username`、`password`、`from_address`、`from_display_name`、`reply_to`、`connect_timeout_ms`、`send_timeout_ms`、`ca_certificate_pem`（可选自定义 CA 证书，保持证书校验开启）、`insecure_tls_skip_verify`（默认 `false`，仅管理员显式开启并在界面警示）。密码使用主密钥 AES-256-GCM 加密（上下文 `smtp_password`），API 与审计只返回 `password_configured` 布尔值；遇到 `self-signed certificate in certificate chain` 时请粘贴对应 CA 证书到 `ca_certificate_pem`，不建议跳过校验。AUTH 由 libcurl 自动协商 PLAIN/LOGIN。发件走独立有界队列与工作线程（满时拒绝并告警，失败指数退避重试最多 3 次，退出时限额排空/中止），不阻塞请求线程。
 - **开放注册**：`enabled`（默认 `false`）、`allowed_email_domains`（空=不限）、`code_ttl_seconds`（默认 `600`）、`resend_cooldown_seconds`（默认 `60`）、`email_hourly_limit`、`ip_hourly_limit`、`max_code_attempts`、`product_name`。验证码为 6 位数字（OpenSSL `RAND_bytes`），数据库只存主密钥 HMAC-SHA256 哈希；一次性、过期/尝试超限失效、新码覆盖旧码；发送限流与登录限流复用现有设施，已注册邮箱与未注册邮箱的发送接口响应一致。
 - **审计**：`smtp_config_updated`、`smtp_test_sent`、`registration_config_updated`、`register_code_sent`、`register_code_failed`、`register_code_rate_limited`、`user_registered` 等事件写入现有审计表，不记录验证码明文与 SMTP 密码。
 
