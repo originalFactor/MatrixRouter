@@ -15,7 +15,7 @@
 | `/account` | 我的账户 | 钱包余额、账本、账单、用量、我的 API key、请求、会话 |
 | `/users` | 用户与钱包 | 创建用户/邀请、充值/扣减、配额、API key、会话管理 |
 | `/providers` | 供应商与密钥 | 模板公共配置（请求头/能力/模型映射/超时/重试/压缩）、供应商（有序模板、`base_urls`、协议、模型、任务配置、层级覆盖）与密钥池（录入、状态、按密钥协议/模型/地址/鉴权覆盖与协议级故障展示） |
-| `/routing` | 路由策略 | 策略列表与编辑（作用域/模型/策略/尝试次数） |
+| `/routing` | 路由策略 | 策略列表与编辑（作用域/模型/策略/尝试次数/路由约束配置） |
 | `/pricing` | 计费定价 | 价格版本（模型模式/生效 CRON/单价，每页 20 条分页；单价按普通小数 USD/百万 token 显示与录入，存储仍为整数微单位） |
 | `/requests` | 请求记录 | 请求与 attempt 详情、状态、错误 |
 | `/sessions` | 会话管理 | 全局会话查看/删除 |
@@ -32,18 +32,32 @@
 - 统计图表数据来自 `GET /api/stats/summary` 与 `/stats/timeseries`，时间戳 UTC，UI 按浏览器本地时区展示；前端每 30 秒轮询。
 - 视图在 `onUnmounted` 中清理定时器。
 
-## 3. 构建与嵌入
+## 3. 结构化配置表单
+
+后台不再使用裸 JSON textarea 编辑供应商/模板/路由配置，统一使用 `frontend/src/components/` 下的类型化组件（纯前端改造，不改变后端 API 收发的 JSON 形状）：
+
+- `KeyValueEditor`：键值对行编辑，支持 string/number/boolean 类型切换与纯字符串模式（请求头、模型映射），检测重复键与非法格式并在行内标红。
+- `TagListEditor`：字符串标签列表，回车/逗号添加、粘贴多行自动拆分去重、逐项校验；用于模型列表、`base_urls`（逐条 URL 校验）、`crons`（关闭逗号拆分以保留 cron 表达式内的逗号）与邮箱域名列表。
+- `ModelListEditor`：在字符串模型条目基础上支持 `{name/id/..., upstream/...}` 映射对象条目，未识别的对象字段与其他数组元素形状按原位置原样保留。
+- 字段级子表单：`CapabilitiesFields`（开关组 + `max_context_tokens` + `models`，旧 `stream` 读取映射到 `streaming`，写出统一 `streaming` 且只写与默认不同的键）、`TimeoutsFields`、`RetryFields`、`CompactionFields`、`LayerConfigFields`、`TaskConfigFields`、`RoutingConfigFields`；空值表示继承上一层（全局 < 模板 < 供应商 < 密钥）。
+- 语义逻辑与校验集中在 `frontend/src/lib/jsonForms.ts`：对象字段加载时把表单不认识的键保存在 `unknown` 中，保存时以未知键打底、表单字段覆盖同名键合并回去；数组中的未知元素位置同样保留。
+- 每个原 JSON 区块均带折叠的「高级 JSON」开关（`AdvancedJsonField`）：默认表单模式；切到 JSON 时展示当前表单序列化结果，改完切回表单会解析回填，解析失败则停留在 JSON 模式标红并阻止保存（提交时也会重新校验 JSON 模式内容）。
+
+## 4. 构建与嵌入
 
 - `npm run build`（Vite 6，`base=/`，输出 `frontend/dist`，目标 `es2020`）。
 - CMake 配置阶段运行 `scripts/gen_frontend.py` 把 `frontend/dist` 嵌入二进制；所以前端改动后需重新执行 `manage.ps1 build`（或去掉 `-SkipFrontend`）。
 - `frontend/dist/**` 与 `build/generated/*.cpp` 为生成产物，不要手改。
 
-## 4. 约定
+## 5. 约定
 
-- Vue 3 SFC + `<script setup>` Composition API，纯 ESM JavaScript，无 TypeScript、无 ESLint/Prettier/tsconfig。
-- 共享状态是 `frontend/src/store.ts` 的模块级 `reactive(...)`。
+- Vue 3 SFC + `<script setup lang="ts">` Composition API + TypeScript，shadcn-vue（reka-ui）+ Tailwind CSS v4，无 ESLint/Prettier。
+- 共享状态是 `frontend/src/store.ts` 的模块级 `reactive(...)`；HTTP 统一走 `api.ts`。
+- 文案必须同时补充 `src/locales/en.ts` 与 `src/locales/zh-CN.ts`，组件内通过 `t()` 读取。
 - 无 `VITE_*` 环境变量。
 
-## 5. 验证
+## 6. 验证
 
-前端没有自动化测试框架；构建校验为 `npm run build`，手工验证通过 `/dashboard` 登录后操作各页面（或 `npm run dev` 代理到 `127.0.0.1:8080`）。
+- `npm run typecheck`（`vue-tsc --noEmit`）与 `npm run build`。
+- `npm run test`（Vitest + `@vue/test-utils` + jsdom，配置在 `frontend/vitest.config.ts`）覆盖 `KeyValueEditor`、`TagListEditor`、`ModelListEditor`、`AdvancedJsonField` 及 `src/lib/jsonForms.ts` 的往返无损/校验逻辑。
+- 手工验证通过 `/dashboard` 登录后操作各页面（或 `npm run dev` 代理到 `127.0.0.1:8080`）：模板（开关/请求头/映射）、供应商（模型列表/task_config/层级配置）、密钥（模型列表）、路由策略的保存与刷新回显。

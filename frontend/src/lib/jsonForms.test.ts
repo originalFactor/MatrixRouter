@@ -224,6 +224,31 @@ describe("task_config round-trip", () => {
 });
 
 describe("JsonFieldController", () => {
+  it("coerces numeric values coming from type=number inputs", () => {
+    const caps = capabilitiesFromJson({});
+    (caps as unknown as { max_context_tokens: number }).max_context_tokens = 64000;
+    expect(serializeCapabilities(caps)).toEqual({ max_context_tokens: 64000 });
+
+    const timeouts = timeoutsCodec.parse({});
+    (timeouts as unknown as { connect_ms: number }).connect_ms = 5000;
+    expect(timeoutsCodec.serialize(timeouts)).toEqual({ connect_ms: 5000 });
+
+    const retry = retryCodec.parse({});
+    (retry as unknown as { max_attempts: number }).max_attempts = 2;
+    expect(retryCodec.serialize(retry)).toEqual({ max_attempts: 2 });
+
+    const layer = layerConfigCodec.parse({});
+    (layer.compaction as unknown as { max_items: number }).max_items = 50;
+    expect(layerConfigCodec.serialize(layer)).toEqual({ compaction: { max_items: 50 } });
+
+    const task = taskConfigFromJson({});
+    (task.checkin as unknown as { interval_minutes: number }).interval_minutes = 1440;
+    (task.checkin as unknown as { scale: number }).scale = 1000000;
+    expect(taskConfigToJson(task)).toEqual({
+      checkin: { interval_minutes: 1440, scale: 1000000 },
+    });
+  });
+
   it("syncs form <-> JSON and stays in JSON mode on parse errors", () => {
     const field = createJsonField(capabilitiesCodec, { stream: false, tools: false });
     expect(field.mode).toBe("form");

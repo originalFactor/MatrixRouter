@@ -188,7 +188,10 @@ const topUnknown = computed(() => unknownCount(props.form));
                 <SelectItem value="string">{{ t("providers.task.bodyString") }}</SelectItem>
                 <SelectItem value="object">{{ t("providers.task.bodyObject") }}</SelectItem>
                 <SelectItem
-                  v-if="action(item.type).bodyKind === 'preserved'"
+                  v-if="
+                    action(item.type).bodyKind === 'preserved' ||
+                    action(item.type).bodyRaw !== undefined
+                  "
                   value="preserved"
                 >
                   {{ t("providers.task.bodyPreserved") }}

@@ -577,7 +577,7 @@ export function serializeCapabilities(form: CapabilitiesForm): JsonObject {
   for (const key of CAPABILITY_BOOL_KEYS) {
     if (form[key] !== CAPABILITY_DEFAULTS[key]) out[key] = form[key];
   }
-  const maxText = form.max_context_tokens.trim();
+  const maxText = String(form.max_context_tokens ?? "").trim();
   if (maxText !== "") {
     const n = Number(maxText);
     if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
@@ -642,7 +642,7 @@ export function timeoutsFromJson(value: unknown): TimeoutsForm {
 export function serializeTimeouts(form: TimeoutsForm): JsonObject {
   const out = cloneJson(form.unknown);
   for (const key of TIMEOUT_KEYS) {
-    const text = form[key].trim();
+    const text = String(form[key] ?? "").trim();
     if (!text) continue;
     const err = integerError(text, 0, 86_400_000);
     if (err) throw new Error(err);
@@ -714,7 +714,7 @@ export function serializeRetry(form: RetryForm): JsonObject {
     { key: "max_backoff_ms", min: 0, max: 600_000, integer: true },
   ];
   for (const spec of specs) {
-    const text = form[spec.key].trim();
+    const text = String(form[spec.key] ?? "").trim();
     if (!text) continue;
     const err = spec.integer
       ? integerError(text, spec.min, spec.max)
@@ -878,7 +878,7 @@ export function compactionFromJson(value: unknown): CompactionForm {
 export function serializeCompaction(form: CompactionForm): JsonObject {
   const out = cloneJson(form.unknown);
   for (const key of COMPACTION_INT_KEYS) {
-    const text = form[key].trim();
+    const text = String(form[key] ?? "").trim();
     if (!text) continue;
     const [min, max] = COMPACTION_INT_RANGES[key];
     const err = integerError(text, min, max);
@@ -904,8 +904,8 @@ export function validateCompaction(form: CompactionForm): Record<string, string>
     const err = integerError(form[key], min, max);
     if (err) out[key] = err;
   }
-  const maxText = form.max_items.trim();
-  const keepText = form.keep_recent_items.trim();
+  const maxText = String(form.max_items ?? "").trim();
+  const keepText = String(form.keep_recent_items ?? "").trim();
   if (maxText && keepText && !out.max_items && !out.keep_recent_items) {
     if (Number(keepText) >= Number(maxText)) {
       out.keep_recent_items = t("forms.compactionKeepLess");
@@ -1460,10 +1460,11 @@ function taskActionFromJson(value: unknown): TaskActionForm {
 export function taskActionToJson(action: TaskActionForm): JsonObject {
   const out = cloneJson(action.unknown);
   if (action.enabledPresent || action.enabled) out.enabled = action.enabled;
-  if (action.interval_minutes.trim() !== "") {
-    const err = integerError(action.interval_minutes, 1);
+  const intervalText = String(action.interval_minutes ?? "").trim();
+  if (intervalText !== "") {
+    const err = integerError(intervalText, 1);
     if (err) throw new Error(err);
-    out.interval_minutes = Number(action.interval_minutes.trim());
+    out.interval_minutes = Number(intervalText);
   }
   for (const key of TASK_STRING_FIELDS) {
     const value = action[key];
@@ -1483,8 +1484,9 @@ export function taskActionToJson(action: TaskActionForm): JsonObject {
   } else if (action.bodyKind === "preserved") {
     out.body = cloneJson(action.bodyRaw);
   }
-  if (action.scale.trim() !== "") {
-    const n = Number(action.scale.trim());
+  const scaleText = String(action.scale ?? "").trim();
+  if (scaleText !== "") {
+    const n = Number(scaleText);
     if (!Number.isFinite(n)) throw new Error(t("forms.finiteNumber"));
     out.scale = n;
   }
@@ -1499,8 +1501,9 @@ export function validateTaskAction(action: TaskActionForm): Record<string, strin
   }
   const intervalErr = integerError(action.interval_minutes, 1);
   if (intervalErr) out.interval_minutes = intervalErr;
-  if (action.scale.trim() !== "") {
-    const n = Number(action.scale.trim());
+  const scaleText = String(action.scale ?? "").trim();
+  if (scaleText !== "") {
+    const n = Number(scaleText);
     if (!Number.isFinite(n)) out.scale = t("forms.finiteNumber");
   }
   const headerRows = keyValueRowErrors(action.headers.rows, {

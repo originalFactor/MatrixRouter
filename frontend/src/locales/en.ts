@@ -95,6 +95,7 @@ const messages: Record<string, string> = {
   "role.admin": "admin",
   "role.user": "user",
   "role.system": "system",
+  "role.sidecar": "Sidecar",
 
   "status.active": "active",
   "status.disabled": "disabled",
