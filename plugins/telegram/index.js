@@ -7433,27 +7433,27 @@ var require_messageButton = __commonJS({
       }
       /**
       * Emulates the behaviour of clicking this button.
-      
+
       If it's a normal `KeyboardButton` with a `ButtonTypeDefault` type, a
       message will be sent, and the sent `Message <Message>` returned.
-      
+
       If it's an inline `InlineButtonTypeCallback` with text and data,
       it will be "clicked" and the `BotCallbackAnswer` returned.
-      
+
       If it's an inline `InlineButtonTypeSwitchInline` button, the
       `StartBot` will be invoked and the resulting updates
       returned.
-      
+
       If it's an `InlineButtonTypeUrl`, the URL of the button will
       be returned.
-      
+
       If it's a `ButtonTypeRequestPhone`, you must indicate that you
       want to ``sharePhone=True`` in order to share it. Sharing it is not a
       default because it is a privacy concern and could happen accidentally.
-      
+
       You may also use ``sharePhone=phone`` to share a specific number, in
       which case either `str` or `InputMediaContact` should be used.
-      
+
       If it's a `ButtonTypeRequestGeoLocation`, you must pass a
       tuple in ``shareGeo=[longitude, latitude]``. Note that Telegram seems
       to have some heuristics to determine impossible locations, so changing
@@ -8040,7 +8040,7 @@ var require_message = __commonJS({
       }
       /**
       *Returns the input peer of the bot that's needed for the reply markup.
-      
+
       This is necessary for `InlineButtonTypeSwitchInline` since we need
       to know what bot we want to start. Raises ``Error`` if the bot
       cannot be found but is needed. Returns `None` if it's not needed.
@@ -21166,13 +21166,13 @@ var require_StringSession = __commonJS({
       * This session file can be easily saved and loaded as a string. According
       * to the initial design, it contains only the data that is necessary for
       * successful connection and authentication, so takeout ID is not stored.
-      
+
       * It is thought to be used where you don't want to create any on-disk
       * files but would still like to be able to save and load existing sessions
       * by other means.
-      
+
       * You can use custom `encode` and `decode` functions, if present:
-      
+
       * `encode` definition must be ``function encode(value: Buffer) -> string:``.
       * `decode` definition must be ``function decode(value: string) -> Buffer:``.
       * @param session {string|null}
@@ -45020,7 +45020,7 @@ var require_TelegramClient = __commonJS({
       * Builds a ReplyInlineMarkup or ReplyKeyboardMarkup for the given buttons.<br/><br/>
       * Does nothing if either no buttons are provided or the provided argument is already a reply markup.<br/><br/>
       * this function is called internally when passing an array of buttons.
-      
+
       * @param buttons - The button, array of buttons, array of array of buttons or markup to convert into a markup.
       * @param inlineOnly - Whether the buttons **must** be inline buttons only or not.
       * @example

@@ -1,5 +1,5 @@
 import { build } from "./node_modules/esbuild/lib/main.js";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 
 const requiredPackage = new URL("./node_modules/teleproto/package.json", import.meta.url);
@@ -49,6 +49,8 @@ await build({
     }
   }]
 });
+const bundlePath = "index.js";
+writeFileSync(bundlePath, readFileSync(bundlePath, "utf8").replace(/[ \t]+(?=\r?$)/gm, ""));
 const elapsedMs = performance.now() - started;
-const bytes = statSync("index.js").size;
-console.log(JSON.stringify({ bundle: "index.js", bytes, buildMs: Math.round(elapsedMs) }));
+const bytes = statSync(bundlePath).size;
+console.log(JSON.stringify({ bundle: bundlePath, bytes, buildMs: Math.round(elapsedMs) }));

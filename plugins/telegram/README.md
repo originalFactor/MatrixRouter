@@ -70,7 +70,7 @@ npm test
 
 离线测试使用录制回放消息，不构造 Telegram MTProto 包，也不伪造登录成功。测试覆盖 session KV 键隔离、登录状态机、FloodWait、签到文本成功、inline button 成功选择和超时失败分支。真实账号手动联调必须在隔离测试账号上进行。
 
-本次本机构建实际输出为 `{"bundle":"index.js","bytes":2521196,"buildMs":74}`。构建脚本会输出类似以下 JSON，其中 `bytes` 和 `buildMs` 以本机实际结果为准。
+本次本机构建实际输出为 `{"bundle":"index.js","bytes":2521124,"buildMs":114}`。构建脚本会输出类似以下 JSON，其中 `bytes` 和 `buildMs` 以本机实际结果为准。
 
 ```text
 {"bundle":"index.js","bytes":<实际字节数>,"buildMs":<实际毫秒数>}
