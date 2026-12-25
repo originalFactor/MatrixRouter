@@ -23,6 +23,7 @@
 #include "matrixrouter/provider/config.h"
 #include "matrixrouter/provider/store.h"
 #include "matrixrouter/routing/router.h"
+#include "matrixrouter/routing/upstream_errors.h"
 #include "matrixrouter/session/compaction.h"
 #include "matrixrouter/session/store.h"
 #include "matrixrouter/transport/upstream.h"
@@ -603,34 +604,6 @@ std::optional<IRItem> parseCompactionResponseOutput(const Json::Value& body,
   return items.front();
 }
 
-std::string redactSecret(std::string text, const std::string& secret) {
-  if (secret.empty()) return text;
-  size_t pos = 0;
-  while ((pos = text.find(secret, pos)) != std::string::npos) {
-    text.replace(pos, secret.size(), "[redacted]");
-    pos += 10;
-  }
-  return text;
-}
-
-std::string extractProviderErrorMessage(const std::string& body, const std::string& secret) {
-  std::string msg;
-  Json::Value j;
-  if (tryParseJson(body, j) && j.isObject()) {
-    if (j["error"].isObject() && j["error"]["message"].isString()) {
-      msg = j["error"]["message"].asString();
-    } else if (j["error"].isString()) {
-      msg = j["error"].asString();
-    } else if (j["message"].isString()) {
-      msg = j["message"].asString();
-    }
-  }
-  if (msg.empty()) msg = body;
-  msg = redactSecret(msg, secret);
-  msg = sanitizeForLog(msg, 300);
-  return msg;
-}
-
 std::string categoryForHttpStatus(int status) {
   if (status == 400 || status == 413 || status == 422) return "invalid_request";
   if (status == 401 || status == 403) return "auth";
@@ -913,30 +886,26 @@ CompactionOperators GatewayExecutor::buildCompactionOperators(
     const IRRequest& requestTemplate, const std::optional<Candidate>& primary) {
   CompactionOperators ops;
 
-  // Level a: Responses-native compaction trigger. Only available when the
-  // current upstream is Responses and its template declares native_compaction.
+  // Level a: Responses-native compaction trigger. Available for Responses
+  // upstreams; config/learned markers decide whether it is attempted.
   if (primary && primary->protocol == Protocol::OpenAIResponses) {
-    CapabilitySet caps = Router::capabilitiesFromJson(
-        Router::parseCapabilitiesJson(primary->tpl.capabilitiesJson));
-    if (caps.nativeCompaction) {
-      Candidate pc = *primary;
-      ops.nativeTrigger = [this, pc, requestTemplate, ccfg](
-                              const std::vector<IRItem>& segment)
-          -> std::optional<IRItem> {
-        try {
-          std::string secret = masterKey_.decrypt(pc.key.keyCiphertext);
-          Json::Value body =
-              buildResponsesCompactionBody(requestTemplate, segment, pc.upstreamModel, true);
-          std::string url = buildUpstreamUrl(pc, false);
-          auto resp =
-              postJsonUpstream(cfg_, pc, secret, url, body, ccfg.compact_timeout_ms);
-          if (!resp) return std::nullopt;
-          return parseCompactionResponseOutput(*resp, true);
-        } catch (...) {
-          return std::nullopt;
-        }
-      };
-    }
+    Candidate pc = *primary;
+    ops.nativeTrigger = [this, pc, requestTemplate, ccfg](
+                            const std::vector<IRItem>& segment)
+        -> std::optional<IRItem> {
+      try {
+        std::string secret = masterKey_.decrypt(pc.key.keyCiphertext);
+        Json::Value body =
+            buildResponsesCompactionBody(requestTemplate, segment, pc.upstreamModel, true);
+        std::string url = buildUpstreamUrl(pc, false);
+        auto resp =
+            postJsonUpstream(cfg_, pc, secret, url, body, ccfg.compact_timeout_ms);
+        if (!resp) return std::nullopt;
+        return parseCompactionResponseOutput(*resp, true);
+      } catch (...) {
+        return std::nullopt;
+      }
+    };
   }
 
   // Level b: Responses compact endpoint. Provider can be overridden
@@ -1503,12 +1472,9 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         effCfg = Json::Value(Json::objectValue);
       }
       applyEffectiveCompactionConfig(ccfg, effCfg);
-      Json::Value tplCaps = Router::parseCapabilitiesJson(primaryCand.tpl.capabilitiesJson);
-      CapabilitySet primaryCaps = Router::capabilitiesFromJson(tplCaps);
-      // Levels a/b are only enabled when the current upstream is Responses and
-      // the template explicitly declares native_compaction support.
-      bool responsesLevelsAllowed =
-          primaryCand.protocol == Protocol::OpenAIResponses && primaryCaps.nativeCompaction;
+      // Levels a/b are available for Responses upstreams; each level's config
+      // switch and learned fallback markers decide what is attempted.
+      bool responsesLevelsAllowed = primaryCand.protocol == Protocol::OpenAIResponses;
 
       std::vector<IRItem> contextItems;
       contextItems.reserve(storedItems.size() + nreq.input.size());
@@ -1589,9 +1555,9 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
     auto applyProtocolChoice = [&](Candidate& c, size_t idx) {
       if (idx < c.protocolChoices.size()) c.protocolId = c.protocolChoices[idx];
       if (idx < c.protocolWires.size()) c.protocol = c.protocolWires[idx];
-      CapabilitySet caps = Router::capabilitiesFromJson(
-          Router::parseCapabilitiesJson(c.tpl.capabilitiesJson));
-      c.useWebSocket = req.wsFrames && caps.websocket && c.protocol == Protocol::OpenAIResponses;
+      // Feature switches are not predicted; Responses WS clients try upstream
+      // WS for Responses egress and fall back to HTTP/SSE on rejection.
+      c.useWebSocket = req.wsFrames && c.protocol == Protocol::OpenAIResponses;
     };
     auto enqueueBaseUrlFallback = [&](const Candidate& c) -> bool {
       if (c.baseUrlIndex + 1 >= c.baseUrls.size()) return false;
@@ -2261,7 +2227,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           int errReadTimeout = static_cast<int>(
               std::min<int64_t>(3000, std::max<int64_t>(500, remMs2)));
           conn->readAll(errBody, 8192, errReadTimeout, rerr);
-          std::string providerMsg = extractProviderErrorMessage(errBody, secret);
+          std::string providerMsg = classifyUpstreamError(httpStatus, errBody, secret).message;
           if (providerMsg.empty()) {
             providerMsg = "Upstream provider returned HTTP " + std::to_string(httpStatus);
           }
@@ -3001,10 +2967,7 @@ GatewayExecutor::ManualCompactionResult GatewayExecutor::compactSessionManually(
       effCfg = Json::Value(Json::objectValue);
     }
     applyEffectiveCompactionConfig(ccfg, effCfg);
-    Json::Value tplCaps = Router::parseCapabilitiesJson(primary->tpl.capabilitiesJson);
-    CapabilitySet caps = Router::capabilitiesFromJson(tplCaps);
-    responsesLevelsAllowed =
-        primary->protocol == Protocol::OpenAIResponses && caps.nativeCompaction;
+    responsesLevelsAllowed = primary->protocol == Protocol::OpenAIResponses;
   }
 
   std::string credentialId;

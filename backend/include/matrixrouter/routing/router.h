@@ -15,16 +15,12 @@
 
 namespace mr {
 
+// Routing-relevant template capabilities. Upstream feature switches
+// (streaming/tools/json_mode/json_schema/reasoning/vision/websocket/
+// native_compaction) are intentionally not modeled here: requests are passed
+// through the IR and the gateway adapts/learns from upstream rejections.
 struct CapabilitySet {
-  bool streaming = true;
-  bool tools = true;
-  bool jsonMode = true;
-  bool jsonSchema = false;
-  bool reasoning = false;
-  bool vision = false;
-  bool websocket = false;
-  bool nativeCompaction = false;
-  int64_t maxContextTokens = 0;
+  int64_t maxContextTokens = 0; // informational only; never gates routing
   std::vector<std::string> models;
 };
 
@@ -81,7 +77,8 @@ class Router {
                                           const ProviderTemplate* defaultTpl);
   static bool templateSupports(const Json::Value& caps, const IRRequest& req,
                                Protocol targetProto, bool wsClient,
-                               bool allowWsHttpFallback, std::string* reason = nullptr);
+                               bool allowWsHttpFallback, std::string* reason = nullptr,
+                               const Json::Value* modelMapping = nullptr);
 
  private:
   SqliteDb& db_;

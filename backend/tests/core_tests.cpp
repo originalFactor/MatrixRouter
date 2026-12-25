@@ -943,7 +943,9 @@ void testStoresAndRouter() {
   image.url = "https://example.com/x.png";
   visionReq.input[0].parts.push_back(image);
   RouteSelection visionSel = router.selectCandidates(alice.id, visionReq, false);
-  CHECK(visionSel.candidates.empty()); // template lacks vision capability
+  // Upstream feature support is no longer pre-gated: the request is passed
+  // through and the gateway adapts/learns from upstream rejections.
+  CHECK_EQ(visionSel.candidates.size(), static_cast<size_t>(1));
 
   providers.markKeyFailure(key.id, "rate limited", false, cfg.gateway.key_max_consecutive_failures,
                            isoAfterSeconds(60));
@@ -1511,21 +1513,23 @@ void testReview2Fixes() {
   }
 
   // 10. Template capabilities are not inherited from the default template.
+  // Only models/max_context_tokens are modeled; legacy feature switches are
+  // accepted but ignored.
   {
     ProviderTemplate def;
     def.id = "default";
     def.baseUrl = "http://localhost";
     def.authStyle = "bearer";
     def.capabilitiesJson =
-        R"({"stream":true,"tools":true,"json_mode":true,"vision":true,"reasoning":true,"websocket":true})";
+        R"({"models":["default-model"],"max_context_tokens":128000})";
     ProviderTemplate t;
     t.id = "t1";
-    t.capabilitiesJson = R"({"stream":true})";
+    t.capabilitiesJson = R"({"models":["t1-model"]})";
     ProviderTemplate resolved = Router::resolveTemplate(t, &def);
     Json::Value caps = Router::parseCapabilitiesJson(resolved.capabilitiesJson);
-    CHECK(!caps.isMember("vision"));
-    CHECK(!caps.isMember("reasoning"));
-    CHECK(caps.isMember("stream"));
+    CHECK(!caps.isMember("max_context_tokens"));
+    CHECK_EQ(caps["models"].size(), static_cast<Json::UInt>(1));
+    CHECK_EQ(caps["models"][0].asString(), std::string("t1-model"));
   }
 }
 
@@ -6195,24 +6199,31 @@ void testProviderDeepMergeAndCapabilities() {
   CHECK_EQ(merged["nested"]["k"].asInt(), 9);
   CHECK_EQ(merged["nested"]["keep"].asInt(), 2);
 
-  // stream / streaming alias regression: disabling streaming must take effect.
-  CapabilitySet sFalse = Router::capabilitiesFromJson(parseJson(R"({"stream":false})"));
-  CHECK(!sFalse.streaming);
-  CapabilitySet sTrue = Router::capabilitiesFromJson(parseJson(R"({"stream":true})"));
-  CHECK(sTrue.streaming);
-  CapabilitySet stFalse = Router::capabilitiesFromJson(parseJson(R"({"streaming":false})"));
-  CHECK(!stFalse.streaming);
-  CapabilitySet both = Router::capabilitiesFromJson(
-      parseJson(R"({"streaming":true,"stream":false})"));
-  CHECK(both.streaming);
+  // Legacy feature switches are accepted but inert: only models and
+  // max_context_tokens are parsed, and they never gate streaming/tools/etc.
+  CapabilitySet legacy = Router::capabilitiesFromJson(parseJson(
+      R"({"stream":false,"streaming":false,"tools":false,"json_mode":false,"json_schema":false,"reasoning":false,"vision":false,"websocket":false,"native_compaction":false,"max_context_tokens":128000,"models":["m1"]})"));
+  CHECK_EQ(legacy.maxContextTokens, static_cast<int64_t>(128000));
+  CHECK_EQ(legacy.models.size(), static_cast<size_t>(1));
+  CHECK_EQ(legacy.models[0], std::string("m1"));
 
   IRRequest req;
   req.model = "m";
   req.stream = true;
-  Json::Value caps = parseJson(R"({"stream":false,"tools":true})");
-  CHECK(!Router::templateSupports(caps, req, Protocol::OpenAIChat, false, true));
-  req.stream = false;
+  Json::Value caps = parseJson(R"({"stream":false,"streaming":false,"tools":false,"vision":false})");
   CHECK(Router::templateSupports(caps, req, Protocol::OpenAIChat, false, true));
+  IRRequest toolReq = req;
+  toolReq.tools.push_back(IRTool{});
+  CHECK(Router::templateSupports(caps, toolReq, Protocol::OpenAIChat, false, true));
+  // Model whitelist is still enforced.
+  Json::Value modelCaps = parseJson(R"({"models":["allowed"]})");
+  IRRequest otherReq = req;
+  otherReq.model = "other";
+  CHECK(!Router::templateSupports(modelCaps, otherReq, Protocol::OpenAIChat, false, true));
+  IRRequest allowedReq = req;
+  allowedReq.model = "allowed";
+  CHECK(Router::templateSupports(modelCaps, allowedReq, Protocol::OpenAIChat, false, true));
+  (void)req;
 
   // Model entries accept strings and alias objects.
   Json::Value entriesJson =
@@ -6473,10 +6484,11 @@ void testProviderLayeringAndRouting() {
     CHECK_EQ(msgSel.candidates[0].protocolChoices.size(), static_cast<size_t>(1));
   }
 
-  // Stream disabled capability must filter streaming requests.
+  // Legacy stream=false capability is inert: streaming requests still produce
+  // a candidate and rely on passthrough + adaptive fallback.
   ProviderTemplate noStreamTpl;
   noStreamTpl.name = "no-stream";
-  noStreamTpl.capabilitiesJson = R"({"stream":false,"tools":true})";
+  noStreamTpl.capabilitiesJson = R"({"stream":false,"streaming":false,"tools":false})";
   noStreamTpl = providers.createTemplate(noStreamTpl);
   ProviderAccount noStreamProv;
   noStreamProv.name = "no-stream-prov";
@@ -6495,7 +6507,8 @@ void testProviderLayeringAndRouting() {
   noStreamReq.model = "no-stream-model";
   noStreamReq.stream = true;
   noStreamReq.input.push_back(testProviderMessage("x"));
-  CHECK(router.selectCandidates("user-1", noStreamReq, false).candidates.empty());
+  CHECK_EQ(router.selectCandidates("user-1", noStreamReq, false).candidates.size(),
+           static_cast<size_t>(1));
   noStreamReq.stream = false;
   CHECK_EQ(router.selectCandidates("user-1", noStreamReq, false).candidates.size(),
            static_cast<size_t>(1));

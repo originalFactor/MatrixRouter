@@ -43,12 +43,6 @@ bool containsString(const std::vector<std::string>& v, const std::string& s) {
   return std::find(v.begin(), v.end(), s) != v.end();
 }
 
-bool capabilityBool(const Json::Value& caps, const char* key, const char* alias, bool def) {
-  if (caps.isMember(key) && caps[key].isBool()) return caps[key].asBool();
-  if (alias && caps.isMember(alias) && caps[alias].isBool()) return caps[alias].asBool();
-  return def;
-}
-
 } // namespace
 
 Router::Router(SqliteDb& db, const Config& cfg) : db_(db), cfg_(cfg) {}
@@ -60,9 +54,9 @@ ProviderTemplate Router::resolveTemplate(const ProviderTemplate& t,
   if (r.baseUrl.empty() || r.baseUrl == "http://localhost") r.baseUrl = defaultTpl->baseUrl;
   if (r.authStyle.empty()) r.authStyle = defaultTpl->authStyle;
 
-  // Capabilities are never inherited from the default template: a template
-  // that does not declare a capability must not silently gain it (the default
-  // seed enables vision/reasoning/websocket etc., which would defeat gating).
+  // Capabilities (models/max_context_tokens) are never inherited from the
+  // default template; a template that does not declare them must not silently
+  // gain the default seed's values.
   {
     Json::Value caps;
     if (tryParseJson(t.capabilitiesJson, caps) && caps.isObject()) {
@@ -104,15 +98,9 @@ Json::Value Router::parseCapabilitiesJson(const std::string& json) {
 CapabilitySet Router::capabilitiesFromJson(const Json::Value& caps) {
   CapabilitySet c;
   if (!caps.isObject()) return c;
-  // Accept both "streaming" (canonical) and legacy "stream" (seeds/frontend).
-  c.streaming = capabilityBool(caps, "streaming", "stream", true);
-  c.tools = jsonBool(caps, "tools", true);
-  c.jsonMode = jsonBool(caps, "json_mode", true);
-  c.jsonSchema = jsonBool(caps, "json_schema", false);
-  c.reasoning = jsonBool(caps, "reasoning", false);
-  c.vision = jsonBool(caps, "vision", false);
-  c.websocket = jsonBool(caps, "websocket", false);
-  c.nativeCompaction = jsonBool(caps, "native_compaction", false);
+  // Legacy feature switches (streaming/stream/tools/json_mode/json_schema/
+  // reasoning/vision/websocket/native_compaction) are read as inert unknown
+  // keys: they no longer gate routing and produce no validation error.
   c.maxContextTokens = jsonInt64(caps, "max_context_tokens", 0);
   if (caps["models"].isArray()) {
     for (const auto& m : caps["models"]) {
@@ -124,46 +112,26 @@ CapabilitySet Router::capabilitiesFromJson(const Json::Value& caps) {
 
 bool Router::templateSupports(const Json::Value& capsJson, const IRRequest& req,
                               Protocol targetProto, bool wsClient, bool allowWsHttpFallback,
-                              std::string* reason) {
+                              std::string* reason, const Json::Value* modelMapping) {
+  (void)wsClient;
+  (void)allowWsHttpFallback;
   CapabilitySet caps = capabilitiesFromJson(capsJson);
   CapabilityRequirements needs = capabilityRequirements(req);
   if (!protocolSupportsRequirements(targetProto, needs)) {
     if (reason) *reason = "protocol cannot express requested parameters";
     return false;
   }
-  if (needs.streaming && !caps.streaming) {
-    if (reason) *reason = "streaming not supported";
-    return false;
-  }
-  if (needs.tools && !caps.tools) {
-    if (reason) *reason = "tools not supported";
-    return false;
-  }
-  if (needs.jsonMode && !caps.jsonMode) {
-    if (reason) *reason = "json_mode not supported";
-    return false;
-  }
-  if (needs.jsonSchema && !caps.jsonSchema) {
-    if (reason) *reason = "json_schema not supported";
-    return false;
-  }
-  if (needs.vision && !caps.vision) {
-    if (reason) *reason = "vision not supported";
-    return false;
-  }
-  if (needs.reasoning && !caps.reasoning) {
-    if (reason) *reason = "reasoning not supported";
-    return false;
-  }
-  if (wsClient) {
-    if (targetProto == Protocol::OpenAIResponses) {
-      if (!caps.websocket && !allowWsHttpFallback) {
-        if (reason) *reason = "websocket not supported and HTTP fallback disabled";
-        return false;
-      }
-    } else if (!allowWsHttpFallback) {
-      // Chat Completions and Anthropic egress only support HTTP/SSE.
-      if (reason) *reason = "HTTP/SSE fallback disabled for non-Responses upstream";
+  // Model whitelist matching is the only capability-like filter kept in
+  // routing; upstream feature support is discovered from actual responses.
+  if (!caps.models.empty()) {
+    std::string upstream;
+    Json::Value emptyMapping(Json::objectValue);
+    const Json::Value& mapping = modelMapping ? *modelMapping : emptyMapping;
+    std::vector<ModelEntry> entries;
+    entries.reserve(caps.models.size());
+    for (const auto& m : caps.models) entries.push_back(ModelEntry{m, ""});
+    if (!modelListAllows(entries, req.model, mapping, upstream)) {
+      if (reason) *reason = "model not allowed by capabilities.models";
       return false;
     }
   }
@@ -277,7 +245,6 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
       if (eff.baseUrls.empty()) continue; // provider must have a URL
 
       Json::Value capsJson = Router::parseCapabilitiesJson(eff.materializedTemplate.capabilitiesJson);
-      CapabilitySet caps = Router::capabilitiesFromJson(capsJson);
 
       struct ProtocolOption {
         std::string choice;
@@ -315,7 +282,14 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
           if (!allowed) continue;
         }
         if (!templateSupports(capsJson, req, wire, wsClient,
-                              cfg_.gateway.allow_ws_http_fallback)) {
+                              cfg_.gateway.allow_ws_http_fallback, nullptr,
+                              &eff.modelMapping)) {
+          continue;
+        }
+        // Global WS policy: Chat/Anthropic egress only supports HTTP/SSE, so a
+        // Responses WS client cannot be served when HTTP fallback is disabled.
+        if (wsClient && !cfg_.gateway.allow_ws_http_fallback &&
+            wire != Protocol::OpenAIResponses) {
           continue;
         }
 
@@ -345,7 +319,7 @@ RouteSelection Router::selectCandidates(const std::string& userId, const IRReque
         opt.choice = choice;
         opt.wire = wire;
         opt.direct = direct;
-        opt.websocket = wsClient && caps.websocket && wire == Protocol::OpenAIResponses;
+        opt.websocket = wsClient && wire == Protocol::OpenAIResponses;
         opt.pluginModels = pluginModels;
         opt.upstreamModel = upstream;
         if (usable.empty()) upstreamModel = upstream;
