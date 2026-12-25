@@ -99,9 +99,9 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 
 ## 6. QuickJS 插件（替代 Sidecar）
 
-Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删除。签到/余额逻辑由 QuickJS 插件承载（示例 `plugins/examples/checkin-demo/`）。
+Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删除。签到/余额逻辑由 QuickJS 插件承载。仓库包含通用示例 `plugins/examples/checkin-demo/` 和从 magpie-autocompact 提取的预设适配器 `plugins/builtin/magpie-presets/`。
 
-1. `plugins.enabled=true`，在 `plugins.allow[]` 加入目录 `plugins/examples/checkin-demo` 并授予能力（`outbound_fetch, persistent_kv, timers, provider_context, secrets, log, config_schema, route_register, frontend_assets` 等）。
+1. `plugins.enabled=true`，在 `plugins.allow[]` 加入目录 `plugins/builtin/magpie-presets` 或 `plugins/examples/checkin-demo` 并授予该清单声明的能力。预设适配器只需要 `outbound_fetch, provider_context, secrets, log`。
 2. 供应商账户任务配置使用新字段 `task_config`（最新结构；旧 `nonsecret_config.sidecar.checkin/balance` 仍作为兼容回退读取）。
 3. 任务由网关内置调度器（每 5s）执行并写回 `provider_accounts` 余额/签到时间；任务记录在 `plugin_task`，通过 `/api/plugin-tasks` 查看。
 4. 旧表 `sidecar_tasks/sidecar_state` 保留只读不再写入，可按需 `DELETE FROM sidecar_tasks`。

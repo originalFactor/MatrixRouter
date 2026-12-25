@@ -1,0 +1,22 @@
+{
+  "id": "magpie-presets-example",
+  "name": "Magpie 预设示例",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "type": "quickjs",
+  "capabilities": ["outbound_fetch", "provider_context", "secrets", "log"],
+  "task_forms": {
+    "checkin": [
+      { "name": "preset", "label": "签到 preset", "placeholder": "newapi", "required": true },
+      { "name": "token", "label": "网页或站点令牌 / Cookie" }
+    ],
+    "balance": [
+      { "name": "preset", "label": "余额 preset", "placeholder": "newapi", "required": true },
+      { "name": "token", "label": "余额令牌" },
+      { "name": "user_id", "label": "NewAPI 用户 ID" }
+    ]
+  },
+  "net_allowlist": [],
+  "priority": 100,
+  "fail_policy": "fail_open"
+}
