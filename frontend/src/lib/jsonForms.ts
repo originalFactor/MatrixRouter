@@ -628,27 +628,17 @@ export const retryCodec: JsonCodec<RetryForm, JsonObject> = {
 
 export const COMPACTION_INT_KEYS = [
   "max_items",
-  "keep_recent_items",
-  "summary_max_chars",
-  "pack_item_max_chars",
-  "pack_total_max_chars",
   "cache_ttl_hours",
-  "summary_timeout_ms",
-  "compact_timeout_ms",
-  "max_rounds",
+  "timeout_ms",
+  "max_requests",
 ] as const;
 export type CompactionIntKey = (typeof COMPACTION_INT_KEYS)[number];
 
 export const COMPACTION_INT_RANGES: Record<CompactionIntKey, [number, number]> = {
   max_items: [2, 100_000],
-  keep_recent_items: [0, 99_999],
-  summary_max_chars: [16, 1_000_000],
-  pack_item_max_chars: [16, 1_000_000],
-  pack_total_max_chars: [16, 10_000_000],
   cache_ttl_hours: [1, 876_000],
-  summary_timeout_ms: [100, 600_000],
-  compact_timeout_ms: [100, 600_000],
-  max_rounds: [1, 64],
+  timeout_ms: [100, 600_000],
+  max_requests: [0, 2_147_483_647],
 };
 
 export const COMPACTION_BOOL_KEYS = [
@@ -662,7 +652,6 @@ export type TriState = "inherit" | "true" | "false";
 
 export const COMPACTION_STRING_KEYS = [
   "compact_endpoint_path",
-  "compact_endpoint_provider",
   "summary_model",
   "summary_provider",
   "summary_prompt",
@@ -671,23 +660,19 @@ export type CompactionStringKey = (typeof COMPACTION_STRING_KEYS)[number];
 
 export interface CompactionForm {
   max_items: string;
-  keep_recent_items: string;
+  target_ratio: string;
+  max_ratio: string;
   native_trigger_enabled: TriState;
   compact_endpoint_enabled: TriState;
   compact_endpoint_path: string;
-  compact_endpoint_provider: string;
   summary_enabled: TriState;
   summary_model: string;
   summary_provider: string;
   summary_prompt: string;
-  summary_max_chars: string;
   pack_enabled: TriState;
-  pack_item_max_chars: string;
-  pack_total_max_chars: string;
   cache_ttl_hours: string;
-  summary_timeout_ms: string;
-  compact_timeout_ms: string;
-  max_rounds: string;
+  timeout_ms: string;
+  max_requests: string;
   unknown: JsonObject;
   presentEmpty: Record<string, boolean>;
 }
@@ -695,29 +680,28 @@ export interface CompactionForm {
 export function defaultCompactionForm(): CompactionForm {
   return {
     max_items: "",
-    keep_recent_items: "",
+    target_ratio: "",
+    max_ratio: "",
     native_trigger_enabled: "inherit",
     compact_endpoint_enabled: "inherit",
     compact_endpoint_path: "",
-    compact_endpoint_provider: "",
     summary_enabled: "inherit",
     summary_model: "",
     summary_provider: "",
     summary_prompt: "",
-    summary_max_chars: "",
     pack_enabled: "inherit",
-    pack_item_max_chars: "",
-    pack_total_max_chars: "",
     cache_ttl_hours: "",
-    summary_timeout_ms: "",
-    compact_timeout_ms: "",
-    max_rounds: "",
+    timeout_ms: "",
+    max_requests: "",
     unknown: {},
     presentEmpty: {},
   };
 }
 
+export const COMPACTION_RATIOS = ["target_ratio", "max_ratio"] as const;
+
 const COMPACTION_KNOWN = new Set<string>([
+  ...COMPACTION_RATIOS,
   ...COMPACTION_INT_KEYS,
   ...COMPACTION_BOOL_KEYS,
   ...COMPACTION_STRING_KEYS,
@@ -731,7 +715,7 @@ export function compactionFromJson(value: unknown): CompactionForm {
       form.unknown[key] = cloneJson(raw);
       continue;
     }
-    if (key in COMPACTION_INT_RANGES) {
+    if (key in COMPACTION_INT_RANGES || key === "target_ratio" || key === "max_ratio") {
       const s = numberToInput(raw);
       if (s !== null) (form as unknown as Record<string, unknown>)[key] = s;
       else form.unknown[key] = cloneJson(raw);
@@ -763,6 +747,13 @@ export function serializeCompaction(form: CompactionForm): JsonObject {
     if (err) throw new Error(err);
     out[key] = Number(text);
   }
+  for (const key of COMPACTION_RATIOS) {
+    const value = String(form[key]).trim();
+    if (value === "") continue;
+    const ratio = Number(value);
+    if (!(ratio > 0 && ratio <= 1)) throw new Error(t("forms.invalidRatio"));
+    out[key] = ratio;
+  }
   for (const key of COMPACTION_BOOL_KEYS) {
     if (form[key] === "true") out[key] = true;
     else if (form[key] === "false") out[key] = false;
@@ -782,12 +773,9 @@ export function validateCompaction(form: CompactionForm): Record<string, string>
     const err = integerError(form[key], min, max);
     if (err) out[key] = err;
   }
-  const maxText = String(form.max_items ?? "").trim();
-  const keepText = String(form.keep_recent_items ?? "").trim();
-  if (maxText && keepText && !out.max_items && !out.keep_recent_items) {
-    if (Number(keepText) >= Number(maxText)) {
-      out.keep_recent_items = t("forms.compactionKeepLess");
-    }
+  for (const key of COMPACTION_RATIOS) {
+    const value = String(form[key]).trim();
+    if (value && !(Number(value) > 0 && Number(value) <= 1)) out[key] = t("forms.invalidRatio");
   }
   return out;
 }

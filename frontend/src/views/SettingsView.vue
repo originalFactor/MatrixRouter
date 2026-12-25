@@ -64,23 +64,19 @@ interface RegistrationConfigView {
 
 interface CompactionConfigView {
   max_items: number;
-  keep_recent_items: number;
+  target_ratio: number;
+  max_ratio: number | null;
   native_trigger_enabled: boolean;
   compact_endpoint_enabled: boolean;
   compact_endpoint_path: string;
-  compact_endpoint_provider: string;
   summary_enabled: boolean;
   summary_model: string;
   summary_provider: string;
   summary_prompt: string;
-  summary_max_chars: number;
   pack_enabled: boolean;
-  pack_item_max_chars: number;
-  pack_total_max_chars: number;
   cache_ttl_hours: number;
-  summary_timeout_ms: number;
-  compact_timeout_ms: number;
-  max_rounds: number;
+  timeout_ms: number;
+  max_requests: number;
 }
 
 interface SmtpTestResult {
@@ -147,24 +143,20 @@ const reg = reactive({
 
 const compaction = reactive({
   max_items: 80,
-  keep_recent_items: 20,
+  target_ratio: 0.5,
+  max_ratio: "" as number | string,
   native_trigger_enabled: true,
   compact_endpoint_enabled: true,
   compact_endpoint_path: "/responses/compact",
-  compact_endpoint_provider: "",
   summary_enabled: true,
   summary_model: "",
   summary_provider: "",
   summary_prompt:
     "Summarize the following conversation concisely for continued context. Keep key facts, decisions, tool results and open tasks.\n\n{conversation}",
-  summary_max_chars: 2000,
   pack_enabled: true,
-  pack_item_max_chars: 400,
-  pack_total_max_chars: 8000,
   cache_ttl_hours: 24,
-  summary_timeout_ms: 15000,
-  compact_timeout_ms: 15000,
-  max_rounds: 16,
+  timeout_ms: 15000,
+  max_requests: 0,
 });
 
 async function loadSmtp(): Promise<void> {
@@ -200,23 +192,19 @@ async function loadRegistration(): Promise<void> {
 async function loadCompaction(): Promise<void> {
   const res = await api<CompactionConfigView>("/api/compaction-config");
   compaction.max_items = res.max_items ?? 80;
-  compaction.keep_recent_items = res.keep_recent_items ?? 20;
+  compaction.target_ratio = res.target_ratio ?? 0.5;
+  compaction.max_ratio = res.max_ratio ?? "";
   compaction.native_trigger_enabled = Boolean(res.native_trigger_enabled);
   compaction.compact_endpoint_enabled = Boolean(res.compact_endpoint_enabled);
   compaction.compact_endpoint_path = res.compact_endpoint_path || "/responses/compact";
-  compaction.compact_endpoint_provider = res.compact_endpoint_provider || "";
   compaction.summary_enabled = Boolean(res.summary_enabled);
   compaction.summary_model = res.summary_model || "";
   compaction.summary_provider = res.summary_provider || "";
   compaction.summary_prompt = res.summary_prompt || "";
-  compaction.summary_max_chars = res.summary_max_chars ?? 2000;
   compaction.pack_enabled = Boolean(res.pack_enabled);
-  compaction.pack_item_max_chars = res.pack_item_max_chars ?? 400;
-  compaction.pack_total_max_chars = res.pack_total_max_chars ?? 8000;
   compaction.cache_ttl_hours = res.cache_ttl_hours ?? 24;
-  compaction.summary_timeout_ms = res.summary_timeout_ms ?? 15000;
-  compaction.compact_timeout_ms = res.compact_timeout_ms ?? 15000;
-  compaction.max_rounds = res.max_rounds ?? 16;
+  compaction.timeout_ms = res.timeout_ms ?? 15000;
+  compaction.max_requests = res.max_requests ?? 0;
 }
 
 async function loadMarkers(): Promise<void> {
@@ -348,23 +336,19 @@ async function saveCompaction(): Promise<void> {
       method: "PUT",
       body: {
         max_items: Number(compaction.max_items),
-        keep_recent_items: Number(compaction.keep_recent_items),
+        target_ratio: Number(compaction.target_ratio),
+        max_ratio: compaction.max_ratio === "" ? null : Number(compaction.max_ratio),
         native_trigger_enabled: compaction.native_trigger_enabled,
         compact_endpoint_enabled: compaction.compact_endpoint_enabled,
         compact_endpoint_path: compaction.compact_endpoint_path.trim(),
-        compact_endpoint_provider: compaction.compact_endpoint_provider.trim(),
         summary_enabled: compaction.summary_enabled,
         summary_model: compaction.summary_model.trim(),
         summary_provider: compaction.summary_provider.trim(),
         summary_prompt: compaction.summary_prompt,
-        summary_max_chars: Number(compaction.summary_max_chars),
         pack_enabled: compaction.pack_enabled,
-        pack_item_max_chars: Number(compaction.pack_item_max_chars),
-        pack_total_max_chars: Number(compaction.pack_total_max_chars),
         cache_ttl_hours: Number(compaction.cache_ttl_hours),
-        summary_timeout_ms: Number(compaction.summary_timeout_ms),
-        compact_timeout_ms: Number(compaction.compact_timeout_ms),
-        max_rounds: Number(compaction.max_rounds),
+        timeout_ms: Number(compaction.timeout_ms),
+        max_requests: Number(compaction.max_requests),
       },
     });
     toast(t("settings.compactionSaved"), "success");
@@ -609,10 +593,19 @@ onMounted(loadAll);
               <Input id="comp-max-items" v-model.number="compaction.max_items" type="number" min="2" />
             </div>
             <div class="grid gap-2">
-              <Label for="comp-keep-recent">{{ t("settings.compactionKeepRecent") }}</Label>
-              <Input id="comp-keep-recent" v-model.number="compaction.keep_recent_items" type="number" min="0" />
+              <Label for="comp-target-ratio">{{ t("providers.targetRatio") }}</Label>
+              <Input id="comp-target-ratio" v-model.number="compaction.target_ratio" type="number" min="0" max="1" step="any" />
+            </div>
+            <div class="grid gap-2">
+              <Label for="comp-max-ratio">{{ t("providers.maxRatio") }}</Label>
+              <Input id="comp-max-ratio" v-model.number="compaction.max_ratio" type="number" min="0" max="1" step="any" :placeholder="t('providers.noThreshold')" />
+            </div>
+            <div class="grid gap-2">
+              <Label for="comp-max-requests">{{ t("providers.maxRequests") }}</Label>
+              <Input id="comp-max-requests" v-model.number="compaction.max_requests" type="number" min="0" />
             </div>
           </div>
+          <p class="text-xs text-muted-foreground">{{ t("providers.ratioHint") }}</p>
           <div class="grid gap-3">
             <div class="flex items-center gap-3">
               <Switch id="comp-native" v-model="compaction.native_trigger_enabled" />
@@ -628,12 +621,8 @@ onMounted(loadAll);
                 <Input id="comp-endpoint-path" v-model="compaction.compact_endpoint_path" />
               </div>
               <div class="grid gap-2">
-                <Label for="comp-endpoint-provider">{{ t("settings.compactionCompactProvider") }}</Label>
-                <Input id="comp-endpoint-provider" v-model="compaction.compact_endpoint_provider" />
-              </div>
-              <div class="grid gap-2">
-                <Label for="comp-compact-timeout">{{ t("settings.compactionCompactTimeout") }}</Label>
-                <Input id="comp-compact-timeout" v-model.number="compaction.compact_timeout_ms" type="number" min="100" max="600000" />
+                <Label for="comp-compact-timeout">{{ t("providers.compactionTimeout") }}</Label>
+                <Input id="comp-compact-timeout" v-model.number="compaction.timeout_ms" type="number" min="100" max="600000" />
               </div>
             </div>
             <div class="flex items-center gap-3">
@@ -654,14 +643,6 @@ onMounted(loadAll);
                 <Label for="comp-summary-prompt">{{ t("settings.compactionSummaryPrompt") }}</Label>
                 <Textarea id="comp-summary-prompt" v-model="compaction.summary_prompt" class="font-mono text-xs min-h-24" />
               </div>
-              <div class="grid gap-2">
-                <Label for="comp-summary-max-chars">{{ t("settings.compactionSummaryMaxChars") }}</Label>
-                <Input id="comp-summary-max-chars" v-model.number="compaction.summary_max_chars" type="number" min="16" />
-              </div>
-              <div class="grid gap-2">
-                <Label for="comp-summary-timeout">{{ t("settings.compactionSummaryTimeout") }}</Label>
-                <Input id="comp-summary-timeout" v-model.number="compaction.summary_timeout_ms" type="number" min="100" max="600000" />
-              </div>
             </div>
             <div class="flex items-center gap-3">
               <Switch id="comp-pack" v-model="compaction.pack_enabled" />
@@ -669,20 +650,8 @@ onMounted(loadAll);
             </div>
             <div class="grid gap-4 md:grid-cols-2">
               <div class="grid gap-2">
-                <Label for="comp-pack-item">{{ t("settings.compactionPackItemMaxChars") }}</Label>
-                <Input id="comp-pack-item" v-model.number="compaction.pack_item_max_chars" type="number" min="16" />
-              </div>
-              <div class="grid gap-2">
-                <Label for="comp-pack-total">{{ t("settings.compactionPackTotalMaxChars") }}</Label>
-                <Input id="comp-pack-total" v-model.number="compaction.pack_total_max_chars" type="number" min="64" />
-              </div>
-              <div class="grid gap-2">
                 <Label for="comp-cache-ttl">{{ t("settings.compactionCacheTtl") }}</Label>
                 <Input id="comp-cache-ttl" v-model.number="compaction.cache_ttl_hours" type="number" min="1" />
-              </div>
-              <div class="grid gap-2">
-                <Label for="comp-max-rounds">{{ t("settings.compactionMaxRounds") }}</Label>
-                <Input id="comp-max-rounds" v-model.number="compaction.max_rounds" type="number" min="1" max="64" />
               </div>
             </div>
           </div>

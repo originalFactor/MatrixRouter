@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   compactionFromJson,
   serializeCompaction,
+  validateCompaction,
+  validateUrlValue,
   createJsonField,
   headersCodec,
   keyValueRowErrors,
@@ -60,6 +62,25 @@ describe("timeouts / retry round-trip", () => {
     expect(retryCodec.validate?.(retryCodec.parse({ max_attempts: 21 }))).toHaveProperty(
       "max_attempts",
     );
+  });
+});
+
+describe("provider settings", () => {
+  it("requires HTTP(S) base URLs even for WebSocket connections", () => {
+    expect(validateUrlValue("https://example.com/v1")).toBeNull();
+    expect(validateUrlValue("http://localhost:8080")).toBeNull();
+    expect(validateUrlValue("ws://example.com")).toBeTruthy();
+    expect(validateUrlValue("wss://example.com")).toBeTruthy();
+  });
+
+  it("validates both ratios and allows independent rotation", () => {
+    const form = compactionFromJson({ target_ratio: 0, max_ratio: 1.01, max_requests: -1 });
+    expect(Object.keys(validateCompaction(form)).sort()).toEqual(["max_ratio", "max_requests", "target_ratio"]);
+    form.target_ratio = "0.5";
+    form.max_ratio = "1";
+    form.max_requests = "0";
+    expect(validateCompaction(form)).toEqual({});
+    expect(serializeCompaction(form)).toEqual({ target_ratio: 0.5, max_ratio: 1, max_requests: 0 });
   });
 });
 
@@ -180,8 +201,8 @@ describe("task_config round-trip", () => {
 
 describe("JsonFieldController", () => {
   it("coerces numeric values coming from type=number inputs", () => {
-    const compaction = compactionFromJson({ native_trigger_enabled: false, max_rounds: 6 });
-    expect(serializeCompaction(compaction)).toEqual({ native_trigger_enabled: false, max_rounds: 6 });
+    const compaction = compactionFromJson({ native_trigger_enabled: false, max_requests: 0, target_ratio: 0.45, max_ratio: 0.8, timeout_ms: 5000 });
+    expect(serializeCompaction(compaction)).toEqual({ native_trigger_enabled: false, max_requests: 0, target_ratio: 0.45, max_ratio: 0.8, timeout_ms: 5000 });
     const timeouts = timeoutsCodec.parse({});
     (timeouts as unknown as { connect_ms: number }).connect_ms = 5000;
     expect(timeoutsCodec.serialize(timeouts)).toEqual({ connect_ms: 5000 });

@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { t } from "../i18n";
 import {
   COMPACTION_BOOL_KEYS,
+  COMPACTION_RATIOS,
   COMPACTION_INT_KEYS,
   COMPACTION_INT_RANGES,
   COMPACTION_STRING_KEYS,
@@ -33,14 +34,9 @@ const prefix = computed(() => props.idPrefix || "compaction");
 
 const INT_LABELS: Record<CompactionIntKey, string> = {
   max_items: "providers.compactionMaxItems",
-  keep_recent_items: "providers.compactionKeepRecent",
-  summary_max_chars: "providers.compactionSummaryMaxChars",
-  pack_item_max_chars: "providers.compactionPackItemMaxChars",
-  pack_total_max_chars: "providers.compactionPackTotalMaxChars",
   cache_ttl_hours: "providers.compactionCacheTtlHours",
-  summary_timeout_ms: "providers.compactionSummaryTimeout",
-  compact_timeout_ms: "providers.compactionCompactTimeout",
-  max_rounds: "providers.compactionMaxRounds",
+  timeout_ms: "providers.compactionTimeout",
+  max_requests: "providers.maxRequests",
 };
 
 const BOOL_LABELS: Record<CompactionBoolKey, string> = {
@@ -52,7 +48,6 @@ const BOOL_LABELS: Record<CompactionBoolKey, string> = {
 
 const STRING_LABELS: Record<CompactionStringKey, string> = {
   compact_endpoint_path: "providers.compactionEndpointPath",
-  compact_endpoint_provider: "providers.compactionEndpointProvider",
   summary_model: "providers.compactionSummaryModel",
   summary_provider: "providers.compactionSummaryProvider",
   summary_prompt: "providers.compactionSummaryPrompt",
@@ -60,7 +55,6 @@ const STRING_LABELS: Record<CompactionStringKey, string> = {
 
 const stringInputKeys: CompactionStringKey[] = [
   "compact_endpoint_path",
-  "compact_endpoint_provider",
   "summary_model",
   "summary_provider",
 ];
@@ -69,6 +63,22 @@ const stringInputKeys: CompactionStringKey[] = [
 <template>
   <div class="grid gap-4">
     <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+      <div v-for="key in COMPACTION_RATIOS" :key="key" class="grid gap-1.5">
+        <Label :for="`${prefix}-${key}`">
+          {{ t(key === "target_ratio" ? "providers.targetRatio" : "providers.maxRatio") }}
+        </Label>
+        <Input
+          :id="`${prefix}-${key}`"
+          v-model="form[key]"
+          type="number"
+          min="0"
+          max="1"
+          step="any"
+          :placeholder="t('providers.inheritPlaceholder')"
+          :aria-invalid="!!errors[key]"
+        />
+        <p v-if="errors[key]" class="text-xs text-destructive">{{ errors[key] }}</p>
+      </div>
       <div v-for="key in COMPACTION_INT_KEYS" :key="key" class="grid gap-1.5">
         <Label :for="`${prefix}-${key}`">{{ t(INT_LABELS[key]) }}</Label>
         <Input
@@ -85,6 +95,7 @@ const stringInputKeys: CompactionStringKey[] = [
       </div>
     </div>
 
+    <p class="text-xs text-muted-foreground">{{ t("providers.ratioHint") }}</p>
     <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
       <div v-for="key in COMPACTION_BOOL_KEYS" :key="key" class="grid gap-1.5">
         <Label :for="`${prefix}-${key}`">{{ t(BOOL_LABELS[key]) }}</Label>
