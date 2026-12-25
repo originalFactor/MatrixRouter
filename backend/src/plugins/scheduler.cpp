@@ -266,6 +266,29 @@ Json::Value buildTaskPayload(AppState& state, const ProviderAccount& account,
   return redacted;
 }
 
+Json::Value buildTelegramTaskPayload(const Json::Value& cfg) {
+  const Json::Value& root = taskRoot(cfg);
+  const auto& node = root["telegram"];
+  if (!node.isObject())
+    throw ApiError(400, "telegram_config_missing", "Telegram task configuration is missing");
+  for (const char* field : {"account", "bot", "command"}) {
+    if (!node[field].isString() || trim(node[field].asString()).empty())
+      throw ApiError(400, "telegram_config_invalid", std::string("Telegram ") + field + " is required");
+  }
+  if (node.isMember("buttonText") && !node["buttonText"].isString())
+    throw ApiError(400, "telegram_config_invalid", "Telegram buttonText must be a string");
+  if (node.isMember("interval") &&
+      (!node["interval"].isInt() || node["interval"].asInt() < 1))
+    throw ApiError(400, "telegram_config_invalid", "Telegram interval must be at least 1 minute");
+  Json::Value payload(Json::objectValue);
+  payload["account"] = trim(node["account"].asString());
+  payload["bot"] = trim(node["bot"].asString());
+  payload["command"] = trim(node["command"].asString());
+  if (node["buttonText"].isString() && !trim(node["buttonText"].asString()).empty())
+    payload["buttonText"] = node["buttonText"];
+  return payload;
+}
+
 void applyTaskOutcome(AppState& state, const PluginTask& task, const PluginTaskOutcome& outcome) {
   if (!outcome.ok) return;
   auto account = state.providers->getAccount(task.accountId);
@@ -373,15 +396,39 @@ std::string enqueuePluginTask(AppState& state, const std::string& accountId,
                               const std::string& type, const std::string& actorId,
                               const std::string& customIdempotencyKey,
                               const std::string& pluginId) {
-  if (type != "checkin" && type != "balance") {
-    throw ApiError(400, "invalid_argument", "Task type must be checkin or balance");
+  if (type != "checkin" && type != "balance" && type != "telegram") {
+    throw ApiError(400, "invalid_argument", "Task type must be checkin, balance, or telegram");
   }
   auto account = state.providers->getAccount(accountId);
   if (!account) throw ApiError(404, "account_not_found", "Provider account not found");
+  Json::Value cfg;
+  const bool parsedConfig = tryParseJson(account->taskConfigJson, cfg) && cfg.isObject();
+  if (type == "telegram" && !parsedConfig)
+    throw ApiError(400, "telegram_config_missing", "Telegram task configuration is missing");
+  if (!parsedConfig) cfg = Json::Value(Json::objectValue);
+  if (type == "telegram") {
+    if (!pluginId.empty() && pluginId != "telegram")
+      throw ApiError(400, "plugin_mismatch", "Telegram tasks must use the telegram plugin");
+    if (!state.plugins || !state.plugins->taskForms()["checkin"].isMember("telegram"))
+      throw ApiError(404, "telegram_plugin_unavailable",
+                     "Telegram plugin is not installed or loaded");
+    Json::Value snapshot = buildTelegramTaskPayload(cfg);
+    const std::string idem = type + ":" + accountId + ":" +
+                             (customIdempotencyKey.empty() ? newId() : customIdempotencyKey);
+    const std::string taskId = state.pluginTasks->enqueue(
+        "telegram", accountId, type, idem, dumpJson(snapshot), nowIso(),
+        state.cfg.plugins.max_task_attempts);
+    Json::Value detail(Json::objectValue);
+    detail["type"] = type;
+    detail["account_id"] = accountId;
+    detail["plugin_id"] = "telegram";
+    state.audit->record(actorId.empty() ? "system" : "admin",
+                        actorId.empty() ? "scheduler" : actorId, "plugin_task_enqueued",
+                        "plugin_task", taskId, dumpJson(detail));
+    return taskId;
+  }
   if (!state.plugins || !state.plugins->hasTaskHandler(type))
     throw ApiError(404, "plugin_task_unavailable", "No handler for this task");
-  Json::Value cfg;
-  tryParseJson(account->taskConfigJson, cfg);
   const auto& action = taskRoot(cfg)[type];
   auto targetPlugin = jsonString(action, "plugin_id");
   Json::Value snapshot(Json::objectValue);
@@ -529,6 +576,12 @@ void runPluginTaskScheduler(AppState& state) {
       outcome.retryable = true;
       outcome.error = std::string("task execution error: ") + e.what();
     }
+    if (task->taskType == "telegram") {
+      outcome.result = redactJsonForPlugin(outcome.result);
+      if (!outcome.error.empty()) {
+        outcome.error = redactUrlForPlugin(outcome.error);
+      }
+    }
     if (outcome.ok) {
       applyTaskOutcome(state, *task, outcome);
     }
@@ -549,13 +602,19 @@ void runPluginTaskScheduler(AppState& state) {
       if (!tryParseJson(account.nonsecretConfigJson, cfg) || !cfg.isObject()) continue;
     }
     const auto& root = taskRoot(cfg);
-    for (const std::string taskType : {"checkin", "balance"}) {
+    for (const std::string taskType : {"checkin", "balance", "telegram"}) {
       const auto& typeCfg = root[taskType];
-      if (!typeCfg.isObject() || !jsonBool(typeCfg, "enabled", false) ||
-          (!typeCfg["url"].isString() && !typeCfg["plugin_id"].isString())) {
+      const bool isTelegram = taskType == "telegram";
+      if (!typeCfg.isObject() ||
+          !jsonBool(typeCfg, "enabled", isTelegram) ||
+          (isTelegram
+               ? (!typeCfg["account"].isString() || !typeCfg["bot"].isString() ||
+                  !typeCfg["command"].isString())
+               : (!typeCfg["url"].isString() && !typeCfg["plugin_id"].isString()))) {
         continue;
       }
-      int intervalMinutes = static_cast<int>(jsonInt64(typeCfg, "interval_minutes", 0));
+      int intervalMinutes = static_cast<int>(jsonInt64(
+          typeCfg, isTelegram ? "interval" : "interval_minutes", 0));
       if (intervalMinutes < 1) intervalMinutes = 360;
       int64_t intervalMs = static_cast<int64_t>(intervalMinutes) * 60 * 1000;
       int64_t bucket = nowMs / intervalMs;

@@ -995,9 +995,9 @@ export const routingConfigCodec: JsonCodec<RoutingConfigForm, JsonObject> = {
 
 // ---------- Provider task_config (check-in / balance) ----------
 
-export type TaskType = "checkin" | "balance";
+export type TaskType = "checkin" | "balance" | "telegram";
 
-export type TaskForms = Partial<Record<TaskType, Record<string, {
+export type TaskForms = Partial<Record<Exclude<TaskType, "telegram">, Record<string, {
   name: string;
   fields?: Array<{
     name: string;
@@ -1032,12 +1032,26 @@ export interface TaskActionForm {
   presentEmpty: Record<string, boolean>;
 }
 
+export interface TelegramTaskForm {
+  present: boolean;
+  enabled: boolean;
+  enabledPresent: boolean;
+  account: string;
+  bot: string;
+  command: string;
+  buttonText: string;
+  interval: string;
+  unknown: JsonObject;
+  presentEmpty: Record<string, boolean>;
+}
+
 export interface TaskConfigForm {
   shape: "flat" | "sidecar";
   sidecarPresent: boolean;
   sidecarUnknown: JsonObject;
   checkin: TaskActionForm;
   balance: TaskActionForm;
+  telegram: TelegramTaskForm;
   unknown: JsonObject;
 }
 
@@ -1066,6 +1080,21 @@ export function defaultTaskActionForm(): TaskActionForm {
   };
 }
 
+export function defaultTelegramTaskForm(): TelegramTaskForm {
+  return {
+    present: false,
+    enabled: false,
+    enabledPresent: false,
+    account: "",
+    bot: "",
+    command: "",
+    buttonText: "",
+    interval: "",
+    unknown: {},
+    presentEmpty: {},
+  };
+}
+
 export function defaultTaskConfigForm(): TaskConfigForm {
   return {
     shape: "flat",
@@ -1073,6 +1102,7 @@ export function defaultTaskConfigForm(): TaskConfigForm {
     sidecarUnknown: {},
     checkin: defaultTaskActionForm(),
     balance: defaultTaskActionForm(),
+    telegram: defaultTelegramTaskForm(),
     unknown: {},
   };
 }
@@ -1224,6 +1254,73 @@ export function validateTaskAction(action: TaskActionForm): Record<string, strin
   return out;
 }
 
+function telegramTaskFromJson(value: unknown): TelegramTaskForm {
+  const form = defaultTelegramTaskForm();
+  if (!isPlainObject(value)) return form;
+  form.present = true;
+  for (const [key, raw] of Object.entries(value)) {
+    switch (key) {
+      case "enabled":
+        if (typeof raw === "boolean") {
+          form.enabled = raw;
+          form.enabledPresent = true;
+        } else {
+          form.unknown[key] = cloneJson(raw);
+        }
+        break;
+      case "account":
+      case "bot":
+      case "command":
+      case "buttonText":
+        if (typeof raw === "string") {
+          form[key] = raw;
+          if (raw === "") form.presentEmpty[key] = true;
+        } else {
+          form.unknown[key] = cloneJson(raw);
+        }
+        break;
+      case "interval": {
+        const s = numberToInput(raw);
+        if (s !== null) form.interval = s;
+        else form.unknown[key] = cloneJson(raw);
+        break;
+      }
+      default:
+        form.unknown[key] = cloneJson(raw);
+        break;
+    }
+  }
+  return form;
+}
+
+function telegramTaskToJson(form: TelegramTaskForm): JsonObject {
+  const out = cloneJson(form.unknown);
+  if (form.enabledPresent || form.enabled) out.enabled = form.enabled;
+  for (const key of ["account", "bot", "command", "buttonText"] as const) {
+    const value = form[key];
+    if (value !== "" || form.presentEmpty[key]) out[key] = value;
+  }
+  const intervalText = String(form.interval ?? "").trim();
+  if (intervalText !== "") {
+    const err = integerError(intervalText, 1);
+    if (err) throw new Error(err);
+    out.interval = Number(intervalText);
+  }
+  return out;
+}
+
+function validateTelegramTask(form: TelegramTaskForm): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (form.enabled) {
+    if (!form.account.trim()) out.account = t("providers.task.telegramAccountRequired");
+    if (!form.bot.trim()) out.bot = t("providers.task.telegramBotRequired");
+    if (!form.command.trim()) out.command = t("providers.task.telegramCommandRequired");
+  }
+  const intervalErr = integerError(form.interval, 1);
+  if (intervalErr) out.interval = intervalErr;
+  return out;
+}
+
 export function taskConfigFromJson(value: unknown): TaskConfigForm {
   const form = defaultTaskConfigForm();
   if (!isPlainObject(value)) return form;
@@ -1241,13 +1338,21 @@ export function taskConfigFromJson(value: unknown): TaskConfigForm {
     }
     for (const [key, raw] of Object.entries(value)) {
       if (key === "sidecar") continue;
-      form.unknown[key] = cloneJson(raw);
+      if (key === "telegram") {
+        if (isPlainObject(raw)) form.telegram = telegramTaskFromJson(raw);
+        else form.unknown[key] = cloneJson(raw);
+      } else {
+        form.unknown[key] = cloneJson(raw);
+      }
     }
   } else {
     form.shape = "flat";
     for (const [key, raw] of Object.entries(value)) {
       if (key === "checkin" || key === "balance") {
         if (isPlainObject(raw)) form[key] = taskActionFromJson(raw);
+        else form.unknown[key] = cloneJson(raw);
+      } else if (key === "telegram") {
+        if (isPlainObject(raw)) form.telegram = telegramTaskFromJson(raw);
         else form.unknown[key] = cloneJson(raw);
       } else {
         form.unknown[key] = cloneJson(raw);
@@ -1259,12 +1364,13 @@ export function taskConfigFromJson(value: unknown): TaskConfigForm {
 
 export function taskConfigToJson(form: TaskConfigForm): JsonObject {
   const out = cloneJson(form.unknown);
-  const actions: Partial<Record<TaskType, JsonObject>> = {};
+  const actions: Partial<Record<Exclude<TaskType, "telegram">, JsonObject>> = {};
   for (const type of ["checkin", "balance"] as const) {
     const action = form[type];
     const obj = taskActionToJson(action);
     if (action.present || Object.keys(obj).length > 0) actions[type] = obj;
   }
+  const telegram = telegramTaskToJson(form.telegram);
   if (form.shape === "sidecar") {
     const sidecar = cloneJson(form.sidecarUnknown);
     if (actions.checkin) sidecar.checkin = actions.checkin;
@@ -1274,6 +1380,7 @@ export function taskConfigToJson(form: TaskConfigForm): JsonObject {
     if (actions.checkin) out.checkin = actions.checkin;
     if (actions.balance) out.balance = actions.balance;
   }
+  if (form.telegram.present || Object.keys(telegram).length > 0) out.telegram = telegram;
   return out;
 }
 
@@ -1283,6 +1390,9 @@ export function validateTaskConfig(form: TaskConfigForm): Record<string, string>
     for (const [key, message] of Object.entries(validateTaskAction(form[type]))) {
       out[`${type}.${key}`] = message;
     }
+  }
+  for (const [key, message] of Object.entries(validateTelegramTask(form.telegram))) {
+    out[`telegram.${key}`] = message;
   }
   return out;
 }

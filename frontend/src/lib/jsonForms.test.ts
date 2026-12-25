@@ -199,6 +199,37 @@ describe("task_config round-trip", () => {
   });
 });
 
+describe("Telegram task config", () => {
+  it("round-trips Telegram task fields and validates required values", () => {
+    const saved = {
+      telegram: {
+        enabled: true,
+        account: "acct-1",
+        bot: "daily_bot",
+        command: "/checkin",
+        buttonText: "Confirm",
+        interval: 1440,
+      },
+    };
+    const form = taskConfigFromJson(saved);
+    expect(taskConfigToJson(form)).toEqual(saved);
+    form.telegram.command = "";
+    const errors = taskConfigCodec.validate?.(form) ?? {};
+    expect(errors["telegram.command"]).toBeTruthy();
+    form.telegram.command = "/checkin";
+    form.telegram.interval = "0";
+    expect(taskConfigCodec.validate?.(form)).toHaveProperty("telegram.interval");
+  });
+
+  it("preserves existing checkin config beside Telegram config", () => {
+    const saved = {
+      checkin: { plugin_id: "checkin-demo", enabled: true, interval_minutes: 60 },
+      telegram: { account: "acct-1", bot: "bot", command: "/checkin" },
+    };
+    expect(taskConfigToJson(taskConfigFromJson(saved))).toEqual(saved);
+  });
+});
+
 describe("JsonFieldController", () => {
   it("coerces numeric values coming from type=number inputs", () => {
     const compaction = compactionFromJson({ native_trigger_enabled: false, max_requests: 0, target_ratio: 0.45, max_ratio: 0.8, timeout_ms: 5000 });

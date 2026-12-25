@@ -69,6 +69,8 @@ const detail = ref<ProviderAccount | null>(null);
 const busy = ref(false);
 const markers = ref<CapabilityMarker[]>([]);
 const clearingMarker = ref("");
+const telegramAccounts = ref<Array<{ id: string; label: string }>>([]);
+const telegramStatusError = ref("");
 
 interface CapabilityMarker {
   id: string;
@@ -197,7 +199,7 @@ function resetKeyForm(): void {
   keyForm.protocols = [];
 }
 
-function keyTaskFields(type: TaskType) {
+function keyTaskFields(type: Exclude<TaskType, "telegram">) {
   const pluginId = accountForm.task_config.form[type].pluginId;
   return taskForms.value[type]?.[pluginId]?.fields || [];
 }
@@ -211,9 +213,40 @@ function keyTaskEnumOptions(field: { options?: Array<string | { value: string; l
   );
 }
 
-const KEY_TASK_TYPES: TaskType[] = ["checkin", "balance"];
+const KEY_TASK_TYPES: Array<Exclude<TaskType, "telegram">> = ["checkin", "balance"];
 
 const taskForms = ref<TaskForms>({});
+
+async function loadTelegramStatus(): Promise<void> {
+  telegramAccounts.value = [];
+  telegramStatusError.value = "";
+  try {
+    const res = await api<unknown>("/p-telegram/api/status");
+    if (res && typeof res === "object" && !Array.isArray(res) &&
+        (res as Record<string, unknown>).ok === false) {
+      telegramStatusError.value = t("providers.task.telegramUnavailable");
+      return;
+    }
+    const values = Array.isArray(res)
+      ? res
+      : res && typeof res === "object" && Array.isArray((res as Record<string, unknown>).accounts)
+        ? (res as Record<string, unknown>).accounts as unknown[]
+        : [];
+    telegramAccounts.value = values.flatMap((value) => {
+      if (typeof value === "string" && value.trim()) return [{ id: value, label: value }];
+      if (!value || typeof value !== "object") return [];
+      const item = value as Record<string, unknown>;
+      const id = typeof item.id === "string" ? item.id : typeof item.account === "string" ? item.account : "";
+      if (!id) return [];
+      const label = typeof item.name === "string" ? item.name : typeof item.username === "string" ? item.username : id;
+      return [{ id, label }];
+    });
+  } catch (e: any) {
+    telegramStatusError.value = e?.code === "plugin_api_denied"
+      ? t("providers.task.telegramPluginApiDenied")
+      : t("providers.task.telegramUnavailable");
+  }
+}
 
 async function load(): Promise<void> {
   try {
@@ -231,6 +264,7 @@ async function load(): Promise<void> {
   } catch (e: any) {
     toast(e.message, "error");
   }
+  await loadTelegramStatus();
 }
 
 async function clearMarker(id: string): Promise<void> {
@@ -734,6 +768,8 @@ onMounted(async () => {
                 :plugins="taskForms"
                 :saved="accountForm.id && detail?.id === accountForm.id ? detail.task_config : undefined"
                 :busy="busy || accountForm.id !== selectedId"
+                :telegram-accounts="telegramAccounts"
+                :telegram-status-error="telegramStatusError"
                 @enqueue="enqueueTask"
                 id-prefix="acct-task"
               />
