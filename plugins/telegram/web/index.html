@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Telegram 签到</title>
+  <style>
+    body{font:14px system-ui,sans-serif;margin:2rem;max-width:52rem}section{border:1px solid #ddd;border-radius:8px;padding:1rem;margin:1rem 0}label{display:block;margin:.5rem 0}input{padding:.4rem;min-width:16rem}button{padding:.45rem .8rem;margin:.25rem .25rem .25rem 0}#result{white-space:pre-wrap;background:#f7f7f7;padding:.75rem;min-height:2rem}
+  </style>
+</head>
+<body>
+  <h1>Telegram 签到</h1>
+  <p>session、auth key、验证码和密码只在受保护的插件调用中处理，此页面不会显示或保存它们。</p>
+  <section>
+    <h2>账号</h2>
+    <button id="refresh">刷新账号列表</button>
+    <select id="account"><option value="">选择账号</option></select>
+    <label>新账号标识 <input id="newAccount" autocomplete="off" placeholder="例如 work"></label>
+    <label>手机号 <input id="phone" autocomplete="off" placeholder="+123456789"></label>
+    <button data-action="loginStart">发送验证码</button>
+    <label>验证码 <input id="code" inputmode="numeric" autocomplete="one-time-code"></label>
+    <button data-action="loginCode">提交验证码</button>
+    <label>二步验证密码 <input id="password" type="password" autocomplete="new-password"></label>
+    <button data-action="loginPassword">提交二步验证密码</button>
+    <button data-action="status">查询状态</button>
+    <button data-action="logout">退出登录</button>
+  </section>
+  <section>
+    <h2>手动签到</h2>
+    <label>Bot 或会话 <input id="bot" autocomplete="off" placeholder="@example_bot"></label>
+    <label>签到命令 <input id="command" autocomplete="off" value="/checkin"></label>
+    <label>Inline button 文本（可选） <input id="buttonText" autocomplete="off"></label>
+    <button data-action="checkin">执行签到</button>
+  </section>
+  <h2>结果</h2><div id="result" role="status"></div>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const chosenAccount = () => $('account').value || $('newAccount').value.trim();
+    const show = (value) => { $('result').textContent = JSON.stringify(value, null, 2); };
+    async function call(action) {
+      const account = chosenAccount();
+      const args = { account };
+      if (action === 'loginStart') args.phone = $('phone').value.trim();
+      if (action === 'loginCode') args.code = $('code').value.trim();
+      if (action === 'loginPassword') args.password = $('password').value;
+      if (action === 'checkin') {
+        args.bot = $('bot').value.trim();
+        args.command = $('command').value.trim();
+        if ($('buttonText').value) args.buttonText = $('buttonText').value;
+      }
+      try {
+        const response = await fetch('/p-telegram/api/action', { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({ action, args }) });
+        const value = await response.json();
+        show(value);
+        if (action === 'loginStart' || action === 'loginCode' || action === 'loginPassword' || action === 'logout') refresh();
+      } catch (error) { show({ ok:false, code:'REQUEST_FAILED', message:'无法调用 Telegram 插件' }); }
+      if (action === 'loginPassword') $('password').value = '';
+    }
+    async function refresh() {
+      try {
+        const response = await fetch('/p-telegram/api/accounts', { cache:'no-store' });
+        const value = await response.json();
+        const select = $('account');
+        const old = select.value;
+        select.innerHTML = '<option value="">选择账号</option>';
+        for (const item of value.accounts || []) {
+          const option = document.createElement('option');
+          option.value = item.account;
+          option.textContent = `${item.account} (${item.state})`;
+          select.appendChild(option);
+        }
+        select.value = old;
+      } catch { show({ ok:false, code:'REQUEST_FAILED', message:'无法读取账号列表' }); }
+    }
+    $('refresh').addEventListener('click', refresh);
+    document.querySelectorAll('[data-action]').forEach((button) => button.addEventListener('click', () => call(button.dataset.action)));
+    refresh();
+  </script>
+</body>
+</html>

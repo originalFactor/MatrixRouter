@@ -1,0 +1,45 @@
+{
+  "id": "telegram",
+  "name": "Telegram 签到",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "type": "quickjs",
+  "capabilities": [
+    "persistent_kv",
+    "timers",
+    "outbound_fetch",
+    "route_register",
+    "plugin_api",
+    "log",
+    "config_schema",
+    "frontend_assets"
+  ],
+  "frontend": {
+    "assetsDir": "web",
+    "navLabel": "Telegram",
+    "navKey": "telegram"
+  },
+  "config_schema": {
+    "type": "object",
+    "required": ["api_id", "api_hash"],
+    "properties": {
+      "api_id": { "type": "integer", "minimum": 1 },
+      "api_hash": { "type": "string", "minLength": 8 },
+      "proxy": {
+        "type": "object",
+        "properties": {
+          "type": { "type": "string", "enum": ["socks5", "mtproxy"] },
+          "host": { "type": "string" },
+          "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "username": { "type": "string" },
+          "password": { "type": "string" },
+          "secret": { "type": "string" }
+        }
+      },
+      "connect_timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 120000, "default": 30000 },
+      "response_timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 120000, "default": 30000 }
+    }
+  },
+  "priority": 100,
+  "fail_policy": "fail_closed"
+}

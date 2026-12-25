@@ -1,0 +1,17 @@
+{
+  "name": "matrixrouter-telegram-plugin",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "description": "MatrixRouter QuickJS Telegram MTProto plugin",
+  "dependencies": {
+    "teleproto": "1.237.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/telegram.test.mjs"
+  }
+}
