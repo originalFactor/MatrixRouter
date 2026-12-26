@@ -398,8 +398,6 @@ const messages: Record<string, string> = {
   "plugins.subtitle": "Native (ABI v1) and QuickJS plugins share one extension interface, capability grants and per-hook timeouts. Capability grants are not a security sandbox; QuickJS plugins can be reloaded/unloaded at runtime.",
   "plugins.plugin": "Plugin",
   "plugins.failPolicy": "Fail policy",
-  "plugins.requestedCaps": "Requested capabilities",
-  "plugins.grantedCaps": "Granted capabilities",
   "plugins.hookCalls": "Hook calls",
   "plugins.errors": "Errors",
   "plugins.slow": "Slow",

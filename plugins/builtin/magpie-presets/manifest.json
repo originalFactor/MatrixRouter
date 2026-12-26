@@ -4,7 +4,8 @@
   "version": "1.0.0",
   "entry": "index.js",
   "type": "quickjs",
-  "capabilities": ["outbound_fetch", "provider_context", "secrets", "log"],
+  "capabilities": ["outbound_fetch", "provider_context", "secrets", "plugin_api", "log"],
+  "dependencies": { "telegram": ">=1.0.0" },
   "task_forms": {
     "checkin": [
       {
@@ -14,10 +15,24 @@
         "required": true,
         "options": [
           { "value": "newapi", "label": "NewAPI" },
+          { "value": "agentrouter-account", "label": "AgentRouter" },
+          { "value": "anyrouter", "label": "AnyRouter" },
+          { "value": "apifuli", "label": "AI福利站" },
+          { "value": "apikey-casa", "label": "apikey.casa" },
+          { "value": "chatflowsai", "label": "ChatflowsAI" },
+          { "value": "jarvis", "label": "Jarvis" },
+          { "value": "omniai", "label": "OmniAI" },
+          { "value": "openminds", "label": "OpenMinds" },
+          { "value": "xingchi", "label": "星池" },
+          { "value": "zenshi", "label": "Zenshi" },
+          { "value": "12zx", "label": "12ZX" },
+          { "value": "iosai", "label": "iOSAI（需 Telegram）" },
+          { "value": "keyruo", "label": "Keyruo（需 Telegram）" },
           { "value": "generic", "label": "通用 HTTP" }
         ]
       },
-      { "name": "token", "label": "本 API key 的签到凭据" }
+      { "name": "token", "label": "本 API key 的签到凭据" },
+      { "name": "telegram_account", "label": "Telegram 账号" }
     ],
     "balance": [
       {

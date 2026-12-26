@@ -4,7 +4,7 @@ import { performance } from "node:perf_hooks";
 
 const requiredPackage = new URL("./node_modules/teleproto/package.json", import.meta.url);
 if (!existsSync(requiredPackage)) {
-  throw new Error("Teleproto is not installed. Run npm ci in plugins/telegram before building.");
+  throw new Error("Teleproto is not installed. Run npm ci in plugins/builtin/telegram before building.");
 }
 
 const started = performance.now();

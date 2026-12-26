@@ -1975,9 +1975,7 @@ JSValue makeSocketObject(JSContext* ctx, const std::shared_ptr<JsSocketState>& s
 
 JSValue jsNetConnectFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
-  if (!impl || !impl->services.granted.outboundFetch) {
-    return throwCodedError(ctx, "capability_denied", "capability 'outbound_fetch' not granted");
-  }
+  if (!impl) return JS_UNDEFINED;
   if (argc < 1 || !JS_IsObject(argv[0])) {
     return throwCodedError(ctx, "invalid_argument", "net.connect requires an options object");
   }
@@ -2174,9 +2172,6 @@ void pumpSocketEvents(PluginJsRuntime::Impl* impl) {
 JSValue jsLogFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.log) {
-    return throwCodedError(ctx, "capability_denied", "capability 'log' not granted");
-  }
   std::string msg;
   for (int i = 0; i < argc; ++i) {
     if (i > 0) msg += " ";
@@ -2189,9 +2184,6 @@ JSValue jsLogFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int 
 JSValue jsMetricFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.metrics) {
-    return throwCodedError(ctx, "capability_denied", "capability 'metrics' not granted");
-  }
   std::string name = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
   double value = argc > 1 ? jsNumber(ctx, argv[1]) : 1.0;
   if (impl->services.log) {
@@ -2583,9 +2575,6 @@ void resumeFetch(PluginJsRuntime::Impl* impl, std::shared_ptr<JsFetchState> fs,
 JSValue jsSetTimerFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int mode) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.timers) {
-    return throwCodedError(ctx, "capability_denied", "capability 'timers' not granted");
-  }
   if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
     return throwCodedError(ctx, "invalid_argument", "callback must be a function");
   }
@@ -2622,9 +2611,6 @@ JSValue jsClearTimerFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
 JSValue jsCronFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.timers) {
-    return throwCodedError(ctx, "capability_denied", "capability 'timers' not granted");
-  }
   if (argc < 2 || !JS_IsFunction(ctx, argv[1])) {
     return throwCodedError(ctx, "invalid_argument", "cron(expr, callback) requires a callback");
   }
@@ -2658,9 +2644,6 @@ JSValue jsRegisterRouteFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
   if (!impl->loading) {
     return throwCodedError(ctx, "lifecycle_error",
                            "registerRoute can only be called during module load");
-  }
-  if (!impl->services.granted.routeRegister) {
-    return throwCodedError(ctx, "capability_denied", "capability 'route_register' not granted");
   }
   // registerRoute(method, path, handler) or
   // registerRoute(method, path, {auth, rateLimitPerMinute, maxBodyBytes}, handler)
@@ -2717,9 +2700,6 @@ JSValue jsRegisterFrontendFn(JSContext* ctx, JSValueConst, int argc, JSValueCons
     return throwCodedError(ctx, "lifecycle_error",
                            "registerFrontend can only be called during module load");
   }
-  if (!impl->services.granted.frontendAssets) {
-    return throwCodedError(ctx, "capability_denied", "capability 'frontend_assets' not granted");
-  }
   Json::Value entry = argc > 0 ? jsToJson(ctx, argv[0]) : Json::Value(Json::objectValue);
   if (!impl->lifecycle["frontends"].isArray())
     impl->lifecycle["frontends"] = Json::Value(Json::arrayValue);
@@ -2733,9 +2713,6 @@ JSValue jsDefineProviderFn(JSContext* ctx, JSValueConst, int argc, JSValueConst*
   if (!impl->loading) {
     return throwCodedError(ctx, "lifecycle_error",
                            "defineProvider can only be called during module load");
-  }
-  if (!impl->services.granted.providerRegister && !impl->services.granted.providerCustomProtocol) {
-    return throwCodedError(ctx, "capability_denied", "capability 'provider_register' not granted");
   }
   if (argc < 1 || !JS_IsObject(argv[0])) {
     return throwCodedError(ctx, "invalid_argument", "defineProvider(definition) requires object");
@@ -2809,9 +2786,6 @@ JSValue jsDefineProviderFn(JSContext* ctx, JSValueConst, int argc, JSValueConst*
 JSValue jsReqKvGet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.requestKv) {
-    return throwCodedError(ctx, "capability_denied", "capability 'request_kv' not granted");
-  }
   if (!impl->activeState) return JS_NULL;
   std::string key = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
   std::string value;
@@ -2832,9 +2806,6 @@ JSValue jsReqKvGet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 JSValue jsReqKvSet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.requestKv) {
-    return throwCodedError(ctx, "capability_denied", "capability 'request_kv' not granted");
-  }
   if (!impl->activeState) {
     return throwCodedError(ctx, "lifecycle_error", "requestKv requires an active request");
   }
@@ -2868,9 +2839,6 @@ JSValue jsReqKvSet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 JSValue jsReqKvDelete(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.requestKv) {
-    return throwCodedError(ctx, "capability_denied", "capability 'request_kv' not granted");
-  }
   if (!impl->activeState) return JS_UNDEFINED;
   std::string key = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
   {
@@ -2883,9 +2851,6 @@ JSValue jsReqKvDelete(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv
 JSValue jsKvGet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.persistentKv) {
-    return throwCodedError(ctx, "capability_denied", "capability 'persistent_kv' not granted");
-  }
   auto kv = impl->services.kv.lock();
   if (!kv) return JS_NULL;
   std::string key = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
@@ -2901,9 +2866,6 @@ JSValue jsKvGet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 JSValue jsKvSet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.persistentKv) {
-    return throwCodedError(ctx, "capability_denied", "capability 'persistent_kv' not granted");
-  }
   auto kv = impl->services.kv.lock();
   if (!kv) return JS_UNDEFINED;
   std::string key = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
@@ -2924,9 +2886,6 @@ JSValue jsKvSet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 JSValue jsKvDelete(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.persistentKv) {
-    return throwCodedError(ctx, "capability_denied", "capability 'persistent_kv' not granted");
-  }
   auto kv = impl->services.kv.lock();
   if (!kv) return JS_UNDEFINED;
   std::string key = argc > 0 ? jsToStd(ctx, argv[0]) : std::string();
@@ -2937,9 +2896,6 @@ JSValue jsKvDelete(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 JSValue jsKvList(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.persistentKv) {
-    return throwCodedError(ctx, "capability_denied", "capability 'persistent_kv' not granted");
-  }
   JSValue arr = JS_NewArray(ctx);
   auto kv = impl->services.kv.lock();
   if (!kv) return arr;
@@ -2966,7 +2922,7 @@ Json::Value currentCtxJson(PluginJsRuntime::Impl* impl) {
     ctxJson["protocol"] = m.protocol;
     ctxJson["stream"] = m.stream;
     if (!m.sessionId.empty()) ctxJson["sessionId"] = m.sessionId;
-    if (impl->services.granted.userContext && !m.userId.empty()) ctxJson["userId"] = m.userId;
+    if (!m.userId.empty()) ctxJson["userId"] = m.userId;
   }
   return ctxJson;
 }
@@ -2981,9 +2937,6 @@ JSValue jsCtxSnapshotFn(JSContext* ctx, JSValueConst, int, JSValueConst*) {
 JSValue jsHostCall(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
-  if (!impl->services.granted.userContext && !impl->services.granted.providerContext) {
-    return throwCodedError(ctx, "capability_denied", "capability not granted");
-  }
   Json::Value args(Json::arrayValue);
   for (int i = 0; i < argc; ++i) args.append(jsToJson(ctx, argv[i]));
   Json::Value res = Json::Value(Json::nullValue);
@@ -2996,9 +2949,7 @@ JSValue jsHostCall(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, i
 
 JSValue jsPluginCall(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
-  if (!impl || !impl->services.granted.pluginApi) {
-    return throwCodedError(ctx, "capability_denied", "plugin_api capability not granted");
-  }
+  if (!impl) return JS_UNDEFINED;
   if (argc < 2 || !JS_IsString(argv[0]) || !JS_IsString(argv[1])) {
     return throwCodedError(ctx, "invalid_argument", "plugin.call requires plugin id and method");
   }
@@ -4312,23 +4263,20 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
   Json::Value ctxJson(Json::objectValue);
   ctxJson["requestId"] = hostCtx.requestId;
   ctxJson["attemptNo"] = static_cast<int>(hostCtx.attemptNo);
-  ctxJson["userId"] = (impl_->services.granted.userContext && !hostCtx.userId.empty())
-                          ? Json::Value(hostCtx.userId)
-                          : Json::Value(Json::nullValue);
+  ctxJson["userId"] = !hostCtx.userId.empty() ? Json::Value(hostCtx.userId)
+                                                : Json::Value(Json::nullValue);
   ctxJson["model"] = hostCtx.model;
   ctxJson["protocol"] = hostCtx.protocol;
   ctxJson["stream"] = hostCtx.stream;
   if (!hostCtx.sessionId.empty()) ctxJson["sessionId"] = hostCtx.sessionId;
-  if (impl_->services.granted.providerContext) {
-    Json::Value prov(Json::objectValue);
-    if (!hostCtx.accountId.empty()) prov["accountId"] = hostCtx.accountId;
-    if (!hostCtx.templateId.empty()) prov["templateId"] = hostCtx.templateId;
-    if (!hostCtx.providerProtocol.empty()) prov["protocol"] = hostCtx.providerProtocol;
-    if (!hostCtx.providerModel.empty()) prov["model"] = hostCtx.providerModel;
-    if (!hostCtx.endpoint.empty()) prov["endpoint"] = redactUrlForPlugin(hostCtx.endpoint);
-    if (!hostCtx.baseUrl.empty()) prov["baseUrl"] = redactUrlForPlugin(hostCtx.baseUrl);
-    if (!prov.empty()) ctxJson["provider"] = prov;
-  }
+  Json::Value prov(Json::objectValue);
+  if (!hostCtx.accountId.empty()) prov["accountId"] = hostCtx.accountId;
+  if (!hostCtx.templateId.empty()) prov["templateId"] = hostCtx.templateId;
+  if (!hostCtx.providerProtocol.empty()) prov["protocol"] = hostCtx.providerProtocol;
+  if (!hostCtx.providerModel.empty()) prov["model"] = hostCtx.providerModel;
+  if (!hostCtx.endpoint.empty()) prov["endpoint"] = redactUrlForPlugin(hostCtx.endpoint);
+  if (!hostCtx.baseUrl.empty()) prov["baseUrl"] = redactUrlForPlugin(hostCtx.baseUrl);
+  if (!prov.empty()) ctxJson["provider"] = prov;
   ctxJson = redactJsonForPlugin(ctxJson);
   JS_SetPropertyStr(ctx, arg, "ctx", jsonToJs(ctx, ctxJson));
 
@@ -4367,9 +4315,7 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
     out.failureMessage = errMsg;
     return out;
   }
-  // Translate only the decision fields meaningful for this phase and granted
-  // capability: an observation-only plugin must not rewrite chunks, and a
-  // header-modifying plugin must not abort requests.
+  // Translate only the decision fields meaningful for the current phase.
   {
     bool isIngress = phase == ExtensionPhase::IngressRequest;
     bool isSelect = phase == ExtensionPhase::ProviderSelected;
@@ -4381,12 +4327,7 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
       return out; // Log/ResponseComplete: no decision surface
     }
     if (outJson.isObject()) {
-    bool mayAbort =
-        isIngress ? impl_->services.granted.middlewareIngress
-                  : isSelect ? impl_->services.granted.middlewareProviderSelected
-                             : isUpstream ? impl_->services.granted.middlewareUpstreamRequest
-                                          : impl_->services.granted.middlewareResponseChunk;
-    if (mayAbort && outJson.isMember("abort") && outJson["abort"].isBool() &&
+    if (outJson.isMember("abort") && outJson["abort"].isBool() &&
         outJson["abort"].asBool()) {
       out.decision.abort = true;
       out.decision.errorCode = outJson.isMember("errorCode") && outJson["errorCode"].isString()
@@ -4397,8 +4338,7 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
               ? outJson["errorMessage"].asString()
               : "Request rejected by plugin";
     }
-    if (isIngress && impl_->services.granted.requestHeaderModify &&
-        outJson.isMember("headers") && outJson["headers"].isObject()) {
+    if (isIngress && outJson.isMember("headers") && outJson["headers"].isObject()) {
       for (const auto& name : outJson["headers"].getMemberNames()) {
         PluginHeaderOp op;
         op.name = name;
@@ -4415,14 +4355,12 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
     if (isSelect && outJson.isMember("selectedIndex") && outJson["selectedIndex"].isNumeric()) {
       out.decision.selectedCandidate = outJson["selectedIndex"].asUInt();
     }
-    if (isChunk && impl_->services.granted.middlewareResponseChunk &&
-        outJson.isMember("drop") && outJson["drop"].isBool()) {
+    if (isChunk && outJson.isMember("drop") && outJson["drop"].isBool()) {
       ChunkPatch cp;
       cp.drop = outJson["drop"].asBool();
       out.decision.chunkPatch = cp;
     }
-    if (isChunk && impl_->services.granted.middlewareResponseChunk &&
-        outJson.isMember("delta") && outJson["delta"].isString()) {
+    if (isChunk && outJson.isMember("delta") && outJson["delta"].isString()) {
       if (!out.decision.chunkPatch) out.decision.chunkPatch = ChunkPatch();
       out.decision.chunkPatch->delta = outJson["delta"].asString();
     }
@@ -4445,8 +4383,7 @@ ExtensionInvokeResult PluginJsRuntime::invokePhase(ExtensionPhase phase,
         out.decision.upstreamPatch->body = p["body"].asString();
       }
     }
-    if ((isUpstream || isIngress) && impl_->services.granted.middlewareUpstreamRequest &&
-        outJson.isMember("shortCircuit") && outJson["shortCircuit"].isObject()) {
+    if ((isUpstream || isIngress) && outJson.isMember("shortCircuit") && outJson["shortCircuit"].isObject()) {
       const Json::Value& sc = outJson["shortCircuit"];
         int status = sc.isMember("status") && sc["status"].isInt() ? sc["status"].asInt() : 200;
         if (status < 100 || status > 599) {

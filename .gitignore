@@ -4,6 +4,9 @@
 /cmake-build-*/
 /vcpkg_installed/
 
+# Plugin packaging artifacts
+*-upload.dll
+
 # Frontend build and dependencies
 /frontend/node_modules/
 /frontend/dist/

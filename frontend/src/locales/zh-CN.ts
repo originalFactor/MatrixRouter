@@ -396,8 +396,6 @@ const messages: Record<string, string> = {
   "plugins.subtitle": "原生（ABI v1）与 QuickJS 插件共用统一扩展接口、能力授权与按钩子设置的超时。能力授权并非安全沙箱；QuickJS 插件支持运行时重载/卸载。",
   "plugins.plugin": "插件",
   "plugins.failPolicy": "失败策略",
-  "plugins.requestedCaps": "请求的能力",
-  "plugins.grantedCaps": "已授予的能力",
   "plugins.hookCalls": "钩子调用",
   "plugins.errors": "错误数",
   "plugins.slow": "慢调用",

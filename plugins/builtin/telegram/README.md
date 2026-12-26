@@ -58,7 +58,7 @@ session 使用插件 KV 键 `telegram.session.v1.<account>`，账号元数据使
 
 ## 构建与离线测试
 
-在本目录安装锁定依赖并构建。
+在 `plugins/builtin/telegram` 目录安装锁定依赖并构建。
 
 ```powershell
 npm ci

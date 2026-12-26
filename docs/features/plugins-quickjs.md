@@ -6,7 +6,7 @@ QuickJS（quickjs-ng）作为插件运行时内嵌在网关进程中，与原生
 
 ## 1. 包格式与加载
 
-- 插件以**目录**或 `.zip` 归档分发，`plugins.allow[]` 的 `path` 指向目录/zip（`.dll/.so/.dylib` 视为原生）。
+- 插件以**目录**或 `.zip` 归档分发，`plugins.allow[]` 的 `path` 指向目录/zip（`.dll/.so/.dylib` 视为原生）。仓库中的 `plugins/builtin/` 会在插件启用时自动加载，显式配置该目录或其直接子包时由显式配置接管。
 - `manifest.json`：
 
 ```json
@@ -20,12 +20,14 @@ QuickJS（quickjs-ng）作为插件运行时内嵌在网关进程中，与原生
   "net_allowlist": ["api.example.com", ".example.org"],
   "frontend": { "assetsDir": "web", "navLabel": "签到", "navKey": "checkin" },
   "config_schema": { "type": "object", "properties": { "interval_minutes": { "type": "integer", "default": 1440 } } },
+  "dependencies": { "telegram": ">=1.0.0" },
   "priority": 100,
   "fail_policy": "fail_open"
 }
 ```
 
 - 校验：`id` 匹配 `[a-z0-9][a-z0-9._-]{1,63}`，`entry` 必须位于包内（拒绝 `..`、绝对路径和符号链接），`allow[].sha256` 可选校验整包摘要，`config_schema` 校验最终配置。
+- `dependencies` 可写成 `{ "plugin-id": ">=1.0.0" }`，也支持字符串数组或 `{ "id": "plugin-id", "version": "^1.0.0" }` 数组项。依赖插件必须已成功加载且版本满足约束，否则当前插件跳过加载并记录 `plugin_dependency_unsatisfied`。支持精确版本、`>=`、`<=`、`>`、`<`、`^`、`~` 和空约束。
 - `.zip` 归档：条目上限 4096、总解压大小上限 64MiB、逐条校验 CRC32 与解压尺寸、拒绝重复条目与不安全路径。
 - 模块求值若返回被拒绝/未决 Promise（顶层 `throw`/`await`），加载失败并记录错误。
 - 每个插件独立 `JSRuntime` + `JSContext`：`JS_SetMemoryLimit`（`plugins.js_memory_mb`，默认 64）、`JS_SetMaxStackSize`、`JS_SetInterruptHandler`（超过 `plugins.js_timeout_ms` 即中止）。仅提供宿主模块 `"matrixrouter"` 与包内相对 `.js/.mjs` 模块，不加载 `std/`、`os/`，不允许外部网络 import。

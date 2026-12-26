@@ -52,53 +52,6 @@ inline bool isValidHostPattern(const std::string& hostLower, bool allowWildcard)
   return true;
 }
 
-// Parses granted_capabilities into legacy ABI v1 bits + extended v2 bits.
-void parseCapabilities(const Json::Value& v, uint32_t& legacyMask, uint32_t& v2Mask) {
-  legacyMask = 0;
-  v2Mask = 0;
-  if (v.isUInt()) {
-    legacyMask = v.asUInt();
-    v2Mask = legacyMask;
-    return;
-  }
-  if (v.isInt()) {
-    legacyMask = static_cast<uint32_t>(v.asInt());
-    v2Mask = legacyMask;
-    return;
-  }
-  if (!v.isArray()) return;
-  ExtensionCapabilitySet set;
-  for (const auto& item : v) {
-    if (!item.isString()) continue;
-    std::string s = toLower(item.asString());
-    if (s == "log") set.log = true;
-    else if (s == "metrics") set.metrics = true;
-    else if (s == "request_kv" || s == "kv") set.requestKv = true;
-    else if (s == "candidate_select") set.candidateSelect = true;
-    else if (s == "request_header_modify" || s == "header_modify") set.requestHeaderModify = true;
-    else if (s == "response_observe" || s == "observe") set.responseObserve = true;
-    else if (s == "middleware_ingress") set.middlewareIngress = true;
-    else if (s == "middleware_provider_selected") set.middlewareProviderSelected = true;
-    else if (s == "middleware_upstream_request") set.middlewareUpstreamRequest = true;
-    else if (s == "middleware_response_chunk") set.middlewareResponseChunk = true;
-    else if (s == "middleware_response_complete") set.middlewareResponseComplete = true;
-    else if (s == "route_register") set.routeRegister = true;
-    else if (s == "frontend_assets") set.frontendAssets = true;
-    else if (s == "provider_register") set.providerRegister = true;
-    else if (s == "provider_custom_protocol") set.providerCustomProtocol = true;
-    else if (s == "outbound_fetch") set.outboundFetch = true;
-    else if (s == "persistent_kv") set.persistentKv = true;
-    else if (s == "timers") set.timers = true;
-    else if (s == "config_schema") set.configSchema = true;
-    else if (s == "secrets") set.secrets = true;
-    else if (s == "provider_context") set.providerContext = true;
-    else if (s == "user_context") set.userContext = true;
-    else throw ConfigError("unknown plugin capability: " + item.asString());
-  }
-  legacyMask = set.legacyMask();
-  v2Mask = set.v2Mask();
-}
-
 void warnUnknownKeys(const Json::Value& j, const std::vector<const char*>& allowed,
                      const std::string& prefix, std::vector<std::string>& out) {
   if (!j.isObject()) return;
@@ -284,13 +237,6 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
         }
       }
     }
-    parseCapabilities(item["granted_capabilities"], e.granted_capabilities,
-                      e.granted_capabilities_v2);
-    // Plugin entries are trusted process extensions. Keep the legacy fields
-    // readable for old configuration files, but capability grants no longer
-    // restrict plugin behavior.
-    e.granted_capabilities = UINT32_MAX;
-    e.granted_capabilities_v2 = UINT32_MAX;
     if (item.isMember("config")) {
       e.config_json = item["config"].isString() ? item["config"].asString()
                                                 : dumpJson(item["config"]);
@@ -421,7 +367,7 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
     // widening to the plugin net_allowlist.
     {
       static const char* kAllowedKeys[] = {
-          "id", "path", "factory_id", "sha256", "granted_capabilities", "config",
+          "id", "path", "factory_id", "sha256", "config",
           "fail_policy", "priority", "kind", "net_allowlist", "allow_private",
           "secrets", "secret_env_prefix"};
       for (const auto& name : item.getMemberNames()) {
@@ -658,8 +604,8 @@ Config Config::load(const std::string& path) {
     for (const auto& item : root["plugins"]["allow"]) {
       if (!item.isObject()) continue;
       warnUnknownKeys(item,
-                      {"id", "path", "factory_id", "sha256", "granted_capabilities", "config",
-                       "fail_policy", "priority", "kind", "net_allowlist", "allow_private",
+                      {"id", "path", "factory_id", "sha256", "config", "granted_capabilities",
+                       "granted_capabilities_v2", "fail_policy", "priority", "kind", "net_allowlist", "allow_private",
                        "secrets", "secret_env_prefix"},
                       "plugins.allow[].", cfg.unknown_keys);
     }

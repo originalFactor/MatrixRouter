@@ -1582,6 +1582,20 @@ void testQuickJsPlugins() {
     CHECK(loadPluginPackage(dir, pkg, code, msg));
     CHECK_EQ(pkg.id, std::string("badcap"));
     CHECK(pkg.requestedCapabilities.outboundFetch);
+    std::string depDir = base + "/deps";
+    writePluginDir(depDir,
+                   R"({"id":"deps","version":"1.2.3","entry":"index.js","type":"quickjs","dependencies":{"telegram":">=1.0.0","core":"^2.0.0"}})",
+                   "export default {}");
+    CHECK(loadPluginPackage(depDir, pkg, code, msg));
+    CHECK_EQ(pkg.dependencies.at("telegram"), std::string(">=1.0.0"));
+    CHECK_EQ(pkg.dependencies.at("core"), std::string("^2.0.0"));
+    std::string depArrayDir = base + "/dep-array";
+    writePluginDir(depArrayDir,
+                   R"({"id":"dep-array","entry":"index.js","type":"quickjs","dependencies":["telegram",{"id":"core","version":"~2.1.0"}]})",
+                   "export default {}");
+    CHECK(loadPluginPackage(depArrayDir, pkg, code, msg));
+    CHECK_EQ(pkg.dependencies.at("telegram"), std::string());
+    CHECK_EQ(pkg.dependencies.at("core"), std::string("~2.1.0"));
     // path escape in entry
     std::string escDir = base + "/escape";
     writePluginDir(escDir, R"({"id":"escape","name":"esc","version":"1.0.0","entry":"../evil.js","type":"quickjs","capabilities":[]})", "");
@@ -1669,6 +1683,49 @@ void testQuickJsPlugins() {
     mgr->loadConfigured();
     return mgr;
   };
+
+  // Dependencies load before dependents and block a plugin when unavailable.
+  {
+    Fixture f;
+    std::string providerDir = base + "/dependency-provider";
+    std::string dependentDir = base + "/dependency-dependent";
+    writePluginDir(providerDir,
+                   R"({"id":"dependency-provider","version":"1.2.0","entry":"index.js","type":"quickjs","capabilities":[]})",
+                   "export default {}\n");
+    writePluginDir(dependentDir,
+                   R"({"id":"dependency-dependent","version":"1.0.0","entry":"index.js","type":"quickjs","dependencies":{"dependency-provider":">=1.0.0"},"capabilities":[]})",
+                   "export default {}\n");
+    Config cfg;
+    cfg.plugins.enabled = true;
+    PluginsConfig::Entry dependent;
+    dependent.id = "dependency-dependent";
+    dependent.path = dependentDir;
+    PluginsConfig::Entry provider;
+    provider.id = "dependency-provider";
+    provider.path = providerDir;
+    cfg.plugins.entries = {dependent, provider};
+    PluginManager mgr(f.db, cfg, [](const std::string&) {});
+    mgr.loadConfigured();
+    auto dependentRow = f.db.queryOne(
+        "SELECT status FROM plugin_state WHERE plugin_id = 'dependency-dependent'");
+    CHECK(dependentRow && rowText(*dependentRow, "status") == "loaded");
+
+    std::string missingDir = base + "/dependency-missing";
+    writePluginDir(missingDir,
+                   R"({"id":"dependency-missing","version":"1.0.0","entry":"index.js","type":"quickjs","dependencies":{"dependency-absent":"^1.0.0"},"capabilities":[]})",
+                   "export default {}\n");
+    PluginsConfig::Entry missing;
+    missing.id = "dependency-missing";
+    missing.path = missingDir;
+    Config missingCfg = cfg;
+    missingCfg.plugins.entries = {missing};
+    PluginManager missingMgr(f.db, missingCfg, [](const std::string&) {});
+    missingMgr.loadConfigured();
+    auto missingRow = f.db.queryOne(
+        "SELECT status, last_error FROM plugin_state WHERE plugin_id = 'dependency-missing'");
+    CHECK(missingRow && rowText(*missingRow, "status") == "failed");
+    CHECK(missingRow && rowText(*missingRow, "last_error").find("dependency") != std::string::npos);
+  }
 
   // 2. Manifest capabilities are informational and do not gate loading.
   {

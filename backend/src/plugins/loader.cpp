@@ -478,6 +478,51 @@ bool loadPluginPackage(const std::string& path, PluginPackage& out, std::string&
   if (manifest.isMember("allow_private") && manifest["allow_private"].isBool()) {
     out.allowPrivate = manifest["allow_private"].asBool();
   }
+  if (manifest.isMember("dependencies")) {
+    const auto& deps = manifest["dependencies"];
+    if (deps.isObject()) {
+      for (const auto& id : deps.getMemberNames()) {
+        if (!validPluginId(id) || (!deps[id].isString() && !deps[id].isNull())) {
+          errorCode = "manifest_invalid";
+          errorMessage = "manifest dependencies must map plugin ids to semver strings";
+          return false;
+        }
+        out.dependencies[id] = deps[id].isNull() ? "" : trim(deps[id].asString());
+      }
+    } else if (deps.isArray()) {
+      for (const auto& dep : deps) {
+        std::string id;
+        std::string constraint;
+        if (dep.isString()) {
+          id = dep.asString();
+        } else if (dep.isObject() && dep.isMember("id") && dep["id"].isString()) {
+          id = dep["id"].asString();
+          if (dep.isMember("version") && !dep["version"].isNull()) {
+            if (!dep["version"].isString()) {
+              errorCode = "manifest_invalid";
+              errorMessage = "manifest dependency version must be a string";
+              return false;
+            }
+            constraint = trim(dep["version"].asString());
+          }
+        } else {
+          errorCode = "manifest_invalid";
+          errorMessage = "manifest dependencies entries must be ids or {id,version} objects";
+          return false;
+        }
+        if (!validPluginId(id) || out.dependencies.count(id)) {
+          errorCode = "manifest_invalid";
+          errorMessage = "manifest dependency id is invalid or duplicated: " + id;
+          return false;
+        }
+        out.dependencies[id] = std::move(constraint);
+      }
+    } else {
+      errorCode = "manifest_invalid";
+      errorMessage = "manifest dependencies must be an object or array";
+      return false;
+    }
+  }
 
   out.files = std::move(files);
   for (const auto& kv : out.files) out.fileList.push_back(kv.first);

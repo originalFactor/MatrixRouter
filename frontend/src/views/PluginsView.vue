@@ -139,8 +139,6 @@ onUnmounted(() => {
                 <TableHead>{{ t("common.status") }}</TableHead>
                 <TableHead>{{ t("plugins.failPolicy") }}</TableHead>
                 <TableHead>{{ t("plugins.hooks") }}</TableHead>
-                <TableHead>{{ t("plugins.requestedCaps") }}</TableHead>
-                <TableHead>{{ t("plugins.grantedCaps") }}</TableHead>
                 <TableHead>{{ t("plugins.circuit") }}</TableHead>
                 <TableHead class="text-right">{{ t("plugins.hookCalls") }}</TableHead>
                 <TableHead class="text-right">{{ t("plugins.errors") }}</TableHead>
@@ -165,12 +163,6 @@ onUnmounted(() => {
                 <TableCell class="align-top">{{ enumLabel("failPolicy", p.fail_policy) }}</TableCell>
                 <TableCell class="align-top font-mono text-xs whitespace-normal">
                   {{ (p.hooks_registered || []).join(", ") || "-" }}
-                </TableCell>
-                <TableCell class="align-top font-mono text-xs whitespace-normal">
-                  {{ (p.requested_capabilities || []).join(", ") || "-" }}
-                </TableCell>
-                <TableCell class="align-top font-mono text-xs whitespace-normal">
-                  {{ (p.granted_capabilities || []).join(", ") || "-" }}
                 </TableCell>
                 <TableCell class="align-top text-xs whitespace-normal">
                   <span v-if="p.circuit?.open" class="text-destructive">{{ p.circuit.reason || "open" }}</span>
@@ -208,7 +200,7 @@ onUnmounted(() => {
                   </div>
                 </TableCell>
               </TableRow>
-              <TableEmpty v-if="!plugins.length" :colspan="12">{{ t("plugins.empty") }}</TableEmpty>
+              <TableEmpty v-if="!plugins.length" :colspan="10">{{ t("plugins.empty") }}</TableEmpty>
             </TableBody>
           </Table>
         </div>

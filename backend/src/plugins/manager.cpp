@@ -128,6 +128,68 @@ std::string joinNames(const std::vector<std::string>& v) {
   return out;
 }
 
+struct PluginSemver {
+  int major = 0;
+  int minor = 0;
+  int patch = 0;
+};
+
+std::optional<PluginSemver> parsePluginSemver(const std::string& value) {
+  std::stringstream ss(value);
+  PluginSemver v;
+  char dot1 = 0, dot2 = 0;
+  if (!(ss >> v.major >> dot1 >> v.minor >> dot2 >> v.patch) || dot1 != '.' || dot2 != '.') {
+    return std::nullopt;
+  }
+  std::string tail;
+  if (ss >> tail || v.major < 0 || v.minor < 0 || v.patch < 0) return std::nullopt;
+  return v;
+}
+
+int comparePluginSemver(const PluginSemver& a, const PluginSemver& b) {
+  if (a.major != b.major) return a.major < b.major ? -1 : 1;
+  if (a.minor != b.minor) return a.minor < b.minor ? -1 : 1;
+  if (a.patch != b.patch) return a.patch < b.patch ? -1 : 1;
+  return 0;
+}
+
+bool pluginVersionSatisfies(const std::string& version, const std::string& constraint) {
+  if (constraint.empty() || constraint == "*" || constraint == "latest") return true;
+  auto actual = parsePluginSemver(version);
+  if (!actual) return false;
+  std::string expression = trim(constraint);
+  char op = '=';
+  if (expression.rfind(">=", 0) == 0 || expression.rfind("<=", 0) == 0) {
+    op = expression[0];
+    expression.erase(0, 2);
+    auto expected = parsePluginSemver(trim(expression));
+    if (!expected) return false;
+    int cmp = comparePluginSemver(*actual, *expected);
+    return op == '>' ? cmp >= 0 : cmp <= 0;
+  }
+  if (expression.rfind(">", 0) == 0 || expression.rfind("<", 0) == 0) {
+    op = expression[0];
+    expression.erase(0, 1);
+    auto expected = parsePluginSemver(trim(expression));
+    if (!expected) return false;
+    int cmp = comparePluginSemver(*actual, *expected);
+    return op == '>' ? cmp > 0 : cmp < 0;
+  }
+  if (expression.rfind("^", 0) == 0 || expression.rfind("~", 0) == 0) {
+    op = expression[0];
+    auto expected = parsePluginSemver(expression.substr(1));
+    if (!expected) return false;
+    int cmp = comparePluginSemver(*actual, *expected);
+    if (cmp < 0) return false;
+    if (op == '~') return actual->major == expected->major && actual->minor == expected->minor;
+    if (expected->major > 0) return actual->major == expected->major;
+    if (expected->minor > 0) return actual->major == 0 && actual->minor == expected->minor;
+    return actual->major == 0 && actual->minor == 0 && actual->patch == expected->patch;
+  }
+  auto expected = parsePluginSemver(expression);
+  return expected && comparePluginSemver(*actual, *expected) == 0;
+}
+
 std::string contentTypeFromPath(const std::string& path) {
   std::string ext;
   size_t dot = path.find_last_of('.');
@@ -256,9 +318,6 @@ NativeRuntime* nativeFromCtx(void* ctx) { return static_cast<NativeRuntime*>(ctx
 void nativeHostLog(void* ctx, uint32_t level, const char* message) {
   auto* p = nativeFromCtx(ctx);
   if (!p) return;
-  const ExtensionCapabilitySet* granted = &p->granted;
-  if (t_nativeInvocation && t_nativeInvocation->granted) granted = t_nativeInvocation->granted;
-  if (!granted->log) return;
   std::string msg = message ? sanitizeForLog(message, 1024) : std::string();
   if (p->logFn) p->logFn("plugin[" + p->pluginId + "] " + levelName(level) + ": " + msg);
 }
@@ -285,7 +344,6 @@ PluginRequestState* nativeCurrentState() {
 int32_t nativeHostKvSet(void* ctx, const char* key, const char* value) {
   auto* p = nativeFromCtx(ctx);
   if (!p) return GW_ERR_INVALID_ARGUMENT;
-  if (!p->granted.requestKv) return GW_ERR_DENIED;
   PluginRequestState* state = nativeCurrentState();
   if (!state) return GW_ERR_DENIED;
   if (!key || !*key || std::strlen(key) > 128 || !value) return GW_ERR_INVALID_ARGUMENT;
@@ -306,7 +364,6 @@ int32_t nativeHostKvSet(void* ctx, const char* key, const char* value) {
 int32_t nativeHostKvGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen) {
   auto* p = nativeFromCtx(ctx);
   if (!p) return GW_ERR_INVALID_ARGUMENT;
-  if (!p->granted.requestKv) return GW_ERR_DENIED;
   PluginRequestState* state = nativeCurrentState();
   if (!state) return GW_ERR_DENIED;
   if (!key || !inoutLen) return GW_ERR_INVALID_ARGUMENT;
@@ -328,7 +385,6 @@ int32_t nativeHostKvGet(void* ctx, const char* key, char* outBuf, size_t* inoutL
 int32_t nativeHostKvDelete(void* ctx, const char* key) {
   auto* p = nativeFromCtx(ctx);
   if (!p) return GW_ERR_INVALID_ARGUMENT;
-  if (!p->granted.requestKv) return GW_ERR_DENIED;
   PluginRequestState* state = nativeCurrentState();
   if (!state) return GW_ERR_DENIED;
   if (!key) return GW_ERR_INVALID_ARGUMENT;
@@ -343,9 +399,6 @@ int32_t nativeHostKvDelete(void* ctx, const char* key) {
 void nativeHostMetricAdd(void* ctx, const char* name, double value, const char* labelsJson) {
   auto* p = nativeFromCtx(ctx);
   if (!p || !name || !*name) return;
-  const ExtensionCapabilitySet* granted = &p->granted;
-  if (t_nativeInvocation && t_nativeInvocation->granted) granted = t_nativeInvocation->granted;
-  if (!granted->metrics) return;
   std::string key = sanitizeForLog(name, 128);
   if (labelsJson && *labelsJson && std::strcmp(labelsJson, "{}") != 0) {
     key += "|" + sanitizeForLog(labelsJson, 256);
@@ -432,8 +485,8 @@ int32_t nativeHostExtensionGet(void* ctx, const char* extensionId, uint32_t revi
 int32_t nativeHostPluginCall(void* ctx, const char* pluginId, const char* method,
                              const char* argsJson, char* outBuf, size_t* inoutLen) {
   auto* p = nativeFromCtx(ctx);
-  if (!p || !p->granted.pluginApi || !p->pluginCall || !pluginId || !method || !inoutLen) {
-    return GW_ERR_DENIED;
+  if (!p || !p->pluginCall || !pluginId || !method || !inoutLen) {
+    return GW_ERR_INVALID_ARGUMENT;
   }
   Json::Value args(Json::nullValue);
   if (argsJson && *argsJson && !tryParseJson(argsJson, args)) return GW_ERR_INVALID_ARGUMENT;
@@ -455,7 +508,6 @@ int nativeV2RegisterExtension(void* ctx, const char* extensionId, uint32_t revis
   if (!p->accepting) return GW_ERR_DENIED;
   std::string id = extensionId;
   if (id == GW_EXT_PLUGIN_API_ID) {
-    if (!p->granted.pluginApi) return GW_ERR_DENIED;
     auto* api = static_cast<const gw_plugin_api*>(ops);
     if ((api->abi_version >> 16) != GW_ABI_MAJOR ||
         api->struct_size < sizeof(gw_plugin_api) || !api->invoke) {
@@ -481,21 +533,17 @@ int nativeV2RequestContext(void* ctx, char* outBuf, size_t* inoutLen) {
   auto* inv = t_nativeInvocation;
   if (!inv || !inv->hostCtx) return GW_ERR_NOT_FOUND;
   Json::Value j(Json::objectValue);
-  if (p->granted.userContext) {
-    j["userId"] = inv->hostCtx->userId;
-    j["username"] = inv->hostCtx->username;
-    j["role"] = inv->hostCtx->userRole;
-  }
-  if (p->granted.providerContext) {
-    Json::Value prov(Json::objectValue);
-    prov["accountId"] = inv->hostCtx->accountId;
-    prov["templateId"] = inv->hostCtx->templateId;
-    prov["protocol"] = inv->hostCtx->providerProtocol;
-    prov["model"] = inv->hostCtx->providerModel;
-    prov["endpoint"] = redactUrlForPlugin(inv->hostCtx->endpoint);
-    prov["baseUrl"] = redactUrlForPlugin(inv->hostCtx->baseUrl);
-    j["provider"] = prov;
-  }
+  j["userId"] = inv->hostCtx->userId;
+  j["username"] = inv->hostCtx->username;
+  j["role"] = inv->hostCtx->userRole;
+  Json::Value prov(Json::objectValue);
+  prov["accountId"] = inv->hostCtx->accountId;
+  prov["templateId"] = inv->hostCtx->templateId;
+  prov["protocol"] = inv->hostCtx->providerProtocol;
+  prov["model"] = inv->hostCtx->providerModel;
+  prov["endpoint"] = redactUrlForPlugin(inv->hostCtx->endpoint);
+  prov["baseUrl"] = redactUrlForPlugin(inv->hostCtx->baseUrl);
+  j["provider"] = prov;
   j["requestId"] = inv->hostCtx->requestId;
   j["attemptNo"] = static_cast<int>(inv->hostCtx->attemptNo);
   j["model"] = inv->hostCtx->model;
@@ -510,7 +558,6 @@ int nativeV2RequestContext(void* ctx, char* outBuf, size_t* inoutLen) {
 int32_t nativeV2KvGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen) {
   auto* p = nativeFromCtx(ctx);
   if (!p || !key || !inoutLen) return GW_ERR_INVALID_ARGUMENT;
-  if (!p->granted.persistentKv) return GW_ERR_DENIED;
   return GW_ERR_NOT_FOUND;
 }
 
@@ -649,10 +696,6 @@ struct NativeExtensionProvider : public ExtensionProvider {
 
   bool hasHook(ExtensionPhase phase) const override {
     if (!rt || !rt->loaded) return false;
-    // Native hooks are gated by the same per-phase capabilities as JS hooks:
-    // a plugin that exports a hook without the matching capability is skipped
-    // entirely (never receives a payload).
-    if (!capabilityAllowsPhase(rt->granted, phase)) return false;
     switch (phase) {
       case ExtensionPhase::IngressRequest:
         return rt->hooks && rt->hooks->on_request != nullptr;
@@ -806,7 +849,6 @@ struct JsExtensionProvider : public ExtensionProvider,
   bool hasHook(ExtensionPhase phase) const override {
     auto rt = jsRuntime();
     if (!rt || !loaded.load() || stopping.load()) return false;
-    if (!capabilityAllowsPhase(descInfo.granted, phase)) return false;
     return rt->hasHook(phase);
   }
 
@@ -837,10 +879,6 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
                                                       ExtensionCall& call) {
   ExtensionInvokeResult out;
   if (!rt || !rt->loaded) return out;
-  if (!capabilityAllowsPhase(rt->granted, phase)) {
-    out.hookFound = false;
-    return out;
-  }
   NativeRuntime& p = *rt;
   int64_t now = monotonicMs();
   if (breaker.isOpen(now)) {
@@ -900,14 +938,7 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       int32_t rc = p.hooks->on_request(p.instance, &info, &res);
       if (monotonicMs() - startedAt > 50) p.slowCalls.fetch_add(1);
       if (rc != 0) return fail("plugin_error", "plugin " + p.pluginId + " on_request failed");
-      // Decision fields are capability-scoped: a legacy header-modify grant
-      // does not let a plugin abort requests, and an abort verdict requires
-      // the ingress middleware capability.
       if (res.decision == GW_DECISION_ABORT) {
-        if (!p.granted.middlewareIngress) {
-          return fail("plugin_capability_denied",
-                      "plugin attempted to abort without middleware_ingress capability");
-        }
         out.decision.abort = true;
         out.decision.errorCode = gwToStd(res.error_code);
         if (out.decision.errorCode.empty()) out.decision.errorCode = "request_rejected";
@@ -916,10 +947,6 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
           out.decision.errorMessage = "Request rejected by plugin";
       }
       if (res.header_ops && res.header_op_count > 0) {
-        if (!p.granted.requestHeaderModify) {
-          return fail("plugin_capability_denied",
-                      "plugin attempted header modification without capability");
-        }
         if (res.header_op_count > 32) {
           return fail("plugin_error", "too many plugin header operations");
         }
@@ -955,7 +982,7 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       return out;
     }
     case ExtensionPhase::ProviderSelected: {
-      if (!p.hooks || !p.hooks->on_upstream_select || !p.granted.candidateSelect) {
+      if (!p.hooks || !p.hooks->on_upstream_select) {
         t_nativeInvocation = prevInv;
         out.hookFound = false;
         return out;
@@ -996,10 +1023,6 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
         return fail("plugin_error", "plugin " + p.pluginId + " on_upstream_select failed");
       }
       if (res.decision == GW_DECISION_ABORT) {
-        if (!p.granted.middlewareProviderSelected) {
-          return fail("plugin_capability_denied",
-                      "plugin attempted to abort without middleware_provider_selected capability");
-        }
         out.decision.abort = true;
         out.decision.errorCode = gwToStd(res.error_code);
         if (out.decision.errorCode.empty()) out.decision.errorCode = "upstream_selection_aborted";
@@ -1018,7 +1041,7 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       return out;
     }
     case ExtensionPhase::ResponseChunk: {
-      if (!p.hooks || !p.hooks->on_response_chunk || !p.granted.responseObserve) {
+      if (!p.hooks || !p.hooks->on_response_chunk) {
         t_nativeInvocation = prevInv;
         out.hookFound = false;
         return out;
@@ -1046,10 +1069,6 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
         return fail("plugin_error", "plugin " + p.pluginId + " on_response_chunk failed");
       }
       if (res.decision == GW_DECISION_ABORT) {
-        if (!p.granted.middlewareResponseChunk) {
-          return fail("plugin_capability_denied",
-                      "plugin attempted to abort the stream without middleware_response_chunk capability");
-        }
         out.decision.abort = true;
         out.decision.errorCode = gwToStd(res.error_code);
         if (out.decision.errorCode.empty()) out.decision.errorCode = "response_aborted";
@@ -1124,10 +1143,6 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
         return fail("plugin_error", "plugin " + p.pluginId + " invoke_phase failed");
       }
       if (pr.decision == GW_DECISION_ABORT) {
-        if (phase == ExtensionPhase::UpstreamRequest && !p.granted.middlewareUpstreamRequest) {
-          return fail("plugin_capability_denied",
-                      "plugin attempted to abort without middleware_upstream_request capability");
-        }
         out.decision.abort = true;
         out.decision.errorCode = gwToStd(pr.error_code);
         if (out.decision.errorCode.empty()) out.decision.errorCode = "request_rejected";
@@ -1135,7 +1150,7 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
         if (out.decision.errorMessage.empty())
           out.decision.errorMessage = "Request rejected by plugin";
       }
-      if (pr.header_ops && pr.header_op_count > 0 && p.granted.requestHeaderModify) {
+      if (pr.header_ops && pr.header_op_count > 0) {
         for (uint32_t i = 0; i < pr.header_op_count && i < 32; ++i) {
           const gw_header_op& op = pr.header_ops[i];
           std::string name = trim(gwToStd(op.name));
@@ -1154,10 +1169,6 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
         }
       }
       if (pr.short_circuit_status > 0) {
-        if (phase == ExtensionPhase::UpstreamRequest && !p.granted.middlewareUpstreamRequest) {
-          return fail("plugin_capability_denied",
-                      "plugin attempted short-circuit without middleware_upstream_request capability");
-        }
         if (pr.short_circuit_status < 100 || pr.short_circuit_status > 599) {
           return fail("plugin_invalid_response", "short-circuit status out of range");
         }
@@ -1250,10 +1261,6 @@ ExtensionInvokeResult JsExtensionProvider::invoke(ExtensionPhase phase, Extensio
     out.failed = true;
     out.failureCode = "plugin_circuit_open";
     out.failureMessage = "plugin circuit breaker is open";
-    return out;
-  }
-  if (!capabilityAllowsPhase(descInfo.granted, phase)) {
-    out.hookFound = false;
     return out;
   }
   if (!rt->hasHook(phase)) {
@@ -1494,11 +1501,6 @@ struct PluginManager::Impl {
     std::shared_lock<std::shared_mutex> lock(mutex);
     JsExtensionProvider* target = findJs(pluginId);
     if (target) {
-      if (!target->descInfo.granted.pluginApi) {
-        errorCode = "plugin_api_denied";
-        errorMessage = "target plugin has not granted plugin_api";
-        return Json::Value(Json::nullValue);
-      }
       auto runtime = target->jsRuntime();
       if (!runtime) {
         errorCode = "plugin_not_loaded";
@@ -1528,11 +1530,6 @@ struct PluginManager::Impl {
     if (!native || !native->rt || !native->rt->pluginApi || !native->rt->instance) {
       errorCode = "plugin_not_found";
       errorMessage = "target plugin API was not found";
-      return Json::Value(Json::nullValue);
-    }
-    if (!native->descInfo.granted.pluginApi) {
-      errorCode = "plugin_api_denied";
-      errorMessage = "target plugin has not granted plugin_api";
       return Json::Value(Json::nullValue);
     }
     lock.unlock();
@@ -1991,11 +1988,9 @@ struct PluginManager::Impl {
     detail["path"] = path;
     detail["sha256"] = sha;
     detail["version"] = rt.version;
-    detail["granted_capabilities"] = joinNames(capabilityNames(rt.granted));
     auditPlugin("plugin_loaded", rt.pluginId, dumpJson(detail));
     if (log) {
-      log("loaded native plugin " + rt.pluginId + " v" + rt.version +
-          " caps=" + joinNames(capabilityNames(rt.granted)));
+      log("loaded native plugin " + rt.pluginId + " v" + rt.version);
     }
     return provider;
   }
@@ -2021,6 +2016,35 @@ struct PluginManager::Impl {
     if (!loadPluginPackage(path, pkg, errorCode, errorMessage)) {
       recordFailure(configId, path, "", errorMessage, "plugin_load_failed", "quickjs");
       return nullptr;
+    }
+    for (const auto& dependency : pkg.dependencies) {
+      std::string dependencyVersion;
+      {
+        std::shared_lock<std::shared_mutex> lock(mutex);
+        for (const auto& provider : nativeProviders) {
+          if (provider->descInfo.id == dependency.first) {
+            dependencyVersion = provider->descInfo.version;
+            break;
+          }
+        }
+        if (dependencyVersion.empty()) {
+          for (const auto& provider : jsProviders) {
+            if (provider->descInfo.id == dependency.first) {
+              dependencyVersion = provider->descInfo.version;
+              break;
+            }
+          }
+        }
+      }
+      if (dependencyVersion.empty() ||
+          !pluginVersionSatisfies(dependencyVersion, dependency.second)) {
+        std::string requirement = dependency.second.empty() ? "any version" : dependency.second;
+        recordFailure(pkg.id, path, pkg.sha256,
+                      "unsatisfied plugin dependency '" + dependency.first + "' (requires " +
+                          requirement + ")",
+                      "plugin_dependency_unsatisfied", "quickjs");
+        return nullptr;
+      }
     }
     // The package id must match the administrator's allowlist entry id. The
     // legacy "ns:<id>" form is only accepted when its id equals the package id
@@ -2271,18 +2295,14 @@ struct PluginManager::Impl {
     provider->registeredNamespace = ns;
     provider->registeredPath = path;
     persistPluginState(pkg.id, pkg.name, pkg.version, path, pkg.sha256,
-                       joinNames(capabilityNames(pkg.requestedCapabilities)),
-                       joinNames(capabilityNames(grantedSet)), "loaded", "", nowIso(), "quickjs",
-                       dumpJson(pkg.manifest));
+                       "", "", "loaded", "", nowIso(), "quickjs", dumpJson(pkg.manifest));
     Json::Value detail(Json::objectValue);
     detail["path"] = path;
     detail["sha256"] = pkg.sha256;
     detail["version"] = pkg.version;
-    detail["granted_capabilities"] = joinNames(capabilityNames(grantedSet));
     auditPlugin("plugin_loaded", pkg.id, dumpJson(detail));
     if (log) {
-      log("loaded quickjs plugin " + pkg.id + " v" + pkg.version +
-          " caps=" + joinNames(capabilityNames(grantedSet)));
+      log("loaded quickjs plugin " + pkg.id + " v" + pkg.version);
     }
     return provider;
   }
@@ -2293,6 +2313,24 @@ struct PluginManager::Impl {
       std::string ext = toLower(path.extension().string());
       return ext == ".dll" || ext == ".so" || ext == ".dylib";
     };
+    const std::filesystem::path builtinRoot = "plugins/builtin";
+    bool builtinConfigured = false;
+    for (const auto& configured : cfg.plugins.entries) {
+      auto configuredPath = std::filesystem::path(configured.path).lexically_normal();
+      if (configuredPath == builtinRoot || configuredPath.parent_path() == builtinRoot) {
+        builtinConfigured = true;
+        break;
+      }
+    }
+    if (!builtinConfigured) {
+      std::error_code builtinEc;
+      if (std::filesystem::is_directory(builtinRoot, builtinEc)) {
+        PluginsConfig::Entry builtin;
+        builtin.path = builtinRoot.string();
+        builtin.kind = "quickjs";
+        out.push_back(std::move(builtin));
+      }
+    }
     for (const auto& configured : cfg.plugins.entries) {
       std::error_code ec;
       std::filesystem::path root(configured.path);
@@ -2385,22 +2423,66 @@ struct PluginManager::Impl {
       }
     }
     int jsCount = 0;
+    struct PendingQuickJs {
+      PluginsConfig::Entry entry;
+      PluginPackage package;
+    };
+    std::vector<PendingQuickJs> pending;
     for (const auto& entry : configuredEntries) {
-      if (!isQuickEntry(entry)) continue;
-      if (isDisabledPath(entry.path)) continue;
-      std::string path = entry.path;
-      std::string configId = entry.id.empty() ? path : entry.id;
-      auto prov = loadQuickJs(entry, configId, path, jsCount);
-      if (prov) {
-        std::string commitErr;
-        std::unique_lock<std::shared_mutex> commitLock(mutex);
-        if (!commitJsProviderLocked(prov, "", commitErr)) {
-          recordFailure(prov->descInfo.id, path, prov->pkg.sha256, commitErr,
-                        "plugin_load_failed", "quickjs");
-          prov->shutdown();
-        } else {
-          jsCount++;
+      if (!isQuickEntry(entry) || isDisabledPath(entry.path)) continue;
+      PluginPackage package;
+      std::string code, message;
+      if (!loadPluginPackage(entry.path, package, code, message)) {
+        recordFailure(entry.id.empty() ? entry.path : entry.id, entry.path, "", message,
+                      "plugin_load_failed", "quickjs");
+        continue;
+      }
+      pending.push_back({entry, std::move(package)});
+    }
+    while (!pending.empty()) {
+      bool progress = false;
+      for (size_t i = 0; i < pending.size();) {
+        bool waitForCandidate = false;
+        for (const auto& dependency : pending[i].package.dependencies) {
+          for (const auto& candidate : pending) {
+            if (candidate.package.id == dependency.first && candidate.package.id != pending[i].package.id) {
+              waitForCandidate = true;
+              break;
+            }
+          }
+          if (waitForCandidate) break;
         }
+        if (waitForCandidate) {
+          ++i;
+          continue;
+        }
+        auto item = std::move(pending[i]);
+        pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
+        std::string path = item.entry.path;
+        std::string configId = item.entry.id.empty() ? path : item.entry.id;
+        auto prov = loadQuickJs(item.entry, configId, path, jsCount);
+        if (prov) {
+          std::string commitErr;
+          std::unique_lock<std::shared_mutex> commitLock(mutex);
+          if (!commitJsProviderLocked(prov, "", commitErr)) {
+            recordFailure(prov->descInfo.id, path, prov->pkg.sha256, commitErr,
+                          "plugin_load_failed", "quickjs");
+            prov->shutdown();
+          } else {
+            jsCount++;
+          }
+        }
+        progress = true;
+      }
+      if (!progress) {
+        // A cycle or a dependency with no candidate remains. Let the normal
+        // dependency check emit one precise failure for each blocked package.
+        for (auto& item : pending) {
+          std::string path = item.entry.path;
+          std::string configId = item.entry.id.empty() ? path : item.entry.id;
+          (void)loadQuickJs(item.entry, configId, path, jsCount);
+        }
+        pending.clear();
       }
     }
     std::unique_lock<std::shared_mutex> lock(mutex);
@@ -2931,10 +3013,8 @@ PluginDecision PluginManager::onResponseChunk(std::shared_ptr<PluginRequestState
     call.attemptNo = attemptNo;
     ExtensionInvokeResult r = prov->invoke(ExtensionPhase::ResponseChunk, call);
     if (r.failed) {
-      // Response chunk observation errors follow plugin fail_policy unless the
-      // plugin explicitly granted middleware_response_chunk (policy failure).
-      bool failClosed = prov->descriptor().granted.middlewareResponseChunk ||
-                        prov->descriptor().failPolicy == "fail_closed";
+      // Response chunk observation errors follow the plugin fail_policy.
+      bool failClosed = prov->descriptor().failPolicy == "fail_closed";
       if (failClosed) {
         decision.abort = true;
         decision.errorCode = r.failureCode.empty() ? "plugin_error" : r.failureCode;
@@ -3010,8 +3090,6 @@ Json::Value PluginManager::listPluginsJson() const {
     j["version"] = d.version;
     j["kind"] = d.kind;
     j["status"] = "loaded";
-    j["requested_capabilities"] = capabilityNamesToJson(d.requested);
-    j["granted_capabilities"] = capabilityNamesToJson(d.granted);
     j["fail_policy"] = d.failPolicy;
     j["priority"] = d.priority;
     j["config_schema"] = d.configSchema;
@@ -3092,8 +3170,6 @@ Json::Value PluginManager::listPluginsJson() const {
     j["enabled"] = rowInt(row, "enabled", 0) != 0;
     j["fail_policy"] = "";
     j["hooks_registered"] = Json::Value(Json::arrayValue);
-    j["requested_capabilities"] = Json::Value(Json::arrayValue);
-    j["granted_capabilities"] = Json::Value(Json::arrayValue);
     j["circuit"] = Json::Value(Json::objectValue);
     j["hook_calls"] = 0;
     j["hook_errors"] = 0;
@@ -3529,7 +3605,6 @@ bool PluginManager::readFrontendAsset(const std::string& pluginId, const std::st
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
   for (auto& p : impl_->jsProviders) {
     if (p->descInfo.id != pluginId) continue;
-    if (!p->descInfo.granted.frontendAssets) return false;
     if (!p->lifecycle.isMember("frontends") || !p->lifecycle["frontends"].isArray() ||
         p->lifecycle["frontends"].empty()) {
       return false;

@@ -253,8 +253,6 @@ export interface PluginInfo {
   status: string;
   fail_policy: string;
   hooks_registered?: string[];
-  requested_capabilities?: string[];
-  granted_capabilities?: string[];
   circuit?: { open?: boolean; reason?: string } | null;
   hook_calls: number;
   hook_errors: number;

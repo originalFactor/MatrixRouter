@@ -90,8 +90,9 @@ struct PluginsConfig {
     std::string path;
     std::string factory_id = "default";
     std::string sha256;
-    uint32_t granted_capabilities = 0;   // legacy ABI v1 bits
-    uint32_t granted_capabilities_v2 = 0; // extended capability bits
+    // Retained internally for source compatibility until the pre-1.0 schema cleanup.
+    uint32_t granted_capabilities = 0;
+    uint32_t granted_capabilities_v2 = 0;
     std::string config_json = "{}";
     std::string fail_policy; // "" = use default; "fail_open" | "fail_closed"
     int priority = 100;

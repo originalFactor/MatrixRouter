@@ -2,7 +2,7 @@ var __defProp = Object.defineProperty;
 var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
 var __publicField = (obj, key, value) => __defNormalProp(obj, typeof key !== "symbol" ? key + "" : key, value);
 
-// ../../../../magpie-autocompact/node_modules/.pnpm/wafer-ts@0.1.0/node_modules/wafer-ts/dist/index.js
+// node_modules/wafer-ts/dist/index.js
 function parseCharset(contentType) {
   if (!contentType) return null;
   const value = /charset\s*=\s*"?([^";\s]+)"?/i.exec(contentType)?.[1]?.trim();
@@ -1775,7 +1775,7 @@ function createClient(options = {}) {
 }
 
 // src/index.ts
-import { fetch as backendFetch, log } from "matrixrouter";
+import { fetch as backendFetch, log, plugin } from "matrixrouter";
 var text = (value) => typeof value === "string" ? value.trim() : "";
 function number(value) {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -1792,8 +1792,21 @@ function rootOf(value) {
 function join(base, path) {
   return `${base.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`;
 }
+function credentialObject(task) {
+  const value = text(task.credentials?.token);
+  if (!value.startsWith("{")) return {};
+  try {
+    return object(JSON.parse(value));
+  } catch {
+    return {};
+  }
+}
+function credentialToken(task) {
+  const parsed = credentialObject(task);
+  return text(parsed.access_token || parsed.token || task.credentials?.token);
+}
 function authHeader(task) {
-  const token = text(task.credentials?.token);
+  const token = credentialToken(task);
   if (token.includes("=") && !/^(Bearer|Basic)\s/i.test(token)) return "";
   if (token) return /^(Bearer|Basic)\s/i.test(token) ? token : `Bearer ${token}`;
   return text(task.auth_value);
@@ -1802,7 +1815,7 @@ function headersFor(task, extra = {}) {
   const headers = { accept: "application/json", ...extra };
   const authorization = authHeader(task);
   if (authorization) headers.authorization = authorization;
-  const cookie = text(task.credentials?.cookie || task.credentials?.token);
+  const cookie = text(task.credentials?.cookie || credentialToken(task));
   if (cookie && cookie.includes("=") && !authorization) headers.cookie = cookie;
   return headers;
 }
@@ -1862,10 +1875,94 @@ async function genericCheckin(task) {
   if (!result.response.ok) return failure(`\u7B7E\u5230\u8BF7\u6C42 HTTP ${result.response.status}`, result.response.status, result.response.status >= 500 || result.response.status === 429);
   return { ok: true, result: { checked_in: true, http_status: result.response.status, value: result.payload } };
 }
+function resultFromPanel(label, status, claim) {
+  const wrapped = object(status.payload.data);
+  const statusData = Object.keys(wrapped).length > 0 ? wrapped : status.payload;
+  const state = object(statusData.checkin ?? statusData);
+  const checked = state.checked_in === true || state.checked === true || state.claimed_today === true || state.claimed === true || state.done === true;
+  if (state.enabled === false || state.can_checkin === false)
+    return { ok: true, result: { checked_in: false, message: `${label} \u672A\u5F00\u653E\u7B7E\u5230` } };
+  if (checked) return { ok: true, result: { checked_in: true, message: `${label} \u4ECA\u65E5\u5DF2\u7B7E\u5230` } };
+  if (!claim) return failure(`${label} \u7B7E\u5230\u72B6\u6001\u54CD\u5E94\u65E0\u6548`, status.response.status);
+  if (!claim.response.ok) return failure(`${label} \u7B7E\u5230\u8BF7\u6C42\u5931\u8D25`, claim.response.status, claim.response.status >= 500 || claim.response.status === 429);
+  const claimData = object(claim.payload.data ?? claim.payload);
+  const credit = number(claimData.amount ?? claimData.reward ?? claimData.quota_awarded ?? claimData.credit);
+  return { ok: true, result: { checked_in: true, ...credit !== null ? { credit } : {}, message: `${label} \u7B7E\u5230\u6210\u529F` } };
+}
+async function panelCheckin(task, base, label, statusPath, claimPath = statusPath) {
+  if (!base) return failure(`${label} Base URL \u65E0\u6548`);
+  const status = await request(task, join(base, statusPath));
+  if (!status.response.ok) return failure(`${label} \u7B7E\u5230\u72B6\u6001\u67E5\u8BE2\u5931\u8D25`, status.response.status, status.response.status >= 500);
+  const state = resultFromPanel(label, status);
+  if (state.ok && state.result?.checked_in) return state;
+  if (state.ok && state.result?.message?.includes("\u672A\u5F00\u653E")) return state;
+  const claim = await request(task, join(base, claimPath), "POST");
+  return resultFromPanel(label, status, claim);
+}
+async function accountLoginCheckin(task, base, label) {
+  const parsed = credentialObject(task);
+  const username = text(task.credentials?.username || parsed.username);
+  const password = text(task.credentials?.password || task.credentials?.secret || parsed.password || parsed.secret);
+  if (!base || !username || !password) return failure(`${label} \u9700\u8981 username \u4E0E password`);
+  const login = await request(task, join(base, "api/user/login"), "POST", { username, password });
+  if (!login.response.ok) return failure(`${label} \u767B\u5F55\u5931\u8D25`, login.response.status, login.response.status >= 500);
+  const checked = login.payload.checked_in ?? object(login.payload.data).checked_in;
+  if (checked === true) return { ok: true, result: { checked_in: true, message: `${label} \u7B7E\u5230\u6210\u529F` } };
+  if (checked === false) return { ok: true, result: { checked_in: true, message: `${label} \u5DF2\u767B\u5F55\uFF0C\u7AD9\u70B9\u672A\u65B0\u589E\u7B7E\u5230\u989D\u5EA6` } };
+  return failure(`${label} \u767B\u5F55\u54CD\u5E94\u7F3A\u5C11\u7B7E\u5230\u72B6\u6001`);
+}
+async function telegramCheckin(task, bot) {
+  const account = text(task.credentials?.telegram_account || task.credentials?.telegramAccount);
+  if (!account) return failure("\u8BF7\u914D\u7F6E Telegram \u8D26\u53F7");
+  if (!plugin || typeof plugin.call !== "function") return failure("Telegram \u63D2\u4EF6 API \u4E0D\u53EF\u7528");
+  const result = await plugin.call("telegram", "checkin", {
+    account,
+    bot,
+    command: "/checkin"
+  }, { timeoutMs: 12e4 });
+  if (!result || result.ok !== true) return failure(text(result?.message) || "Telegram \u7B7E\u5230\u5931\u8D25");
+  return result;
+}
+async function telegramRedeemCheckin(task, base, label, bot) {
+  const telegram = await telegramCheckin(task, bot);
+  if (!telegram.ok) return telegram;
+  const reply = text(telegram.text || telegram.replyText);
+  if (/已(?:经)?签(?:过)?到|already checked in/i.test(reply))
+    return { ok: true, result: { checked_in: true, message: `${label} Telegram \u63D0\u793A\u4ECA\u65E5\u5DF2\u7B7E\u5230` } };
+  const match = reply.match(/(?:兑换码|兌換碼|卡密|redemption\\s*code)\\s*(?:是|为|[:：])?\\s*[`*]*([A-Za-z0-9][A-Za-z0-9_-]{7,127})/i);
+  const code = match?.[1] || "";
+  if (!code) return failure(`${label} \u672A\u4ECE Telegram \u56DE\u590D\u4E2D\u8BC6\u522B\u5230\u5151\u6362\u7801`);
+  const redeemed = await request(task, join(base, "api/v1/redeem"), "POST", { code });
+  if (!redeemed.response.ok) return failure(`${label} \u5151\u6362\u5931\u8D25`, redeemed.response.status, redeemed.response.status >= 500);
+  const data = object(redeemed.payload.data ?? redeemed.payload);
+  const credit = number(data.value ?? data.amount ?? data.credit);
+  return { ok: true, result: { checked_in: true, ...credit !== null ? { credit } : {}, message: `${label} \u7B7E\u5230\u5E76\u5151\u6362\u6210\u529F` } };
+}
+async function chatflowsTelegramCheckin(task, base) {
+  const telegram = await telegramCheckin(task, "@chatuserfl_bot");
+  if (!telegram.ok) return telegram;
+  const reply = text(telegram.text || telegram.replyText);
+  if (!/签到成功|already checked in|已经签到/i.test(reply))
+    return failure("ChatflowsAI Telegram \u672A\u786E\u8BA4\u7B7E\u5230\u6210\u529F");
+  return panelCheckin(task, base, "ChatflowsAI", "api/checkin/status", "api/checkin");
+}
 async function checkin(task) {
   const preset = text(task.credentials?.preset).toLowerCase();
   const base = rootOf(task.request?.template_base_url);
   if (preset === "newapi") return newApiCheckin(task, base);
+  if (preset === "agentrouter-account") return accountLoginCheckin(task, base, "AgentRouter");
+  if (preset === "anyrouter") return panelCheckin(task, base, "AnyRouter", "api/user/checkin");
+  if (preset === "apifuli") return panelCheckin(task, base, "AI\u798F\u5229\u7AD9", "api/v1/redeem/checkin");
+  if (preset === "apikey-casa") return panelCheckin(task, base, "apikey.casa", "api/v1/redeem/checkin");
+  if (preset === "chatflowsai") return chatflowsTelegramCheckin(task, base);
+  if (preset === "jarvis") return panelCheckin(task, base, "Jarvis", "perks/api/status", "perks/api/checkin");
+  if (preset === "omniai") return panelCheckin(task, base, "OmniAI", "api/checkin/status", "api/checkin");
+  if (preset === "openminds") return panelCheckin(task, base, "OpenMinds", "claim/api/status", "claim/api/daily");
+  if (preset === "xingchi") return panelCheckin(task, base, "\u661F\u6C60", "api/v1/user/checkin", "api/v1/user/checkin");
+  if (preset === "zenshi") return panelCheckin(task, base, "Zenshi", "api/forum/daily-checkin");
+  if (preset === "12zx") return panelCheckin(task, base, "12ZX", "api/users/me/checkin");
+  if (preset === "iosai") return telegramRedeemCheckin(task, base, "iOSAI", "@iosiosai_bot");
+  if (preset === "keyruo") return telegramRedeemCheckin(task, base, "Keyruo", "@keyruobot");
   if (preset === "generic" || preset === "http") return genericCheckin(task);
   return failure(`\u672A\u77E5\u7B7E\u5230 preset\uFF1A${preset}`);
 }
@@ -1887,7 +1984,8 @@ async function balance(task) {
   if (preset === "sub2api") {
     const result = await request(task, join(base, "usage"));
     const value = number(result.payload.remaining);
-    if (!result.response.ok || value === null) return failure("Sub2API usage \u63A5\u53E3\u67E5\u8BE2\u5931\u8D25", result.response.status, true);
+    if (!result.response.ok || value === null || object(result.payload).subscription && value < 0)
+      return failure("Sub2API usage \u63A5\u53E3\u67E5\u8BE2\u5931\u8D25", result.response.status, true);
     return { ok: true, result: { balance_micros: Math.round(value * 1e6) } };
   }
   if (preset === "newapi" || preset === "anyrouter") {
@@ -1895,7 +1993,9 @@ async function balance(task) {
     const headers = userId ? { "new-api-user": userId } : {};
     const result = await request(task, join(base, "api/user/self"), "GET", void 0, headers);
     const quota = number(object(result.payload.data).quota);
-    if (!result.response.ok || quota === null) return failure(`${preset} user/self \u63A5\u53E3\u67E5\u8BE2\u5931\u8D25`, result.response.status, true);
+    const data = object(result.payload.data);
+    if (!result.response.ok || result.payload.success === false || data.error || quota === null)
+      return failure(`${preset} user/self \u63A5\u53E3\u67E5\u8BE2\u5931\u8D25`, result.response.status, true);
     return { ok: true, result: { balance_micros: Math.round(quota / 5e5 * 1e6), currency: "USD" } };
   }
   if (preset === "generic" || preset === "http") {

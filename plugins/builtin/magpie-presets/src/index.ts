@@ -1,5 +1,5 @@
 import { createClient, type Transport } from "wafer-ts";
-import { fetch as backendFetch, log } from "matrixrouter";
+import { fetch as backendFetch, log, plugin } from "matrixrouter";
 
 type JsonObject = Record<string, unknown>;
 type Task = {
@@ -33,8 +33,19 @@ function join(base: string, path: string): string {
   return `${base.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`;
 }
 
+function credentialObject(task: Task): JsonObject {
+  const value = text(task.credentials?.token);
+  if (!value.startsWith("{")) return {};
+  try { return object(JSON.parse(value)); } catch { return {}; }
+}
+
+function credentialToken(task: Task): string {
+  const parsed = credentialObject(task);
+  return text(parsed.access_token || parsed.token || task.credentials?.token);
+}
+
 function authHeader(task: Task): string {
-  const token = text(task.credentials?.token);
+  const token = credentialToken(task);
   if (token.includes("=") && !/^(Bearer|Basic)\s/i.test(token)) return "";
   if (token) return /^(Bearer|Basic)\s/i.test(token) ? token : `Bearer ${token}`;
   return text(task.auth_value);
@@ -44,7 +55,7 @@ function headersFor(task: Task, extra: Record<string, string> = {}): Record<stri
   const headers: Record<string, string> = { accept: "application/json", ...extra };
   const authorization = authHeader(task);
   if (authorization) headers.authorization = authorization;
-  const cookie = text(task.credentials?.cookie || task.credentials?.token);
+  const cookie = text(task.credentials?.cookie || credentialToken(task));
   if (cookie && cookie.includes("=") && !authorization) headers.cookie = cookie;
   return headers;
 }
@@ -109,10 +120,100 @@ async function genericCheckin(task: Task) {
   return { ok: true, result: { checked_in: true, http_status: result.response.status, value: result.payload } };
 }
 
+function resultFromPanel(label: string, status: { payload: JsonObject; response: Response }, claim?: { payload: JsonObject; response: Response }) {
+  const wrapped = object(status.payload.data);
+  const statusData = Object.keys(wrapped).length > 0 ? wrapped : status.payload;
+  const state = object(statusData.checkin ?? statusData);
+  const checked = state.checked_in === true || state.checked === true || state.claimed_today === true || state.claimed === true || state.done === true;
+  if (state.enabled === false || state.can_checkin === false)
+    return { ok: true, result: { checked_in: false, message: `${label} 未开放签到` } };
+  if (checked) return { ok: true, result: { checked_in: true, message: `${label} 今日已签到` } };
+  if (!claim) return failure(`${label} 签到状态响应无效`, status.response.status);
+  if (!claim.response.ok) return failure(`${label} 签到请求失败`, claim.response.status, claim.response.status >= 500 || claim.response.status === 429);
+  const claimData = object(claim.payload.data ?? claim.payload);
+  const credit = number(claimData.amount ?? claimData.reward ?? claimData.quota_awarded ?? claimData.credit);
+  return { ok: true, result: { checked_in: true, ...(credit !== null ? { credit } : {}), message: `${label} 签到成功` } };
+}
+
+async function panelCheckin(task: Task, base: string, label: string, statusPath: string, claimPath = statusPath) {
+  if (!base) return failure(`${label} Base URL 无效`);
+  const status = await request(task, join(base, statusPath));
+  if (!status.response.ok) return failure(`${label} 签到状态查询失败`, status.response.status, status.response.status >= 500);
+  const state = resultFromPanel(label, status);
+  if (state.ok && state.result?.checked_in) return state;
+  if (state.ok && state.result?.message?.includes("未开放")) return state;
+  const claim = await request(task, join(base, claimPath), "POST");
+  return resultFromPanel(label, status, claim);
+}
+
+async function accountLoginCheckin(task: Task, base: string, label: string) {
+  const parsed = credentialObject(task);
+  const username = text(task.credentials?.username || parsed.username);
+  const password = text(task.credentials?.password || task.credentials?.secret || parsed.password || parsed.secret);
+  if (!base || !username || !password) return failure(`${label} 需要 username 与 password`);
+  const login = await request(task, join(base, "api/user/login"), "POST", { username, password });
+  if (!login.response.ok) return failure(`${label} 登录失败`, login.response.status, login.response.status >= 500);
+  const checked = login.payload.checked_in ?? object(login.payload.data).checked_in;
+  if (checked === true) return { ok: true, result: { checked_in: true, message: `${label} 签到成功` } };
+  if (checked === false) return { ok: true, result: { checked_in: true, message: `${label} 已登录，站点未新增签到额度` } };
+  return failure(`${label} 登录响应缺少签到状态`);
+}
+
+async function telegramCheckin(task: Task, bot: string) {
+  const account = text(task.credentials?.telegram_account || task.credentials?.telegramAccount);
+  if (!account) return failure("请配置 Telegram 账号");
+  if (!plugin || typeof plugin.call !== "function") return failure("Telegram 插件 API 不可用");
+  const result = await plugin.call("telegram", "checkin", {
+    account,
+    bot,
+    command: "/checkin",
+  }, { timeoutMs: 120000 });
+  if (!result || result.ok !== true) return failure(text(result?.message) || "Telegram 签到失败");
+  return result;
+}
+
+async function telegramRedeemCheckin(task: Task, base: string, label: string, bot: string) {
+  const telegram = await telegramCheckin(task, bot);
+  if (!telegram.ok) return telegram;
+  const reply = text(telegram.text || telegram.replyText);
+  if (/已(?:经)?签(?:过)?到|already checked in/i.test(reply))
+    return { ok: true, result: { checked_in: true, message: `${label} Telegram 提示今日已签到` } };
+  const match = reply.match(/(?:兑换码|兌換碼|卡密|redemption\\s*code)\\s*(?:是|为|[:：])?\\s*[`*]*([A-Za-z0-9][A-Za-z0-9_-]{7,127})/i);
+  const code = match?.[1] || "";
+  if (!code) return failure(`${label} 未从 Telegram 回复中识别到兑换码`);
+  const redeemed = await request(task, join(base, "api/v1/redeem"), "POST", { code });
+  if (!redeemed.response.ok) return failure(`${label} 兑换失败`, redeemed.response.status, redeemed.response.status >= 500);
+  const data = object(redeemed.payload.data ?? redeemed.payload);
+  const credit = number(data.value ?? data.amount ?? data.credit);
+  return { ok: true, result: { checked_in: true, ...(credit !== null ? { credit } : {}), message: `${label} 签到并兑换成功` } };
+}
+
+async function chatflowsTelegramCheckin(task: Task, base: string) {
+  const telegram = await telegramCheckin(task, "@chatuserfl_bot");
+  if (!telegram.ok) return telegram;
+  const reply = text(telegram.text || telegram.replyText);
+  if (!/签到成功|already checked in|已经签到/i.test(reply))
+    return failure("ChatflowsAI Telegram 未确认签到成功");
+  return panelCheckin(task, base, "ChatflowsAI", "api/checkin/status", "api/checkin");
+}
+
 async function checkin(task: Task) {
   const preset = text(task.credentials?.preset).toLowerCase();
   const base = rootOf(task.request?.template_base_url);
   if (preset === "newapi") return newApiCheckin(task, base);
+  if (preset === "agentrouter-account") return accountLoginCheckin(task, base, "AgentRouter");
+  if (preset === "anyrouter") return panelCheckin(task, base, "AnyRouter", "api/user/checkin");
+  if (preset === "apifuli") return panelCheckin(task, base, "AI福利站", "api/v1/redeem/checkin");
+  if (preset === "apikey-casa") return panelCheckin(task, base, "apikey.casa", "api/v1/redeem/checkin");
+  if (preset === "chatflowsai") return chatflowsTelegramCheckin(task, base);
+  if (preset === "jarvis") return panelCheckin(task, base, "Jarvis", "perks/api/status", "perks/api/checkin");
+  if (preset === "omniai") return panelCheckin(task, base, "OmniAI", "api/checkin/status", "api/checkin");
+  if (preset === "openminds") return panelCheckin(task, base, "OpenMinds", "claim/api/status", "claim/api/daily");
+  if (preset === "xingchi") return panelCheckin(task, base, "星池", "api/v1/user/checkin", "api/v1/user/checkin");
+  if (preset === "zenshi") return panelCheckin(task, base, "Zenshi", "api/forum/daily-checkin");
+  if (preset === "12zx") return panelCheckin(task, base, "12ZX", "api/users/me/checkin");
+  if (preset === "iosai") return telegramRedeemCheckin(task, base, "iOSAI", "@iosiosai_bot");
+  if (preset === "keyruo") return telegramRedeemCheckin(task, base, "Keyruo", "@keyruobot");
   if (preset === "generic" || preset === "http") return genericCheckin(task);
   return failure(`未知签到 preset：${preset}`);
 }
@@ -136,7 +237,8 @@ async function balance(task: Task) {
   if (preset === "sub2api") {
     const result = await request(task, join(base, "usage"));
     const value = number(result.payload.remaining);
-    if (!result.response.ok || value === null) return failure("Sub2API usage 接口查询失败", result.response.status, true);
+    if (!result.response.ok || value === null || (object(result.payload).subscription && value < 0))
+      return failure("Sub2API usage 接口查询失败", result.response.status, true);
     return { ok: true, result: { balance_micros: Math.round(value * 1000000) } };
   }
   if (preset === "newapi" || preset === "anyrouter") {
@@ -144,7 +246,9 @@ async function balance(task: Task) {
     const headers = userId ? { "new-api-user": userId } : {};
     const result = await request(task, join(base, "api/user/self"), "GET", undefined, headers);
     const quota = number(object(result.payload.data).quota);
-    if (!result.response.ok || quota === null) return failure(`${preset} user/self 接口查询失败`, result.response.status, true);
+    const data = object(result.payload.data);
+    if (!result.response.ok || result.payload.success === false || data.error || quota === null)
+      return failure(`${preset} user/self 接口查询失败`, result.response.status, true);
     return { ok: true, result: { balance_micros: Math.round((quota / 500000) * 1000000), currency: "USD" } };
   }
   if (preset === "generic" || preset === "http") {

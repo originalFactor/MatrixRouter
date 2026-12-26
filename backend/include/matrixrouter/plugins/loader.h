@@ -33,6 +33,8 @@ struct PluginPackage {
   std::vector<std::string> secrets;
   Json::Value netAllowlist = Json::Value(Json::arrayValue);
   bool allowPrivate = false;
+  // Dependency id -> semver constraint. An empty constraint accepts any version.
+  std::map<std::string, std::string> dependencies;
   // Relative path -> content. Entry is always present.
   std::map<std::string, std::string> files;
   // Sorted relative paths for hashing/diagnostics.

@@ -3,5 +3,9 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs"
+  },
+  "dependencies": {
+    "esbuild": "^0.25.0",
+    "wafer-ts": "https://github.com/originalFactor/wafer-ts/releases/download/v0.2.0/wafer-ts-0.2.0.tgz"
   }
 }
