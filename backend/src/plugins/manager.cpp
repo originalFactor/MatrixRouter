@@ -241,7 +241,7 @@ struct NativeRuntime {
   std::string loadedAt;
   std::string error;
   std::function<Json::Value(const std::string&, const std::string&, const Json::Value&,
-                            std::string&, std::string&)> pluginCall;
+                            int timeoutMs, std::string&, std::string&)> pluginCall;
   const gw_plugin_api* pluginApi = nullptr;
 
   mutable std::mutex callMutex;

@@ -758,6 +758,14 @@ struct PluginJsRuntime::Impl : public std::enable_shared_from_this<PluginJsRunti
     // wakeup picks the backlog up.
   }
 
+  void enqueueSocketEvent(JsSocketEvent event) {
+    {
+      std::lock_guard<std::mutex> lock(socketEventMutex);
+      pendingSocketEvents.push_back(std::move(event));
+    }
+    scheduleWakeup();
+  }
+
   // Armed when a wakeup post failed; the host timer sweep polls
   // retryWakeupIfPending() and re-schedules the pump once the worker queue
   // has room (bounded: one retry per poll). Also consulted by
@@ -1861,18 +1869,19 @@ JSValue jsSocketWriteFn(JSContext* ctx, JSValueConst thisV, int argc, JSValueCon
       }
     }
   };
-  auto socket = state->socket;
-  std::thread([state, socket, data = std::move(data), fs]() {
-    std::lock_guard<std::mutex> lock(state->writeMutex);
+  auto sharedState = state->shared_from_this();
+  auto socket = sharedState->socket;
+  std::thread([sharedState, socket, data = std::move(data), fs]() {
+    std::lock_guard<std::mutex> lock(sharedState->writeMutex);
     boost::system::error_code ec;
     boost::asio::write(*socket, boost::asio::buffer(data), ec);
-    state->pendingWriteBytes.fetch_sub(data.size());
+    sharedState->pendingWriteBytes.fetch_sub(data.size());
     Json::Value result(Json::objectValue);
     if (ec) {
       result["error"] = ec.message();
-      state->closeNative();
-      if (auto owner = state->owner.lock()) {
-        owner->enqueueSocketEvent({state, nullptr, {}, ec.message(), true});
+      sharedState->closeNative();
+      if (auto owner = sharedState->owner.lock()) {
+        owner->enqueueSocketEvent({sharedState, nullptr, {}, ec.message(), true});
       }
     } else {
       result["__write_ok"] = true;
@@ -2025,7 +2034,7 @@ JSValue jsNetConnectFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
     impl->pendingConnects.push_back(connect);
   }
   auto weakOwner = impl->weak_from_this();
-  std::thread([connect, weakOwner, host, port, proxyHost, proxyPort, timeoutMs]() {
+  std::thread([connect, weakOwner, host, port, proxyHost, proxyPort, proxyType, timeoutMs]() {
     try {
       auto started = std::chrono::steady_clock::now();
       auto expired = [&]() {
@@ -3101,7 +3110,7 @@ int matrixrouterModuleInit(JSContext* ctx, JSModuleDef* m) {
   if (auto* impl = implOf(ctx)) impl->mutatedInCall.store(true);
   auto set = [&](const char* name, JSValue fn) { JS_SetModuleExport(ctx, m, name, fn); };
   set("fetch", JS_NewCFunction(ctx, jsFetchFn, "fetch", 2));
-  if (kJsSocketClassId == 0) JS_NewClassID(&kJsSocketClassId);
+  if (kJsSocketClassId == 0) JS_NewClassID(implOf(ctx)->rt, &kJsSocketClassId);
   JSClassDef socketClass{"matrixrouter_socket", nullptr};
   JS_NewClass(implOf(ctx)->rt, kJsSocketClassId, &socketClass);
   JSValue netObj = JS_NewObject(ctx);
