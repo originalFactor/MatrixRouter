@@ -248,6 +248,25 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
     }
     e.priority = static_cast<int>(jsonInt64(item, "priority", e.priority));
     e.kind = jsonString(item, "kind");
+    if (item.isMember("granted_capabilities")) {
+      const auto& granted = item["granted_capabilities"];
+      if (!granted.isArray()) {
+        throw ConfigError("plugins.allow granted_capabilities must be an array");
+      }
+      for (const auto& capability : granted) {
+        if (!capability.isString() || !isKnownCapabilityName(capability.asString())) {
+          throw ConfigError("plugins.allow granted_capabilities contains an unknown capability");
+        }
+      }
+      e.granted_capabilities = UINT32_MAX;
+      e.granted_capabilities_v2 = UINT32_MAX;
+    }
+    if (item.isMember("granted_capabilities_v2")) {
+      if (!item["granted_capabilities_v2"].isUInt()) {
+        throw ConfigError("plugins.allow granted_capabilities_v2 must be an unsigned integer");
+      }
+      e.granted_capabilities_v2 = item["granted_capabilities_v2"].asUInt();
+    }
     e.allow_private = jsonBool(item, "allow_private", e.allow_private);
     if (item.isMember("net_allowlist") && !item["net_allowlist"].isNull()) {
       if (!item["net_allowlist"].isArray()) {
@@ -367,8 +386,9 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
     // widening to the plugin net_allowlist.
     {
       static const char* kAllowedKeys[] = {
-          "id", "path", "factory_id", "sha256", "config",
-          "fail_policy", "priority", "kind", "net_allowlist", "allow_private",
+          "id", "path", "factory_id", "sha256", "config", "granted_capabilities",
+          "granted_capabilities_v2", "fail_policy", "priority", "kind", "net_allowlist",
+          "allow_private",
           "secrets", "secret_env_prefix"};
       for (const auto& name : item.getMemberNames()) {
         bool known = false;

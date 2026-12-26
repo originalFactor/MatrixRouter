@@ -33,8 +33,7 @@ test("recorded check-in reply selects a text response and exact inline button", 
   const replay = [
     { id: 40, message: "old" },
     { id: 41, message: "签到成功" },
-    { id: 42, message: "选择动作", buttons: [[{ text: "签到", data: "recorded" }]] }
-  ];
+    { id: 42, message: "选择动作", buttons: [[{ text: "签到", data: "recorded" }]] }  ];
   assert.equal(selectReply(replay, 40).message, "签到成功");
   assert.equal(selectReply(replay, 41, "签到").id, 42);
   assert.equal(selectReply(replay, 41, "领取"), null);
