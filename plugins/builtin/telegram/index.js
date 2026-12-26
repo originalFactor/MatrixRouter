@@ -47889,14 +47889,6 @@ function selectReply(messages, afterId, buttonText) {
 function statusState(authorized) {
   return authorized ? "authorized" : "logged_out";
 }
-function checkinResult(replyText, clickedButton) {
-  return {
-    ok: true,
-    replyText,
-    text: replyText,
-    ...clickedButton === void 0 ? {} : { clickedButton }
-  };
-}
 
 // src/index.js
 var ACCOUNT_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -48135,23 +48127,19 @@ async function sendMessage(args) {
     });
   });
 }
-async function checkin(args) {
+async function waitForReply(args) {
   return runSafely(async () => {
     const input = inputOf(args);
     const bot = String(input.bot || "");
-    const command = String(input.command || "");
-    const buttonText = input.buttonText === void 0 ? void 0 : String(input.buttonText);
-    if (!bot || !command) throw codedError("INVALID_ARGUMENT", "bot and command are required");
+    const afterId = Number(input.afterId);
+    if (!bot || !Number.isSafeInteger(afterId) || afterId < 0) {
+      throw codedError("INVALID_ARGUMENT", "bot and a valid afterId are required");
+    }
     const timeoutMs = Math.min(12e4, Math.max(1e3, Number(input.timeoutMs) || Number(pluginConfig().response_timeout_ms) || 3e4));
     return connected(input.account, async (client) => {
-      const sent = await client.sendMessage(bot, { message: command });
-      const first = await findReply(client, bot, messageId(sent), timeoutMs, buttonText);
-      let final = first;
-      if (buttonText !== void 0) {
-        await first.click({ text: buttonText });
-        final = await findReply(client, bot, messageId(first), timeoutMs);
-      }
-      return checkinResult(messageText(final), buttonText);
+      const reply = await findReply(client, bot, afterId, timeoutMs);
+      const text = messageText(reply);
+      return { ok: true, messageId: messageId(reply), text, replyText: text };
     });
   });
 }
@@ -48239,8 +48227,8 @@ registerRoute("POST", "/p-telegram/api/action", { auth: "admin", maxBodyBytes: 1
       case "sendMessage":
         result = await sendMessage(args);
         break;
-      case "checkin":
-        result = await checkin(args);
+      case "waitForReply":
+        result = await waitForReply(args);
         break;
       case "logout":
         result = await logout(args);
@@ -48255,11 +48243,11 @@ registerRoute("POST", "/p-telegram/api/action", { auth: "admin", maxBodyBytes: 1
 });
 registerFrontend({ navLabel: "Telegram", navKey: "telegram", icon: "Send", assetsDir: "web" });
 export {
-  checkin,
   loginCode,
   loginPassword,
   loginStart,
   logout,
   sendMessage,
-  status
+  status,
+  waitForReply
 };

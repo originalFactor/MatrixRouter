@@ -62,7 +62,7 @@ QuickJS（quickjs-ng）作为插件运行时内嵌在网关进程中，与原生
 
 ```js
 import { fetch, kv, requestKv, log, metric, config, secret, timer, net, crypto, ctx, host,
-         plugin, registerRoute, registerFrontend, defineProvider } from "matrixrouter";
+         plugin, registerRoute, registerFrontend, defineProvider, registerTaskForm } from "matrixrouter";
 ```
 
 - `fetch(url, { method, headers, body, timeoutMs })`：由宿主执行出站 HTTP 请求，不受插件网络白名单、私网开关或 secret 目标绑定限制，超时仍受当前调用 deadline 约束。
@@ -101,20 +101,16 @@ import { fetch, kv, requestKv, log, metric, config, secret, timer, net, crypto, 
 
 ## 7. 注册账户任务与凭据表单
 
-QuickJS 插件在 `manifest.json` 的 `task_forms` 中按任务类型注册字段，并导出 `onPluginTask(task)` 或同名函数 `checkin`、`balance`。控制台按已加载的插件和实际导出过滤选项。签到和余额任务的字段会在每个 provider API key 的编辑表单中填写。字段默认是字符串输入，也可设置 `type: "enum"` 注册下拉枚举。枚举字段使用 `options: ["value"]`，也支持 `{ "value": "value", "label": "显示名" }`。
+QuickJS 插件在模块加载期调用 `registerTaskForm(type, fields)` 注册账户任务字段，并导出 `onPluginTask(task)` 或同名函数 `checkin`、`balance`。控制台按已加载的插件和实际导出过滤选项。签到和余额任务的字段会在每个 provider API key 的编辑表单中填写。字段默认是字符串输入，也可设置 `type: "enum"` 注册下拉枚举。枚举字段使用 `options: ["value"]`，也支持 `{ "value": "value", "label": "显示名" }`。
 
-```json
-{
-  "task_forms": {
-    "checkin": [
-      { "name": "authorization", "label": "Authorization", "required": true, "placeholder": "Bearer …" },
-      { "name": "cookie", "label": "Cookie" }
-    ],
-    "balance": [
-      { "name": "authorization", "label": "Authorization", "required": true }
-    ]
-  }
-}
+```js
+registerTaskForm("checkin", [
+  { name: "authorization", label: "Authorization", required: true, placeholder: "Bearer …" },
+  { name: "cookie", label: "Cookie" },
+]);
+registerTaskForm("balance", [
+  { name: "authorization", label: "Authorization", required: true },
+]);
 ```
 
 每项任务最多 32 个字段，空数组表示该任务无需输入。`name` 在同一表单内唯一，长度为 1 至 64 个字符，可用英文字母、数字、下划线和连字符，保留 `__proto__`、`constructor`、`prototype`。`label` 必填，`required` 默认为 `false`。枚举字段的提交值必须出现在 `options` 中。

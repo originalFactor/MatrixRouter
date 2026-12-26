@@ -439,6 +439,44 @@ CompactionConfig SettingsStore::saveCompactionConfig(const Json::Value& input,
   setJson("compaction_config", compactionConfigToJson(cfg));
   bumpProviderCatalogGeneration();
   return cfg;
+
+}
+
+Config SettingsStore::getRuntimeConfig(const Config& defaults) {
+  Json::Value stored = getJson("runtime_config");
+  if (stored.empty()) {
+    setJson("runtime_config", runtimeConfigFields(defaults));
+    return defaults;
+  }
+  Config cfg = defaults;
+  try {
+    applyRuntimeConfigFields(cfg, stored);
+  } catch (const ConfigError&) {
+    return defaults;
+  }
+  cfg.session.compaction = getCompactionConfig(cfg.session.compaction);
+  return cfg;
+}
+
+Config SettingsStore::saveRuntimeConfig(const Json::Value& input, const Config& defaults) {
+  if (!input.isObject()) {
+    throw ApiError(400, "invalid_argument", "Request body must be a JSON object");
+  }
+  Config cfg = defaults;
+  try {
+    applyRuntimeConfigFields(cfg, input);
+  } catch (const ConfigError& e) {
+    throw ApiError(400, "invalid_argument", e.what());
+  }
+  cfg.session.compaction = getCompactionConfig(cfg.session.compaction);
+  Json::Value snapshot = runtimeConfigFields(cfg);
+  setJson("runtime_config", snapshot);
+  setJson("compaction_config", compactionConfigToJson(cfg.session.compaction));
+  return cfg;
+}
+
+Json::Value SettingsStore::runtimeConfigToJson(const Config& cfg) {
+  return runtimeConfigFields(cfg);
 }
 
 } // namespace mr

@@ -115,6 +115,10 @@ int main(int argc, char** argv) {
     state->startedAt = std::chrono::steady_clock::now();
     state->db = std::make_unique<SqliteDb>(cfg.database);
     applyMigrations(*state->db, cfg.migrations_dir);
+    state->settings = std::make_unique<SettingsStore>(*state->db);
+    state->cfg = state->settings->getRuntimeConfig(state->cfg);
+    cfg = state->cfg;
+    setLogLevel(cfg.log_level);
     state->masterKey = std::make_unique<MasterKey>(
         MasterKey::load(cfg, [](const std::string& m) { logInfo(m); }));
     state->audit = std::make_unique<AuditStore>(*state->db);
@@ -156,7 +160,6 @@ int main(int argc, char** argv) {
 
     setAppState(std::move(state));
     AppState& st = appState();
-    st.settings = std::make_unique<SettingsStore>(*st.db);
     st.verificationCodes = std::make_unique<EmailVerificationStore>(*st.db);
     st.mail = std::make_unique<MailService>([&st]() {
       SmtpConfig smtp = st.settings->getSmtpConfig(*st.masterKey);
@@ -193,7 +196,9 @@ int main(int argc, char** argv) {
     drogonApp.setThreadNum(cfg.threads);
     drogonApp.addListener(cfg.listen, cfg.port);
     drogonApp.setLogLevel(drogonLogLevel(cfg.log_level));
-    drogonApp.setClientMaxBodySize(cfg.gateway.max_request_bytes + 64 * 1024);
+    // Keep Drogon above the administrator-controlled request limit. The
+    // ingress handlers enforce the current runtime value per request.
+    drogonApp.setClientMaxBodySize(64 * 1024 * 1024);
     drogonApp.enableServerHeader(false);
     drogonApp.setServerHeaderField("MatrixRouter");
     auto requestShutdown = []() {
@@ -224,31 +229,36 @@ int main(int argc, char** argv) {
         }
       }
     });
-    int timerPollMs = std::max(50, cfg.plugins.timer_poll_ms);
-    std::thread pluginTimerThread([&appStatePtr = appState(), timerPollMs]() {
+    std::thread pluginTimerThread([&appStatePtr = appState()]() {
       while (!appStatePtr.shuttingDown.load()) {
         try {
           if (appStatePtr.plugins) appStatePtr.plugins->runDueTimers();
         } catch (const std::exception& e) {
           logWarn(std::string("plugin timer error: ") + e.what());
         }
+        const int timerPollMs = std::max(50, appStatePtr.cfg.plugins.timer_poll_ms);
         for (int slept = 0; slept < timerPollMs && !appStatePtr.shuttingDown.load();
              slept += 25) {
           std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
       }
     });
-    // Periodic maintenance (cheap; stays on the IO loop).
-    drogonApp.getLoop()->runEvery(
-        static_cast<double>(std::max(10, cfg.session.cleanup_interval_seconds)), []() {
-          try {
-            appState().sessions->cleanupExpired(nowIso());
-            appState().executor->runRetentionCleanup();
-            if (appState().registration) appState().registration->cleanupExpiredCodes();
-          } catch (const std::exception& e) {
-            logWarn(std::string("cleanup error: ") + e.what());
-          }
-        });
+    // Periodic maintenance uses a short fixed tick so the administrator can
+    // change the effective cleanup interval without restarting the process.
+    drogonApp.getLoop()->runEvery(10.0, []() {
+      static int64_t lastCleanupMs = 0;
+      const int intervalSeconds = std::max(10, appState().cfg.session.cleanup_interval_seconds);
+      const int64_t now = nowMs();
+      if (lastCleanupMs != 0 && now - lastCleanupMs < intervalSeconds * 1000LL) return;
+      lastCleanupMs = now;
+      try {
+        appState().sessions->cleanupExpired(nowIso());
+        appState().executor->runRetentionCleanup();
+        if (appState().registration) appState().registration->cleanupExpiredCodes();
+      } catch (const std::exception& e) {
+        logWarn(std::string("cleanup error: ") + e.what());
+      }
+    });
 
     drogonApp.run();
 

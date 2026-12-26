@@ -77,6 +77,12 @@ class SettingsStore {
                                         const CompactionConfig& defaults);
   static Json::Value compactionConfigToJson(const CompactionConfig& cfg);
 
+  // Runtime configuration is persisted as one versioned JSON object so the
+  // admin console can update all non-startup settings without a restart.
+  Config getRuntimeConfig(const Config& defaults);
+  Config saveRuntimeConfig(const Json::Value& input, const Config& defaults);
+  static Json::Value runtimeConfigToJson(const Config& cfg);
+
   static void validateSmtpConfig(const SmtpConfig& cfg);
   static void validateRegistrationConfig(const RegistrationConfig& cfg);
   static std::string normalizeDomainWhitelistEntry(const std::string& raw);

@@ -2322,25 +2322,17 @@ struct PluginManager::Impl {
         break;
       }
     }
-    if (!builtinConfigured) {
-      std::error_code builtinEc;
-      if (std::filesystem::is_directory(builtinRoot, builtinEc)) {
-        PluginsConfig::Entry builtin;
-        builtin.path = builtinRoot.string();
-        builtin.kind = "quickjs";
-        out.push_back(std::move(builtin));
-      }
-    }
-    for (const auto& configured : cfg.plugins.entries) {
+
+    auto appendRoot = [&](const PluginsConfig::Entry& configured) {
       std::error_code ec;
       std::filesystem::path root(configured.path);
       if (!std::filesystem::is_directory(root, ec)) {
         out.push_back(configured);
-        continue;
+        return;
       }
       if (std::filesystem::exists(root / "manifest.json", ec)) {
         out.push_back(configured);
-        continue;
+        return;
       }
       for (const auto& child : std::filesystem::directory_iterator(
                root, std::filesystem::directory_options::skip_permission_denied, ec)) {
@@ -2370,7 +2362,18 @@ struct PluginManager::Impl {
         }
         out.push_back(std::move(entry));
       }
+    };
+
+    if (!builtinConfigured) {
+      std::error_code builtinEc;
+      if (std::filesystem::is_directory(builtinRoot, builtinEc)) {
+        PluginsConfig::Entry builtin;
+        builtin.path = builtinRoot.string();
+        builtin.kind = "quickjs";
+        appendRoot(builtin);
+      }
     }
+    for (const auto& configured : cfg.plugins.entries) appendRoot(configured);
     return out;
   }
 
@@ -3426,6 +3429,14 @@ bool PluginManager::updatePluginConfig(const std::string& pluginId, const Json::
   return false;
 }
 
+Json::Value PluginManager::pluginConfig(const std::string& pluginId) const {
+  std::shared_lock<std::shared_mutex> lock(impl_->mutex);
+  for (const auto& p : impl_->jsProviders) {
+    if (p->descInfo.id == pluginId && p->services) return p->services->config;
+  }
+  return Json::Value(Json::objectValue);
+}
+
 std::vector<PluginRouteInfo> PluginManager::listRoutes() const {
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
   std::vector<PluginRouteInfo> out;
@@ -3712,40 +3723,8 @@ bool PluginManager::invokeProviderDefFn(const std::string& pluginId, int defInde
 
 PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   PluginTaskOutcome outcome;
-  // Telegram tasks are routed through the target plugin API so the scheduler
-  // can invoke its checkin method without exposing provider credentials.
   if (ctx.taskType == "telegram") {
-    std::string errorCode;
-    std::string errorMessage;
-    const int timeoutMs = std::min(impl_->cfg.plugins.plugin_call_max_timeout_ms, 120000);
-    Json::Value out = impl_->callPluginApi("__matrixrouter_scheduler__", ctx.pluginId,
-                                          "checkin", ctx.requestSnapshot, timeoutMs, errorCode,
-                                          errorMessage);
-    if (!errorCode.empty()) {
-      outcome.error = errorCode + ": " + errorMessage;
-      outcome.retryable = errorCode == "plugin_timeout" || errorCode == "plugin_api_error" ||
-                          errorCode == "plugin_error";
-      return outcome;
-    }
-    if (out.isObject()) {
-      outcome.ok = out.isMember("ok") && out["ok"].isBool() ? out["ok"].asBool() : true;
-      outcome.retryable = out.isMember("retryable") && out["retryable"].isBool()
-                              ? out["retryable"].asBool()
-                              : false;
-      outcome.httpStatus = out.isMember("httpStatus") && out["httpStatus"].isNumeric()
-                               ? out["httpStatus"].asInt()
-                               : 0;
-      outcome.result = out.isMember("result") ? out["result"] : out;
-      if (outcome.ok && ctx.taskType == "telegram" && outcome.result.isObject()) {
-        outcome.result["checked_in"] = true;
-      }
-      if (out.isMember("error")) {
-        outcome.error = out["error"].isString() ? out["error"].asString() : dumpJson(out["error"]);
-      }
-    } else {
-      outcome.ok = true;
-      outcome.result = out;
-    }
+    outcome.error = "telegram_task_removed";
     return outcome;
   }
   std::shared_lock<std::shared_mutex> lock(impl_->mutex);
@@ -3915,54 +3894,50 @@ Json::Value PluginManager::taskForms() const {
   for (const auto& p : impl_->jsProviders) {
     auto rt = p->jsRuntime();
     if (!p->loaded.load() || p->stopping.load() || !rt) continue;
-    const auto& manifest = p->pkg.manifest;
     for (const char* type : {"checkin", "balance"}) {
       if (!rt->hasExport("onPluginTask") && !rt->hasExport(type)) continue;
       Json::Value entry(Json::objectValue);
       entry["name"] = p->descInfo.displayName;
-      if (manifest["task_forms"].isObject()) {
-        const auto& fields = manifest["task_forms"][type];
-        if (!fields.isArray() || fields.size() > 32) continue;
-        std::set<std::string> names;
-        bool valid = true;
-        for (const auto& field : fields) {
-          const auto name = field.isObject() ? jsonString(field, "name") : "";
-          const auto type = field.isObject() && field.isMember("type") && field["type"].isString()
-                                ? field["type"].asString()
-                                : "string";
-          if (name.empty() || name.size() > 64 || name == "__proto__" ||
-              name == "constructor" || name == "prototype" ||
-              name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos ||
-              !names.insert(name).second || jsonString(field, "label").empty() ||
-              (type != "string" && type != "enum") ||
-              (field.isMember("placeholder") && !field["placeholder"].isString()) ||
-              (field.isMember("required") && !field["required"].isBool()) ||
-              (type == "enum" &&
-               (!field.isMember("options") || !field["options"].isArray() ||
-                field["options"].empty() || field["options"].size() > 128))) {
-            valid = false;
-            break;
-          }
-          if (type == "enum") {
-            std::set<std::string> options;
-            for (const auto& option : field["options"]) {
-              std::string value;
-              if (option.isString()) value = option.asString();
-              else if (option.isObject() && option["value"].isString())
-                value = option["value"].asString();
-              if (value.empty() || value.size() > 128 || !options.insert(value).second) {
-                valid = false;
-                break;
-              }
-            }
-            if (!valid) break;
-          }
+      const auto& taskForms = p->lifecycle["task_forms"];
+      if (!taskForms.isObject() || !taskForms[type].isArray() || taskForms[type].size() > 32) continue;
+      const auto& fields = taskForms[type];
+      std::set<std::string> names;
+      bool valid = true;
+      for (const auto& field : fields) {
+        const auto name = field.isObject() ? jsonString(field, "name") : "";
+        const auto fieldType = field.isObject() && field.isMember("type") && field["type"].isString()
+                                   ? field["type"].asString()
+                                   : "string";
+        if (name.empty() || name.size() > 64 || name == "__proto__" ||
+            name == "constructor" || name == "prototype" ||
+            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos ||
+            !names.insert(name).second || jsonString(field, "label").empty() ||
+            (fieldType != "string" && fieldType != "enum") ||
+            (field.isMember("placeholder") && !field["placeholder"].isString()) ||
+            (field.isMember("required") && !field["required"].isBool()) ||
+            (fieldType == "enum" &&
+             (!field.isMember("options") || !field["options"].isArray() ||
+              field["options"].empty() || field["options"].size() > 128))) {
+          valid = false;
+          break;
         }
-        if (!valid) continue;
-        entry["fields"] = fields;
-      } else if (manifest.isMember("task_forms")) {
-        continue;
+        if (fieldType == "enum") {
+          std::set<std::string> options;
+          for (const auto& option : field["options"]) {
+            std::string value;
+            if (option.isString()) value = option.asString();
+            else if (option.isObject() && option["value"].isString())
+              value = option["value"].asString();
+            if (value.empty() || value.size() > 128 || !options.insert(value).second) {
+              valid = false;
+              break;
+            }
+          }
+          if (!valid) break;
+        }
       }
+      if (!valid) continue;
+      entry["fields"] = fields;
       forms[type][p->descInfo.id] = entry;
     }
   }

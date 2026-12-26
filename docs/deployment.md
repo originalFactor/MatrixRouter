@@ -63,19 +63,16 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 | `database` | `data/matrixrouter.db` | SQLite 路径（`MR_DB` 可覆盖）；启动时自动执行内嵌迁移，存在待执行迁移时会先在同目录自动备份为 `<db>.bak-<毫秒时间戳>-<随机hex>` |
 | `master_key_env` / `master_key_file` | `MATRIXROUTER_MASTER_KEY` / `data/master.key` | 主密钥来源：环境变量优先，其次文件，均不存在时自动生成密钥文件 |
 | `previous_master_keys` | `[]` | 密钥轮换期间保留的旧密钥（环境变量 `MATRIXROUTER_PREVIOUS_MASTER_KEYS`，逗号分隔） |
-| `ca_bundle_path` / `insecure_skip_tls_verify` | 空 / `false` | 上游 HTTPS CA 与校验开关（后者仅测试用）；Windows 未配置时自动载入系统 `ROOT`/`CA` 证书库 |
-| `log_level` | `info` | `trace|debug|info|warn|error|fatal` |
-| `gateway.*` | 见示例 | 请求体/缓冲/上游 chunk 上限、连接/TTFT/空闲/总超时、worker 线程、并发上限、默认重试次数与重试退避（`retry_backoff_ms` 默认 0、`retry_backoff_multiplier` 默认 2.0、`retry_max_backoff_ms` 默认 5000）、协议级故障隔离 TTL（`protocol_failure_ttl_seconds` 默认 60，404/405 仅隔离 `(key, protocol)`）、学习标记 TTL（`capability_marker_ttl_seconds` 默认 86400，范围 1..2592000，到期允许一次真实请求探测）、预留下限、key 冷却与失败阈值、WS 回退（`allow_ws_http_fallback` 默认 true）、SSE 队列上限 |
-| `session.*` | `enabled=true, ttl_hours=24, max_items=80, target_ratio=0.5, max_ratio=null, max_requests=0, timeout_ms=15000` | 会话、压缩与上游会话轮换，详见[会话说明](features/sessions.md) |
-| `admin.*` | 见示例 | 管理会话 TTL、邀请 TTL、首次管理员用户名/密码环境变量名、登录与 API 限流 |
-| `accounting.catalog_url` | `https://pi.dev/api/models` | 价格目录来源；`POST /api/price-versions/sync-catalog` 从此 URL 拉取并按最长匹配去重写入价格版本 |
-| `plugins.*` | `enabled=true` | 插件总开关、超时/熔断/JS 运行时上限、KV 配额、路由限额、`allow[]` 加载列表。插件条目无需填写 capability、网络白名单或私网开关，详见 `docs/features/plugins-quickjs.md` |
-| `plugins.*` | `enabled=true` | 插件总开关、超时、慢 hook 告警阈值、观察 hook 失败策略（`fail_open|fail_closed`）、`allow` 列表 |
-| `retention.*` | `0`（永久保留） | `usage_days` / `billing_days` / `audit_days`，由清理定时器执行 |
+| `release_reservations_on_start` | `true` | 启动时恢复未结算请求并释放预留额 |
+| `gateway.worker_threads` | `16` | 工作线程池大小，启动时创建，修改后需重启 |
+| `plugins.allow` | `[]` | 启动时加载的插件清单。插件条目无需填写 capability、网络白名单或私网开关，详见 `docs/features/plugins-quickjs.md` |
+| `runtime_config`（管理员设置） | 使用代码默认值 | `gateway.*`、`session.*`、`accounting.*`、`admin.*`、`plugins.*`（插件加载清单除外）、`retention.*`、日志级别和上游 TLS 选项均保存到 SQLite，并由管理员通过系统设置动态修改 |
 
 配置校验失败会拒绝启动并输出明确错误。
 
 ### 运行时系统设置（SQLite `system_settings`）
+
+- **运行参数（`runtime_config`）**：系统设置页面通过 `GET/PUT /api/runtime-config` 读取和保存网关、会话、计费、管理员限流、插件运行时和保留策略配置。保存后立即影响新请求。监听、数据库、主密钥、线程数、插件加载清单和启动恢复开关属于启动配置，修改后需要重启。旧版配置文件中的动态字段会在首次启动时导入此设置。
 
 - **学习标记（`capability_markers`）**：**系统设置 → 已学习不可用** 展示 SQLite `capability_markers` 表中的学习标记（TTL `gateway.capability_marker_ttl_seconds`），并可通过 `GET /api/capability-markers` / `DELETE /api/capability-markers/{id}` 查看与清除；标记随 provider/key/model/protocol/feature 隔离，配置指纹变化自动失效。
 

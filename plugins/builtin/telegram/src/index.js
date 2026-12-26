@@ -2,7 +2,7 @@ import { Api, TelegramClient } from "teleproto";
 import { StringSession } from "teleproto/sessions";
 import { net, config, kv, log, registerRoute, registerFrontend } from "matrixrouter";
 import { HostTransport, codedError, wait } from "./platform.js";
-import { SESSION_PREFIX, META_PREFIX, PENDING_PREFIX, accountKey, floodWaitSeconds, selectReply, statusState, checkinResult } from "./state.js";
+import { SESSION_PREFIX, META_PREFIX, PENDING_PREFIX, accountKey, floodWaitSeconds, selectReply, statusState } from "./state.js";
 const ACCOUNT_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const locks = new Map();
 
@@ -257,23 +257,19 @@ export async function sendMessage(args) {
   });
 }
 
-export async function checkin(args) {
+export async function waitForReply(args) {
   return runSafely(async () => {
     const input = inputOf(args);
     const bot = String(input.bot || "");
-    const command = String(input.command || "");
-    const buttonText = input.buttonText === undefined ? undefined : String(input.buttonText);
-    if (!bot || !command) throw codedError("INVALID_ARGUMENT", "bot and command are required");
+    const afterId = Number(input.afterId);
+    if (!bot || !Number.isSafeInteger(afterId) || afterId < 0) {
+      throw codedError("INVALID_ARGUMENT", "bot and a valid afterId are required");
+    }
     const timeoutMs = Math.min(120000, Math.max(1000, Number(input.timeoutMs) || Number(pluginConfig().response_timeout_ms) || 30000));
     return connected(input.account, async (client) => {
-      const sent = await client.sendMessage(bot, { message: command });
-      const first = await findReply(client, bot, messageId(sent), timeoutMs, buttonText);
-      let final = first;
-      if (buttonText !== undefined) {
-        await first.click({ text: buttonText });
-        final = await findReply(client, bot, messageId(first), timeoutMs);
-      }
-      return checkinResult(messageText(final), buttonText);
+      const reply = await findReply(client, bot, afterId, timeoutMs);
+      const text = messageText(reply);
+      return { ok: true, messageId: messageId(reply), text, replyText: text };
     });
   });
 }
@@ -358,7 +354,7 @@ registerRoute("POST", "/p-telegram/api/action", { auth: "admin", maxBodyBytes: 1
       case "loginPassword": result = await loginPassword(args); break;
       case "status": result = await status(args); break;
       case "sendMessage": result = await sendMessage(args); break;
-      case "checkin": result = await checkin(args); break;
+      case "waitForReply": result = await waitForReply(args); break;
       case "logout": result = await logout(args); break;
       default: return routeResponse(400, { ok: false, code: "INVALID_ACTION", message: "unknown Telegram action" });
     }

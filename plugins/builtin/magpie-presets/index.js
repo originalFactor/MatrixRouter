@@ -1775,7 +1775,51 @@ function createClient(options = {}) {
 }
 
 // src/index.ts
-import { fetch as backendFetch, log, plugin } from "matrixrouter";
+import { fetch as backendFetch, log, plugin, registerTaskForm } from "matrixrouter";
+registerTaskForm("checkin", [
+  {
+    name: "preset",
+    label: "\u7B7E\u5230 preset",
+    type: "enum",
+    required: true,
+    options: [
+      { value: "newapi", label: "NewAPI" },
+      { value: "agentrouter-account", label: "AgentRouter" },
+      { value: "anyrouter", label: "AnyRouter" },
+      { value: "apifuli", label: "AI\u798F\u5229\u7AD9" },
+      { value: "apikey-casa", label: "apikey.casa" },
+      { value: "chatflowsai", label: "ChatflowsAI" },
+      { value: "jarvis", label: "Jarvis" },
+      { value: "omniai", label: "OmniAI" },
+      { value: "openminds", label: "OpenMinds" },
+      { value: "xingchi", label: "\u661F\u6C60" },
+      { value: "zenshi", label: "Zenshi" },
+      { value: "12zx", label: "12ZX" },
+      { value: "iosai", label: "iOSAI\uFF08\u9700 Telegram\uFF09" },
+      { value: "keyruo", label: "Keyruo\uFF08\u9700 Telegram\uFF09" },
+      { value: "generic", label: "\u901A\u7528 HTTP" }
+    ]
+  },
+  { name: "token", label: "\u672C API key \u7684\u7B7E\u5230\u51ED\u636E" },
+  { name: "telegram_account", label: "Telegram \u8D26\u53F7" }
+]);
+registerTaskForm("balance", [
+  {
+    name: "preset",
+    label: "\u4F59\u989D preset",
+    type: "enum",
+    required: true,
+    options: [
+      { value: "openai", label: "OpenAI billing" },
+      { value: "sub2api", label: "Sub2API" },
+      { value: "newapi", label: "NewAPI" },
+      { value: "anyrouter", label: "AnyRouter" },
+      { value: "generic", label: "\u901A\u7528 HTTP" }
+    ]
+  },
+  { name: "token", label: "\u672C API key \u7684\u4F59\u989D\u51ED\u636E" },
+  { name: "user_id", label: "NewAPI \u7528\u6237 ID" }
+]);
 var text = (value) => typeof value === "string" ? value.trim() : "";
 function number(value) {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -1915,10 +1959,19 @@ async function telegramCheckin(task, bot) {
   const account = text(task.credentials?.telegram_account || task.credentials?.telegramAccount);
   if (!account) return failure("\u8BF7\u914D\u7F6E Telegram \u8D26\u53F7");
   if (!plugin || typeof plugin.call !== "function") return failure("Telegram \u63D2\u4EF6 API \u4E0D\u53EF\u7528");
-  const result = await plugin.call("telegram", "checkin", {
+  const sent = await plugin.call("telegram", "sendMessage", {
     account,
     bot,
-    command: "/checkin"
+    message: "/checkin"
+  }, { timeoutMs: 12e4 });
+  if (!sent || sent.ok !== true || !Number.isSafeInteger(Number(sent.messageId))) {
+    return failure(text(sent?.message) || "Telegram \u7B7E\u5230\u6D88\u606F\u53D1\u9001\u5931\u8D25");
+  }
+  const result = await plugin.call("telegram", "waitForReply", {
+    account,
+    bot,
+    afterId: Number(sent.messageId),
+    timeoutMs: 12e4
   }, { timeoutMs: 12e4 });
   if (!result || result.ok !== true) return failure(text(result?.message) || "Telegram \u7B7E\u5230\u5931\u8D25");
   return result;

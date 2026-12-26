@@ -77,8 +77,9 @@ function onMobileNavigate(item: { name: string; path?: string }): void {
   go(item);
 }
 
-function onLoggedIn(user: User): void {
+async function onLoggedIn(user: User): Promise<void> {
   store.user = user;
+  await loadPluginFrontends();
   navigate(isAdmin() ? "/dashboard" : "/account");
 }
 

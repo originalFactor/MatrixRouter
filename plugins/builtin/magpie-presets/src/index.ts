@@ -1,5 +1,51 @@
 import { createClient, type Transport } from "wafer-ts";
-import { fetch as backendFetch, log, plugin } from "matrixrouter";
+import { fetch as backendFetch, log, plugin, registerTaskForm } from "matrixrouter";
+
+registerTaskForm("checkin", [
+  {
+    name: "preset",
+    label: "签到 preset",
+    type: "enum",
+    required: true,
+    options: [
+      { value: "newapi", label: "NewAPI" },
+      { value: "agentrouter-account", label: "AgentRouter" },
+      { value: "anyrouter", label: "AnyRouter" },
+      { value: "apifuli", label: "AI福利站" },
+      { value: "apikey-casa", label: "apikey.casa" },
+      { value: "chatflowsai", label: "ChatflowsAI" },
+      { value: "jarvis", label: "Jarvis" },
+      { value: "omniai", label: "OmniAI" },
+      { value: "openminds", label: "OpenMinds" },
+      { value: "xingchi", label: "星池" },
+      { value: "zenshi", label: "Zenshi" },
+      { value: "12zx", label: "12ZX" },
+      { value: "iosai", label: "iOSAI（需 Telegram）" },
+      { value: "keyruo", label: "Keyruo（需 Telegram）" },
+      { value: "generic", label: "通用 HTTP" },
+    ],
+  },
+  { name: "token", label: "本 API key 的签到凭据" },
+  { name: "telegram_account", label: "Telegram 账号" },
+]);
+
+registerTaskForm("balance", [
+  {
+    name: "preset",
+    label: "余额 preset",
+    type: "enum",
+    required: true,
+    options: [
+      { value: "openai", label: "OpenAI billing" },
+      { value: "sub2api", label: "Sub2API" },
+      { value: "newapi", label: "NewAPI" },
+      { value: "anyrouter", label: "AnyRouter" },
+      { value: "generic", label: "通用 HTTP" },
+    ],
+  },
+  { name: "token", label: "本 API key 的余额凭据" },
+  { name: "user_id", label: "NewAPI 用户 ID" },
+]);
 
 type JsonObject = Record<string, unknown>;
 type Task = {
@@ -163,10 +209,19 @@ async function telegramCheckin(task: Task, bot: string) {
   const account = text(task.credentials?.telegram_account || task.credentials?.telegramAccount);
   if (!account) return failure("请配置 Telegram 账号");
   if (!plugin || typeof plugin.call !== "function") return failure("Telegram 插件 API 不可用");
-  const result = await plugin.call("telegram", "checkin", {
+  const sent = await plugin.call("telegram", "sendMessage", {
     account,
     bot,
-    command: "/checkin",
+    message: "/checkin",
+  }, { timeoutMs: 120000 });
+  if (!sent || sent.ok !== true || !Number.isSafeInteger(Number(sent.messageId))) {
+    return failure(text(sent?.message) || "Telegram 签到消息发送失败");
+  }
+  const result = await plugin.call("telegram", "waitForReply", {
+    account,
+    bot,
+    afterId: Number(sent.messageId),
+    timeoutMs: 120000,
   }, { timeoutMs: 120000 });
   if (!result || result.ok !== true) return failure(text(result?.message) || "Telegram 签到失败");
   return result;

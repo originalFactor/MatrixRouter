@@ -21,7 +21,6 @@
   },
   "config_schema": {
     "type": "object",
-    "required": ["api_id", "api_hash"],
     "properties": {
       "api_id": { "type": "integer", "minimum": 1 },
       "api_hash": { "type": "string", "minLength": 8 },

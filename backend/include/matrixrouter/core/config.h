@@ -177,4 +177,11 @@ void normalizeCompactionFields(Json::Value& fields);
 void applyCompactionFields(CompactionConfig& cfg, const Json::Value& fields);
 Json::Value compactionFields(const CompactionConfig& cfg);
 
+// Applies only settings that are safe to change while the gateway is running.
+// Startup-only fields such as listen, database, master keys, worker counts and
+// plugin load entries are rejected by this function.
+void applyRuntimeConfigFields(Config& cfg, const Json::Value& fields);
+void validateRuntimeConfig(const Config& cfg);
+Json::Value runtimeConfigFields(const Config& cfg);
+
 } // namespace mr

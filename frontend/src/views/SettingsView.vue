@@ -8,6 +8,7 @@ import {
   MailIcon,
   RefreshCwIcon,
   SendIcon,
+  SlidersHorizontalIcon,
   UserPlusIcon,
 } from "@lucide/vue";
 import { api } from "../api";
@@ -66,8 +67,10 @@ const loading = ref(true);
 const savingSmtp = ref(false);
 const savingReg = ref(false);
 const testing = ref(false);
+const savingRuntime = ref(false);
 const error = ref("");
 const testResult = ref<SmtpTestResult | null>(null);
+const runtimeConfigText = ref("{}");
 
 const smtp = reactive({
   enabled: false,
@@ -129,11 +132,38 @@ async function loadRegistration(): Promise<void> {
   reg.product_name = res.product_name || "MatrixRouter";
 }
 
+async function loadRuntimeConfig(): Promise<void> {
+  const res = await api<Record<string, unknown>>("/api/runtime-config");
+  runtimeConfigText.value = JSON.stringify(res, null, 2);
+}
+
+async function saveRuntimeConfig(): Promise<void> {
+  savingRuntime.value = true;
+  error.value = "";
+  try {
+    const parsed = JSON.parse(runtimeConfigText.value);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(t("settings.runtimeObjectRequired"));
+    }
+    const res = await api<Record<string, unknown>>("/api/runtime-config", {
+      method: "PUT",
+      body: parsed,
+    });
+    runtimeConfigText.value = JSON.stringify(res, null, 2);
+    toast(t("settings.runtimeSaved"), "success");
+  } catch (e: any) {
+    error.value = e instanceof SyntaxError ? t("settings.runtimeJsonInvalid") : e.message;
+    toast(error.value, "error");
+  } finally {
+    savingRuntime.value = false;
+  }
+}
+
 async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = "";
   try {
-    await Promise.all([loadSmtp(), loadRegistration()]);
+    await Promise.all([loadRuntimeConfig(), loadSmtp(), loadRegistration()]);
   } catch (e: any) {
     error.value = e.message;
     toast(e.message, "error");
@@ -254,6 +284,29 @@ onMounted(loadAll);
     </div>
 
     <ConfigMenu v-else>
+      <ConfigSection
+        value="runtime"
+        :icon="SlidersHorizontalIcon"
+        :title="t('settings.runtimeTitle')"
+        :description="t('settings.runtimeSubtitle')"
+      >
+        <div class="grid gap-3">
+          <Textarea
+            v-model="runtimeConfigText"
+            class="min-h-[32rem] font-mono text-xs"
+            spellcheck="false"
+            aria-label="runtime-config"
+          />
+          <div class="flex flex-wrap items-center gap-3">
+            <Button :disabled="savingRuntime" @click="saveRuntimeConfig">
+              <Loader2Icon v-if="savingRuntime" class="animate-spin" />
+              {{ t('settings.runtimeSave') }}
+            </Button>
+            <p class="text-xs text-muted-foreground">{{ t('settings.runtimeHint') }}</p>
+          </div>
+        </div>
+      </ConfigSection>
+
       <ConfigSection
         value="smtp"
         :icon="MailIcon"

@@ -130,7 +130,7 @@ interface KeyForm {
   protocols: string[];
   models: JsonFieldController<string[], string[]>;
   auth_style: string;
-  taskCredentials: Record<string, Record<string, string>>;
+  taskCredentials: Record<TaskType, Record<string, string>>;
   configuredTaskCredentials: Record<string, string[]>;
 }
 
@@ -199,7 +199,7 @@ function resetKeyForm(): void {
   keyForm.protocols = [];
 }
 
-function keyTaskFields(type: Exclude<TaskType, "telegram">) {
+function keyTaskFields(type: TaskType) {
   const pluginId = accountForm.task_config.form[type].pluginId;
   return taskForms.value[type]?.[pluginId]?.fields || [];
 }
@@ -213,7 +213,7 @@ function keyTaskEnumOptions(field: { options?: Array<string | { value: string; l
   );
 }
 
-const KEY_TASK_TYPES: Array<Exclude<TaskType, "telegram">> = ["checkin", "balance"];
+const KEY_TASK_TYPES: TaskType[] = ["checkin", "balance"];
 
 const taskForms = ref<TaskForms>({});
 
@@ -405,7 +405,10 @@ function editKey(k: ProviderKey): void {
   keyForm.protocols = [...(k.protocols || [])];
   keyForm.models.load(k.models || []);
   keyForm.auth_style = k.auth_style || "bearer";
-  keyForm.taskCredentials = { checkin: {}, balance: {} };
+  keyForm.taskCredentials = {
+    checkin: { ...(k.task_credential_bindings?.checkin || {}) },
+    balance: { ...(k.task_credential_bindings?.balance || {}) },
+  };
   keyForm.configuredTaskCredentials = {
     checkin: k.configured_task_credentials?.checkin || [],
     balance: k.configured_task_credentials?.balance || [],
@@ -768,8 +771,6 @@ onMounted(async () => {
                 :plugins="taskForms"
                 :saved="accountForm.id && detail?.id === accountForm.id ? detail.task_config : undefined"
                 :busy="busy || accountForm.id !== selectedId"
-                :telegram-accounts="telegramAccounts"
-                :telegram-status-error="telegramStatusError"
                 @enqueue="enqueueTask"
                 id-prefix="acct-task"
               />
@@ -1082,7 +1083,21 @@ onMounted(async () => {
                 {{ field.label }}{{ field.required ? " *" : "" }}
               </Label>
               <Select
-                v-if="field.type === 'enum'"
+                v-if="field.name === 'telegram_account'"
+                :model-value="keyForm.taskCredentials[taskType][field.name] || ''"
+                @update:model-value="keyForm.taskCredentials[taskType][field.name] = String($event ?? '')"
+              >
+                <SelectTrigger :id="`key-${taskType}-${field.name}`">
+                  <SelectValue :placeholder="t('providers.task.telegramAccountSelect')" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem v-for="account in telegramAccounts" :key="account.id" :value="account.id">
+                    {{ account.label }}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <Select
+                v-else-if="field.type === 'enum'"
                 :model-value="keyForm.taskCredentials[taskType][field.name] || ''"
                 @update:model-value="keyForm.taskCredentials[taskType][field.name] = String($event ?? '')"
               >
@@ -1107,6 +1122,9 @@ onMounted(async () => {
             </div>
           </div>
           </template>
+          <p v-if="telegramStatusError && keyTaskFields('checkin').some(field => field.name === 'telegram_account')" class="text-xs text-destructive">
+            {{ telegramStatusError }}
+          </p>
           <div class="flex flex-wrap gap-2">
             <Button type="submit" :disabled="busy">
               {{ keyForm.id ? t("providers.saveKey") : t("providers.addEncryptedKey") }}

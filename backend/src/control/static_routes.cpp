@@ -107,7 +107,7 @@ void registerStaticRoutes() {
   const std::vector<std::string> spaPaths = {
       "/dashboard", "/login",    "/register", "/invite",   "/account",  "/users",   "/providers",
       "/templates", "/routing",  "/pricing",  "/requests", "/sessions", "/audit",
-      "/plugins",   "/settings", "/playground",
+      "/plugins",   "/plugin",   "/settings", "/playground",
   };
   for (const auto& path : spaPaths) registerSpaPath(path);
 

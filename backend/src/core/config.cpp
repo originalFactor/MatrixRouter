@@ -643,8 +643,9 @@ Config Config::load(const std::string& path) {
   if (cfg.gateway.worker_threads < 1 || cfg.gateway.worker_threads > 1024) {
     throw ConfigError("gateway.worker_threads must be in 1..1024");
   }
-  if (cfg.gateway.max_request_bytes < 1024) {
-    throw ConfigError("gateway.max_request_bytes must be >= 1024");
+  if (cfg.gateway.max_request_bytes < 1024 ||
+      cfg.gateway.max_request_bytes > 64 * 1024 * 1024) {
+    throw ConfigError("gateway.max_request_bytes must be in 1024..67108864");
   }
   if (cfg.gateway.max_buffer_bytes < 4096) {
     throw ConfigError("gateway.max_buffer_bytes must be >= 4096");
@@ -778,6 +779,163 @@ Json::Value Config::toJson() const {
   root["retention"]["usage_days"] = retention.usage_days;
   root["retention"]["billing_days"] = retention.billing_days;
   root["retention"]["audit_days"] = retention.audit_days;
+  return root;
+}
+
+void validateRuntimeConfig(const Config& cfg) {
+  if (cfg.gateway.max_request_bytes < 1024 ||
+      cfg.gateway.max_request_bytes > 64 * 1024 * 1024) {
+    throw ConfigError("gateway.max_request_bytes must be in 1024..67108864");
+  }
+  if (cfg.gateway.max_buffer_bytes < 4096) {
+    throw ConfigError("gateway.max_buffer_bytes must be >= 4096");
+  }
+  if (cfg.gateway.max_sse_queue_chunks < 1 || cfg.gateway.max_sse_queue_chunks > 1000000) {
+    throw ConfigError("gateway.max_sse_queue_chunks must be in 1..1000000");
+  }
+  if (cfg.gateway.request_timeout_ms < 1000) {
+    throw ConfigError("gateway.request_timeout_ms must be >= 1000");
+  }
+  if (cfg.gateway.connect_timeout_ms < 100) {
+    throw ConfigError("gateway.connect_timeout_ms must be >= 100");
+  }
+  if (cfg.gateway.ttft_timeout_ms < 1) {
+    throw ConfigError("gateway.ttft_timeout_ms must be >= 1");
+  }
+  if (cfg.gateway.idle_timeout_ms < 1) {
+    throw ConfigError("gateway.idle_timeout_ms must be >= 1");
+  }
+  if (cfg.gateway.max_upstream_chunk_bytes < 1024 ||
+      cfg.gateway.max_upstream_chunk_bytes > 64 * 1024 * 1024) {
+    throw ConfigError("gateway.max_upstream_chunk_bytes must be in 1024..67108864");
+  }
+  if (cfg.gateway.max_upstream_response_bytes < 1024) {
+    throw ConfigError("gateway.max_upstream_response_bytes must be >= 1024");
+  }
+  if (cfg.gateway.default_max_attempts < 1 || cfg.gateway.default_max_attempts > 20) {
+    throw ConfigError("gateway.default_max_attempts must be in 1..20");
+  }
+  if (cfg.gateway.retry_backoff_ms < 0 || cfg.gateway.retry_backoff_ms > 600000) {
+    throw ConfigError("gateway.retry_backoff_ms must be in 0..600000");
+  }
+  if (cfg.gateway.retry_backoff_multiplier < 1.0 || cfg.gateway.retry_backoff_multiplier > 10.0) {
+    throw ConfigError("gateway.retry_backoff_multiplier must be in 1..10");
+  }
+  if (cfg.gateway.retry_max_backoff_ms < 0 || cfg.gateway.retry_max_backoff_ms > 600000) {
+    throw ConfigError("gateway.retry_max_backoff_ms must be in 0..600000");
+  }
+  if (cfg.gateway.protocol_failure_ttl_seconds < 1 ||
+      cfg.gateway.protocol_failure_ttl_seconds > 86400) {
+    throw ConfigError("gateway.protocol_failure_ttl_seconds must be in 1..86400");
+  }
+  if (cfg.gateway.capability_marker_ttl_seconds < 1 ||
+      cfg.gateway.capability_marker_ttl_seconds > 2592000) {
+    throw ConfigError("gateway.capability_marker_ttl_seconds must be in 1..2592000");
+  }
+  if (cfg.session.ttl_hours < 1) throw ConfigError("session.ttl_hours must be >= 1");
+  validateCompactionConfig(cfg.session.compaction);
+  if (cfg.admin.session_ttl_minutes < 1) {
+    throw ConfigError("admin.session_ttl_minutes must be >= 1");
+  }
+  if (cfg.plugins.timeout_ms < 1) throw ConfigError("plugins.timeout_ms must be >= 1");
+  if (cfg.plugins.js_timeout_ms < 1) throw ConfigError("plugins.js_timeout_ms must be >= 1");
+  if (cfg.plugins.plugin_call_max_timeout_ms < 1) {
+    throw ConfigError("plugins.plugin_call_max_timeout_ms must be >= 1");
+  }
+  if (cfg.plugins.max_sockets_per_plugin < 1) {
+    throw ConfigError("plugins.max_sockets_per_plugin must be >= 1");
+  }
+  if (cfg.plugins.circuit_breaker_seconds < 1) {
+    throw ConfigError("plugins.circuit_breaker_seconds must be >= 1");
+  }
+  if (cfg.plugins.error_budget < 1) throw ConfigError("plugins.error_budget must be >= 1");
+  if (cfg.plugins.max_quickjs_plugins < 1) {
+    throw ConfigError("plugins.max_quickjs_plugins must be >= 1");
+  }
+  if (cfg.plugins.js_memory_mb < 1) throw ConfigError("plugins.js_memory_mb must be >= 1");
+  if (cfg.log_level != "debug" && cfg.log_level != "info" && cfg.log_level != "warn" &&
+      cfg.log_level != "error") {
+    throw ConfigError("log_level must be debug|info|warn|error");
+  }
+}
+
+void applyRuntimeConfigFields(Config& cfg, const Json::Value& fields) {
+  if (!fields.isObject()) throw ConfigError("runtime config must be a JSON object");
+  for (const auto& name : fields.getMemberNames()) {
+    if (name == "listen" || name == "port" || name == "threads" || name == "database" ||
+        name == "master_key_env" || name == "master_key_file" ||
+        name == "previous_master_keys" || name == "migrations_dir" ||
+        name == "release_reservations_on_start") {
+      throw ConfigError("startup-only config key cannot be changed at runtime: " + name);
+    }
+  }
+  cfg.log_level = toLower(jsonString(fields, "log_level", cfg.log_level));
+  if (fields.isMember("ca_bundle_path")) {
+    if (fields["ca_bundle_path"].isNull() ||
+        (fields["ca_bundle_path"].isString() && fields["ca_bundle_path"].asString().empty())) {
+      cfg.ca_bundle_path.reset();
+    } else {
+      cfg.ca_bundle_path = jsonString(fields, "ca_bundle_path", "");
+    }
+  }
+  cfg.insecure_skip_tls_verify =
+      jsonBool(fields, "insecure_skip_tls_verify", cfg.insecure_skip_tls_verify);
+
+  Json::Value gateway = fields["gateway"];
+  if (gateway.isObject() && gateway.isMember("worker_threads")) {
+    throw ConfigError("gateway.worker_threads is startup-only");
+  }
+  loadGateway(gateway, cfg.gateway);
+  loadSession(fields["session"], cfg.session);
+  if (fields["accounting"].isObject()) {
+    cfg.accounting.default_currency =
+        jsonString(fields["accounting"], "default_currency", cfg.accounting.default_currency);
+    cfg.accounting.catalog_url =
+        jsonString(fields["accounting"], "catalog_url", cfg.accounting.catalog_url);
+  }
+  Json::Value admin = fields["admin"];
+  if (admin.isObject()) {
+    if (admin.isMember("bootstrap_username") || admin.isMember("bootstrap_password_env")) {
+      throw ConfigError("admin bootstrap settings are startup-only");
+    }
+    loadAdmin(admin, cfg.admin);
+  }
+  Json::Value plugins = fields["plugins"];
+  if (plugins.isObject() && plugins.isMember("allow")) {
+    throw ConfigError("plugins.allow is startup-only");
+  }
+  loadPlugins(plugins, cfg.plugins);
+  loadRetention(fields["retention"], cfg.retention);
+  validateRuntimeConfig(cfg);
+}
+
+Json::Value runtimeConfigFields(const Config& cfg) {
+  Json::Value root = cfg.toJson();
+  root.removeMember("listen");
+  root.removeMember("port");
+  root.removeMember("threads");
+  root.removeMember("database");
+  root.removeMember("master_key_env");
+  root.removeMember("master_key_file");
+  root.removeMember("release_reservations_on_start");
+  root["ca_bundle_path"] = cfg.ca_bundle_path.value_or("");
+  root["gateway"].removeMember("worker_threads");
+  root["admin"].removeMember("bootstrap_username");
+  root["admin"].removeMember("bootstrap_password_env");
+  root["plugins"].removeMember("allow");
+  root["plugins"]["js_memory_mb"] = cfg.plugins.js_memory_mb;
+  root["plugins"]["js_stack_kb"] = cfg.plugins.js_stack_kb;
+  root["plugins"]["js_fetch_timeout_ms"] = cfg.plugins.js_fetch_timeout_ms;
+  root["plugins"]["error_budget_window_seconds"] = cfg.plugins.error_budget_window_seconds;
+  root["plugins"]["kv_max_bytes"] = static_cast<Json::UInt64>(cfg.plugins.kv_max_bytes);
+  root["plugins"]["timer_poll_ms"] = cfg.plugins.timer_poll_ms;
+  root["plugins"]["timer_catch_up"] = cfg.plugins.timer_catch_up;
+  root["plugins"]["max_task_attempts"] = cfg.plugins.max_task_attempts;
+  root["plugins"]["route_rate_limit_per_minute"] = cfg.plugins.route_rate_limit_per_minute;
+  root["plugins"]["route_max_response_bytes"] =
+      static_cast<Json::UInt64>(cfg.plugins.route_max_response_bytes);
+  root["plugins"]["route_max_body_bytes"] =
+      static_cast<Json::UInt64>(cfg.plugins.route_max_body_bytes);
   return root;
 }
 

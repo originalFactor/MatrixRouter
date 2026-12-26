@@ -2783,6 +2783,32 @@ JSValue jsDefineProviderFn(JSContext* ctx, JSValueConst, int argc, JSValueConst*
   return JS_UNDEFINED;
 }
 
+JSValue jsRegisterTaskFormFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* impl = implOf(ctx);
+  if (!impl) return JS_UNDEFINED;
+  if (!impl->loading) {
+    return throwCodedError(ctx, "lifecycle_error",
+                           "registerTaskForm can only be called during module load");
+  }
+  if (argc < 2 || !JS_IsString(argv[0]) || !JS_IsArray(argv[1])) {
+    return throwCodedError(ctx, "invalid_argument",
+                           "registerTaskForm(type, fields) requires a task type and fields array");
+  }
+  std::string type = jsToStd(ctx, argv[0]);
+  if (type != "checkin" && type != "balance") {
+    return throwCodedError(ctx, "invalid_argument",
+                           "registerTaskForm type must be checkin or balance");
+  }
+  if (!impl->lifecycle["task_forms"].isObject()) {
+    impl->lifecycle["task_forms"] = Json::Value(Json::objectValue);
+  }
+  if (impl->lifecycle["task_forms"].isMember(type)) {
+    return throwCodedError(ctx, "invalid_argument", "task form already registered");
+  }
+  impl->lifecycle["task_forms"][type] = jsToJson(ctx, argv[1]);
+  return JS_UNDEFINED;
+}
+
 JSValue jsReqKvGet(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* impl = implOf(ctx);
   if (!impl) return JS_UNDEFINED;
@@ -3023,7 +3049,7 @@ JSModuleDef* moduleLoader(JSContext* ctx, const char* moduleName, void* opaque,
     static const char* kExports[] = {"fetch", "kv", "requestKv", "log", "plugin",
                                      "metric", "config", "secret", "timer", "net", "crypto",
                                      "ctx", "host", "registerRoute",
-                                     "registerFrontend", "defineProvider"};
+                                     "registerFrontend", "defineProvider", "registerTaskForm"};
     for (const char* exp : kExports) JS_AddModuleExport(ctx, m, exp);
     return m;
   }
@@ -3095,6 +3121,7 @@ int matrixrouterModuleInit(JSContext* ctx, JSModuleDef* m) {
   set("registerRoute", JS_NewCFunction(ctx, jsRegisterRouteFn, "registerRoute", 3));
   set("registerFrontend", JS_NewCFunction(ctx, jsRegisterFrontendFn, "registerFrontend", 1));
   set("defineProvider", JS_NewCFunction(ctx, jsDefineProviderFn, "defineProvider", 1));
+  set("registerTaskForm", JS_NewCFunction(ctx, jsRegisterTaskFormFn, "registerTaskForm", 2));
 
   JSValue logObj = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, logObj, "debug",

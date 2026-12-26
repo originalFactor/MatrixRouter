@@ -256,6 +256,45 @@ void testConfig() {
   std::filesystem::remove(badPath);
 }
 
+void testRuntimeConfig() {
+  SqliteDb db(":memory:");
+  applyMigrations(db, "");
+  Config defaults;
+  defaults.plugins.entries.clear();
+  SettingsStore settings(db);
+
+  Config initial = settings.getRuntimeConfig(defaults);
+  CHECK_EQ(initial.gateway.default_max_attempts, 3);
+  CHECK(settings.runtimeConfigToJson(initial)["gateway"].isObject());
+  CHECK(!settings.runtimeConfigToJson(initial).isMember("listen"));
+
+  Json::Value input(Json::objectValue);
+  input["log_level"] = "debug";
+  input["gateway"]["default_max_attempts"] = 7;
+  input["session"]["enabled"] = false;
+  input["retention"]["audit_days"] = 30;
+  Config saved = settings.saveRuntimeConfig(input, defaults);
+  CHECK_EQ(saved.log_level, std::string("debug"));
+  CHECK_EQ(saved.gateway.default_max_attempts, 7);
+  CHECK(!saved.session.enabled);
+  CHECK_EQ(saved.retention.audit_days, 30);
+
+  Config loaded = settings.getRuntimeConfig(defaults);
+  CHECK_EQ(loaded.gateway.default_max_attempts, 7);
+  CHECK(!loaded.session.enabled);
+  CHECK_EQ(loaded.retention.audit_days, 30);
+
+  Json::Value startupOnly(Json::objectValue);
+  startupOnly["port"] = 9000;
+  bool rejected = false;
+  try {
+    settings.saveRuntimeConfig(startupOnly, defaults);
+  } catch (const ApiError&) {
+    rejected = true;
+  }
+  CHECK(rejected);
+}
+
 void testPricing() {
   CHECK_EQ(microsForTokens(10, 1000000), static_cast<int64_t>(10));
   CHECK_EQ(microsForTokens(3, 333333), static_cast<int64_t>(1)); // ceil
@@ -6987,6 +7026,7 @@ int main() {
   try {
       testUtilJsonCrypto();
     testConfig();
+    testRuntimeConfig();
     testPricing();
     testDatabaseAndMigrations();
     testSseAndStreams();

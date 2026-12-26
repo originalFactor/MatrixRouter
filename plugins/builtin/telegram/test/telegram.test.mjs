@@ -7,8 +7,7 @@ import {
   accountKey,
   floodWaitSeconds,
   selectReply,
-  statusState,
-  checkinResult
+  statusState
 } from "../src/state.js";
 
 test("session KV keys are account-scoped and distinct", () => {
@@ -41,15 +40,4 @@ test("recorded check-in reply selects a text response and exact inline button", 
 
 test("recorded check-in failure remains a timeout branch", () => {
   assert.equal(selectReply([{ id: 2, message: "unrelated" }], 2, "签到"), null);
-});
-
-test("check-in success always includes replyText and reports the clicked button", () => {
-  assert.deepEqual(checkinResult("已签到", "签到"), {
-    ok: true,
-    replyText: "已签到",
-    text: "已签到",
-    clickedButton: "签到"
-  });
-  assert.equal(checkinResult("完成").replyText, "完成");
-  assert.equal(Object.hasOwn(checkinResult("完成"), "clickedButton"), false);
 });

@@ -47,7 +47,7 @@ session 使用插件 KV 键 `telegram.session.v1.<account>`，账号元数据使
 | `loginPassword` | `account`, `password` | `ok`, `state: "authorized"` | 提交 Telegram 二步验证密码 |
 | `status` | `account` | `ok`, `authorized`, `state` | 查询授权状态 |
 | `sendMessage` | `account`, `bot`, `message` | `ok`, `messageId` | 向指定会话发送消息 |
-| `checkin` | `account`, `bot`, `command`, 可选 `buttonText` | `ok`, `text` | 发送命令，等待文本或精确 inline button，点击后等待后续回复 |
+| `waitForReply` | `account`, `bot`, `afterId`, 可选 `timeoutMs` | `ok`, `messageId`, `text`, `replyText` | 等待指定消息之后的第一条机器人回复 |
 | `logout` | `account` | `ok`, `state: "logged_out"` | Telegram 登出并删除 session |
 
 错误统一为 `{ ok: false, code, message }`。FloodWait 另外包含 `waitSeconds`。错误结果不会包含 session、auth key、验证码或密码。

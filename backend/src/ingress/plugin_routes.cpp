@@ -69,8 +69,8 @@ bool pluginOriginIsOpaque(const std::string& origin) {
 }
 
 bool pluginCorsAllowsGrant(bool isPublicRoute, const std::string& origin) {
-  // Only the opaque-origin plugin iframe on a public route gets a CORS grant,
-  // and never with credentials (no Allow-Credentials header).
+  // Public routes remain credential-free and are available only to the opaque
+  // plugin iframe origin.
   return isPublicRoute && pluginOriginIsOpaque(origin);
 }
 
@@ -133,7 +133,7 @@ AuthUser authenticatePluginRequest(const drogon::HttpRequestPtr& req) {
 
 void setPluginAssetHeaders(const drogon::HttpResponsePtr& resp, bool isEntry) {
   resp->addHeader("Content-Security-Policy",
-                  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                  "default-src 'self'; script-src 'self' 'nonce-mr-plugin'; style-src 'self' 'unsafe-inline'; "
                   "img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; "
                   "base-uri 'none'; form-action 'none'; object-src 'none'");
   resp->addHeader("X-Content-Type-Options", "nosniff");

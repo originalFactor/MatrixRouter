@@ -42,6 +42,17 @@ namespace {
 
 using HttpCallback = std::function<void(const drogon::HttpResponsePtr&)>;
 
+bool isOpaquePluginOrigin(const drogon::HttpRequestPtr& req) {
+  return req && req->getHeader("origin") == "null";
+}
+
+void addPluginConfigCors(const drogon::HttpRequestPtr& req,
+                         const drogon::HttpResponsePtr& response) {
+  if (!isOpaquePluginOrigin(req)) return;
+  response->addHeader("Access-Control-Allow-Origin", "null");
+  response->addHeader("Access-Control-Allow-Credentials", "true");
+  response->addHeader("Vary", "Origin");
+}
 Json::Value bodyJson(const drogon::HttpRequestPtr& req) {
   std::string b = bodyString(req);
   if (trim(b).empty()) return Json::Value(Json::objectValue);
@@ -258,6 +269,11 @@ Json::Value keyAdminJson(AppState& state, const ProviderKey& k) {
           Json::Value names(Json::arrayValue);
           for (const auto& name : cfg[type]["credentials"].getMemberNames()) names.append(name);
           configured[type] = names;
+          if (cfg[type]["credentials"]["telegram_account"].isString() &&
+              !cfg[type]["credentials"]["telegram_account"].asString().empty()) {
+            j["task_credential_bindings"][type]["telegram_account"] =
+                cfg[type]["credentials"]["telegram_account"];
+          }
         }
       }
     } catch (...) {
@@ -2690,10 +2706,41 @@ void registerAdminInspectionRoutes() {
   }
 
   drogon::app().registerHandler(
+      "/api/plugins/{1}/config/status",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         const std::string& pluginId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        Json::Value cfg = appState().plugins->pluginConfig(pluginId);
+        Json::Value out(Json::objectValue);
+        out["api_id"] = cfg.isMember("api_id") && cfg["api_id"].isIntegral()
+                             ? cfg["api_id"].asInt()
+                             : 0;
+        out["api_hash_configured"] = cfg.isMember("api_hash") && cfg["api_hash"].isString() &&
+                                      cfg["api_hash"].asString().size() >= 8;
+        auto response = jsonResponse(200, out);
+        addPluginConfigCors(req, response);
+        reply(response);
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
       "/api/plugins/{1}/config",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
          const std::string& pluginId) {
         HttpCallback reply = std::move(cb);
+        if (req->method() == drogon::Options) {
+          auto response = drogon::HttpResponse::newHttpResponse();
+          response->setStatusCode(drogon::k204NoContent);
+          addPluginConfigCors(req, response);
+          if (isOpaquePluginOrigin(req)) {
+            response->addHeader("Access-Control-Allow-Headers", "content-type");
+            response->addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+          }
+          reply(response);
+          return;
+        }
         auto actor = requireAdmin(req, reply);
         if (!actor) return;
         try {
@@ -2701,19 +2748,28 @@ void registerAdminInspectionRoutes() {
           Json::Value cfg = body.isMember("config") ? body["config"] : body;
           std::string err;
           if (!appState().plugins->updatePluginConfig(pluginId, cfg, err)) {
-            reply(errorResponse(400, "plugin_config_invalid", err.empty() ? "Invalid config" : err));
+            auto response = errorResponse(400, "plugin_config_invalid",
+                                           err.empty() ? "Invalid config" : err);
+            addPluginConfigCors(req, response);
+            reply(response);
             return;
           }
           Json::Value out(Json::objectValue);
           out["ok"] = true;
-          reply(jsonResponse(200, out));
+          auto response = jsonResponse(200, out);
+          addPluginConfigCors(req, response);
+          reply(response);
         } catch (const ApiError& e) {
-          reply(errorResponse(e.status, e.code, e.what()));
+          auto response = errorResponse(e.status, e.code, e.what());
+          addPluginConfigCors(req, response);
+          reply(response);
         } catch (const std::exception&) {
-          reply(errorResponse(500, "internal_error", "Internal error"));
+          auto response = errorResponse(500, "internal_error", "Internal error");
+          addPluginConfigCors(req, response);
+          reply(response);
         }
       },
-      {drogon::Post});
+      {drogon::Post, drogon::Options});
 
   drogon::app().registerHandler(
       "/api/plugin-frontends",
@@ -2729,6 +2785,47 @@ void registerAdminInspectionRoutes() {
 }
 
 void registerAdminSettingsRoutes() {
+  drogon::app().registerHandler(
+      "/api/runtime-config",
+      [](const drogon::HttpRequestPtr& req,
+         std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Config current = state.settings->getRuntimeConfig(state.cfg);
+          reply(jsonResponse(200, SettingsStore::runtimeConfigToJson(current)));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/api/runtime-config",
+      [](const drogon::HttpRequestPtr& req,
+         std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          AppState& state = appState();
+          Config saved = state.settings->saveRuntimeConfig(bodyJson(req), state.cfg);
+          state.cfg = std::move(saved);
+          setLogLevel(state.cfg.log_level);
+          Json::Value snapshot = SettingsStore::runtimeConfigToJson(state.cfg);
+          state.audit->record("admin", actor->id, "runtime_config_updated", "system_setting",
+                              "runtime_config", dumpJson(snapshot));
+          reply(jsonResponse(200, snapshot));
+        } catch (const ApiError& e) {
+          reply(errorResponse(e.status, e.code, e.what()));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Internal error"));
+        }
+      },
+      {drogon::Put});
+
   drogon::app().registerHandler(
       "/api/smtp-config",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {

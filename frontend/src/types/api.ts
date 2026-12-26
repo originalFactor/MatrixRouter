@@ -168,6 +168,7 @@ export interface ProviderKey {
   auth_style?: string | null;
   config?: JsonObject;
   configured_task_credentials?: Record<string, string[]>;
+  task_credential_bindings?: Record<string, Record<string, string>>;
   protocol_health?: Record<string, string>;
   consecutive_failures: number;
   cooldown_until?: string | null;

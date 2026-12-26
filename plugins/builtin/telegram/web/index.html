@@ -5,75 +5,200 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Telegram 签到</title>
   <style>
-    body{font:14px system-ui,sans-serif;margin:2rem;max-width:52rem}section{border:1px solid #ddd;border-radius:8px;padding:1rem;margin:1rem 0}label{display:block;margin:.5rem 0}input{padding:.4rem;min-width:16rem}button{padding:.45rem .8rem;margin:.25rem .25rem .25rem 0}#result{white-space:pre-wrap;background:#f7f7f7;padding:.75rem;min-height:2rem}
+    :root {
+      color-scheme: dark;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: #f4f4f5;
+      background: #111111;
+      --surface: #191919;
+      --surface-raised: #202020;
+      --border: #303030;
+      --muted: #a1a1aa;
+      --accent: #22d3ee;
+      --accent-soft: rgba(34, 211, 238, .12);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 300px; background: #111111; }
+    main { width: min(100%, 1080px); margin: 0 auto; padding: 32px 28px 48px; }
+    .page-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 28px; }
+    .eyebrow { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; color: var(--accent); font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+    .eyebrow::before { width: 7px; height: 7px; border-radius: 999px; background: var(--accent); content: ""; box-shadow: 0 0 14px var(--accent); }
+    h1, h2 { margin: 0; letter-spacing: -.03em; }
+    h1 { font-size: clamp(25px, 4vw, 32px); line-height: 1.1; }
+    h2 { font-size: 17px; }
+    .intro { max-width: 620px; margin: 10px 0 0; color: var(--muted); font-size: 13px; line-height: 1.7; }
+    .page-mark { color: #71717a; font: 12px ui-monospace, SFMono-Regular, Consolas, monospace; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, .78fr); gap: 16px; align-items: start; }
+    .card { padding: 22px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); box-shadow: 0 12px 32px rgba(0, 0, 0, .18); }
+    .card--wide { grid-column: 1 / -1; }
+    .card-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+    .card-title { display: flex; align-items: center; gap: 10px; }
+    .card-title::before { width: 3px; height: 18px; border-radius: 999px; background: var(--accent); content: ""; }
+    .card-description { margin: 5px 0 0 13px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+    .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    label { display: grid; gap: 7px; color: #d4d4d8; font-size: 12px; font-weight: 600; }
+    input, select { width: 100%; min-height: 38px; border: 1px solid #3f3f46; border-radius: 8px; padding: 8px 11px; color: #f4f4f5; background: #121212; font: inherit; outline: none; transition: border-color .15s, box-shadow .15s; }
+    input::placeholder { color: #71717a; }
+    input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+    .toolbar, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+    .toolbar { margin-bottom: 16px; }
+    button { min-height: 36px; border: 1px solid #3f3f46; border-radius: 8px; padding: 7px 13px; color: #e4e4e7; background: #27272a; font: 600 12px inherit; cursor: pointer; transition: border-color .15s, background .15s, color .15s; }
+    button:hover { border-color: #52525b; background: #323235; }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+          #saveConfig { border-color: rgba(34, 211, 238, .45); color: #082f49; background: var(--accent); }
+          #saveConfig:hover { background: #67e8f9; }
+    button[data-action="logout"] { color: #fda4af; border-color: rgba(251, 113, 133, .3); background: rgba(127, 29, 29, .18); }
+    .status { color: var(--muted); font-size: 12px; }
+    .status:empty { display: none; }
+    .account-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+    .account-grid .full { grid-column: 1 / -1; }
+    .result-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    #result { min-height: 96px; max-height: 260px; overflow: auto; margin: 0; border: 1px solid #27272a; border-radius: 9px; padding: 14px; color: #a5f3fc; background: #101010; font: 12px/1.65 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; }
+    @media (max-width: 720px) { main { padding: 24px 16px 36px; } .page-header { display: block; } .page-mark { display: block; margin-top: 12px; } .layout, .field-grid, .account-grid { grid-template-columns: 1fr; } .card--wide, .account-grid .full { grid-column: auto; } }
   </style>
 </head>
 <body>
-  <h1>Telegram 签到</h1>
-  <p>session、auth key、验证码和密码只在受保护的插件调用中处理，此页面不会显示或保存它们。</p>
-  <section>
-    <h2>账号</h2>
-    <button id="refresh">刷新账号列表</button>
-    <select id="account"><option value="">选择账号</option></select>
-    <label>新账号标识 <input id="newAccount" autocomplete="off" placeholder="例如 work"></label>
-    <label>手机号 <input id="phone" autocomplete="off" placeholder="+123456789"></label>
-    <button data-action="loginStart">发送验证码</button>
-    <label>验证码 <input id="code" inputmode="numeric" autocomplete="one-time-code"></label>
-    <button data-action="loginCode">提交验证码</button>
-    <label>二步验证密码 <input id="password" type="password" autocomplete="new-password"></label>
-    <button data-action="loginPassword">提交二步验证密码</button>
-    <button data-action="status">查询状态</button>
-    <button data-action="logout">退出登录</button>
-  </section>
-  <section>
-    <h2>手动签到</h2>
-    <label>Bot 或会话 <input id="bot" autocomplete="off" placeholder="@example_bot"></label>
-    <label>签到命令 <input id="command" autocomplete="off" value="/checkin"></label>
-    <label>Inline button 文本（可选） <input id="buttonText" autocomplete="off"></label>
-    <button data-action="checkin">执行签到</button>
-  </section>
-  <h2>结果</h2><div id="result" role="status"></div>
-  <script>
+  <main>
+    <header class="page-header">
+      <div>
+        <p class="eyebrow">MatrixRouter plugin</p>
+        <h1>Telegram 签到</h1>
+        <p class="intro">在受保护的插件调用中管理 Telegram 账号并执行签到。session、auth key、验证码和密码不会显示或保存到此页面。</p>
+      </div>
+      <span class="page-mark">telegram / secure access</span>
+    </header>
+    <div class="layout">
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Telegram API 配置</h2>
+            <p class="card-description">从 Telegram API development tools 获取 api_id 和 api_hash。api_hash 不会回显。</p>
+          </div>
+        </div>
+        <div class="field-grid">
+          <label>api_id <input id="apiId" inputmode="numeric" autocomplete="off" placeholder="例如 123456"></label>
+          <label>api_hash <input id="apiHash" type="password" autocomplete="new-password" placeholder="至少 8 个字符"></label>
+        </div>
+        <div class="actions" style="margin-top: 16px"><button id="saveConfig">保存 API 配置</button><span class="status" id="configState" role="status"></span></div>
+      </section>
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">账号</h2>
+            <p class="card-description">选择已有账号，或创建一个新的登录标识。</p>
+          </div>
+        </div>
+        <div class="toolbar"><button id="refresh">刷新账号列表</button><select id="account"><option value="">选择账号</option></select></div>
+        <div class="account-grid">
+          <label>新账号标识<input id="newAccount" autocomplete="off" placeholder="例如 work"></label>
+          <label>手机号<input id="phone" autocomplete="off" placeholder="+123456789"></label>
+          <div class="actions full"><button data-action="loginStart">发送验证码</button><button data-action="status">查询状态</button><button data-action="logout">退出登录</button></div>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-header"><div><h2 class="card-title">验证登录</h2><p class="card-description">按 Telegram 登录流程提交验证码和二步验证密码。</p></div></div>
+        <div class="field-grid">
+          <label>验证码<input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="输入验证码"></label>
+          <label>二步验证密码<input id="password" type="password" autocomplete="new-password" placeholder="如已启用二步验证"></label>
+        </div>
+        <div class="actions" style="margin-top: 16px"><button data-action="loginCode">提交验证码</button><button data-action="loginPassword">提交二步验证密码</button></div>
+      </section>
+      <section class="card card--wide">
+        <div class="result-header"><h2 class="card-title">操作结果</h2><span class="status">API response</span></div>
+        <pre id="result" role="status">等待操作…</pre>
+      </section>
+    </div>
+  </main>
+  <script nonce="mr-plugin">
     const $ = (id) => document.getElementById(id);
-    const chosenAccount = () => $('account').value || $('newAccount').value.trim();
-    const show = (value) => { $('result').textContent = JSON.stringify(value, null, 2); };
+    let hostRequestId = 0;
+    function hostFetch(url, options = {}) {
+      if (window.parent === window) return fetch(url, options);
+      return new Promise((resolve, reject) => {
+        const id = `telegram-${++hostRequestId}`;
+        const onMessage = (event) => {
+          if (event.data?.type !== "mr-plugin-fetch-result" || event.data.id !== id) return;
+          window.removeEventListener("message", onMessage);
+          resolve(new Response(event.data.body || "", { status: event.data.status || 500 }));
+        };
+        window.addEventListener("message", onMessage);
+        window.parent.postMessage({
+          type: "mr-plugin-fetch", id, url, method: options.method || "GET",
+          headers: options.headers || {}, body: options.body || "",
+        }, "*");
+        setTimeout(() => {
+          window.removeEventListener("message", onMessage);
+          reject(new Error("宿主请求超时"));
+        }, 30000);
+      });
+    }
+    const chosenAccount = () => $("account").value || $("newAccount").value.trim();
+    const show = (value) => { $("result").textContent = JSON.stringify(value, null, 2); };
+    async function loadConfig() {
+      try {
+        const response = await hostFetch("/api/plugins/telegram/config/status", { cache: "no-store", credentials: "include" });
+        const value = await response.json();
+        if (!response.ok) throw new Error(value.message || "无法读取配置");
+        if (value.api_id) $("apiId").value = value.api_id;
+        $("configState").textContent = value.api_hash_configured ? "已配置 api_hash" : "尚未配置 api_hash";
+      } catch { $("configState").textContent = "无法读取 API 配置"; }
+    }
+    async function saveTelegramConfig() {
+      const apiId = Number($("apiId").value.trim());
+      const apiHash = $("apiHash").value;
+      if (!Number.isSafeInteger(apiId) || apiId <= 0 || apiHash.length < 8) {
+        $("configState").textContent = "api_id 必须为正整数，api_hash 至少 8 个字符";
+        return;
+      }
+      try {
+        const response = await hostFetch("/api/plugins/telegram/config", {
+          method: "POST", credentials: "include", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ config: { api_id: apiId, api_hash: apiHash } }),
+        });
+        const value = await response.json();
+        if (!response.ok) throw new Error(value.message || "保存失败");
+        $("apiHash").value = "";
+        $("configState").textContent = "已保存，Telegram 账号操作已启用";
+      } catch (error) { $("configState").textContent = error.message || "保存失败"; }
+    }
     async function call(action) {
       const account = chosenAccount();
       const args = { account };
-      if (action === 'loginStart') args.phone = $('phone').value.trim();
-      if (action === 'loginCode') args.code = $('code').value.trim();
-      if (action === 'loginPassword') args.password = $('password').value;
-      if (action === 'checkin') {
-        args.bot = $('bot').value.trim();
-        args.command = $('command').value.trim();
-        if ($('buttonText').value) args.buttonText = $('buttonText').value;
-      }
+      if (action === "loginStart") args.phone = $("phone").value.trim();
+      if (action === "loginCode") args.code = $("code").value.trim();
+      if (action === "loginPassword") args.password = $("password").value;
       try {
-        const response = await fetch('/p-telegram/api/action', { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({ action, args }) });
+        const response = await hostFetch("/p-telegram/api/action", {
+          method: "POST", credentials: "include", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action, args }),
+        });
         const value = await response.json();
         show(value);
-        if (action === 'loginStart' || action === 'loginCode' || action === 'loginPassword' || action === 'logout') refresh();
-      } catch (error) { show({ ok:false, code:'REQUEST_FAILED', message:'无法调用 Telegram 插件' }); }
-      if (action === 'loginPassword') $('password').value = '';
+        if (["loginStart", "loginCode", "loginPassword", "logout"].includes(action)) refresh();
+      } catch { show({ ok: false, code: "REQUEST_FAILED", message: "无法调用 Telegram 插件" }); }
+      if (action === "loginPassword") $("password").value = "";
     }
     async function refresh() {
       try {
-        const response = await fetch('/p-telegram/api/accounts', { cache:'no-store' });
+        const response = await hostFetch("/p-telegram/api/accounts", { cache: "no-store", credentials: "include" });
         const value = await response.json();
-        const select = $('account');
+        const select = $("account");
         const old = select.value;
         select.innerHTML = '<option value="">选择账号</option>';
         for (const item of value.accounts || []) {
-          const option = document.createElement('option');
+          const option = document.createElement("option");
           option.value = item.account;
           option.textContent = `${item.account} (${item.state})`;
           select.appendChild(option);
         }
         select.value = old;
-      } catch { show({ ok:false, code:'REQUEST_FAILED', message:'无法读取账号列表' }); }
+      } catch { show({ ok: false, code: "REQUEST_FAILED", message: "无法读取账号列表" }); }
     }
-    $('refresh').addEventListener('click', refresh);
-    document.querySelectorAll('[data-action]').forEach((button) => button.addEventListener('click', () => call(button.dataset.action)));
+    $("refresh").addEventListener("click", refresh);
+    $("saveConfig").addEventListener("click", saveTelegramConfig);
+    document.querySelectorAll("[data-action]").forEach((button) =>
+      button.addEventListener("click", () => call(button.dataset.action)));
+    loadConfig();
     refresh();
   </script>
 </body>

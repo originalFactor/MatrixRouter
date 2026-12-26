@@ -157,6 +157,7 @@ class PluginManager {
   // loaded QuickJS plugin (config_schema validated beforehand).
   bool updatePluginConfig(const std::string& pluginId, const Json::Value& config,
                           std::string& errorMessage);
+  Json::Value pluginConfig(const std::string& pluginId) const;
   // Installs an administrator-uploaded native DLL or QuickJS ZIP and activates
   // it in the current process. The installed package is restored on startup.
   bool installUploadedPackage(const std::string& sourcePath, const std::string& fileName,

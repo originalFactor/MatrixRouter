@@ -29,12 +29,3 @@ export function selectReply(messages, afterId, buttonText) {
 export function statusState(authorized) {
   return authorized ? "authorized" : "logged_out";
 }
-
-export function checkinResult(replyText, clickedButton) {
-  return {
-    ok: true,
-    replyText,
-    text: replyText,
-    ...(clickedButton === undefined ? {} : { clickedButton })
-  };
-}
