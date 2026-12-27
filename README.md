@@ -65,6 +65,8 @@ a id="readme-top"></a>
 
 ## 关于项目
 
+> **项目状态：暂时暂停（Suspend for personal reasons）**。由于个人原因，本项目当前暂时停止维护与开发，恢复时间另行通知。
+
 MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows x64/MSVC，使用 SQLite 持久化），在同一入口提供 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages，支持 SSE，并在 `/v1/responses` 上提供 Responses WebSocket。
 
 主要特性：

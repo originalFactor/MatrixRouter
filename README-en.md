@@ -63,6 +63,8 @@ a id="readme-top"></a>
 <!-- ABOUT THE PROJECT -->
 ## About The Project
 
+> **Project status: temporarily suspended (Suspend for personal reasons).** Maintenance and development are currently paused for personal reasons. The resumption date will be announced later.
+
 MatrixRouter is a single-node, single-instance AI API gateway (Windows x64/MSVC first, SQLite persistence) that exposes OpenAI Chat Completions, OpenAI Responses and Anthropic Messages on one ingress, with SSE and Responses WebSocket on `/v1/responses`.
 
 Features:
