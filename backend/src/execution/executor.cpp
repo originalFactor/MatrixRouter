@@ -596,38 +596,66 @@ ModelDiscovery modelDiscovery(const Config& cfg, const MasterKey& masterKey,
     constexpr int kFailureTtlMs = 15000;
     constexpr int kSuccessTtlMs = 300000;
     auto& cache = *eff.discovery;
-    std::lock_guard lock(cache.mutex);
-    if (cache.expiresAt > steadyNowMs()) return cache.models;
-
-    if ((alive && !alive()) || deadline - nowMs() < 100) return std::vector<ModelEntry>{};
-    cache.models.clear();
-    cache.expiresAt = steadyNowMs() + kFailureTtlMs;
-    Candidate candidate;
-    candidate.tpl = eff.materializedTemplate;
-    candidate.authStyle = eff.authStyle;
-    std::string secret;
-    try {
-      secret = masterKey.decrypt(key.keyCiphertext);
-    } catch (const CryptoError&) {
-      return cache.models;
-    }
-    for (const auto& base : eff.baseUrls) {
-      auto remaining = std::min<int64_t>(kDiscoveryTimeoutMs, deadline - nowMs());
-      if (remaining < 100 || (alive && !alive())) break;
-      auto result = requestJsonUpstream(cfg, candidate, secret, joinEndpointUrl(base, "/models"),
-                                        Json::Value(), static_cast<int>(remaining));
-      if (!result.transportOk || result.status != 200 || !result.body.isObject() ||
-          !result.body["data"].isArray()) continue;
-      std::set<std::string> seen;
-      for (const auto& item : result.body["data"]) {
-        if (!item.isObject() || !item["id"].isString()) continue;
-        auto name = trim(item["id"].asString());
-        if (!name.empty() && seen.insert(name).second) cache.models.push_back({name, ""});
+    {
+      std::unique_lock lock(cache.mutex);
+      while (cache.discovering) {
+        if ((alive && !alive()) || deadline - nowMs() < 100) return std::vector<ModelEntry>{};
+        cache.cv.wait_for(lock, std::chrono::milliseconds(50));
+        if (cache.expiresAt > steadyNowMs()) return cache.models;
       }
-      cache.expiresAt = steadyNowMs() + kSuccessTtlMs;
-      break;
+      if (cache.expiresAt > steadyNowMs()) return cache.models;
+      if ((alive && !alive()) || deadline - nowMs() < 100) return std::vector<ModelEntry>{};
+      cache.discovering = true;
+      cache.models.clear();
     }
-    return cache.models;
+
+    std::vector<ModelEntry> discovered;
+    bool success = false;
+    try {
+      Candidate candidate;
+      candidate.tpl = eff.materializedTemplate;
+      candidate.authStyle = eff.authStyle;
+      std::string secret;
+      try {
+        secret = masterKey.decrypt(key.keyCiphertext);
+      } catch (const CryptoError&) {
+        secret.clear();
+      }
+      if (!secret.empty()) {
+        for (const auto& base : eff.baseUrls) {
+          auto remaining = std::min<int64_t>(kDiscoveryTimeoutMs, deadline - nowMs());
+          if (remaining < 100 || (alive && !alive())) break;
+          auto result = requestJsonUpstream(cfg, candidate, secret,
+                                            joinEndpointUrl(base, "/models"), Json::Value(),
+                                            static_cast<int>(remaining));
+          if (!result.transportOk || result.status != 200 || !result.body.isObject() ||
+              !result.body["data"].isArray()) continue;
+          std::set<std::string> seen;
+          for (const auto& item : result.body["data"]) {
+            if (!item.isObject() || !item["id"].isString()) continue;
+            auto name = trim(item["id"].asString());
+            if (!name.empty() && seen.insert(name).second) discovered.push_back({name, ""});
+          }
+          success = true;
+          break;
+        }
+      }
+    } catch (const std::exception& e) {
+      logWarn("model discovery failed: " + sanitizeForLog(e.what(), 300));
+    } catch (...) {
+      logWarn("model discovery failed: unknown exception");
+    }
+
+    std::vector<ModelEntry> result;
+    {
+      std::lock_guard lock(cache.mutex);
+      cache.models = std::move(discovered);
+      cache.expiresAt = steadyNowMs() + (success ? kSuccessTtlMs : kFailureTtlMs);
+      cache.discovering = false;
+      result = cache.models;
+    }
+    cache.cv.notify_all();
+    return result;
   };
 }
 
@@ -1502,7 +1530,6 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
   bool settled = false;
   auto finalize = [&](SettlementInput in, const std::function<void()>& sessionCommit) {
     if (settled) return;
-    settled = true;
     in.requestId = requestId;
     in.userId = auth.userId;
     in.priceVersionId = price.id;
@@ -1511,10 +1538,27 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         in.gatewayEstimateJson.empty() ? "{\"prompt_tokens\":0,\"completion_tokens\":0}"
                                        : in.gatewayEstimateJson;
     in.billingMetadataJson = in.billingMetadataJson.empty() ? "{}" : in.billingMetadataJson;
+    // Settle BEFORE marking the request settled or releasing the user
+    // concurrency slot: a failed settlement must stay retryable and must not
+    // be mistaken for a completed one.
     try {
       accounting.settle(in, sessionCommit);
+      settled = true;
     } catch (const std::exception& e) {
-      (void)e;
+      logWarn("settlement failed request=" + requestId + " trace=" + traceId +
+              " error=" + sanitizeForLog(e.what(), 200));
+      try {
+        // Persist the recoverable state without touching the reservation or
+        // the stable settle idempotency keys. The maintenance loop retries it.
+        SettlementInput failure = in;
+        failure.errorCategory = "settlement_failed";
+        failure.errorMessage = sanitizeForLog(e.what(), 300);
+        failure.requestStatus = "failed";
+        accounting.markSettlementFailure(failure);
+      } catch (const std::exception& persistError) {
+        logWarn("settlement failure persistence error request=" + requestId + " trace=" +
+                traceId + " error=" + sanitizeForLog(persistError.what(), 200));
+      }
     }
     if (slotHeld) {
       releaseSlot(auth.userId);
@@ -1794,6 +1838,17 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       if (cap > 0 && delay > cap) delay = cap;
       return static_cast<int>(std::min<double>(delay, 600000.0));
     };
+    auto waitRetryBackoff = [&](int delayMs) -> bool {
+      const int64_t endMs = nowMs() + std::max(0, delayMs);
+      while (true) {
+        if (shuttingDown_.load()) return false;
+        if (req.clientAlive && !req.clientAlive()) return false;
+        const int64_t remainingMs = endMs - nowMs();
+        if (remainingMs <= 0) return true;
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(std::min<int64_t>(50, remainingMs)));
+      }
+    };
 
     while ((!remaining.empty() || !retryQueue.empty()) && attemptNo < maxAttempts) {
       if (shuttingDown_.load()) {
@@ -2016,6 +2071,30 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       std::string attemptId = requestStore.createAttempt(attempt);
       requestStore.updateRoute(requestId, selection.policy.id, upProto, cand.tpl.id,
                                cand.account.id, cand.key.id);
+      // Every live attempt gets exactly one finishAttempt. Explicit
+      // completions below disable the guard; the destructor closes any path
+      // that leaves the scope without finishing (build/transform failures,
+      // invalid targets, middleware rejections, cancellation, exceptions).
+      struct AttemptGuard {
+        RequestStore* store = nullptr;
+        std::string id;
+        bool active = true;
+        void finish(const std::string& status, int httpStatus,
+                    const std::string& errorCategory, const std::string& errorMessage,
+                    bool committed) {
+          if (!active) return;
+          active = false;
+          try {
+            store->finishAttempt(id, status, httpStatus, errorCategory, errorMessage,
+                                 committed);
+          } catch (...) {
+          }
+        }
+        ~AttemptGuard() {
+          finish("failed", 0, "internal_error", "attempt ended without a terminal result",
+                 false);
+        }
+      } attemptGuard{&requestStore, attemptId};
 
       // UpstreamRequest middleware phase (after encode + header assembly,
       // before the connection is opened): plugins may patch endpoint/method/
@@ -2224,9 +2303,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         }
         if (upDecision.shortCircuit) {
           const PluginHttpResponse& sc = *upDecision.shortCircuit;
-          requestStore.finishAttempt(attemptId, "failed", 0, "plugin_short_circuit",
-                                     "request short-circuited by plugin", false);
-          requestStore.finishAttempt(attemptId, "failed", 0, "plugin_short_circuit", "", false);
+          attemptGuard.finish("failed", 0, "plugin_short_circuit",
+                              "request short-circuited by plugin", false);
           SettlementInput si;
           si.requestStatus = "failed";
           si.errorCategory = "plugin_short_circuit";
@@ -2311,7 +2389,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       auto completeFailure = [&](int clientStatus, const std::string& category,
                                  const std::string& message, const std::string& code,
                                  const std::map<std::string, std::string>& extra = {}) {
-        requestStore.finishAttempt(attemptId, "failed", 0, category, message, false);
+        attemptGuard.finish("failed", 0, category, message, false);
         SettlementInput si;
         si.requestStatus = "failed";
         si.errorCategory = category;
@@ -2394,7 +2472,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         int64_t remMs = requestDeadlineMs - nowMs();
         int hsTimeout = static_cast<int>(
             std::min<int64_t>(candTtftMs, std::max<int64_t>(500, remMs)));
-        if (!conn->upgradeWebSocket(ureq, ec, em, hsTimeout)) {
+        if (!conn->upgradeWebSocket(ureq, ec, em, hsTimeout, requestDeadlineSteadyMs)) {
           bool cancelledByClient = ec == "cancelled" || (req.clientAlive && !req.clientAlive());
           bool handshakeRejected = !cancelledByClient && ec == "websocket_handshake";
           bool canRetry = !cancelledByClient && nowMs() < requestDeadlineMs &&
@@ -2416,7 +2494,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
               next.forceHttp = true;
               next.useWebSocket = false;
               retryQueue.insert(retryQueue.begin(), std::move(next));
-              requestStore.finishAttempt(attemptId, "http_error", 0, "websocket_handshake",
+              attemptGuard.finish("http_error", 0, "websocket_handshake",
                                          em, false);
               previousErrorCategory = "websocket_handshake";
               logInfo("fallback_trigger feature=websocket action=http_sse " +
@@ -2427,15 +2505,21 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           if (canRetry) {
             bool variant = enqueueBaseUrlFallback(cand) || enqueueProtocolFallback(cand);
             if (variant || !remaining.empty() || !retryQueue.empty()) {
-              requestStore.finishAttempt(attemptId, "network_error", 0, ec, em, false);
+              attemptGuard.finish("network_error", 0, ec, em, false);
               previousErrorCategory = ec;
               int delay = retryBackoffMsFor(cand);
-              if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+              if (delay > 0 && !waitRetryBackoff(delay)) {
+                if (shuttingDown_.load())
+                  failPreCommit(503, "shutting_down", "Gateway is shutting down", "shutting_down");
+                else
+                  failPreCommit(499, "cancelled", "Client disconnected", "client_closed", "cancelled");
+                return;
+              }
               continue;
             }
           }
           if (cancelledByClient) {
-            requestStore.finishAttempt(attemptId, "cancelled", 0, "cancelled", "client closed",
+            attemptGuard.finish("cancelled", 0, "cancelled", "client closed",
                                        false);
             SettlementInput si;
             si.requestStatus = "cancelled";
@@ -2474,7 +2558,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         int64_t remMs2 = requestDeadlineMs - nowMs();
         if (!conn->sendWebSocketFrame(dumpJson(frameBody), true,
                                       static_cast<int>(std::max<int64_t>(1000, remMs2)),
-                                      sendErr)) {
+                                      sendErr, requestDeadlineSteadyMs)) {
           completeFailure(502, "network",
                           sendErr.empty() ? "Failed to send upstream request" : sendErr,
                           "upstream_error");
@@ -2501,15 +2585,21 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           if (canRetry) {
             bool variant = enqueueBaseUrlFallback(cand) || enqueueProtocolFallback(cand);
             if (variant || !remaining.empty() || !retryQueue.empty()) {
-              requestStore.finishAttempt(attemptId, "network_error", 0, ec, em, false);
+              attemptGuard.finish("network_error", 0, ec, em, false);
               previousErrorCategory = ec;
               int delay = retryBackoffMsFor(cand);
-              if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+              if (delay > 0 && !waitRetryBackoff(delay)) {
+                if (shuttingDown_.load())
+                  failPreCommit(503, "shutting_down", "Gateway is shutting down", "shutting_down");
+                else
+                  failPreCommit(499, "cancelled", "Client disconnected", "client_closed", "cancelled");
+                return;
+              }
               continue;
             }
           }
           if (cancelledByClient) {
-            requestStore.finishAttempt(attemptId, "cancelled", 0, "cancelled", "client closed",
+            attemptGuard.finish("cancelled", 0, "cancelled", "client closed",
                                        false);
             SettlementInput si;
             si.requestStatus = "cancelled";
@@ -2538,7 +2628,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           int64_t remMs2 = requestDeadlineMs - nowMs();
           int errReadTimeout = static_cast<int>(
               std::min<int64_t>(3000, std::max<int64_t>(500, remMs2)));
-          conn->readAll(errBody, 8192, errReadTimeout, rerr);
+          conn->readAll(errBody, 8192, errReadTimeout, rerr, requestDeadlineSteadyMs,
+                        req.clientAlive);
           UpstreamErrorInfo einfo = classifyUpstreamError(httpStatus, errBody, secret);
           std::string providerMsg =
               einfo.message.empty()
@@ -2548,7 +2639,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           bool protocolLevelFailure =
               einfo.errorClass == UpstreamErrorClass::ProtocolUnavailable;
           bool authFailure = einfo.errorClass == UpstreamErrorClass::Auth;
-          requestStore.finishAttempt(attemptId, "http_error", httpStatus, cat, providerMsg,
+          attemptGuard.finish("http_error", httpStatus, cat, providerMsg,
                                      false);
           auto finishRawUpstream = [&]() {
             SettlementInput si;
@@ -2655,7 +2746,13 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
             if (canContinue) variant = enqueueProtocolFallback(cand);
             if (canContinue && (variant || !remaining.empty() || !retryQueue.empty())) {
               int delay = retryBackoffMsFor(cand);
-              if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+              if (delay > 0 && !waitRetryBackoff(delay)) {
+                if (shuttingDown_.load())
+                  failPreCommit(503, "shutting_down", "Gateway is shutting down", "shutting_down");
+                else
+                  failPreCommit(499, "cancelled", "Client disconnected", "client_closed", "cancelled");
+                return;
+              }
               continue;
             }
           } else {
@@ -2672,7 +2769,13 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
             if (retryable) {
               previousErrorCategory = cat;
               int delay = retryBackoffMsFor(cand);
-              if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+              if (delay > 0 && !waitRetryBackoff(delay)) {
+                if (shuttingDown_.load())
+                  failPreCommit(503, "shutting_down", "Gateway is shutting down", "shutting_down");
+                else
+                  failPreCommit(499, "cancelled", "Client disconnected", "client_closed", "cancelled");
+                return;
+              }
               continue;
             }
           }
@@ -2730,7 +2833,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         int readTimeout = static_cast<int>(
             std::min<int64_t>(candIdleMs, std::max<int64_t>(1000, remMs)));
         ReadResult rr =
-            conn->readAll(body, cfg_.gateway.max_upstream_response_bytes, readTimeout, rerr);
+            conn->readAll(body, cfg_.gateway.max_upstream_response_bytes, readTimeout, rerr,
+                          requestDeadlineSteadyMs, req.clientAlive);
         if (rr != ReadResult::Eof) {
           completeFailure(502, rr == ReadResult::Timeout ? "timeout" : "network",
                           rerr.empty() ? "Failed to read upstream response" : rerr,
@@ -2767,11 +2871,12 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
           sink = nullptr;
         }
         if (auto bounded = std::dynamic_pointer_cast<BoundedStreamQueue>(sink)) {
-          bounded->setPushDeadlineMs(requestDeadlineMs);
+          const int64_t remainingMs = std::max<int64_t>(0, requestDeadlineMs - nowMs());
+          bounded->setPushDeadlineMs(steadyNowMs() + remainingMs);
         }
         if (!sink) {
           conn->cancel();
-          requestStore.finishAttempt(attemptId, "cancelled", httpStatus, "cancelled",
+          attemptGuard.finish("cancelled", httpStatus, "cancelled",
                                      "client disconnected before stream start", false);
           MergedUsage mu =
               computeMergedUsage(Usage(), estimatePromptTokens(effectiveReq), 0, price);
@@ -2937,7 +3042,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
         int readTimeout = static_cast<int>(
             std::min<int64_t>(requestTimeoutMs, remainingMs));
         ReadResult rr = conn->readAll(fullBody, cfg_.gateway.max_upstream_response_bytes,
-                                      std::max(1000, readTimeout), rerr);
+                                      std::max(1000, readTimeout), rerr,
+                                      requestDeadlineSteadyMs, req.clientAlive);
         if (rr == ReadResult::Error || rr == ReadResult::Timeout ||
             rr == ReadResult::Cancelled) {
           upstreamErrorCode = rr == ReadResult::Timeout ? "timeout" : "stream_interrupted";
@@ -3156,7 +3262,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
                 " client_stream=" + (clientStreaming ? "true" : "false") + " " +
                 markerLogFields(cand));
         sessionCall.success(db_, cfg_.session.ttl_hours);
-        requestStore.finishAttempt(attemptId, "succeeded", httpStatus, "", "", true);
+        attemptGuard.finish("succeeded", httpStatus, "", "", true);
         {
           ProviderStore ps(db_);
           ps.markKeySuccess(cand.key.id);
@@ -3317,7 +3423,7 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       }
       MergedUsage mu = computeMergedUsage(decoder.usage(), estimatePromptTokens(effectiveReq),
                                           estimateTokensForText(decoder.accumulatedText()), price);
-      requestStore.finishAttempt(attemptId, clientClosed ? "cancelled" : "committed_error",
+      attemptGuard.finish(clientClosed ? "cancelled" : "committed_error",
                                  httpStatus, errorCategory, errorMessage, true);
       if (!clientClosed && !pluginAborted) {
         ProviderStore(db_).markKeyFailure(

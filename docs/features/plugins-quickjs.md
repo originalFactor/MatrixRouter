@@ -30,7 +30,7 @@ QuickJS（quickjs-ng）作为插件运行时内嵌在网关进程中，与原生
 - `dependencies` 可写成 `{ "plugin-id": ">=1.0.0" }`，也支持字符串数组或 `{ "id": "plugin-id", "version": "^1.0.0" }` 数组项。依赖插件必须已成功加载且版本满足约束，否则当前插件跳过加载并记录 `plugin_dependency_unsatisfied`。支持精确版本、`>=`、`<=`、`>`、`<`、`^`、`~` 和空约束。
 - `.zip` 归档：条目上限 4096、总解压大小上限 64MiB、逐条校验 CRC32 与解压尺寸、拒绝重复条目与不安全路径。
 - 模块求值若返回被拒绝/未决 Promise（顶层 `throw`/`await`），加载失败并记录错误。
-- 每个插件独立 `JSRuntime` + `JSContext`：`JS_SetMemoryLimit`（`plugins.js_memory_mb`，默认 64）、`JS_SetMaxStackSize`、`JS_SetInterruptHandler`（超过 `plugins.js_timeout_ms` 即中止）。仅提供宿主模块 `"matrixrouter"` 与包内相对 `.js/.mjs` 模块，不加载 `std/`、`os/`，不允许外部网络 import。
+- 每个插件独立 `JSRuntime` + `JSContext`：`JS_SetMemoryLimit`（`plugins.js_memory_mb`，默认 64）、`JS_SetMaxStackSize`、`JS_SetInterruptHandler`（超过 `plugins.js_timeout_ms` 即中止）。运行时提供受限的 Node 兼容 shim，支持 `buffer`/`node:buffer`、`crypto`/`node:crypto`、`Buffer`、`process`、全局定时器、`fetch` 和 `console`。`process.env` 为空且不注入宿主环境变量。文件系统、子进程、`std/`、`os/` 和未列出的 `node:` 模块仍被拒绝，外部网络只能经受宿主白名单与能力检查的 `fetch`/`net`。
 
 ## 2. 配置（`plugins` 段）
 

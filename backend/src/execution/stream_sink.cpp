@@ -19,7 +19,7 @@ bool BoundedStreamQueue::push(const std::string& data) {
     while (!consumerClosed_ && !aborted_ &&
            (bytes_ + data.size() > maxBytes_ || queue_.size() >= maxChunks_)) {
       if (pushDeadlineMs_ > 0) {
-        int64_t remaining = pushDeadlineMs_ - nowMs();
+        int64_t remaining = pushDeadlineMs_ - steadyNowMs();
         if (remaining <= 0) {
           consumerClosed_ = true;
           aborted_ = true;

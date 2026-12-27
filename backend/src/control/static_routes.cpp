@@ -56,8 +56,24 @@ void serveNotFound(const std::function<void(const drogon::HttpResponsePtr&)>& ca
 }
 
 void redirectToDashboard(const std::function<void(const drogon::HttpResponsePtr&)>& cb) {
-   cb(drogon::HttpResponse::newRedirectionResponse("/admin-dashboard", drogon::k302Found));
- }
+  cb(drogon::HttpResponse::newRedirectionResponse("/admin-dashboard", drogon::k302Found));
+}
+
+void redirectInvite(const drogon::HttpRequestPtr& req,
+                   const std::function<void(const drogon::HttpResponsePtr&)>& cb) {
+  const auto token = req->getParameter("token");
+  cb(drogon::HttpResponse::newRedirectionResponse(
+      token.empty() ? "/invite" : "/invite?token=" + drogon::utils::urlEncode(token),
+      drogon::k302Found));
+}
+
+void registerPluginPage() {
+  drogon::app().registerHandler(
+      "/plugin/{1}",
+      [](const drogon::HttpRequestPtr&, std::function<void(const drogon::HttpResponsePtr&)>&& cb,
+         std::string) { serveIndex(cb); },
+      {drogon::Get});
+}
 
 void registerHomePage() {
   drogon::app().registerHandler(
@@ -96,6 +112,14 @@ void registerStaticRoutes() {
       "/admin/playground",
   };
   for (const auto& path : legacyRedirects) {
+    if (path == "/admin/invite") {
+      drogon::app().registerHandler(
+          path,
+          [](const drogon::HttpRequestPtr& req,
+             std::function<void(const drogon::HttpResponsePtr&)>&& cb) { redirectInvite(req, cb); },
+          {drogon::Get});
+      continue;
+    }
     drogon::app().registerHandler(
         path,
         [](const drogon::HttpRequestPtr&, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
@@ -107,9 +131,10 @@ void registerStaticRoutes() {
   const std::vector<std::string> spaPaths = {
       "/dashboard", "/admin-dashboard", "/login", "/register", "/invite",   "/account",  "/users",   "/providers",
       "/templates", "/routing",  "/pricing",  "/requests", "/sessions", "/audit",
-      "/plugins",   "/plugin",   "/settings", "/playground",
+      "/plugins",   "/plugin", "/provider-monitor", "/settings", "/playground",
   };
   for (const auto& path : spaPaths) registerSpaPath(path);
+  registerPluginPage();
 
   drogon::app().registerHandler(
       "/assets/{1}",

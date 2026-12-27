@@ -1,6 +1,7 @@
 /* Compile-only check: this translation unit is compiled as C (not C++) and
  * verifies the ABI header stays usable from a C99 compiler. */
 #include "mr/gw_plugin.h"
+#include "mr/gw_plugin_ext.h"
 
 #include <stddef.h>
 
@@ -107,5 +108,28 @@ int mr_abi_header_test_entry(void) {
   (void)result;
   (void)cand;
   (void)req;
+
+  gw_plugin_hooks truncated_hooks = {0};
+  truncated_hooks.abi_version = GW_ABI_VERSION;
+  truncated_hooks.struct_size =
+      (uint32_t)(offsetof(gw_plugin_hooks, on_request) + sizeof(truncated_hooks.on_request));
+  if (!GW_STRUCT_HAS_FIELD(&truncated_hooks, gw_plugin_hooks, on_request) ||
+      GW_STRUCT_HAS_FIELD(&truncated_hooks, gw_plugin_hooks, on_log)) {
+    return 1;
+  }
+
+  gw_plugin_api null_api = {0};
+  null_api.abi_version = GW_ABI_VERSION;
+  null_api.struct_size = (uint32_t)sizeof(null_api);
+  if (!GW_STRUCT_HAS_FIELD(&null_api, gw_plugin_api, invoke) || null_api.invoke != NULL) {
+    return 2;
+  }
+
+  gw_host_api short_api = {0};
+  short_api.abi_version = GW_ABI_VERSION;
+  short_api.struct_size = (uint32_t)offsetof(gw_host_api, extension_get);
+  if (GW_STRUCT_HAS_FIELD(&short_api, gw_host_api, extension_get)) return 3;
   return 0;
 }
+
+int main(void) { return mr_abi_header_test_entry(); }

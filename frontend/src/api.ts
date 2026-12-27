@@ -17,22 +17,48 @@ export class ApiError extends Error {
 export interface ApiOptions {
   method?: string;
   body?: unknown;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
-export async function api<T = unknown>(path: string, { method = "GET", body }: ApiOptions = {}): Promise<T> {
+export async function api<T = unknown>(
+  path: string,
+  { method = "GET", body, signal, timeoutMs = 15000 }: ApiOptions = {},
+): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let res: Response;
+  const controller = new AbortController();
+  const abortFromCaller = () => controller.abort();
+  let timedOut = false;
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", abortFromCaller, { once: true });
+  }
+  const timer = timeoutMs > 0
+    ? window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
+    : undefined;
   try {
     res = await fetch(path, {
       method,
       credentials: "same-origin",
       headers,
+      signal: controller.signal,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
-  } catch {
+  } catch (error) {
+    if (signal) signal.removeEventListener("abort", abortFromCaller);
+    if (timer !== undefined) window.clearTimeout(timer);
+    if (error instanceof DOMException && error.name === "AbortError" && timedOut) {
+      throw new ApiError(t("api.timeout"), 0, "timeout");
+    }
     throw new ApiError(t("api.networkError"), 0, "network_error");
   }
+  if (signal) signal.removeEventListener("abort", abortFromCaller);
+  if (timer !== undefined) window.clearTimeout(timer);
   const text = await res.text();
   let data: unknown = null;
   if (text) {

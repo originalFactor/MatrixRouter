@@ -1,5 +1,6 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <functional>
@@ -50,7 +51,9 @@ bool modelListAllows(const std::vector<ModelEntry>& models, const std::string& r
 
 struct ModelDiscoveryCache {
   std::mutex mutex;
+  std::condition_variable cv;
   int64_t expiresAt = 0;
+  bool discovering = false;
   std::vector<ModelEntry> models;
 };
 

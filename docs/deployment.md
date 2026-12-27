@@ -63,7 +63,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 | `database` | `data/matrixrouter.db` | SQLite 路径（`MR_DB` 可覆盖）；启动时自动执行内嵌迁移，存在待执行迁移时会先在同目录自动备份为 `<db>.bak-<毫秒时间戳>-<随机hex>` |
 | `master_key_env` / `master_key_file` | `MATRIXROUTER_MASTER_KEY` / `data/master.key` | 主密钥来源：环境变量优先，其次文件，均不存在时自动生成密钥文件 |
 | `previous_master_keys` | `[]` | 密钥轮换期间保留的旧密钥（环境变量 `MATRIXROUTER_PREVIOUS_MASTER_KEYS`，逗号分隔） |
-| `release_reservations_on_start` | `true` | 启动时恢复未结算请求并释放预留额 |
+| `release_reservations_on_start` | `true` | 启动时恢复未结算请求并释放预留额；结算写入失败的请求会保留原始结算输入，后台恢复任务按幂等方式重试 |
 | `gateway.worker_threads` | `16` | 工作线程池大小，启动时创建，修改后需重启 |
 | `plugins.allow` | `[]` | 启动时加载的插件清单。插件条目无需填写 capability、网络白名单或私网开关，详见 `docs/features/plugins-quickjs.md` |
 | `runtime_config`（管理员设置） | 使用代码默认值 | `gateway.*`、`session.*`、`accounting.*`、`admin.*`、`plugins.*`（插件加载清单除外）、`retention.*`、日志级别和上游 TLS 选项均保存到 SQLite，并由管理员通过系统设置动态修改 |
@@ -91,7 +91,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
   2. 把旧密钥放入 `previous_master_keys`（或 `MATRIXROUTER_PREVIOUS_MASTER_KEYS`），重启网关；旧密文仍可解密，新写入使用新密钥。
   3. 本版本没有在线批量重加密接口；要完成全量迁移，请在 **Providers** 重新录入密钥，随后从 `previous_master_keys` 移除旧密钥并重启。
 - **备份**：建议先停止网关（或使用 `sqlite3 data/matrixrouter.db ".backup backup.db"` 做一致性备份），同时备份数据库与主密钥（文件或环境变量值）。数据库中的供应商密钥密文离开主密钥不可用；审计、账务与 usage 记录不包含明文密钥。升级时若存在待执行迁移，网关会在同目录自动生成 `<database>.bak-<毫秒时间戳>-<随机hex>` 备份（内存库除外）。
-- **恢复**：停止网关，恢复数据库文件与对应主密钥（若使用环境变量则设置相同值），启动后检查 `/health` 与管理员登录。旧备份中的会话可能已过期，清理定时器会自动删除过期会话，不影响 billing/usage/audit。
+- **恢复**：停止网关，恢复数据库文件与对应主密钥（若使用环境变量则设置相同值），启动后检查 `/health` 与管理员登录。旧备份中的会话可能已过期，清理定时器会自动删除过期会话，不影响 billing/usage/audit。启动时会恢复未结算请求，并对保存了原始结算输入的失败结算执行幂等重试。若恢复任务持续失败，请检查数据库写权限、主密钥和日志中的 request id。
 - **会话数据保留**：默认 24 小时 TTL；删除会话只删除 `sessions` 与 `session_messages`，不删除账务、usage 与审计记录。需要保留更久时调整 `session.ttl_hours` 并自行制定备份策略。
 
 ## 6. QuickJS 插件（替代 Sidecar）
@@ -111,7 +111,7 @@ Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删�
 - 在 `plugins.allow` 中声明 `path`。文件路径可以附带 `id`，目录路径会自动发现其中的 QuickJS 包、ZIP 和 native DLL，并从插件描述符或 manifest 推导 ID。可选填写 `factory_id`、`sha256`、`config`、`fail_policy` 和 `priority`。旧的 capability、网络白名单和私网字段仍可读取，但不再参与运行时授权。
 - 启动时加载并协商 ABI v1。ABI 不兼容、sha256 不匹配、缺少必需 hook 等仍会拒绝加载并记录审计，失败原因持久化在 `plugin_state` 并在 **Plugins** 页面展示。
 - 原生插件与网关同进程运行，QuickJS 插件也可以访问宿主提供的完整插件 API。插件崩溃或死锁会影响网关进程，运行时仍保留线程、超时、队列和熔断控制以维持网关稳定性。
-- 插件变更需要重启网关生效；热路径 hook 超时由 `plugins.timeout_ms` 控制。
+- 原生插件支持管理员热卸载，卸载会等待活动回调退出，再销毁实例并释放动态库。QuickJS 插件支持重载和卸载。插件启用、停用与安装记录会持久化，网关重启后按安装记录恢复；启动配置中的 `plugins.allow` 变更仍需重启。热路径 hook 超时由 `plugins.timeout_ms` 控制。
 
 ## 8. 安全加固与限流
 
@@ -124,7 +124,7 @@ Node sidecar 进程、`/internal/sidecar/*` 端点与 `sidecar` 配置段已删�
 ## 9. 监控与排障
 
 - `GET /health`：`status`、版本、`plugins_loaded`。
-- 管理 API：`/api/stats/summary`、`/api/stats/timeseries`（24h 折线图数据源，按本地时区显示）、`/api/requests/{id}`（attempts/usage/billing）、`/api/capability-markers`（已学习不可用标记，支持 `DELETE /api/capability-markers/{id}` 清除）、`/api/plugin-tasks`、`/api/plugins`、`/api/audit`、`/api/config-versions`。
+- 管理 API：`/api/stats/summary`、`/api/stats/timeseries`（24h 折线图数据源，按本地时区显示）、`/api/requests/{id}`（attempts/usage/billing）、`/api/dashboard/overview?include_provider_keys=1`（供应商、密钥和 24 小时分桶监控）、`/api/capability-markers`（已学习不可用标记，支持 `DELETE /api/capability-markers/{id}` 清除）、`/api/plugin-tasks`、`/api/plugins`、`/api/audit`、`/api/config-versions`。
 - 日志：标准输出/错误；请求错误信息经脱敏（上游密钥不会出现在错误或日志中）。能力透传/降级相关日志关键字：`upstream_error class=capability_rejection|client_invalid|ambiguous_invalid`、`fallback_trigger feature=streaming|websocket|native_compaction action=...`、`capability_marker_hit|marked|probe_start|probe_success|probe_failure|cleared|invalidated`、`request_path transport=ws|http streaming_mode=native|synthesized|aggregated`；不记录请求正文与密钥。
 - 常见问题：
   - `price_not_configured`：未配置生效中的价格版本或模型不匹配 `model_pattern`。

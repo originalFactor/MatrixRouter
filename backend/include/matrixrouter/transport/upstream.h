@@ -66,15 +66,19 @@ class UpstreamConnection {
                            std::string& errorMessage);
   ReadResult readAll(std::string& out, size_t maxTotalBytes, int timeoutMs,
                      std::string& errorMessage);
+  ReadResult readAll(std::string& out, size_t maxTotalBytes, int timeoutMs,
+                     std::string& errorMessage, int64_t deadlineMs,
+                     const std::function<bool()>& alive = {});
 
   bool upgradeWebSocket(const UpstreamRequest& req, std::string& errorCategory,
-                        std::string& errorMessage, int timeoutMs = 0);
+                        std::string& errorMessage, int timeoutMs = 0,
+                        int64_t deadlineMs = 0);
   ReadResult readWebSocketFrame(std::string& payload, bool& isText, int timeoutMs,
                                 std::string& errorMessage);
   ReadResult readWebSocketFrameUntil(std::string& payload, bool& isText, int timeoutMs,
                                      int64_t deadlineMs, std::string& errorMessage);
   bool sendWebSocketFrame(const std::string& payload, bool isText, int timeoutMs,
-                          std::string& errorMessage);
+                          std::string& errorMessage, int64_t deadlineMs = 0);
   void sendWebSocketClose();
 
   void cancel();

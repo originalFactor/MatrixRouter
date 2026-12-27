@@ -31,6 +31,7 @@
 #include "matrixrouter/core/settings.h"
 #include "matrixrouter/core/util.h"
 #include "matrixrouter/execution/executor.h"
+#include "matrixrouter/execution/pool.h"
 #include "matrixrouter/execution/store.h"
 #include "matrixrouter/identity/registration.h"
 #include "matrixrouter/identity/store.h"
@@ -254,6 +255,36 @@ void testConfig() {
   }
   CHECK(threw);
   std::filesystem::remove(badPath);
+
+  std::string typePath =
+      (std::filesystem::temp_directory_path() / ("mr_test_" + randomHex(4) + ".json")).string();
+  {
+    std::ofstream out(typePath);
+    out << R"({"port":"8999"})";
+  }
+  bool typeThrew = false;
+  try {
+    Config::load(typePath);
+  } catch (const ConfigError&) {
+    typeThrew = true;
+  }
+  CHECK(typeThrew);
+  std::filesystem::remove(typePath);
+
+  std::string allowTypePath =
+      (std::filesystem::temp_directory_path() / ("mr_test_" + randomHex(4) + ".json")).string();
+  {
+    std::ofstream out(allowTypePath);
+    out << R"({"plugins":{"allow":{}}})";
+  }
+  bool allowTypeThrew = false;
+  try {
+    Config::load(allowTypePath);
+  } catch (const ConfigError&) {
+    allowTypeThrew = true;
+  }
+  CHECK(allowTypeThrew);
+  std::filesystem::remove(allowTypePath);
 }
 
 void testRuntimeConfig() {
@@ -442,6 +473,22 @@ void testDatabaseAndMigrations() {
   }
   auto count = db.queryOne("SELECT COUNT(*) AS c FROM t");
   CHECK_EQ(rowInt(*count, "c"), static_cast<int64_t>(1));
+
+  const auto migrationDir =
+      std::filesystem::temp_directory_path() / ("mr_migrations_" + randomHex(4));
+  std::filesystem::create_directories(migrationDir);
+  {
+    std::ofstream out(migrationDir / "bad.sql");
+    out << "SELECT 1;";
+  }
+  bool migrationThrew = false;
+  try {
+    loadMigrationsFromDir(migrationDir.string());
+  } catch (const ConfigError&) {
+    migrationThrew = true;
+  }
+  CHECK(migrationThrew);
+  std::filesystem::remove_all(migrationDir);
 }
 
 void testSseAndStreams() {
@@ -1407,6 +1454,17 @@ void testTransportCancelAndTeardown() {
   CHECK(nowMs() - teardownStart < 2000);
 }
 
+void testStreamQueueDeadline() {
+  auto queue = std::make_shared<BoundedStreamQueue>(1, 1);
+  CHECK(queue->push("a"));
+  queue->setPushDeadlineMs(steadyNowMs() + 120);
+  std::atomic<bool> pushed{true};
+  std::thread producer([&] { pushed.store(queue->push("b")); });
+  producer.join();
+  CHECK(!pushed.load());
+  CHECK(queue->aborted());
+}
+
 void testReview2Fixes() {
   // 1. Anthropic stream aggregation rebuilds raw blocks: non-streaming
   //    same-protocol output must carry full tool input and thinking signature.
@@ -2012,7 +2070,59 @@ void testQuickJsPlugins() {
     mgr->shutdown();
   }
 
-  // 11. Checkin-demo example package loads and its task handler runs (fetch to a
+  // 11. Node-compatible imports and globals stay limited to the plugin-safe shim.
+  {
+    Fixture f;
+    const std::string js =
+        "import { Buffer } from \"node:buffer\";\n"
+        "import { Buffer as BareBuffer } from \"buffer\";\n"
+        "import { createHash } from \"node:crypto\";\n"
+        "export function onRequest(req) {\n"
+        "  const bytes = Buffer.from(\"hello\");\n"
+        "  const hash = createHash(\"sha256\").update(\"abc\").digest(\"hex\");\n"
+        "  return { headers: {\n"
+        "    \"x-buffer\": bytes.toString(\"base64\"),\n"
+        "    \"x-hash\": hash,\n"
+        "    \"x-global\": String(global === globalThis),\n"
+        "    \"x-process\": String(process.platform),\n"
+        "    \"x-bare-buffer\": String(BareBuffer.isBuffer(bytes)),\n"
+        "    \"x-timer\": String(typeof setTimeout)\n"
+        "  } };\n"
+        "}\n";
+    auto mgr = loadJsPlugin(f, "qjs-node-shim", js, {"request_header_modify"});
+    CHECK(mgr->hasPlugins());
+    auto state = std::make_shared<PluginRequestState>();
+    PluginRequestMeta meta;
+    meta.requestId = "node-shim-1";
+    meta.model = "m";
+    meta.protocol = "openai_chat";
+    PluginDecision d = mgr->onRequest(state, meta);
+    CHECK(!d.abort);
+    bool bufferOk = false;
+    bool hashOk = false;
+    bool globalOk = false;
+    bool processOk = false;
+    bool bareBufferOk = false;
+    bool timerOk = false;
+    for (const auto& op : d.headerOps) {
+      if (op.name == "x-buffer" && op.value == "aGVsbG8=") bufferOk = true;
+      if (op.name == "x-hash" && op.value ==
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") hashOk = true;
+      if (op.name == "x-global" && op.value == "true") globalOk = true;
+      if (op.name == "x-process" && op.value == "quickjs") processOk = true;
+      if (op.name == "x-bare-buffer" && op.value == "true") bareBufferOk = true;
+      if (op.name == "x-timer" && op.value == "function") timerOk = true;
+    }
+    CHECK(bufferOk);
+    CHECK(hashOk);
+    CHECK(globalOk);
+    CHECK(processOk);
+    CHECK(bareBufferOk);
+    CHECK(timerOk);
+    mgr->shutdown();
+  }
+
+  // 12. Checkin-demo example package loads and its task handler runs (fetch to a
   //     closed port fails retryably, so the outcome is ok=false retryable=true).
   {
     Fixture f;
@@ -3065,7 +3175,8 @@ void testReview9RedactionAndConfig() {
     const std::string dir = base + "/r9host";
     writePluginDir(dir,
                    R"({"id":"r9host","name":"r9host","version":"1.0.0","entry":"index.js","type":"quickjs","capabilities":["outbound_fetch"]})",
-                   "import { fetch } from \"matrixrouter\";\n"
+                   "import { fetch, registerTaskForm } from \"matrixrouter\";\n"
+                   "registerTaskForm(\"checkin\", []);\n"
                    "export async function onPluginTask(arg) {\n"
                    "  const target = arg.request && arg.request.target ? arg.request.target : \"https://a.example/x\";\n"
                    "  try { await fetch(target, { headers: { \"authorization\": arg.auth_value } });\n"
@@ -7038,6 +7149,296 @@ void testSynthesizedStreamEncoding() {
   }
 }
 
+// Step-1 hardening: settlement failure is persisted without releasing the
+// reservation, and the maintenance recovery finishes it exactly once.
+void testWorkerExceptionSurvives() {
+  WorkerPool pool(1);
+  std::atomic<bool> completed{false};
+  CHECK(pool.submit([] { throw std::runtime_error("worker test exception"); }));
+  CHECK(pool.submit([&] { completed.store(true); }));
+  pool.waitIdle();
+  CHECK(completed.load());
+}
+
+void testWalletBoundaries() {
+  Fixture f;
+  IdentityStore identity(f.db);
+  AccountingStore accounting(f.db);
+  User alice = identity.createUser("wallet-boundary-a", "user", "active", "", "", "");
+  User bob = identity.createUser("wallet-boundary-b", "user", "active", "", "", "");
+  accounting.ensureWallet(alice.id);
+  accounting.ensureWallet(bob.id);
+
+  auto maxEntry = accounting.adjust(alice.id, std::numeric_limits<int64_t>::max(),
+                                    "wallet-boundary-max", "{}", true);
+  CHECK_EQ(maxEntry.balanceAfterMicros, std::numeric_limits<int64_t>::max());
+  auto saturated = accounting.adjust(alice.id, 1, "wallet-boundary-saturated", "{}", true);
+  CHECK_EQ(saturated.balanceAfterMicros, std::numeric_limits<int64_t>::max());
+  CHECK_API_ERROR(accounting.adjust(bob.id, 1, "wallet-boundary-max", "{}", true),
+                  "idempotency_key_conflict");
+  CHECK_API_ERROR(accounting.adjust(bob.id, std::numeric_limits<int64_t>::min(),
+                                    "wallet-boundary-underflow", "{}", false),
+                  "insufficient_balance");
+}
+
+void testSettlementFailureRecovery() {
+  Fixture f;
+  IdentityStore identity(f.db);
+  AccountingStore accounting(f.db);
+  RequestStore requests(f.db);
+  User alice = identity.createUser("settle-alice", "user", "active", "", "", "");
+  auto credential = identity.createCredential(alice.id, "settlement-test", "hash-settlement", "mr_test");
+  accounting.ensureWallet(alice.id);
+  accounting.adjust(alice.id, 10000, "adjust-settle-fail", "{}", true);
+
+  auto makeRequest = [&](const std::string& requestId, const std::string& traceId,
+                         int64_t reservedMicros) {
+    Transaction txn(f.db);
+    accounting.reserveInTx(alice.id, requestId, reservedMicros, "{}");
+    RequestRecord rr;
+    rr.id = requestId;
+    rr.userId = alice.id;
+    rr.credentialId = credential.id;
+    rr.model = "m1";
+    rr.protocol = "openai_chat";
+    rr.status = "in_progress";
+    rr.traceId = traceId;
+    rr.createdAt = nowIso();
+    rr.startedAt = rr.createdAt;
+    requests.createRequestInTx(rr);
+    txn.commit();
+  };
+
+  // 1. Failed settlement: reservation and stable keys are preserved, no
+  // billing/charge rows exist, and the request is marked settlement_failed.
+  const std::string reqA = "req-settle-a";
+  makeRequest(reqA, "trace-settle-a", 500);
+  SettlementInput failInput;
+  failInput.requestId = reqA;
+  failInput.userId = alice.id;
+  failInput.currency = "USD";
+  failInput.usage.promptTokens = 10;
+  failInput.usage.completionTokens = 5;
+  failInput.actualMicros = 40;
+  failInput.requestStatus = "succeeded";
+  failInput.finishReason = "stop";
+  failInput.clientStatusCode = 200;
+  failInput.committed = true;
+  failInput.errorCategory = "settlement_failed";
+  failInput.errorMessage = "disk full";
+  accounting.markSettlementFailure(failInput);
+
+  auto failedRecord = requests.getRequest(reqA);
+  CHECK(failedRecord.has_value());
+  CHECK_EQ(failedRecord->status, std::string("failed"));
+  CHECK_EQ(failedRecord->errorCategory, std::string("settlement_failed"));
+  CHECK_EQ(failedRecord->errorMessage, std::string("disk full"));
+  CHECK(!failedRecord->finishedAt.empty());
+  CHECK(accounting.findBillingByRequest(reqA) == std::nullopt);
+  CHECK(!accounting.findLedgerByKey("charge:" + reqA).has_value());
+  CHECK(!accounting.findLedgerByKey("release:" + reqA).has_value());
+  CHECK(accounting.findLedgerByKey("reserve:" + reqA).has_value());
+  CHECK_EQ(accounting.getWallet(alice.id)->balanceMicros, static_cast<int64_t>(9500));
+
+  // 2. Recovery processes settlement_failed rows and skips a bad row (a
+  // failed settlement with no reservation) without stopping later rows.
+  const std::string reqBad = "req-settle-bad";
+  {
+    Transaction txn(f.db);
+    RequestRecord rr;
+    rr.id = reqBad;
+    rr.userId = alice.id;
+    rr.credentialId = credential.id;
+    rr.model = "m1";
+    rr.protocol = "openai_chat";
+    rr.status = "failed";
+    rr.traceId = "trace-settle-bad";
+    rr.errorCategory = "settlement_failed";
+    rr.errorMessage = "lost reservation";
+    rr.finishedAt = nowIso();
+    rr.createdAt = nowIso();
+    rr.startedAt = rr.createdAt;
+    requests.createRequestInTx(rr);
+    txn.commit();
+  }
+  const std::string reqB = "req-settle-b";
+  makeRequest(reqB, "trace-settle-b", 300);
+  SettlementInput failB;
+  failB.requestId = reqB;
+  failB.userId = alice.id;
+  failB.errorCategory = "settlement_failed";
+  failB.errorMessage = "transient";
+  accounting.markSettlementFailure(failB);
+
+  int recovered = accounting.recoverPendingRequests();
+  CHECK(recovered >= 2);
+  auto billA = accounting.findBillingByRequest(reqA);
+  auto billB = accounting.findBillingByRequest(reqB);
+  CHECK(billA.has_value());
+  CHECK(billB.has_value());
+  if (billA) CHECK_EQ(billA->amountMicros, static_cast<int64_t>(40));
+  CHECK(accounting.findLedgerByKey("release:" + reqA).has_value());
+  CHECK(accounting.findLedgerByKey("charge:" + reqA).has_value());
+  CHECK(accounting.findLedgerByKey("release:" + reqB).has_value());
+  CHECK(accounting.findLedgerByKey("charge:" + reqB).has_value());
+  CHECK_EQ(accounting.getWallet(alice.id)->balanceMicros, static_cast<int64_t>(9960));
+  // The bad row stays for a later tick and did not block reqB.
+  CHECK(accounting.findBillingByRequest(reqBad) == std::nullopt);
+
+  // 3. A second recovery pass must not double-charge or double-bill.
+  const int64_t balanceAfterFirst = accounting.getWallet(alice.id)->balanceMicros;
+  const size_t ledgerAfterFirst = accounting.listLedger(alice.id, 100, 0).size();
+  const size_t billingAfterFirst = accounting.listBilling(alice.id, 100, 0).size();
+  accounting.recoverPendingRequests();
+  CHECK_EQ(accounting.getWallet(alice.id)->balanceMicros, balanceAfterFirst);
+  CHECK_EQ(accounting.listLedger(alice.id, 100, 0).size(), ledgerAfterFirst);
+  CHECK_EQ(accounting.listBilling(alice.id, 100, 0).size(), billingAfterFirst);
+
+  // 4. Direct repeated settle() is also idempotent: no double charge.
+  const std::string reqC = "req-settle-c";
+  makeRequest(reqC, "trace-settle-c", 200);
+  SettlementInput okC;
+  okC.requestId = reqC;
+  okC.userId = alice.id;
+  okC.currency = "USD";
+  okC.actualMicros = 25;
+  okC.requestStatus = "succeeded";
+  okC.finishReason = "stop";
+  okC.clientStatusCode = 200;
+  okC.committed = true;
+  accounting.settle(okC, nullptr);
+  const int64_t balanceAfterC = accounting.getWallet(alice.id)->balanceMicros;
+  CHECK_EQ(balanceAfterC, balanceAfterFirst - 25);
+  accounting.settle(okC, nullptr);
+  accounting.settle(okC, nullptr);
+  CHECK_EQ(accounting.getWallet(alice.id)->balanceMicros, balanceAfterC);
+  CHECK_EQ(accounting.listBilling(alice.id, 100, 0).size(), billingAfterFirst + 1);
+  auto ledgerC = accounting.findLedgerByKey("charge:" + reqC);
+  CHECK(ledgerC.has_value());
+  if (ledgerC) CHECK_EQ(ledgerC->amountMicros, static_cast<int64_t>(-25));
+}
+
+// Step-1 hardening: every attempt created in execute gets a terminal
+// finished_at, including a custom-provider build failure.
+void testPluginFailureFinishesAttempt() {
+  namespace fs = std::filesystem;
+  Fixture f;
+  IdentityStore identity(f.db);
+  AccountingStore accounting(f.db);
+  ProviderStore providers(f.db);
+  RequestStore requests(f.db);
+
+  User alice = identity.createUser("attempt-alice", "user", "active", "", "", "");
+  accounting.ensureWallet(alice.id);
+  accounting.adjust(alice.id, 100000, "adjust-attempt", "{}", true);
+  ApiKeyMaterial material = generateApiKey();
+  identity.createCredential(alice.id, "laptop", sha256Hex(material.hash), material.prefix);
+
+  PriceVersion price;
+  price.modelPattern = "m1";
+  price.inputPerMillionMicros = 1000000;
+  price.outputPerMillionMicros = 2000000;
+  price = accounting.createPriceVersion(price);
+
+  // Custom provider whose buildRequest always fails; the attempt must still
+  // be finalized with finished_at before the request settles.
+  const std::string base = (fs::temp_directory_path() / ("mr_attempt_" + randomHex(4))).string();
+  const std::string dir = base + "/attempt-provider";
+  const std::string manifest =
+      R"({"id":"attempt-provider","name":"attempt-provider","version":"1.0.0",)"
+      R"("entry":"index.js","type":"quickjs",)"
+      R"("capabilities":["provider_register","provider_custom_protocol"]})";
+  const std::string js =
+      "import { defineProvider } from \"matrixrouter\";\n"
+      "defineProvider({ id: \"custom\", protocol: \"openai_chat\", customProtocol: true, "
+      "models: [\"m1\"], buildRequest() { throw new Error(\"boom\"); } });\n";
+  writePluginDir(dir, manifest, js);
+
+  Config cfg;
+  cfg.plugins.enabled = true;
+  cfg.plugins.timeout_ms = 500;
+  cfg.plugins.js_timeout_ms = 500;
+  cfg.gateway.default_max_attempts = 1;
+  cfg.gateway.connect_timeout_ms = 200;
+  cfg.gateway.ttft_timeout_ms = 200;
+  cfg.gateway.idle_timeout_ms = 200;
+  cfg.gateway.request_timeout_ms = 1000;
+  PluginsConfig::Entry entry;
+  entry.id = "attempt-provider";
+  entry.path = dir;
+  {
+    ExtensionCapabilitySet set;
+    set.providerRegister = true;
+    set.providerCustomProtocol = true;
+    entry.granted_capabilities = set.legacyMask();
+    entry.granted_capabilities_v2 = set.v2Mask();
+  }
+  cfg.plugins.entries = {entry};
+  std::vector<unsigned char> keyBytes(32);
+  for (size_t i = 0; i < keyBytes.size(); ++i) keyBytes[i] = static_cast<unsigned char>(i + 1);
+  MasterKey mk = MasterKey::fromBytes(keyBytes);
+  PluginManager plugins(f.db, cfg, [](const std::string&) {}, &mk);
+  plugins.loadConfigured();
+  providers.protocolValidator = [&plugins](const std::string& protocol) {
+    return plugins.hasProviderProtocol(protocol);
+  };
+
+  ProviderTemplate tpl;
+  tpl.name = "attempt-tpl";
+  tpl.baseUrl = "http://127.0.0.1:1/v1";
+  tpl.protocol = "openai_chat";
+  tpl = providers.createTemplate(tpl);
+  ProviderAccount account;
+  account.templateId = tpl.id;
+  account.name = "attempt-acct";
+  account.endpoint = "http://127.0.0.1:1/v1";
+  account.modelsJson = R"(["m1"])";
+  account = providers.createAccount(account);
+  ProviderKey key;
+  key.accountId = account.id;
+  key.name = "attempt-key";
+  key.keyCiphertext = mk.encrypt("sk-test-secret");
+  key.keyPrefix = "sk-test";
+  key.protocols = {"attempt-provider.custom"};
+  key.modelsJson = R"(["m1"])";
+  key = providers.createKey(key);
+
+  GatewayExecutor executor(f.db, cfg, mk, plugins);
+  GatewayRequest req;
+  req.protocol = Protocol::OpenAIChat;
+  req.authUserId = alice.id;
+  req.authCredentialId = identity.listCredentials(alice.id).front().id;
+  req.body =
+      R"({"model":"m1","messages":[{"role":"user","content":"hello"}],"stream":false})";
+  int responseStatus = 0;
+  std::string responseBody;
+  executor.execute(
+      req,
+      [](int, const std::map<std::string, std::string>&) {
+        return std::shared_ptr<StreamSink>();
+      },
+      [&](HttpResult&& r) {
+        responseStatus = r.status;
+        responseBody = r.body;
+      });
+  CHECK(responseStatus == 503 || responseStatus == 502 || responseStatus == 400 ||
+        responseStatus == 500);
+  CHECK(!responseBody.empty());
+
+  auto list = requests.listRequests(10, 0, alice.id);
+  CHECK_EQ(list.size(), static_cast<size_t>(1));
+  if (!list.empty()) {
+    auto attempts = requests.attemptsFor(list[0].id);
+    CHECK(!attempts.empty());
+    for (const auto& a : attempts) {
+      CHECK(!a.finishedAt.empty());
+    }
+  }
+  plugins.shutdown();
+  std::error_code ec;
+  fs::remove_all(base, ec);
+}
+
 } // namespace
 
 int main() {
@@ -7054,6 +7455,10 @@ int main() {
     testPlugins();
     testNativePluginIdBinding();
     testQuickJsPlugins();
+    testWorkerExceptionSurvives();
+    testWalletBoundaries();
+    testTransportCancelAndTeardown();
+    testStreamQueueDeadline();
     testReview2Fixes();
     testReview8RedactionAndConfig();
     testReview8Secrets();
@@ -7079,6 +7484,8 @@ int main() {
     testCapabilityErrorClassification();
     testCapabilityMarkers();
     testSynthesizedStreamEncoding();
+    testSettlementFailureRecovery();
+    testPluginFailureFinishesAttempt();
   } catch (const std::exception& e) {
     std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
     return 2;

@@ -1013,7 +1013,8 @@ async function main() {
         models: ["layer-provider-model"],
         model_mapping: { public: { upstream: "layer-provider-model", mode: "replace" } },
       });
-      ok(!("priority" in pool || "auth_style" in pool || "protocols" in pool), "provider fields removed");
+      ok("priority" in pool && "model_mapping" in pool &&
+        !("auth_style" in pool || "protocols" in pool), "provider DTO uses canonical account fields");
       ok(!("base_url" in layerKeyChat || "model_mapping" in layerTpl), "key and template fields removed");
       const pooled = await modelNames();
       ok(pooled.includes("public") && !pooled.includes("layer-provider-model"), "replace hides target");

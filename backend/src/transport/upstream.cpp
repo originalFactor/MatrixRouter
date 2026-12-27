@@ -442,7 +442,8 @@ struct UpstreamConnection::Impl {
     return kWaited;
   }
 
-  bool connect(int timeoutMs, std::string& category, std::string& err) {
+  bool connect(int timeoutMs, std::string& category, std::string& err,
+               int64_t absoluteDeadline = 0) {
     category.clear();
     if (!tlsInitError.empty() && (scheme == "https" || scheme == "wss")) {
       category = "tls";
@@ -450,6 +451,7 @@ struct UpstreamConnection::Impl {
       return false;
     }
     int64_t deadline = makeDeadline(timeoutMs, options.connectTimeoutMs);
+    if (absoluteDeadline > 0) deadline = std::min(deadline, absoluteDeadline);
     error_code ec;
     resolver = std::make_shared<tcp::resolver>(ioc);
     auto results = std::make_shared<tcp::resolver::results_type>();
@@ -530,6 +532,7 @@ struct UpstreamConnection::Impl {
         SSL_set_tlsext_host_name(tlsStream->native_handle(), host.c_str());
       }
       int64_t tlsDeadline = makeDeadline(timeoutMs, options.connectTimeoutMs);
+      if (absoluteDeadline > 0) tlsDeadline = std::min(tlsDeadline, absoluteDeadline);
       auto hsOp = std::make_shared<PendingOp>();
       active = hsOp;
       tlsStream->async_handshake(asio::ssl::stream_base::client, [hsOp](error_code e) {
@@ -794,7 +797,7 @@ bool UpstreamConnection::openHttp(const UpstreamRequest& req, std::string& error
     }
     connectMs = static_cast<int>(std::min<int64_t>(connectMs, rem));
   }
-  if (!impl_->connect(connectMs, errorCategory, errorMessage)) {
+  if (!impl_->connect(connectMs, errorCategory, errorMessage, deadlineMs)) {
     if (impl_->cancelled.load()) errorCategory = "cancelled";
     return false;
   }
@@ -838,6 +841,7 @@ bool UpstreamConnection::openHttp(const UpstreamRequest& req, std::string& error
     headText = os.str();
   }
   int64_t writeDeadline = clampDeadline(makeDeadline(0, impl_->options.idleTimeoutMs));
+  if (deadlineMs > 0) writeDeadline = std::min(writeDeadline, deadlineMs);
   std::string writeErr;
   int wr = impl_->writeBytes(headText, writeDeadline, writeErr);
   if (wr == 1 && !req.body.empty()) {
@@ -860,8 +864,9 @@ bool UpstreamConnection::openHttp(const UpstreamRequest& req, std::string& error
 
   int headTimeout = responseTimeoutMs > 0 ? responseTimeoutMs : impl_->options.idleTimeoutMs;
   error_code headEc;
-  WaitStatus st = impl_->readHead(
-      clampDeadline(makeDeadline(headTimeout, impl_->options.idleTimeoutMs)), headEc);
+  int64_t headDeadline = clampDeadline(makeDeadline(headTimeout, impl_->options.idleTimeoutMs));
+  if (deadlineMs > 0) headDeadline = std::min(headDeadline, deadlineMs);
+  WaitStatus st = impl_->readHead(headDeadline, headEc);
   if (st == kTimedOut) {
     errorCategory = "timeout";
     errorMessage = "timed out waiting for response headers";
@@ -900,10 +905,22 @@ ReadResult UpstreamConnection::readBodyUntil(std::string& out, size_t maxBytes, 
 
 ReadResult UpstreamConnection::readAll(std::string& out, size_t maxTotalBytes, int timeoutMs,
                                        std::string& errorMessage) {
+  return readAll(out, maxTotalBytes, timeoutMs, errorMessage, 0, {});
+}
+
+ReadResult UpstreamConnection::readAll(std::string& out, size_t maxTotalBytes, int timeoutMs,
+                                       std::string& errorMessage, int64_t deadlineMs,
+                                       const std::function<bool()>& alive) {
   out.clear();
   int64_t deadline = makeDeadline(timeoutMs, impl_->options.idleTimeoutMs);
+  if (deadlineMs > 0) deadline = std::min(deadline, deadlineMs);
   std::string chunk;
   while (true) {
+    if (alive && !alive()) {
+      impl_->cancel();
+      errorMessage = "cancelled";
+      return ReadResult::Cancelled;
+    }
     size_t remaining = maxTotalBytes > out.size() ? maxTotalBytes - out.size() : 0;
     if (remaining == 0) {
       if (impl_->bodyDone || impl_->parser.is_done()) return ReadResult::Eof;
@@ -924,7 +941,8 @@ ReadResult UpstreamConnection::readAll(std::string& out, size_t maxTotalBytes, i
 }
 
 bool UpstreamConnection::upgradeWebSocket(const UpstreamRequest& req, std::string& errorCategory,
-                                          std::string& errorMessage, int timeoutMs) {
+                                          std::string& errorMessage, int timeoutMs,
+                                          int64_t deadlineMs) {
   std::string parseErr;
   if (!parseHttpUrl(req.url, impl_->scheme, impl_->host, impl_->port, impl_->path, parseErr)) {
     errorCategory = "invalid_url";
@@ -944,7 +962,8 @@ bool UpstreamConnection::upgradeWebSocket(const UpstreamRequest& req, std::strin
     return false;
   }
   impl_->tls = impl_->scheme == "https";
-  if (!impl_->connect(impl_->options.connectTimeoutMs, errorCategory, errorMessage)) {
+  if (!impl_->connect(impl_->options.connectTimeoutMs, errorCategory, errorMessage,
+                      deadlineMs)) {
     if (impl_->cancelled.load()) errorCategory = "cancelled";
     return false;
   }
@@ -997,7 +1016,9 @@ bool UpstreamConnection::upgradeWebSocket(const UpstreamRequest& req, std::strin
   if (impl_->wsTls) start(*impl_->wsTls);
   else start(*impl_->wsPlain);
   impl_->track(hsOp);
-  WaitStatus st = impl_->awaitOp(hsOp, makeDeadline(hsTimeout, hsTimeout));
+  int64_t handshakeDeadline = makeDeadline(hsTimeout, hsTimeout);
+  if (deadlineMs > 0) handshakeDeadline = std::min(handshakeDeadline, deadlineMs);
+  WaitStatus st = impl_->awaitOp(hsOp, handshakeDeadline);
   impl_->active.reset();
   if (st == kTimedOut) {
     errorCategory = "timeout";
@@ -1019,7 +1040,8 @@ bool UpstreamConnection::upgradeWebSocket(const UpstreamRequest& req, std::strin
 }
 
 bool UpstreamConnection::sendWebSocketFrame(const std::string& payload, bool isText,
-                                            int timeoutMs, std::string& errorMessage) {
+                                            int timeoutMs, std::string& errorMessage,
+                                            int64_t deadlineMs) {
   if (!impl_->wsOpen || impl_->wsClosed || (!impl_->wsTls && !impl_->wsPlain)) {
     errorMessage = "WebSocket is closed";
     return false;
@@ -1035,7 +1057,9 @@ bool UpstreamConnection::sendWebSocketFrame(const std::string& payload, bool isT
   if (impl_->wsTls) send(*impl_->wsTls);
   else send(*impl_->wsPlain);
   impl_->track(op);
-  WaitStatus st = impl_->awaitOp(op, makeDeadline(timeoutMs, impl_->options.idleTimeoutMs));
+  int64_t writeDeadline = makeDeadline(timeoutMs, impl_->options.idleTimeoutMs);
+  if (deadlineMs > 0) writeDeadline = std::min(writeDeadline, deadlineMs);
+  WaitStatus st = impl_->awaitOp(op, writeDeadline);
   impl_->active.reset();
   if (st == kTimedOut) {
     errorMessage = "WebSocket write timeout";

@@ -3073,6 +3073,341 @@ JSValue jsPluginCall(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
   return jsonToJs(ctx, result);
 }
 
+// A deliberately small Node-compatible surface for plugin bundles. It keeps
+// binary and crypto-heavy packages portable without exposing filesystem,
+// process, or arbitrary network primitives.
+const char kNodeCompatBootstrap[] = R"MRNODE(
+(function (root) {
+  function utf8Encode(value) {
+    var text = String(value);
+    if (typeof TextEncoder === "function") return new TextEncoder().encode(text);
+    var escaped = unescape(encodeURIComponent(text));
+    var out = new Uint8Array(escaped.length);
+    for (var i = 0; i < escaped.length; ++i) out[i] = escaped.charCodeAt(i);
+    return out;
+  }
+
+  function utf8Decode(value) {
+    if (typeof TextDecoder === "function") return new TextDecoder("utf-8").decode(value);
+    var escaped = "";
+    for (var i = 0; i < value.length; ++i) escaped += String.fromCharCode(value[i]);
+    try { return decodeURIComponent(escape(escaped)); } catch (_) { return escaped; }
+  }
+
+  var base64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  function base64Encode(value) {
+    var out = "";
+    for (var i = 0; i < value.length; i += 3) {
+      var a = value[i];
+      var b = i + 1 < value.length ? value[i + 1] : 0;
+      var c = i + 2 < value.length ? value[i + 2] : 0;
+      out += base64Chars[a >> 2];
+      out += base64Chars[((a & 3) << 4) | (b >> 4)];
+      out += i + 1 < value.length ? base64Chars[((b & 15) << 2) | (c >> 6)] : "=";
+      out += i + 2 < value.length ? base64Chars[c & 63] : "=";
+    }
+    return out;
+  }
+
+  function base64Decode(value) {
+    var text = String(value).replace(/[^A-Za-z0-9+/=_-]/g, "").replace(/-/g, "+").replace(/_/g, "/");
+    while (text.length % 4) text += "=";
+    var out = [];
+    for (var i = 0; i < text.length; i += 4) {
+      var a = base64Chars.indexOf(text[i]);
+      var b = base64Chars.indexOf(text[i + 1]);
+      var c = text[i + 2] === "=" ? 0 : base64Chars.indexOf(text[i + 2]);
+      var d = text[i + 3] === "=" ? 0 : base64Chars.indexOf(text[i + 3]);
+      if (a < 0 || b < 0 || c < 0 || d < 0) throw new TypeError("Invalid base64 string");
+      out.push((a << 2) | (b >> 4));
+      if (text[i + 2] !== "=") out.push(((b & 15) << 4) | (c >> 2));
+      if (text[i + 3] !== "=") out.push(((c & 3) << 6) | d);
+    }
+    return new Uint8Array(out);
+  }
+
+  function hexDecode(value) {
+    var text = String(value);
+    if ((text.length & 1) !== 0 || !/^[0-9a-f]*$/i.test(text)) throw new TypeError("Invalid hex string");
+    var out = new Uint8Array(text.length / 2);
+    for (var i = 0; i < out.length; ++i) out[i] = parseInt(text.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+
+  function toBytes(value, encoding) {
+    if (typeof value === "string") {
+      var name = String(encoding || "utf8").toLowerCase();
+      if (name === "utf8" || name === "utf-8") return utf8Encode(value);
+      if (name === "hex") return hexDecode(value);
+      if (name === "base64" || name === "base64url") return base64Decode(value);
+      if (name === "latin1" || name === "binary" || name === "ascii") {
+        var out = new Uint8Array(value.length);
+        for (var i = 0; i < value.length; ++i) out[i] = value.charCodeAt(i) & 255;
+        return out;
+      }
+      throw new TypeError("Unknown encoding: " + name);
+    }
+    if (value instanceof ArrayBuffer) {
+      var offset = encoding === undefined ? 0 : Number(encoding);
+      var length = arguments.length > 2 && arguments[2] !== undefined
+        ? Number(arguments[2]) : value.byteLength - offset;
+      return new Uint8Array(value, offset, length);
+    }
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    if (Array.isArray(value)) return new Uint8Array(value);
+    if (value && value.type === "Buffer" && Array.isArray(value.data)) return new Uint8Array(value.data);
+    throw new TypeError("The value must be a string, ArrayBuffer, TypedArray, or array");
+  }
+
+  function wrap(value) {
+    var out = new Uint8Array(value.length);
+    out.set(value);
+    Object.setPrototypeOf(out, Buffer.prototype);
+    return out;
+  }
+
+  function Buffer(value, encoding, length) {
+    return Buffer.from(value, encoding, length);
+  }
+  Buffer.prototype = Object.create(Uint8Array.prototype);
+  Buffer.prototype.constructor = Buffer;
+  Object.setPrototypeOf(Buffer, Uint8Array);
+  Buffer.from = function (value, encoding, length) { return wrap(toBytes(value, encoding, length)); };
+  Buffer.alloc = function (size, fill, encoding) {
+    size = Number(size);
+    if (!Number.isInteger(size) || size < 0 || size > 2147483647) throw new RangeError("Invalid buffer size");
+    var out = wrap(new Uint8Array(size));
+    if (fill !== undefined) out.fill(typeof fill === "string" ? Buffer.from(fill, encoding)[0] : Number(fill) & 255);
+    return out;
+  };
+  Buffer.allocUnsafe = Buffer.alloc;
+  Buffer.isBuffer = function (value) { return value instanceof Buffer; };
+  Buffer.byteLength = function (value, encoding) {
+    if (typeof value !== "string") return Buffer.from(value).byteLength;
+    return toBytes(value, encoding).byteLength;
+  };
+  Buffer.concat = function (list, length) {
+    if (!Array.isArray(list)) throw new TypeError("The list argument must be an array");
+    var total = length === undefined ? 0 : Number(length);
+    if (length === undefined) for (var i = 0; i < list.length; ++i) total += Buffer.from(list[i]).length;
+    var out = Buffer.alloc(total);
+    var offset = 0;
+    for (var j = 0; j < list.length && offset < total; ++j) {
+      var item = Buffer.from(list[j]);
+      var count = Math.min(item.length, total - offset);
+      out.set(item.subarray(0, count), offset);
+      offset += count;
+    }
+    return out;
+  };
+  Buffer.compare = function (left, right) {
+    left = Buffer.from(left); right = Buffer.from(right);
+    var count = Math.min(left.length, right.length);
+    for (var i = 0; i < count; ++i) if (left[i] !== right[i]) return left[i] < right[i] ? -1 : 1;
+    return left.length === right.length ? 0 : (left.length < right.length ? -1 : 1);
+  };
+  Buffer.prototype.toString = function (encoding, start, end) {
+    encoding = String(encoding || "utf8").toLowerCase();
+    start = start === undefined ? 0 : Math.max(0, Number(start));
+    end = end === undefined ? this.length : Math.min(this.length, Number(end));
+    var view = this.subarray(start, end);
+    if (encoding === "hex") {
+      var hex = "";
+      for (var i = 0; i < view.length; ++i) hex += (view[i] < 16 ? "0" : "") + view[i].toString(16);
+      return hex;
+    }
+    if (encoding === "base64" || encoding === "base64url") {
+      var encoded = base64Encode(view);
+      return encoding === "base64url" ? encoded.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : encoded;
+    }
+    if (encoding === "latin1" || encoding === "binary" || encoding === "ascii") {
+      var text = "";
+      for (var j = 0; j < view.length; ++j) text += String.fromCharCode(view[j]);
+      return text;
+    }
+    if (encoding !== "utf8" && encoding !== "utf-8") throw new TypeError("Unknown encoding: " + encoding);
+    return utf8Decode(view);
+  };
+  Buffer.prototype.equals = function (other) { return Buffer.compare(this, other) === 0; };
+  Buffer.prototype.compare = function (other) { return Buffer.compare(this, other); };
+  Buffer.prototype.slice = function (start, end) { return Buffer.from(this.subarray(start, end)); };
+  Buffer.prototype.toJSON = function () { return { type: "Buffer", data: Array.prototype.slice.call(this) }; };
+  Buffer.prototype.write = function (value, offset, length, encoding) {
+    offset = offset === undefined ? 0 : Number(offset);
+    length = length === undefined ? this.length - offset : Number(length);
+    var input = Buffer.from(value, encoding);
+    var count = Math.min(length, input.length, this.length - offset);
+    this.set(input.subarray(0, count), offset);
+    return count;
+  };
+
+  if (typeof root.Buffer !== "function") root.Buffer = Buffer;
+  if (typeof root.global === "undefined") root.global = root;
+  if (typeof root.process === "undefined") {
+    root.process = {
+      env: Object.create(null),
+      platform: "quickjs",
+      version: "v0.0.0-matrixrouter",
+      versions: { node: "0.0.0" },
+      cwd: function () { return "."; },
+      nextTick: function (fn) {
+        if (typeof fn !== "function") throw new TypeError("callback must be a function");
+        Promise.resolve().then(fn);
+      }
+    };
+  }
+})(globalThis);
+)MRNODE";
+
+const char kNodeCryptoShim[] = R"MRNODE(
+import { Buffer } from "node:buffer";
+import { crypto as hostCrypto } from "matrixrouter";
+
+function algorithmName(value) {
+  return String(value).toLowerCase().replace(/-/g, "");
+}
+function inputBytes(value, encoding) {
+  return typeof value === "string" ? Buffer.from(value, encoding) : Buffer.from(value);
+}
+function outputBytes(value, encoding) {
+  const result = Buffer.from(value);
+  return encoding ? result.toString(encoding) : result;
+}
+const digestFns = {
+  md5: hostCrypto.md5,
+  sha1: hostCrypto.sha1,
+  sha224: undefined,
+  sha256: hostCrypto.sha256,
+  sha384: hostCrypto.sha384,
+  sha512: hostCrypto.sha512,
+};
+const hmacFns = {
+  md5: undefined,
+  sha1: hostCrypto.hmacSha1,
+  sha224: undefined,
+  sha256: hostCrypto.hmacSha256,
+  sha384: undefined,
+  sha512: hostCrypto.hmacSha512,
+};
+function requireAlgorithm(table, value, kind) {
+  const fn = table[algorithmName(value)];
+  if (typeof fn !== "function") throw new Error("Unsupported " + kind + " algorithm: " + value);
+  return fn;
+}
+function createHash(algorithm) {
+  const fn = requireAlgorithm(digestFns, algorithm, "digest");
+  let chunks = [];
+  let finished = false;
+  const hash = {
+    update(value, encoding) {
+      if (finished) throw new Error("Digest already called");
+      chunks.push(inputBytes(value, encoding));
+      return hash;
+    },
+    digest(encoding) {
+      if (finished) throw new Error("Digest already called");
+      finished = true;
+      return outputBytes(fn(Buffer.concat(chunks)), encoding);
+    }
+  };
+  return hash;
+}
+function createHmac(algorithm, key) {
+  const fn = requireAlgorithm(hmacFns, algorithm, "HMAC");
+  const keyBytes = inputBytes(key);
+  let chunks = [];
+  let finished = false;
+  const hmac = {
+    update(value, encoding) {
+      if (finished) throw new Error("Digest already called");
+      chunks.push(inputBytes(value, encoding));
+      return hmac;
+    },
+    digest(encoding) {
+      if (finished) throw new Error("Digest already called");
+      finished = true;
+      return outputBytes(fn(keyBytes, Buffer.concat(chunks)), encoding);
+    }
+  };
+  return hmac;
+}
+function randomBytes(size, callback) {
+  const result = Buffer.from(hostCrypto.randomBytes(size));
+  if (typeof callback === "function") {
+    Promise.resolve().then(() => callback(null, result));
+    return undefined;
+  }
+  return result;
+}
+function randomFillSync(buffer, offset, size) {
+  if (!ArrayBuffer.isView(buffer)) throw new TypeError("buffer must be a TypedArray");
+  offset = offset === undefined ? 0 : Number(offset);
+  size = size === undefined ? buffer.length - offset : Number(size);
+  if (offset < 0 || size < 0 || offset + size > buffer.length) throw new RangeError("buffer range is invalid");
+  const result = Buffer.from(hostCrypto.randomBytes(size));
+  buffer.set(result, offset);
+  return buffer;
+}
+function randomInt(maximum) {
+  const max = Number(maximum);
+  if (!Number.isSafeInteger(max) || max <= 0) throw new RangeError("maximum must be a positive safe integer");
+  const bytes = hostCrypto.randomBytes(4);
+  return ((((bytes[0] * 0x1000000) + (bytes[1] << 16) + (bytes[2] << 8) + bytes[3]) >>> 0) % max);
+}
+function timingSafeEqual(left, right) {
+  left = Buffer.from(left); right = Buffer.from(right);
+  if (left.length !== right.length) throw new RangeError("Input buffers must have the same byte length");
+  let result = 0;
+  for (let i = 0; i < left.length; ++i) result |= left[i] ^ right[i];
+  return result === 0;
+}
+function getHashes() { return ["md5", "sha1", "sha256", "sha384", "sha512"]; }
+function pbkdf2(password, salt, iterations, keylen, digest, callback) {
+  if (algorithmName(digest || "sha512") !== "sha512") throw new Error("Only sha512 PBKDF2 is available");
+  const promise = Promise.resolve(hostCrypto.pbkdf2Sha512(inputBytes(password), inputBytes(salt), iterations, keylen))
+    .then((value) => Buffer.from(value));
+  if (typeof callback === "function") {
+    promise.then((value) => callback(null, value), (error) => callback(error));
+    return undefined;
+  }
+  return promise;
+}
+function pbkdf2Sync() { throw new Error("pbkdf2Sync is unavailable in the QuickJS host"); }
+
+const api = {
+  createHash, createHmac, randomBytes, randomFillSync, randomInt,
+  timingSafeEqual, getHashes, pbkdf2, pbkdf2Sync,
+};
+export { createHash, createHmac, randomBytes, randomFillSync, randomInt,
+  timingSafeEqual, getHashes, pbkdf2, pbkdf2Sync };
+export default api;
+)MRNODE";
+
+int nodeBufferModuleInit(JSContext* ctx, JSModuleDef* m) {
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue buffer = JS_GetPropertyStr(ctx, global, "Buffer");
+  if (JS_IsException(buffer) || !JS_IsFunction(ctx, buffer)) {
+    JS_FreeValue(ctx, buffer);
+    JS_FreeValue(ctx, global);
+    return -1;
+  }
+  JS_SetModuleExport(ctx, m, "Buffer", JS_DupValue(ctx, buffer));
+  JS_SetModuleExport(ctx, m, "SlowBuffer", JS_DupValue(ctx, buffer));
+  JS_SetModuleExport(ctx, m, "INSPECT_MAX_BYTES", JS_NewInt32(ctx, 50));
+  JS_SetModuleExport(ctx, m, "kMaxLength", JS_NewInt64(ctx, 2147483647));
+  JSValue defaultExport = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, defaultExport, "Buffer", JS_DupValue(ctx, buffer));
+  JS_SetPropertyStr(ctx, defaultExport, "SlowBuffer", JS_DupValue(ctx, buffer));
+  JS_SetModuleExport(ctx, m, "default", defaultExport);
+  JS_FreeValue(ctx, buffer);
+  JS_FreeValue(ctx, global);
+  return 0;
+}
+
+bool isNodeCompatModule(const std::string& name) {
+  return name == "buffer" || name == "node:buffer" || name == "crypto" || name == "node:crypto";
+}
+
 // Module loader.
 int matrixrouterModuleInit(JSContext* ctx, JSModuleDef* m);
 
@@ -3080,7 +3415,7 @@ char* moduleNormalize(JSContext* ctx, const char* base, const char* name, void* 
   (void)opaque;
   if (!name) return nullptr;
   std::string n = name;
-  if (n == "matrixrouter") return js_strdup(ctx, n.c_str());
+  if (n == "matrixrouter" || isNodeCompatModule(n)) return js_strdup(ctx, n.c_str());
   if (n.find(':') != std::string::npos) return nullptr;
   std::string baseStr = base ? base : "";
   size_t slash = baseStr.find_last_of('/');
@@ -3125,6 +3460,28 @@ JSModuleDef* moduleLoader(JSContext* ctx, const char* moduleName, void* opaque,
                                      "ctx", "host", "registerRoute",
                                      "registerFrontend", "defineProvider", "registerTaskForm"};
     for (const char* exp : kExports) JS_AddModuleExport(ctx, m, exp);
+    return m;
+  }
+  if (name == "buffer" || name == "node:buffer") {
+    JSModuleDef* m = JS_NewCModule(ctx, name.c_str(), nodeBufferModuleInit);
+    if (!m) return nullptr;
+    static const char* kExports[] = {"Buffer", "SlowBuffer", "INSPECT_MAX_BYTES", "kMaxLength", "default"};
+    for (const char* exp : kExports) JS_AddModuleExport(ctx, m, exp);
+    return m;
+  }
+  if (name == "crypto" || name == "node:crypto") {
+    JSValue func = JS_Eval(ctx, kNodeCryptoShim, std::strlen(kNodeCryptoShim), name.c_str(),
+                           JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(func)) {
+      JSValue exc = JS_GetException(ctx);
+      if (impl->services.log) {
+        impl->services.log(3, "node crypto shim compile error: " + errorToString(ctx, exc));
+      }
+      JS_FreeValue(ctx, exc);
+      return nullptr;
+    }
+    JSModuleDef* m = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(func));
+    JS_FreeValue(ctx, func);
     return m;
   }
   if (rel.find("..") != std::string::npos || rel.empty() || rel[0] == '/') return nullptr;
@@ -3610,6 +3967,47 @@ void PluginJsRuntime::initJs() {
   impl_->ctx = JS_NewContext(impl_->rt);
   if (!impl_->ctx) return;
   JS_SetModuleLoaderFunc2(impl_->rt, moduleNormalize, moduleLoader, nullptr, impl_.get());
+
+  JSValue global = JS_GetGlobalObject(impl_->ctx);
+  JS_SetPropertyStr(impl_->ctx, global, "global", JS_DupValue(impl_->ctx, global));
+  JS_SetPropertyStr(impl_->ctx, global, "setTimeout",
+                    JS_NewCFunctionMagic(impl_->ctx, jsSetTimerFn, "setTimeout", 2,
+                                         JS_CFUNC_generic_magic, 0));
+  JS_SetPropertyStr(impl_->ctx, global, "setInterval",
+                    JS_NewCFunctionMagic(impl_->ctx, jsSetTimerFn, "setInterval", 2,
+                                         JS_CFUNC_generic_magic, 1));
+  JS_SetPropertyStr(impl_->ctx, global, "clearTimeout",
+                    JS_NewCFunction(impl_->ctx, jsClearTimerFn, "clearTimeout", 1));
+  JS_SetPropertyStr(impl_->ctx, global, "clearInterval",
+                    JS_NewCFunction(impl_->ctx, jsClearTimerFn, "clearInterval", 1));
+  JS_SetPropertyStr(impl_->ctx, global, "fetch",
+                    JS_NewCFunction(impl_->ctx, jsFetchFn, "fetch", 2));
+  JSValue console = JS_NewObject(impl_->ctx);
+  JS_SetPropertyStr(impl_->ctx, console, "debug",
+                    JS_NewCFunctionMagic(impl_->ctx, jsLogFn, "debug", 1,
+                                         JS_CFUNC_generic_magic, 0));
+  JS_SetPropertyStr(impl_->ctx, console, "info",
+                    JS_NewCFunctionMagic(impl_->ctx, jsLogFn, "info", 1,
+                                         JS_CFUNC_generic_magic, 1));
+  JS_SetPropertyStr(impl_->ctx, console, "warn",
+                    JS_NewCFunctionMagic(impl_->ctx, jsLogFn, "warn", 1,
+                                         JS_CFUNC_generic_magic, 2));
+  JS_SetPropertyStr(impl_->ctx, console, "error",
+                    JS_NewCFunctionMagic(impl_->ctx, jsLogFn, "error", 1,
+                                         JS_CFUNC_generic_magic, 3));
+  JS_SetPropertyStr(impl_->ctx, global, "console", console);
+  JS_FreeValue(impl_->ctx, global);
+  JSValue bootstrap = JS_Eval(impl_->ctx, kNodeCompatBootstrap, std::strlen(kNodeCompatBootstrap),
+                              "<node-compat>", JS_EVAL_TYPE_GLOBAL);
+  if (JS_IsException(bootstrap)) {
+    JSValue exc = JS_GetException(impl_->ctx);
+    if (impl_->services.log) {
+      impl_->services.log(3, "node compatibility shim failed: " + errorToString(impl_->ctx, exc));
+    }
+    JS_FreeValue(impl_->ctx, exc);
+  } else {
+    JS_FreeValue(impl_->ctx, bootstrap);
+  }
 }
 
 PluginJsRuntime::~PluginJsRuntime() {
@@ -4561,7 +4959,8 @@ bool PluginJsRuntime::callExportWithSecret(const std::string& name,
                                            std::string& errorCode, std::string& errorMessage,
                                            int timeoutMs, std::vector<std::string> authSecretHosts,
                                            std::vector<std::string> authSecretSchemes,
-                                           const Json::Value& credentials) {
+                                           const Json::Value& credentials,
+                                           const Json::Value& nonSecretCredentials) {
   if (impl_) impl_->policyInCall.store(true);
   errorCode.clear();
   errorMessage.clear();
@@ -4605,9 +5004,15 @@ bool PluginJsRuntime::callExportWithSecret(const std::string& name,
   if (credentials.isObject() && !argv.empty() && JS_IsObject(argv[0])) {
     JSValue refs = JS_NewObjectProto(ctx, JS_NULL);
     for (const auto& key : credentials.getMemberNames()) {
-      JSValue ref = impl_->newSecretRef(ctx, credentials[key].asString(),
-                                        authSecretHosts, authSecretSchemes, true);
-      if (JS_IsException(ref) || JS_SetPropertyStr(ctx, refs, key.c_str(), ref) < 0) {
+      JSValue value;
+      if (nonSecretCredentials.isObject() && nonSecretCredentials.isMember(key) &&
+          nonSecretCredentials[key].isString()) {
+        value = JS_NewString(ctx, nonSecretCredentials[key].asString().c_str());
+      } else {
+        value = impl_->newSecretRef(ctx, credentials[key].asString(),
+                                    authSecretHosts, authSecretSchemes, true);
+      }
+      if (JS_IsException(value) || JS_SetPropertyStr(ctx, refs, key.c_str(), value) < 0) {
         JS_FreeValue(ctx, refs);
         for (auto& value : argv) JS_FreeValue(ctx, value);
         JS_FreeValue(ctx, fn);

@@ -66,6 +66,9 @@ if(MSVC AND MR_INCREMENTAL_LINK)
 endif()
 
 set(FRONTEND_DIST "${CMAKE_SOURCE_DIR}/frontend/dist")
+if(MR_EMBED_FRONTEND AND NOT EXISTS "${FRONTEND_DIST}/index.html")
+  message(FATAL_ERROR "MR_EMBED_FRONTEND=ON requires frontend/dist/index.html. Build the frontend first.")
+endif()
 set(GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 set(GENERATED_MIGRATIONS "${GENERATED_DIR}/migrations_embedded.cpp")
 file(MAKE_DIRECTORY "${GENERATED_DIR}")
@@ -179,6 +182,11 @@ endif()
 # ---------------------------------------------------------------------------
 # Plugin SDK examples and ABI compile test
 # ---------------------------------------------------------------------------
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/plugin-sdk/include/mr/gw_plugin.h" OR
+   NOT EXISTS "${CMAKE_SOURCE_DIR}/plugin-sdk/include/mr/gw_plugin_ext.h" OR
+   NOT EXISTS "${CMAKE_SOURCE_DIR}/plugin-sdk/tests/abi_header_test.c")
+  message(FATAL_ERROR "Plugin SDK headers and ABI test sources are required")
+endif()
 if(EXISTS "${CMAKE_SOURCE_DIR}/plugin-sdk/include/mr/gw_plugin.h")
   add_library(gw_example_c SHARED
     "${CMAKE_SOURCE_DIR}/plugin-sdk/examples/c_plugin/gw_example_c.c")
@@ -189,12 +197,13 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/plugin-sdk/include/mr/gw_plugin.h")
   target_include_directories(gw_example_cpp PRIVATE "${CMAKE_SOURCE_DIR}/plugin-sdk/include")
   target_compile_features(gw_example_cpp PRIVATE cxx_std_17)
 
-  # Compile-only check: builds the ABI header as C (not C++).
-  add_library(abi_header_test OBJECT
+  enable_testing()
+
+  # ABI compatibility check builds and runs the header test as C (not C++).
+  add_executable(abi_header_test
     "${CMAKE_SOURCE_DIR}/plugin-sdk/tests/abi_header_test.c")
   target_include_directories(abi_header_test PRIVATE "${CMAKE_SOURCE_DIR}/plugin-sdk/include")
-
-  enable_testing()
+  add_test(NAME abi_header COMMAND abi_header_test)
 
   add_library(gw_test_bad_header SHARED
     "${CMAKE_SOURCE_DIR}/plugin-sdk/tests/gw_test_bad_header.c")
@@ -211,6 +220,6 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/plugin-sdk/include/mr/gw_plugin.h")
     MR_PLUGIN_CPP_PATH="$<TARGET_FILE:gw_example_cpp>"
     MR_PLUGIN_BAD_HEADER_PATH="$<TARGET_FILE:gw_test_bad_header>"
   )
-  add_dependencies(backend_tests gw_example_c gw_example_cpp gw_test_bad_header)
+  add_dependencies(backend_tests gw_example_c gw_example_cpp gw_test_bad_header abi_header_test)
   add_test(NAME backend_core COMMAND backend_tests)
 endif()

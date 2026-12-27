@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, ref, type Component } from "vue";
 import { Loader2Icon, MenuIcon } from "@lucide/vue";
-import { api } from "./api";
+import { ApiError, api } from "./api";
 import type { PluginNav, User } from "./store";
 import { t } from "./i18n";
 import { NAV_ITEMS, PLUGIN_NAVS, isAdmin, navigate, pluginIdFromPath, routeName, store } from "./store";
@@ -25,6 +25,7 @@ const VIEW_LOADERS: Record<string, () => Promise<Component>> = {
   "admin-dashboard": () => import("./views/AdminDashboardView.vue"),
   users: () => import("./views/UsersView.vue"),
   providers: () => import("./views/ProvidersView.vue"),
+  "provider-monitor": () => import("./views/ProviderMonitorView.vue"),
   templates: () => import("./views/TemplatesView.vue"),
   routing: () => import("./views/RoutingView.vue"),
   pricing: () => import("./views/PricingView.vue"),
@@ -112,8 +113,12 @@ onMounted(async () => {
   try {
     const res = await api<{ user: User }>("/api/auth/me");
     store.user = res.user;
-  } catch {
-    store.user = null;
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+      store.user = null;
+    } else {
+      console.error("auth bootstrap failed", error);
+    }
   }
   await loadPluginFrontends();
   store.ready = true;

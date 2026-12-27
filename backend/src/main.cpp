@@ -246,6 +246,18 @@ int main(int argc, char** argv) {
     // Periodic maintenance uses a short fixed tick so the administrator can
     // change the effective cleanup interval without restarting the process.
     drogonApp.getLoop()->runEvery(10.0, []() {
+      // Pending settlement recovery runs on every tick: failed settlements
+      // keep their reservation and stable idempotency keys, and this retries
+      // them in bounded batches without waiting for a restart.
+      try {
+        const int recovered = appState().accounting->recoverPendingRequests();
+        if (recovered > 0) {
+          logInfo("recovered " + std::to_string(recovered) +
+                  " pending request(s) during maintenance");
+        }
+      } catch (const std::exception& e) {
+        logWarn(std::string("pending settlement recovery error: ") + e.what());
+      }
       static int64_t lastCleanupMs = 0;
       const int intervalSeconds = std::max(10, appState().cfg.session.cleanup_interval_seconds);
       const int64_t now = nowMs();

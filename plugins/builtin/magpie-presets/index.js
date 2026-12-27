@@ -1776,12 +1776,46 @@ function createClient(options = {}) {
 
 // src/index.ts
 import { fetch as backendFetch, log, plugin, registerTaskForm } from "matrixrouter";
+var RuntimeUrl = class _RuntimeUrl {
+  constructor(input, base) {
+    __publicField(this, "href");
+    __publicField(this, "protocol");
+    __publicField(this, "host");
+    __publicField(this, "hostname");
+    __publicField(this, "pathname");
+    const raw = String(input instanceof _RuntimeUrl ? input.href : input);
+    let value = raw;
+    if (!/^[a-z][a-z\d+.-]*:\/\//i.test(value)) {
+      if (base === void 0) throw new TypeError(`Invalid URL: ${raw}`);
+      const parent = new _RuntimeUrl(base);
+      if (value.startsWith("/")) {
+        value = `${parent.protocol}//${parent.host}${value}`;
+      } else {
+        const directory = parent.pathname.slice(0, parent.pathname.lastIndexOf("/") + 1);
+        value = `${parent.protocol}//${parent.host}${directory}${value}`;
+      }
+    }
+    const match = /^([a-z][a-z\d+.-]*):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(value);
+    if (!match || !match[2]) throw new TypeError(`Invalid URL: ${raw}`);
+    this.protocol = `${match[1].toLowerCase()}:`;
+    this.host = match[2];
+    this.hostname = this.host.startsWith("[") ? this.host.slice(1, this.host.indexOf("]")) : this.host.split(":")[0];
+    this.pathname = match[3] || "/";
+    this.href = `${this.protocol}//${this.host}${this.pathname}${match[4] || ""}${match[5] || ""}`;
+  }
+  toString() {
+    return this.href;
+  }
+};
+var runtimeGlobal = globalThis;
+if (typeof runtimeGlobal.URL !== "function") runtimeGlobal.URL = RuntimeUrl;
 registerTaskForm("checkin", [
   {
     name: "preset",
     label: "\u7B7E\u5230 preset",
     type: "enum",
     required: true,
+    secret: false,
     options: [
       { value: "newapi", label: "NewAPI" },
       { value: "agentrouter-account", label: "AgentRouter" },
@@ -1801,7 +1835,7 @@ registerTaskForm("checkin", [
     ]
   },
   { name: "token", label: "\u672C API key \u7684\u7B7E\u5230\u51ED\u636E" },
-  { name: "telegram_account", label: "Telegram \u8D26\u53F7" }
+  { name: "telegram_account", label: "Telegram \u8D26\u53F7", secret: false }
 ]);
 registerTaskForm("balance", [
   {
@@ -1809,6 +1843,7 @@ registerTaskForm("balance", [
     label: "\u4F59\u989D preset",
     type: "enum",
     required: true,
+    secret: false,
     options: [
       { value: "openai", label: "OpenAI billing" },
       { value: "sub2api", label: "Sub2API" },
@@ -1818,7 +1853,7 @@ registerTaskForm("balance", [
     ]
   },
   { name: "token", label: "\u672C API key \u7684\u4F59\u989D\u51ED\u636E" },
-  { name: "user_id", label: "NewAPI \u7528\u6237 ID" }
+  { name: "user_id", label: "NewAPI \u7528\u6237 ID", secret: false }
 ]);
 var text = (value) => typeof value === "string" ? value.trim() : "";
 function number(value) {
@@ -2035,7 +2070,7 @@ async function balance(task) {
   if (!base) return failure("\u4F59\u989D\u67E5\u8BE2 Base URL \u65E0\u6548");
   if (preset === "openai") return readOpenAiBalance(task, base);
   if (preset === "sub2api") {
-    const result = await request(task, join(base, "usage"));
+    const result = await request(task, join(base, "v1/usage"));
     const value = number(result.payload.remaining);
     if (!result.response.ok || value === null || object(result.payload).subscription && value < 0)
       return failure("Sub2API usage \u63A5\u53E3\u67E5\u8BE2\u5931\u8D25", result.response.status, true);

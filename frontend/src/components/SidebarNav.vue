@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import {
+  ActivityIcon,
   LayoutDashboardIcon,
   LayersIcon,
   ListChecksIcon,
@@ -27,6 +28,7 @@ defineProps<{ active?: string }>();
 defineEmits<{ navigate: [item: NavItem]; logout: [] }>();
 
 const NAV_ICONS: Record<string, Component> = {
+  Activity: ActivityIcon,
   LayoutDashboard: LayoutDashboardIcon,
   Users: UsersIcon,
   Server: ServerIcon,

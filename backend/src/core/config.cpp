@@ -67,54 +67,93 @@ void warnUnknownKeys(const Json::Value& j, const std::vector<const char*>& allow
   }
 }
 
+std::string configString(const Json::Value& obj, const char* key,
+                        const std::string& def = std::string()) {
+  if (!obj.isObject() || !obj.isMember(key)) return def;
+  if (!obj[key].isString()) throw ConfigError(std::string("config.") + key + " must be a string");
+  return obj[key].asString();
+}
+
+int64_t configInt64(const Json::Value& obj, const char* key, int64_t def) {
+  if (!obj.isObject() || !obj.isMember(key)) return def;
+  if (!obj[key].isInt64() && !obj[key].isUInt64() && !obj[key].isInt() && !obj[key].isUInt()) {
+    throw ConfigError(std::string("config.") + key + " must be an integer");
+  }
+  if (obj[key].isUInt64() && obj[key].asUInt64() > static_cast<Json::UInt64>(INT64_MAX)) {
+    throw ConfigError(std::string("config.") + key + " is out of range");
+  }
+  return obj[key].asInt64();
+}
+
+double configDouble(const Json::Value& obj, const char* key, double def) {
+  if (!obj.isObject() || !obj.isMember(key)) return def;
+  if (!obj[key].isDouble() && !obj[key].isInt() && !obj[key].isUInt() &&
+      !obj[key].isInt64() && !obj[key].isUInt64()) {
+    throw ConfigError(std::string("config.") + key + " must be a number");
+  }
+  return obj[key].asDouble();
+}
+
+bool configBool(const Json::Value& obj, const char* key, bool def) {
+  if (!obj.isObject() || !obj.isMember(key)) return def;
+  if (!obj[key].isBool()) throw ConfigError(std::string("config.") + key + " must be a boolean");
+  return obj[key].asBool();
+}
+
+void requireObject(const Json::Value& root, const char* key) {
+  if (root.isMember(key) && !root[key].isObject()) {
+    throw ConfigError(std::string("config.") + key + " must be an object");
+  }
+}
+
 void loadGateway(const Json::Value& j, GatewayConfig& g) {
   if (!j.isObject()) return;
-  g.max_request_bytes = static_cast<size_t>(jsonInt64(j, "max_request_bytes", g.max_request_bytes));
-  g.max_buffer_bytes = static_cast<size_t>(jsonInt64(j, "max_buffer_bytes", g.max_buffer_bytes));
+  g.max_request_bytes = static_cast<size_t>(configInt64(j, "max_request_bytes", g.max_request_bytes));
+  g.max_buffer_bytes = static_cast<size_t>(configInt64(j, "max_buffer_bytes", g.max_buffer_bytes));
   g.max_upstream_chunk_bytes =
-      static_cast<size_t>(jsonInt64(j, "max_upstream_chunk_bytes", g.max_upstream_chunk_bytes));
+      static_cast<size_t>(configInt64(j, "max_upstream_chunk_bytes", g.max_upstream_chunk_bytes));
   g.max_upstream_response_bytes = static_cast<size_t>(
-      jsonInt64(j, "max_upstream_response_bytes", g.max_upstream_response_bytes));
-  g.connect_timeout_ms = static_cast<int>(jsonInt64(j, "connect_timeout_ms", g.connect_timeout_ms));
+      configInt64(j, "max_upstream_response_bytes", g.max_upstream_response_bytes));
+  g.connect_timeout_ms = static_cast<int>(configInt64(j, "connect_timeout_ms", g.connect_timeout_ms));
   g.request_timeout_ms =
-      static_cast<int>(jsonInt64(j, "request_timeout_ms", g.request_timeout_ms));
-  g.ttft_timeout_ms = static_cast<int>(jsonInt64(j, "ttft_timeout_ms", g.ttft_timeout_ms));
-  g.idle_timeout_ms = static_cast<int>(jsonInt64(j, "idle_timeout_ms", g.idle_timeout_ms));
-  g.worker_threads = static_cast<int>(jsonInt64(j, "worker_threads", g.worker_threads));
+      static_cast<int>(configInt64(j, "request_timeout_ms", g.request_timeout_ms));
+  g.ttft_timeout_ms = static_cast<int>(configInt64(j, "ttft_timeout_ms", g.ttft_timeout_ms));
+  g.idle_timeout_ms = static_cast<int>(configInt64(j, "idle_timeout_ms", g.idle_timeout_ms));
+  g.worker_threads = static_cast<int>(configInt64(j, "worker_threads", g.worker_threads));
   g.max_concurrent_global =
-      static_cast<int>(jsonInt64(j, "max_concurrent_global", g.max_concurrent_global));
+      static_cast<int>(configInt64(j, "max_concurrent_global", g.max_concurrent_global));
   g.max_concurrent_per_user =
-      static_cast<int>(jsonInt64(j, "max_concurrent_per_user", g.max_concurrent_per_user));
+      static_cast<int>(configInt64(j, "max_concurrent_per_user", g.max_concurrent_per_user));
   g.default_max_attempts =
-      static_cast<int>(jsonInt64(j, "default_max_attempts", g.default_max_attempts));
-  g.retry_backoff_ms = static_cast<int>(jsonInt64(j, "retry_backoff_ms", g.retry_backoff_ms));
+      static_cast<int>(configInt64(j, "default_max_attempts", g.default_max_attempts));
+  g.retry_backoff_ms = static_cast<int>(configInt64(j, "retry_backoff_ms", g.retry_backoff_ms));
   g.retry_backoff_multiplier =
-      jsonDouble(j, "retry_backoff_multiplier", g.retry_backoff_multiplier);
+      configDouble(j, "retry_backoff_multiplier", g.retry_backoff_multiplier);
   g.retry_max_backoff_ms =
-      static_cast<int>(jsonInt64(j, "retry_max_backoff_ms", g.retry_max_backoff_ms));
+      static_cast<int>(configInt64(j, "retry_max_backoff_ms", g.retry_max_backoff_ms));
   g.protocol_failure_ttl_seconds = static_cast<int>(
-      jsonInt64(j, "protocol_failure_ttl_seconds", g.protocol_failure_ttl_seconds));
+      configInt64(j, "protocol_failure_ttl_seconds", g.protocol_failure_ttl_seconds));
   g.capability_marker_ttl_seconds = static_cast<int>(
-      jsonInt64(j, "capability_marker_ttl_seconds", g.capability_marker_ttl_seconds));
+      configInt64(j, "capability_marker_ttl_seconds", g.capability_marker_ttl_seconds));
   g.default_output_tokens =
-      static_cast<int>(jsonInt64(j, "default_output_tokens", g.default_output_tokens));
-  g.reserve_floor_micros = jsonInt64(j, "reserve_floor_micros", g.reserve_floor_micros);
-  g.cooldown_seconds = static_cast<int>(jsonInt64(j, "cooldown_seconds", g.cooldown_seconds));
+      static_cast<int>(configInt64(j, "default_output_tokens", g.default_output_tokens));
+  g.reserve_floor_micros = configInt64(j, "reserve_floor_micros", g.reserve_floor_micros);
+  g.cooldown_seconds = static_cast<int>(configInt64(j, "cooldown_seconds", g.cooldown_seconds));
   g.cooldown_max_seconds =
-      static_cast<int>(jsonInt64(j, "cooldown_max_seconds", g.cooldown_max_seconds));
+      static_cast<int>(configInt64(j, "cooldown_max_seconds", g.cooldown_max_seconds));
   g.key_max_consecutive_failures =
-      static_cast<int>(jsonInt64(j, "key_max_consecutive_failures", g.key_max_consecutive_failures));
-  g.allow_ws_http_fallback = jsonBool(j, "allow_ws_http_fallback", g.allow_ws_http_fallback);
+      static_cast<int>(configInt64(j, "key_max_consecutive_failures", g.key_max_consecutive_failures));
+  g.allow_ws_http_fallback = configBool(j, "allow_ws_http_fallback", g.allow_ws_http_fallback);
   g.max_sse_queue_chunks =
-      static_cast<int>(jsonInt64(j, "max_sse_queue_chunks", g.max_sse_queue_chunks));
+      static_cast<int>(configInt64(j, "max_sse_queue_chunks", g.max_sse_queue_chunks));
 }
 
 void loadSession(const Json::Value& j, SessionConfig& s) {
   if (!j.isObject()) return;
-  s.enabled = jsonBool(j, "enabled", s.enabled);
-  s.ttl_hours = static_cast<int>(jsonInt64(j, "ttl_hours", s.ttl_hours));
+  s.enabled = configBool(j, "enabled", s.enabled);
+  s.ttl_hours = static_cast<int>(configInt64(j, "ttl_hours", s.ttl_hours));
   s.cleanup_interval_seconds =
-      static_cast<int>(jsonInt64(j, "cleanup_interval_seconds", s.cleanup_interval_seconds));
+      static_cast<int>(configInt64(j, "cleanup_interval_seconds", s.cleanup_interval_seconds));
   applyCompactionFields(s.compaction, j);
 }
 
@@ -150,50 +189,50 @@ void validateCompactionConfigImpl(const CompactionConfig& c) {
 void loadAdmin(const Json::Value& j, AdminConfig& a) {
   if (!j.isObject()) return;
   a.session_ttl_minutes =
-      static_cast<int>(jsonInt64(j, "session_ttl_minutes", a.session_ttl_minutes));
-  a.invite_ttl_hours = static_cast<int>(jsonInt64(j, "invite_ttl_hours", a.invite_ttl_hours));
-  a.bootstrap_username = jsonString(j, "bootstrap_username", a.bootstrap_username);
+      static_cast<int>(configInt64(j, "session_ttl_minutes", a.session_ttl_minutes));
+  a.invite_ttl_hours = static_cast<int>(configInt64(j, "invite_ttl_hours", a.invite_ttl_hours));
+  a.bootstrap_username = configString(j, "bootstrap_username", a.bootstrap_username);
   a.bootstrap_password_env =
-      jsonString(j, "bootstrap_password_env", a.bootstrap_password_env);
+      configString(j, "bootstrap_password_env", a.bootstrap_password_env);
   a.login_rate_limit_per_minute =
-      static_cast<int>(jsonInt64(j, "login_rate_limit_per_minute", a.login_rate_limit_per_minute));
+      static_cast<int>(configInt64(j, "login_rate_limit_per_minute", a.login_rate_limit_per_minute));
   a.api_rate_limit_per_minute =
-      static_cast<int>(jsonInt64(j, "api_rate_limit_per_minute", a.api_rate_limit_per_minute));
+      static_cast<int>(configInt64(j, "api_rate_limit_per_minute", a.api_rate_limit_per_minute));
 }
 
 void loadPlugins(const Json::Value& j, PluginsConfig& p) {
   if (!j.isObject()) return;
-  p.enabled = jsonBool(j, "enabled", p.enabled);
-  p.slow_hook_warn_ms = static_cast<int>(jsonInt64(j, "slow_hook_warn_ms", p.slow_hook_warn_ms));
-  p.timeout_ms = static_cast<int>(jsonInt64(j, "timeout_ms", p.timeout_ms));
-  p.js_timeout_ms = static_cast<int>(jsonInt64(j, "js_timeout_ms", p.js_timeout_ms));
+  p.enabled = configBool(j, "enabled", p.enabled);
+  p.slow_hook_warn_ms = static_cast<int>(configInt64(j, "slow_hook_warn_ms", p.slow_hook_warn_ms));
+  p.timeout_ms = static_cast<int>(configInt64(j, "timeout_ms", p.timeout_ms));
+  p.js_timeout_ms = static_cast<int>(configInt64(j, "js_timeout_ms", p.js_timeout_ms));
   p.circuit_breaker_seconds =
-      static_cast<int>(jsonInt64(j, "circuit_breaker_seconds", p.circuit_breaker_seconds));
-  p.error_budget = static_cast<int>(jsonInt64(j, "error_budget", p.error_budget));
+      static_cast<int>(configInt64(j, "circuit_breaker_seconds", p.circuit_breaker_seconds));
+  p.error_budget = static_cast<int>(configInt64(j, "error_budget", p.error_budget));
   p.error_budget_window_seconds = static_cast<int>(
-      jsonInt64(j, "error_budget_window_seconds", p.error_budget_window_seconds));
+      configInt64(j, "error_budget_window_seconds", p.error_budget_window_seconds));
   p.max_quickjs_plugins =
-      static_cast<int>(jsonInt64(j, "max_quickjs_plugins", p.max_quickjs_plugins));
-  p.js_memory_mb = static_cast<int>(jsonInt64(j, "js_memory_mb", p.js_memory_mb));
-  p.js_stack_kb = static_cast<int>(jsonInt64(j, "js_stack_kb", p.js_stack_kb));
+      static_cast<int>(configInt64(j, "max_quickjs_plugins", p.max_quickjs_plugins));
+  p.js_memory_mb = static_cast<int>(configInt64(j, "js_memory_mb", p.js_memory_mb));
+  p.js_stack_kb = static_cast<int>(configInt64(j, "js_stack_kb", p.js_stack_kb));
   p.js_fetch_timeout_ms =
-      static_cast<int>(jsonInt64(j, "js_fetch_timeout_ms", p.js_fetch_timeout_ms));
+      static_cast<int>(configInt64(j, "js_fetch_timeout_ms", p.js_fetch_timeout_ms));
   p.plugin_call_max_timeout_ms = static_cast<int>(
-      jsonInt64(j, "plugin_call_max_timeout_ms", p.plugin_call_max_timeout_ms));
+      configInt64(j, "plugin_call_max_timeout_ms", p.plugin_call_max_timeout_ms));
   p.max_sockets_per_plugin = static_cast<int>(
-      jsonInt64(j, "max_sockets_per_plugin", p.max_sockets_per_plugin));
-  p.kv_max_bytes = static_cast<size_t>(jsonInt64(j, "kv_max_bytes", p.kv_max_bytes));
-  p.timer_poll_ms = static_cast<int>(jsonInt64(j, "timer_poll_ms", p.timer_poll_ms));
-  p.timer_catch_up = jsonBool(j, "timer_catch_up", p.timer_catch_up);
-  p.max_task_attempts = static_cast<int>(jsonInt64(j, "max_task_attempts", p.max_task_attempts));
+      configInt64(j, "max_sockets_per_plugin", p.max_sockets_per_plugin));
+  p.kv_max_bytes = static_cast<size_t>(configInt64(j, "kv_max_bytes", p.kv_max_bytes));
+  p.timer_poll_ms = static_cast<int>(configInt64(j, "timer_poll_ms", p.timer_poll_ms));
+  p.timer_catch_up = configBool(j, "timer_catch_up", p.timer_catch_up);
+  p.max_task_attempts = static_cast<int>(configInt64(j, "max_task_attempts", p.max_task_attempts));
   p.route_rate_limit_per_minute = static_cast<int>(
-      jsonInt64(j, "route_rate_limit_per_minute", p.route_rate_limit_per_minute));
+      configInt64(j, "route_rate_limit_per_minute", p.route_rate_limit_per_minute));
   p.route_max_response_bytes =
-      static_cast<size_t>(jsonInt64(j, "route_max_response_bytes", p.route_max_response_bytes));
+      static_cast<size_t>(configInt64(j, "route_max_response_bytes", p.route_max_response_bytes));
   p.route_max_body_bytes =
-      static_cast<size_t>(jsonInt64(j, "route_max_body_bytes", p.route_max_body_bytes));
+      static_cast<size_t>(configInt64(j, "route_max_body_bytes", p.route_max_body_bytes));
   p.observation_fail_policy =
-      jsonString(j, "observation_fail_policy", p.observation_fail_policy);
+      configString(j, "observation_fail_policy", p.observation_fail_policy);
   if (p.observation_fail_policy != "fail_open" && p.observation_fail_policy != "fail_closed") {
     throw ConfigError("plugins.observation_fail_policy must be fail_open or fail_closed");
   }
@@ -210,13 +249,14 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
   if (p.error_budget < 1) throw ConfigError("plugins.error_budget must be >= 1");
   if (p.max_quickjs_plugins < 1) throw ConfigError("plugins.max_quickjs_plugins must be >= 1");
   if (p.js_memory_mb < 1) throw ConfigError("plugins.js_memory_mb must be >= 1");
-  if (!j["allow"].isArray()) return;
+  if (!j.isMember("allow")) return;
+  if (!j["allow"].isArray()) throw ConfigError("plugins.allow must be an array");
   for (const auto& item : j["allow"]) {
     if (!item.isObject()) throw ConfigError("plugins.allow entries must be objects");
     PluginsConfig::Entry e;
-    e.path = jsonString(item, "path");
-    e.id = jsonString(item, "id");
-    e.factory_id = jsonString(item, "factory_id", e.factory_id);
+    e.path = configString(item, "path");
+    e.id = configString(item, "id");
+    e.factory_id = configString(item, "factory_id", e.factory_id);
     if (item.isMember("sha256") && !item["sha256"].isNull()) {
       // sha256 pins the package digest. A wrong JSON type (number, object,
       // array) must be a config error, not silently skipped pinning.
@@ -241,13 +281,13 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
       e.config_json = item["config"].isString() ? item["config"].asString()
                                                 : dumpJson(item["config"]);
     }
-    e.fail_policy = jsonString(item, "fail_policy");
+    e.fail_policy = configString(item, "fail_policy");
     if (!e.fail_policy.empty() && e.fail_policy != "fail_open" &&
         e.fail_policy != "fail_closed") {
       throw ConfigError("plugins.allow fail_policy must be fail_open or fail_closed");
     }
-    e.priority = static_cast<int>(jsonInt64(item, "priority", e.priority));
-    e.kind = jsonString(item, "kind");
+    e.priority = static_cast<int>(configInt64(item, "priority", e.priority));
+    e.kind = configString(item, "kind");
     if (item.isMember("granted_capabilities")) {
       const auto& granted = item["granted_capabilities"];
       if (!granted.isArray()) {
@@ -267,7 +307,7 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
       }
       e.granted_capabilities_v2 = item["granted_capabilities_v2"].asUInt();
     }
-    e.allow_private = jsonBool(item, "allow_private", e.allow_private);
+    e.allow_private = configBool(item, "allow_private", e.allow_private);
     if (item.isMember("net_allowlist") && !item["net_allowlist"].isNull()) {
       if (!item["net_allowlist"].isArray()) {
         throw ConfigError("plugins.allow net_allowlist must be an array of host patterns");
@@ -403,7 +443,7 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
         }
       }
     }
-    e.secret_env_prefix = jsonString(item, "secret_env_prefix");
+    e.secret_env_prefix = configString(item, "secret_env_prefix");
     if (e.path.empty()) throw ConfigError("plugins.allow entry requires path");
     {
       auto boundId = [](std::string id) {
@@ -425,9 +465,9 @@ void loadPlugins(const Json::Value& j, PluginsConfig& p) {
 
 void loadRetention(const Json::Value& j, RetentionConfig& r) {
   if (!j.isObject()) return;
-  r.usage_days = static_cast<int>(jsonInt64(j, "usage_days", r.usage_days));
-  r.billing_days = static_cast<int>(jsonInt64(j, "billing_days", r.billing_days));
-  r.audit_days = static_cast<int>(jsonInt64(j, "audit_days", r.audit_days));
+  r.usage_days = static_cast<int>(configInt64(j, "usage_days", r.usage_days));
+  r.billing_days = static_cast<int>(configInt64(j, "billing_days", r.billing_days));
+  r.audit_days = static_cast<int>(configInt64(j, "audit_days", r.audit_days));
 }
 
 } // namespace
@@ -521,18 +561,29 @@ Config Config::load(const std::string& path) {
     if (!root.isObject()) throw ConfigError("config root must be a JSON object");
   }
 
-  cfg.listen = jsonString(root, "listen", cfg.listen);
-  cfg.port = static_cast<int>(jsonInt64(root, "port", cfg.port));
-  cfg.threads = static_cast<int>(jsonInt64(root, "threads", cfg.threads));
-  cfg.database = jsonString(root, "database", cfg.database);
-  cfg.master_key_env = jsonString(root, "master_key_env", cfg.master_key_env);
-  cfg.master_key_file = jsonString(root, "master_key_file", cfg.master_key_file);
-  cfg.log_level = toLower(jsonString(root, "log_level", cfg.log_level));
+  for (const char* section : {"gateway", "session", "accounting", "admin", "plugins", "retention"}) {
+    requireObject(root, section);
+  }
+  if (root.isMember("ca_bundle_path") && !root["ca_bundle_path"].isString() &&
+      !root["ca_bundle_path"].isNull()) {
+    throw ConfigError("config.ca_bundle_path must be a string or null");
+  }
+  if (root.isMember("previous_master_keys") && !root["previous_master_keys"].isArray()) {
+    throw ConfigError("config.previous_master_keys must be an array");
+  }
+
+  cfg.listen = configString(root, "listen", cfg.listen);
+  cfg.port = static_cast<int>(configInt64(root, "port", cfg.port));
+  cfg.threads = static_cast<int>(configInt64(root, "threads", cfg.threads));
+  cfg.database = configString(root, "database", cfg.database);
+  cfg.master_key_env = configString(root, "master_key_env", cfg.master_key_env);
+  cfg.master_key_file = configString(root, "master_key_file", cfg.master_key_file);
+  cfg.log_level = toLower(configString(root, "log_level", cfg.log_level));
   cfg.insecure_skip_tls_verify =
-      jsonBool(root, "insecure_skip_tls_verify", cfg.insecure_skip_tls_verify);
-  cfg.migrations_dir = jsonString(root, "migrations_dir", cfg.migrations_dir);
+      configBool(root, "insecure_skip_tls_verify", cfg.insecure_skip_tls_verify);
+  cfg.migrations_dir = configString(root, "migrations_dir", cfg.migrations_dir);
   cfg.release_reservations_on_start =
-      jsonBool(root, "release_reservations_on_start", cfg.release_reservations_on_start);
+      configBool(root, "release_reservations_on_start", cfg.release_reservations_on_start);
   if (root["ca_bundle_path"].isString() && !root["ca_bundle_path"].asString().empty()) {
     cfg.ca_bundle_path = root["ca_bundle_path"].asString();
   }
@@ -565,9 +616,9 @@ Config Config::load(const std::string& path) {
     }
   }
   cfg.accounting.default_currency =
-      jsonString(root["accounting"], "default_currency", cfg.accounting.default_currency);
+      configString(root["accounting"], "default_currency", cfg.accounting.default_currency);
   cfg.accounting.catalog_url =
-      jsonString(root["accounting"], "catalog_url", cfg.accounting.catalog_url);
+      configString(root["accounting"], "catalog_url", cfg.accounting.catalog_url);
   loadAdmin(root["admin"], cfg.admin);
   loadPlugins(root["plugins"], cfg.plugins);
   loadRetention(root["retention"], cfg.retention);
@@ -614,7 +665,8 @@ Config Config::load(const std::string& path) {
                   {"enabled", "slow_hook_warn_ms", "timeout_ms", "js_timeout_ms",
                    "circuit_breaker_seconds", "error_budget", "error_budget_window_seconds",
                    "max_quickjs_plugins", "js_memory_mb", "js_stack_kb", "js_fetch_timeout_ms",
-                   "kv_max_bytes", "timer_poll_ms", "timer_catch_up", "max_task_attempts",
+                   "plugin_call_max_timeout_ms", "max_sockets_per_plugin", "kv_max_bytes",
+                   "timer_poll_ms", "timer_catch_up", "max_task_attempts",
                    "route_rate_limit_per_minute", "route_max_response_bytes",
                    "route_max_body_bytes", "observation_fail_policy", "allow"},
                   "plugins.", cfg.unknown_keys);
@@ -724,6 +776,11 @@ Json::Value Config::toJson() const {
   root["log_level"] = log_level;
   root["insecure_skip_tls_verify"] = insecure_skip_tls_verify;
   root["release_reservations_on_start"] = release_reservations_on_start;
+  if (ca_bundle_path) root["ca_bundle_path"] = *ca_bundle_path;
+  if (!migrations_dir.empty()) root["migrations_dir"] = migrations_dir;
+  Json::Value previous(Json::arrayValue);
+  for (const auto& key : previous_master_keys) previous.append(key);
+  root["previous_master_keys"] = previous;
 
   Json::Value gw(Json::objectValue);
   gw["max_request_bytes"] = static_cast<Json::UInt64>(gateway.max_request_bytes);
@@ -764,6 +821,7 @@ Json::Value Config::toJson() const {
   root["admin"]["session_ttl_minutes"] = admin.session_ttl_minutes;
   root["admin"]["invite_ttl_hours"] = admin.invite_ttl_hours;
   root["admin"]["bootstrap_username"] = admin.bootstrap_username;
+  root["admin"]["bootstrap_password_env"] = admin.bootstrap_password_env;
   root["admin"]["login_rate_limit_per_minute"] = admin.login_rate_limit_per_minute;
   root["admin"]["api_rate_limit_per_minute"] = admin.api_rate_limit_per_minute;
   root["plugins"]["enabled"] = plugins.enabled;
@@ -869,17 +927,17 @@ void applyRuntimeConfigFields(Config& cfg, const Json::Value& fields) {
       throw ConfigError("startup-only config key cannot be changed at runtime: " + name);
     }
   }
-  cfg.log_level = toLower(jsonString(fields, "log_level", cfg.log_level));
+  cfg.log_level = toLower(configString(fields, "log_level", cfg.log_level));
   if (fields.isMember("ca_bundle_path")) {
     if (fields["ca_bundle_path"].isNull() ||
         (fields["ca_bundle_path"].isString() && fields["ca_bundle_path"].asString().empty())) {
       cfg.ca_bundle_path.reset();
     } else {
-      cfg.ca_bundle_path = jsonString(fields, "ca_bundle_path", "");
+      cfg.ca_bundle_path = configString(fields, "ca_bundle_path", "");
     }
   }
   cfg.insecure_skip_tls_verify =
-      jsonBool(fields, "insecure_skip_tls_verify", cfg.insecure_skip_tls_verify);
+      configBool(fields, "insecure_skip_tls_verify", cfg.insecure_skip_tls_verify);
 
   Json::Value gateway = fields["gateway"];
   if (gateway.isObject() && gateway.isMember("worker_threads")) {
@@ -889,9 +947,9 @@ void applyRuntimeConfigFields(Config& cfg, const Json::Value& fields) {
   loadSession(fields["session"], cfg.session);
   if (fields["accounting"].isObject()) {
     cfg.accounting.default_currency =
-        jsonString(fields["accounting"], "default_currency", cfg.accounting.default_currency);
+        configString(fields["accounting"], "default_currency", cfg.accounting.default_currency);
     cfg.accounting.catalog_url =
-        jsonString(fields["accounting"], "catalog_url", cfg.accounting.catalog_url);
+        configString(fields["accounting"], "catalog_url", cfg.accounting.catalog_url);
   }
   Json::Value admin = fields["admin"];
   if (admin.isObject()) {
@@ -917,6 +975,8 @@ Json::Value runtimeConfigFields(const Config& cfg) {
   root.removeMember("database");
   root.removeMember("master_key_env");
   root.removeMember("master_key_file");
+  root.removeMember("migrations_dir");
+  root.removeMember("previous_master_keys");
   root.removeMember("release_reservations_on_start");
   root["ca_bundle_path"] = cfg.ca_bundle_path.value_or("");
   root["gateway"].removeMember("worker_threads");

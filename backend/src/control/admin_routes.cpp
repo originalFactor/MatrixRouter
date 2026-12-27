@@ -271,10 +271,13 @@ Json::Value keyAdminJson(AppState& state, const ProviderKey& k) {
           Json::Value names(Json::arrayValue);
           for (const auto& name : cfg[type]["credentials"].getMemberNames()) names.append(name);
           configured[type] = names;
-          if (cfg[type]["credentials"]["telegram_account"].isString() &&
-              !cfg[type]["credentials"]["telegram_account"].asString().empty()) {
-            j["task_credential_bindings"][type]["telegram_account"] =
-                cfg[type]["credentials"]["telegram_account"];
+          for (const char* field : {"preset", "telegram_account"}) {
+            if (cfg[type]["credentials"][field].isString() &&
+                !cfg[type]["credentials"][field].asString().empty()) {
+              // These values select behavior or an external account. They are safe to
+              // return to the admin form. Secret credentials remain name-only.
+              j["task_credential_bindings"][type][field] = cfg[type]["credentials"][field];
+            }
           }
         }
       }
@@ -2299,6 +2302,8 @@ void registerAdminInspectionRoutes() {
         out["range_hours"] = hours;
         out["bucket_minutes"] = bucketMinutes;
         const bool managementView = actor->role == "admin" && queryStr(req, "scope") != "user";
+        const bool includeProviderKeys = queryStr(req, "include_provider_keys") == "1" ||
+                                        queryStr(req, "include_provider_keys") == "true";
         if (managementView) {
           out["scope"] = "admin";
           out["summary"] = state.accounting->querySummary(fromMs, generatedMs);
@@ -2376,8 +2381,9 @@ void registerAdminInspectionRoutes() {
             latestTasks[keyId][rowText(row, "task_type")] = task;
           }
 
-          Json::Value providerKeys(Json::arrayValue);
-          const int64_t bucketSeconds = static_cast<int64_t>(bucketMinutes) * 60;
+          if (includeProviderKeys) {
+            Json::Value providerKeys(Json::arrayValue);
+            const int64_t bucketSeconds = static_cast<int64_t>(bucketMinutes) * 60;
           for (const auto& key : state.providers->listAllKeys()) {
             Json::Value card(Json::objectValue);
             card["id"] = key.id;
@@ -2456,19 +2462,14 @@ void registerAdminInspectionRoutes() {
             }
             Json::Value historyArray(Json::arrayValue);
             for (auto& bucket : history) historyArray.append(std::move(bucket));
-            card["history"] = historyArray;
             card["buckets"] = historyArray;
             card["succeeded"] = Json::Int64(totalSucceeded);
             card["failed"] = Json::Int64(totalFailed);
-            card["total_requests"] = Json::Int64(totalRequests);
-            Json::Value totals(Json::objectValue);
-            totals["requests"] = Json::Int64(totalRequests);
-            totals["succeeded"] = Json::Int64(totalSucceeded);
-            totals["failed"] = Json::Int64(totalFailed);
-            card["totals"] = totals;
+            card["requests"] = Json::Int64(totalRequests);
             providerKeys.append(card);
           }
-          out["provider_keys"] = providerKeys;
+            out["provider_keys"] = providerKeys;
+          }
         } else {
           out["scope"] = "user";
           Json::Value stats = statsForUser(actor->id);
@@ -2938,6 +2939,22 @@ void registerAdminInspectionRoutes() {
         }
         out["tasks"] = arr;
         reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
+      "/api/plugin-tasks/{1}",
+      [](const drogon::HttpRequestPtr& req,
+         std::function<void(const drogon::HttpResponsePtr&)>&& cb, const std::string& taskId) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        auto task = appState().pluginTasks->getTask(taskId);
+        if (!task) {
+          reply(errorResponse(404, "not_found", "Plugin task not found"));
+          return;
+        }
+        reply(jsonResponse(200, taskJson(*task)));
       },
       {drogon::Get});
 

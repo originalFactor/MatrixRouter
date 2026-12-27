@@ -1,5 +1,9 @@
 #include "matrixrouter/execution/pool.h"
 
+#include <exception>
+
+#include "app/log.h"
+
 namespace mr {
 
 WorkerPool::WorkerPool(int threads) {
@@ -63,8 +67,10 @@ void WorkerPool::workerLoop() {
     }
     try {
       task();
+    } catch (const std::exception& e) {
+      logError(std::string("worker task exception: ") + e.what());
     } catch (...) {
-      // Tasks are expected to handle their own errors; never terminate a worker.
+      logError("worker task exception: unknown exception");
     }
     {
       std::lock_guard<std::mutex> lock(mutex_);

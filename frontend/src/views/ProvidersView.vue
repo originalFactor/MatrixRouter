@@ -133,7 +133,7 @@ interface KeyForm {
   protocols: string[];
   models: JsonFieldController<string[], string[]>;
   auth_style: string;
-  taskCredentials: Record<TaskType, Record<string, string>>;
+  taskCredentials: Record<TaskType, Record<string, string | null>>;
   configuredTaskCredentials: Record<string, string[]>;
 }
 
@@ -440,9 +440,15 @@ async function saveKey(): Promise<void> {
     };
     const taskConfig: Record<string, unknown> = {};
     for (const type of ["checkin", "balance"] as const) {
-      const credentials = Object.fromEntries(
-        Object.entries(keyForm.taskCredentials[type] || {}).filter(([, value]) => value !== ""),
-      );
+      const current = keyForm.taskCredentials[type] || {};
+      const configured = new Set(keyForm.configuredTaskCredentials[type] || []);
+      const credentials: Record<string, string | null> = {};
+      for (const name of configured) {
+        credentials[name] = current[name]?.trim() ? current[name]!.trim() : null;
+      }
+      for (const [name, value] of Object.entries(current)) {
+        if (!configured.has(name) && value?.trim()) credentials[name] = value.trim();
+      }
       if (Object.keys(credentials).length) taskConfig[type] = { credentials };
     }
     if (Object.keys(taskConfig).length) payload.task_config = taskConfig;
@@ -1117,7 +1123,8 @@ onMounted(async () => {
               <Input
                 v-else
                 :id="`key-${taskType}-${field.name}`"
-                v-model="keyForm.taskCredentials[taskType][field.name]"
+                :model-value="keyForm.taskCredentials[taskType][field.name] || ''"
+                @update:model-value="keyForm.taskCredentials[taskType][field.name] = String($event ?? '')"
                 type="password"
                 autocomplete="new-password"
                 :required="field.required && !keyForm.configuredTaskCredentials[taskType].includes(field.name)"

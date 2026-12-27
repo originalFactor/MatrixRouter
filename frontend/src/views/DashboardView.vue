@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { CircleAlertIcon, RefreshCwIcon } from "@lucide/vue";
-import { api, fmtClock, fmtMicros, fmtNumber, fmtTime } from "../api";
-import type { DashboardOverview, DashboardProviderKey, DashboardUserData, StatsBucket, StatsSummary } from "../types/api";
+import { api, fmtClock, fmtMicros, fmtNumber } from "../api";
+import type { DashboardOverview, DashboardUserData, StatsBucket, StatsSummary } from "../types/api";
 import type { ChartSeries } from "../components/LineChart.vue";
-import { enumLabel, t } from "../i18n";
+import { t } from "../i18n";
 import { store, toast } from "../store";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -70,43 +70,12 @@ const successRate = computed(() => {
   return `${((Number(value.succeeded) / Number(value.requests)) * 100).toFixed(1)}%`;
 });
 const chartLoading = computed(() => loading.value && !buckets.value.length);
-const providerKeys = computed(() => overview.value?.provider_keys || []);
 const counts = computed(() => overview.value?.counts || {});
 const userData = computed<DashboardUserData | null>(() => {
   if (overview.value?.user) return overview.value.user;
   if (!store.user) return null;
   return { id: store.user.id, username: store.user.username, role: store.user.role, status: store.user.status };
 });
-
-function providerBuckets(key: DashboardProviderKey): StatsBucket[] {
-  return key.buckets || key.history || [];
-}
-function providerLabels(key: DashboardProviderKey): string[] {
-  return providerBuckets(key).map((bucket) => fmtClock(new Date(bucket.start).getTime()));
-}
-function providerSeries(key: DashboardProviderKey): ChartSeries[] {
-  const values = providerBuckets(key);
-  return [
-    { name: t("dashboard.series.succeeded"), color: "#16a34a", values: values.map((bucket) => bucket.succeeded) },
-    { name: t("dashboard.series.failed"), color: "#dc2626", values: values.map((bucket) => bucket.failed) },
-  ];
-}
-function formatDate(value?: string | null): string {
-  return fmtTime(value);
-}
-function providerRequests(key: DashboardProviderKey): number {
-  return key.requests ?? key.total_requests ?? key.totals?.requests ?? (key.succeeded || 0) + (key.failed || 0);
-}
-function providerCheckinStatus(key: DashboardProviderKey): string {
-  const value = key.checkin_status || key.tasks?.checkin?.status;
-  return value ? enumLabel("status", value) : "-";
-}
-function providerSucceeded(key: DashboardProviderKey): number | undefined {
-  return key.succeeded ?? key.totals?.succeeded;
-}
-function providerFailed(key: DashboardProviderKey): number | undefined {
-  return key.failed ?? key.totals?.failed;
-}
 
 async function load() {
   loading.value = true;
@@ -196,12 +165,6 @@ onUnmounted(() => {
       </div>
       <Card><CardHeader><CardTitle>{{ t("dashboard.revenueOverTime") }}</CardTitle><CardDescription>{{ t("dashboard.microsNote") }}</CardDescription></CardHeader><CardContent class="grid gap-3"><div class="flex flex-wrap gap-4 text-xs text-muted-foreground"><span v-for="s in moneySeries" :key="s.name" class="inline-flex items-center gap-1.5"><span class="size-2.5 rounded-sm" :style="{ background: s.color }"></span>{{ s.name }}</span></div><Skeleton v-if="chartLoading" class="h-[210px] w-full" /><LineChart v-else :labels="labels" :series="moneySeries" :format-value="(v) => fmtMicros(v)" :format-axis="(v) => fmtNumber(Math.round(v))" /></CardContent></Card>
 
-      <Card>
-        <CardHeader><CardTitle>{{ t("dashboard.providerKeys") }}</CardTitle><CardDescription>{{ t("dashboard.providerKeysDescription") }}</CardDescription></CardHeader>
-        <CardContent><div v-if="!providerKeys.length" class="text-sm text-muted-foreground">{{ t("dashboard.noProviderKeys") }}</div><div v-else class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          <Card v-for="key in providerKeys" :key="key.id" size="sm" class="min-w-0"><CardHeader class="gap-2"><div class="flex items-start justify-between gap-2"><div class="min-w-0"><CardTitle class="truncate text-base">{{ key.name || key.prefix || key.id }}</CardTitle><CardDescription class="truncate">{{ key.account_name || key.account || key.account_id || t("dashboard.unknownAccount") }}<span v-if="key.prefix"> · {{ key.prefix }}</span></CardDescription></div><span class="rounded-full border px-2 py-0.5 text-xs">{{ key.health || key.status || "-" }}</span></div></CardHeader><CardContent class="grid gap-3 text-sm"><LineChart :labels="providerLabels(key)" :series="providerSeries(key)" :format-value="fmtNumber" :format-axis="fmtNumber" /><div class="grid grid-cols-2 gap-x-3 gap-y-2 text-xs"><span class="text-muted-foreground">{{ t("dashboard.keyRequests") }}</span><span class="text-right tabular-nums">{{ fmtNumber(providerRequests(key)) }}</span><span class="text-muted-foreground">{{ t("dashboard.keySucceeded") }}</span><span class="text-right tabular-nums">{{ fmtNumber(providerSucceeded(key)) }}</span><span class="text-muted-foreground">{{ t("dashboard.keyFailed") }}</span><span class="text-right tabular-nums">{{ fmtNumber(providerFailed(key)) }}</span><span class="text-muted-foreground">{{ t("dashboard.balance") }}</span><span class="text-right tabular-nums">{{ fmtMicros(key.balance_micros, key.balance_currency || "USD") }}</span><span class="text-muted-foreground">{{ t("dashboard.lastBalance") }}</span><span class="text-right">{{ formatDate(key.last_balance_at) }}</span><span class="text-muted-foreground">{{ t("dashboard.checkin") }}</span><span class="text-right">{{ providerCheckinStatus(key) }}</span><span class="text-muted-foreground">{{ t("dashboard.checkinTime") }}</span><span class="text-right">{{ formatDate(key.last_checkin_at) }}</span><span class="text-muted-foreground">{{ t("dashboard.cooldown") }}</span><span class="text-right">{{ formatDate(key.cooldown_until) }}</span><span v-if="key.consecutive_failures || key.last_error || key.error" class="text-muted-foreground">{{ t("dashboard.keyError") }}</span><span v-if="key.consecutive_failures || key.last_error || key.error" class="text-right break-words">{{ key.consecutive_failures || 0 }} · {{ key.last_error || key.error || "-" }}</span></div></CardContent></Card>
-        </div></CardContent>
-      </Card>
     </template>
 
     <template v-else>

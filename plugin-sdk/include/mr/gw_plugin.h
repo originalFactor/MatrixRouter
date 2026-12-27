@@ -33,6 +33,9 @@ extern "C" {
 #define GW_ABI_MINOR 0u
 #define GW_ABI_VERSION (((uint32_t)GW_ABI_MAJOR << 16) | (uint32_t)GW_ABI_MINOR)
 #define GW_STRUCT_INIT(T) { GW_ABI_VERSION, (uint32_t)sizeof(T) }
+#define GW_STRUCT_HAS_FIELD(PTR, TYPE, FIELD) \
+  ((PTR) != NULL && (PTR)->struct_size >= \
+   (uint32_t)(offsetof(TYPE, FIELD) + sizeof(((TYPE*)0)->FIELD)))
 #define GW_FACTORY_DEFAULT "default"
 
 #if defined(_WIN32)

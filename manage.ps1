@@ -177,7 +177,6 @@ function Assert-SetupPrerequisites {
     }
     $sccache = Find-Sccache
     if (-not $msvcCl) { $missing += "MSVC cl.exe (Visual Studio C++ x64 tools)" }
-    if (-not $sccache) { $missing += "sccache (install it and restart the shell, or add it to PATH)" }
 
     if ($missing.Count -gt 0) {
         throw ("Missing prerequisites:`n  - " + ($missing -join "`n  - "))
@@ -258,7 +257,6 @@ function Invoke-BackendBuild {
     $msvcCl = Find-MsvcCompiler -VsInstall $vsInstall
     $sccache = Find-Sccache
     if (-not $msvcCl) { throw "Could not locate MSVC cl.exe in the Visual Studio C++ tools." }
-    if (-not $sccache) { throw "Could not locate sccache.exe. Add it to PATH or install it under %USERPROFILE%\.cargo\bin." }
 
     $buildDir = $BuildDirectory
     $prefix = Join-Path $root "vcpkg_installed\x64-windows"
@@ -270,7 +268,9 @@ function Invoke-BackendBuild {
         $embedValue = if ($EmbedFrontend) { "ON" } else { "OFF" }
         $embedMatches = $cache -match ('(?im)^MR_EMBED_FRONTEND:BOOL=' + $embedValue + '\r?$')
         $incrementalMatches = $cache -match '(?im)^MR_INCREMENTAL_LINK:BOOL=ON\r?$'
-        if (-not $compilerMatches -or -not $embedMatches -or -not $incrementalMatches) {
+        $cacheMode = if ($sccache) { 'ON' } else { 'OFF' }
+        $cacheMatches = $cache -match ('(?im)^MR_CCACHE:BOOL=' + $cacheMode + '\r?$')
+        if (-not $compilerMatches -or -not $embedMatches -or -not $incrementalMatches -or -not $cacheMatches) {
             Write-Step "Resetting CMake cache for the requested MSVC build mode"
             Remove-Item -LiteralPath $buildDir -Recurse -Force
             $needsConfigure = $true
@@ -289,8 +289,14 @@ function Invoke-BackendBuild {
         ' -DMR_INCREMENTAL_LINK=ON' +
         ' -DCMAKE_C_COMPILER="' + $msvcCl + '"' +
         ' -DCMAKE_CXX_COMPILER="' + $msvcCl + '"' +
-        ' -DCMAKE_C_COMPILER_LAUNCHER="' + $sccache + '"' +
-        ' -DCMAKE_CXX_COMPILER_LAUNCHER="' + $sccache + '"'
+        ''
+    if ($sccache) {
+        $configure += ' -DMR_CCACHE=ON' +
+            ' -DCMAKE_C_COMPILER_LAUNCHER="' + $sccache + '"' +
+            ' -DCMAKE_CXX_COMPILER_LAUNCHER="' + $sccache + '"'
+    } else {
+        $configure += ' -DMR_CCACHE=OFF'
+    }
     if (Test-Path (Join-Path $prefix "share\drogon\DrogonConfig.cmake")) {
         $configure += ' -DCMAKE_PREFIX_PATH="' + $prefix + '"'
     }
@@ -346,20 +352,6 @@ function Invoke-Publish {
     Write-Step "Building backend"
     Invoke-BackendBuild
 
-    if (-not $SkipTests) {
-        Write-Step "Running CTest"
-        & ctest --test-dir (Join-Path $root "build") --output-on-failure
-        if ($LASTEXITCODE -ne 0) {
-            throw "CTest failed (exit code $LASTEXITCODE)."
-        }
-
-        Write-Step "Running live e2e tests"
-        & node (Join-Path $root "scripts\e2e_test.mjs")
-        if ($LASTEXITCODE -ne 0) {
-            throw "E2E tests failed (exit code $LASTEXITCODE)."
-        }
-    }
-
     Write-Step "Staging release package"
     $name = "matrixrouter-$Version-win-x64"
     $distRoot = Join-Path $root "dist"
@@ -369,7 +361,7 @@ function Invoke-Publish {
 
     Copy-Item (Join-Path $root "build\matrixrouter.exe") $stage
     Get-ChildItem (Join-Path $root "build") -Filter "*.dll" | Where-Object {
-        $_.Name -notlike "gw_example_*"
+        $_.Name -notlike "gw_example_*" -and $_.Name -ne "gw_test_bad_header.dll"
     } | ForEach-Object { Copy-Item $_.FullName $stage }
 
     $pluginsDir = Join-Path $stage "plugins"
@@ -397,11 +389,108 @@ function Invoke-Publish {
         Copy-Item (Join-Path $root "scripts\$script") $stagedScripts
     }
 
+    if (-not (Test-Path (Join-Path $stage "matrixrouter.exe"))) {
+        throw "Staged gateway executable is missing"
+    }
+    if (-not (Test-Path (Join-Path $stage "frontend\dist\index.html"))) {
+        Write-Host "Frontend is embedded in matrixrouter.exe"
+    }
+    if (Test-Path (Join-Path $stage "gw_test_bad_header.dll")) {
+        throw "Test plugin leaked into release staging"
+    }
+
+    if (-not $SkipTests) {
+        Write-Step "Running CTest"
+        & ctest --test-dir (Join-Path $root "build") --output-on-failure
+        if ($LASTEXITCODE -ne 0) {
+            throw "CTest failed (exit code $LASTEXITCODE)."
+        }
+
+        Write-Step "Running live e2e tests"
+        & node (Join-Path $root "scripts\e2e_test.mjs")
+        if ($LASTEXITCODE -ne 0) {
+            throw "E2E tests failed (exit code $LASTEXITCODE)."
+        }
+    }
+
     $zip = Join-Path $distRoot "$name.zip"
     if (Test-Path $zip) { Remove-Item -Force $zip }
     Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
+    if (-not $SkipTests) {
+        Write-Step "Smoke testing clean extracted release package"
+        Test-StagedPackage -ZipPath $zip
+    }
     Write-Host "Package ready: $zip"
     Get-ChildItem $stage | Select-Object Name, Length | Format-Table -AutoSize
+}
+
+function Test-StagedPackage {
+    param([string]$ZipPath)
+    $smokeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("matrixrouter-smoke-" + [Guid]::NewGuid().ToString("N"))
+    $configPath = Join-Path $smokeRoot "config.json"
+    $stdoutPath = Join-Path $smokeRoot "stdout.log"
+    $stderrPath = Join-Path $smokeRoot "stderr.log"
+    $process = $null
+    $previousPassword = [Environment]::GetEnvironmentVariable("MATRIXROUTER_ADMIN_PASSWORD", "Process")
+    try {
+        New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
+        $packageRoot = Join-Path $smokeRoot "package"
+        Expand-Archive -LiteralPath $ZipPath -DestinationPath $packageRoot -Force
+        $exe = Join-Path $packageRoot "matrixrouter.exe"
+        if (-not (Test-Path -LiteralPath $exe)) { throw "Extracted release is missing matrixrouter.exe" }
+        if (Get-ChildItem -LiteralPath $packageRoot -Recurse -Filter "gw_test_bad_header.dll") {
+            throw "Extracted release contains gw_test_bad_header.dll"
+        }
+
+        $port = [Random]::new().Next(18080, 18999)
+        $config = Get-Content -LiteralPath (Join-Path $packageRoot "config.example.json") -Raw |
+            ConvertFrom-Json
+        $config.port = $port
+        $config.database = "data\smoke.db"
+        $config | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $configPath -Encoding UTF8
+        [Environment]::SetEnvironmentVariable("MATRIXROUTER_ADMIN_PASSWORD", "Smoke-Strong-Password-1!", "Process")
+        $process = Start-Process -FilePath $exe -ArgumentList @("--config", $configPath) `
+            -WorkingDirectory $packageRoot -RedirectStandardOutput $stdoutPath `
+            -RedirectStandardError $stderrPath -PassThru
+
+        $client = [System.Net.Http.HttpClient]::new()
+        try {
+            $baseUrl = "http://127.0.0.1:$port"
+            $ready = $false
+            for ($attempt = 0; $attempt -lt 40; $attempt++) {
+                Start-Sleep -Milliseconds 250
+                if ($process.HasExited) { throw "Extracted release exited during smoke test" }
+                try {
+                    $response = $client.GetAsync("$baseUrl/dashboard").GetAwaiter().GetResult()
+                    $status = [int]$response.StatusCode
+                    $response.Dispose()
+                    if ($status -eq 200) { $ready = $true; break }
+                } catch [System.Net.Http.HttpRequestException] {
+                }
+            }
+            if (-not $ready) { throw "Extracted release did not serve /dashboard" }
+
+            $auth = $client.GetAsync("$baseUrl/api/auth/me").GetAwaiter().GetResult()
+            if ([int]$auth.StatusCode -notin @(401, 403)) { throw "/api/auth/me returned $([int]$auth.StatusCode)" }
+            $auth.Dispose()
+            $protected = $client.GetAsync("$baseUrl/api/dashboard/overview").GetAwaiter().GetResult()
+            if ([int]$protected.StatusCode -notin @(401, 403)) {
+                throw "/api/dashboard/overview returned $([int]$protected.StatusCode) without auth"
+            }
+            $protected.Dispose()
+        } finally {
+            $client.Dispose()
+        }
+    } finally {
+        if ($process -and -not $process.HasExited) {
+            & taskkill.exe /PID $process.Id /T /F 2>$null | Out-Null
+            $process.WaitForExit(5000)
+        }
+        [Environment]::SetEnvironmentVariable("MATRIXROUTER_ADMIN_PASSWORD", $previousPassword, "Process")
+        if (Test-Path -LiteralPath $smokeRoot) {
+            Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Resolve-DevConfig {

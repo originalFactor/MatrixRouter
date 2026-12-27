@@ -15,34 +15,43 @@ namespace mr {
 
 std::vector<Migration> loadMigrationsFromDir(const std::string& dir) {
   std::vector<Migration> out;
-  if (dir.empty() || !std::filesystem::exists(dir)) return out;
+  if (dir.empty()) return out;
+  if (!std::filesystem::exists(dir) || !std::filesystem::is_directory(dir)) {
+    throw ConfigError("migration directory does not exist: " + dir);
+  }
+  std::set<int> versions;
   for (const auto& entry : std::filesystem::directory_iterator(dir)) {
     if (!entry.is_regular_file()) continue;
     std::string filename = entry.path().filename().string();
-    if (!endsWith(filename, ".sql")) continue;
+    if (!endsWith(filename, ".sql")) {
+      throw ConfigError("migration directory contains non-SQL file: " + filename);
+    }
     size_t underscore = filename.find('_');
-    if (underscore == std::string::npos || underscore == 0) continue;
-    std::string verStr = filename.substr(0, underscore);
-    bool digits = true;
-    for (char c : verStr) {
-      if (!std::isdigit(static_cast<unsigned char>(c))) {
-        digits = false;
-        break;
+    if (underscore != 4 || filename.size() <= underscore + 5) {
+      throw ConfigError("malformed migration filename: " + filename);
+    }
+    for (size_t i = 0; i < underscore; ++i) {
+      if (!std::isdigit(static_cast<unsigned char>(filename[i]))) {
+        throw ConfigError("malformed migration filename: " + filename);
       }
     }
-    if (!digits) continue;
+    std::string verStr = filename.substr(0, underscore);
     Migration m;
     try {
       m.version = std::stoi(verStr);
     } catch (...) {
-      continue;
+      throw ConfigError("invalid migration version: " + filename);
+    }
+    if (!versions.insert(m.version).second) {
+      throw ConfigError("duplicate migration version: " + verStr);
     }
     m.name = filename.substr(underscore + 1, filename.size() - underscore - 1 - 4);
     std::ifstream in(entry.path(), std::ios::binary);
-    if (!in) continue;
+    if (!in) throw ConfigError("cannot read migration: " + filename);
     std::stringstream ss;
     ss << in.rdbuf();
     m.sql = ss.str();
+    if (trim(m.sql).empty()) throw ConfigError("empty migration: " + filename);
     out.push_back(std::move(m));
   }
   std::sort(out.begin(), out.end(),
@@ -221,6 +230,20 @@ void applyMigrations(SqliteDb& db, const std::string& migrationsDir) {
       "CREATE TABLE IF NOT EXISTS schema_migrations ("
       "version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);");
   std::vector<Migration> migrations = loadMigrationsFromDir(migrationsDir);
+  if (!migrationsDir.empty()) {
+    const auto& embedded = embeddedMigrations();
+    std::map<int, std::string> expected;
+    for (const auto& migration : embedded) expected[migration.version] = migration.name;
+    for (const auto& migration : migrations) {
+      auto it = expected.find(migration.version);
+      if (it == expected.end() || it->second != migration.name) {
+        throw ConfigError("unknown external migration: " + std::to_string(migration.version));
+      }
+    }
+    if (migrations.size() != expected.size()) {
+      throw ConfigError("external migration directory is missing a migration");
+    }
+  }
   if (migrations.empty()) migrations = embeddedMigrations();
 
   std::set<int> applied;

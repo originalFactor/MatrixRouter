@@ -3,12 +3,30 @@
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
+#include <limits>
 #include <map>
 
+#include "app/log.h"
 #include "matrixrouter/core/util.h"
 
 namespace mr {
 namespace {
+
+int64_t saturatingAdd(int64_t left, int64_t right) {
+  if (right > 0 && left > std::numeric_limits<int64_t>::max() - right) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (right < 0 && left < std::numeric_limits<int64_t>::min() - right) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return left + right;
+}
+
+int64_t nonNegativeNegate(int64_t value) {
+  if (value >= 0) return 0;
+  if (value == std::numeric_limits<int64_t>::min()) return std::numeric_limits<int64_t>::max();
+  return -value;
+}
 
 LedgerEntry ledgerFromRow(const SqlRow& r) {
   LedgerEntry e;
@@ -135,6 +153,99 @@ void normalizeCronList(std::vector<std::string> in, std::vector<std::string>& ou
   }
 }
 
+Json::Value settlementToJson(const SettlementInput& in) {
+  Json::Value v(Json::objectValue);
+  v["request_id"] = in.requestId;
+  v["user_id"] = in.userId;
+  v["price_version_id"] = in.priceVersionId;
+  v["currency"] = in.currency;
+  v["prompt_tokens"] = static_cast<Json::Int64>(in.usage.promptTokens);
+  v["completion_tokens"] = static_cast<Json::Int64>(in.usage.completionTokens);
+  v["cache_read_tokens"] = static_cast<Json::Int64>(in.usage.cacheReadTokens);
+  v["cache_write_tokens"] = static_cast<Json::Int64>(in.usage.cacheWriteTokens);
+  v["reasoning_tokens"] = static_cast<Json::Int64>(in.usage.reasoningTokens);
+  v["actual_micros"] = static_cast<Json::Int64>(in.actualMicros);
+  v["usage_source"] = in.usageSource;
+  v["provider_usage_json"] = in.providerUsageJson;
+  v["gateway_estimate_json"] = in.gatewayEstimateJson;
+  v["attempt_id"] = in.attemptId;
+  v["provider_account_id"] = in.providerAccountId;
+  v["provider_key_id"] = in.providerKeyId;
+  v["billing_metadata_json"] = in.billingMetadataJson;
+  v["request_status"] = in.requestStatus;
+  v["finish_reason"] = in.finishReason;
+  v["error_category"] = in.errorCategory;
+  v["error_message"] = in.errorMessage;
+  v["client_status_code"] = in.clientStatusCode;
+  v["committed"] = in.committed;
+  v["upstream_protocol"] = in.upstreamProtocol;
+  v["route_policy_id"] = in.routePolicyId;
+  v["provider_template_id"] = in.providerTemplateId;
+  return v;
+}
+
+int64_t jsonInt64(const Json::Value& v, const char* key) {
+  const Json::Value& x = v[key];
+  if (x.isInt64()) return x.asInt64();
+  if (x.isUInt64()) return static_cast<int64_t>(x.asUInt64());
+  if (x.isDouble()) return static_cast<int64_t>(x.asDouble());
+  return 0;
+}
+
+std::string jsonString(const Json::Value& v, const char* key) {
+  const Json::Value& x = v[key];
+  return x.isString() ? x.asString() : std::string();
+}
+
+// Decodes the persisted payload. Throws on malformed JSON or a missing
+// request_id so a corrupt row is retried and reported instead of settling at
+// a substituted zero amount.
+SettlementInput settlementFromJson(const std::string& payload) {
+  Json::Value v;
+  if (!tryParseJson(payload, v) || !v.isObject()) {
+    throw std::runtime_error("invalid settlement recovery payload");
+  }
+  SettlementInput in;
+  in.requestId = jsonString(v, "request_id");
+  if (in.requestId.empty()) {
+    throw std::runtime_error("settlement recovery payload missing request_id");
+  }
+  in.userId = jsonString(v, "user_id");
+  in.priceVersionId = jsonString(v, "price_version_id");
+  in.currency = jsonString(v, "currency");
+  in.usage.promptTokens = jsonInt64(v, "prompt_tokens");
+  in.usage.completionTokens = jsonInt64(v, "completion_tokens");
+  in.usage.cacheReadTokens = jsonInt64(v, "cache_read_tokens");
+  in.usage.cacheWriteTokens = jsonInt64(v, "cache_write_tokens");
+  in.usage.reasoningTokens = jsonInt64(v, "reasoning_tokens");
+  in.actualMicros = jsonInt64(v, "actual_micros");
+  in.usageSource = jsonString(v, "usage_source");
+  in.providerUsageJson = jsonString(v, "provider_usage_json");
+  in.gatewayEstimateJson = jsonString(v, "gateway_estimate_json");
+  in.attemptId = jsonString(v, "attempt_id");
+  in.providerAccountId = jsonString(v, "provider_account_id");
+  in.providerKeyId = jsonString(v, "provider_key_id");
+  in.billingMetadataJson = jsonString(v, "billing_metadata_json");
+  in.requestStatus = jsonString(v, "request_status");
+  in.finishReason = jsonString(v, "finish_reason");
+  in.errorCategory = jsonString(v, "error_category");
+  in.errorMessage = jsonString(v, "error_message");
+  in.clientStatusCode = static_cast<int>(jsonInt64(v, "client_status_code"));
+  in.committed = v["committed"].isBool() && v["committed"].asBool();
+  in.upstreamProtocol = jsonString(v, "upstream_protocol");
+  in.routePolicyId = jsonString(v, "route_policy_id");
+  in.providerTemplateId = jsonString(v, "provider_template_id");
+  return in;
+}
+
+// Deletes the recovery row inside the caller's transaction. Must only run
+// after every settlement write has been made so a failed settle keeps the
+// payload for the next recovery tick.
+void deleteRecoveryInTx(SqliteDb& db, const std::string& requestId) {
+  db.execute("DELETE FROM request_settlement_recovery WHERE request_id = ?",
+             {SqlValue::text(requestId)});
+}
+
 } // namespace
 
 void AccountingStore::ensureWallet(const std::string& userId, const std::string& currency) {
@@ -168,7 +279,7 @@ LedgerEntry AccountingStore::insertLedgerInTx(const std::string& userId, const s
                                 {SqlValue::text(userId)});
   if (!walletRow) throw ApiError(402, "wallet_not_found", "Wallet account not found");
   int64_t balance = rowInt(*walletRow, "balance_micros");
-  int64_t newBalance = balance + amountMicros;
+  int64_t newBalance = saturatingAdd(balance, amountMicros);
   std::string now = nowIso();
   db_.execute("UPDATE wallet_accounts SET balance_micros = ?, updated_at = ? WHERE user_id = ?",
               {SqlValue::integer(newBalance), SqlValue::text(now), SqlValue::text(userId)});
@@ -199,6 +310,10 @@ LedgerEntry AccountingStore::adjust(const std::string& userId, int64_t amountMic
                                     const std::string& metadataJson, bool allowNegative) {
   Transaction txn(db_);
   if (auto existing = findLedgerByKey(idempotencyKey)) {
+    if (existing->userId != userId) {
+      throw ApiError(409, "idempotency_key_conflict",
+                     "Idempotency key is already used by another user");
+    }
     txn.commit();
     return *existing;
   }
@@ -210,7 +325,7 @@ LedgerEntry AccountingStore::adjust(const std::string& userId, int64_t amountMic
   if (wallet->status != "active") {
     throw ApiError(409, "wallet_frozen", "Wallet account is not active");
   }
-  if (!allowNegative && wallet->balanceMicros + amountMicros < 0) {
+  if (!allowNegative && saturatingAdd(wallet->balanceMicros, amountMicros) < 0) {
     throw ApiError(409, "insufficient_balance", "Adjustment would make wallet balance negative");
   }
   LedgerEntry e = insertLedgerInTx(userId, "adjust", amountMicros, idempotencyKey, "",
@@ -258,9 +373,22 @@ std::optional<LedgerEntry> AccountingStore::findLedgerByRequestAndType(const std
 void AccountingStore::settle(const SettlementInput& input,
                              const std::function<void()>& sessionCommit) {
   Transaction txn(db_);
+  settleInTx(input, sessionCommit);
+  txn.commit();
+}
+
+void AccountingStore::settleInTx(const SettlementInput& input,
+                                 const std::function<void()>& sessionCommit) {
+  if (db_.transactionDepth() == 0) {
+    throw std::logic_error("settleInTx requires an active transaction");
+  }
   // Idempotent replay: billing record already exists => settlement done.
+  // Clear any stale recovery row left by an earlier failed attempt so it is
+  // not retried again.
   if (auto existing = findBillingByRequest(input.requestId)) {
-    txn.commit();
+    if (db_.transactionDepth() > 0) {
+      deleteRecoveryInTx(db_, input.requestId);
+    }
     return;
   }
   std::string reserveKey = "reserve:" + input.requestId;
@@ -269,9 +397,10 @@ void AccountingStore::settle(const SettlementInput& input,
     throw std::runtime_error("settlement without reservation for request " + input.requestId);
   }
   const std::string& userId = reserveEntry->userId;
-  int64_t reservedAmount = -reserveEntry->amountMicros;
+  int64_t reservedAmount = nonNegativeNegate(reserveEntry->amountMicros);
   if (reservedAmount < 0) reservedAmount = 0;
   std::string currency = input.currency.empty() ? reserveEntry->currency : input.currency;
+  const int64_t actualMicros = std::max<int64_t>(0, input.actualMicros);
 
   auto wallet = getWallet(userId);
   if (!wallet) throw std::runtime_error("wallet missing during settlement");
@@ -284,7 +413,7 @@ void AccountingStore::settle(const SettlementInput& input,
                      input.requestId, currency, "{}");
   }
   if (!findLedgerByKey("charge:" + input.requestId)) {
-    insertLedgerInTx(userId, "charge", -input.actualMicros, "charge:" + input.requestId,
+    insertLedgerInTx(userId, "charge", -actualMicros, "charge:" + input.requestId,
                      input.requestId, currency, input.billingMetadataJson);
   }
 
@@ -315,7 +444,7 @@ void AccountingStore::settle(const SettlementInput& input,
       "currency, status, adjustment_of, metadata_json, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
       {SqlValue::text(newId()), SqlValue::text(input.requestId), SqlValue::text(userId),
        input.priceVersionId.empty() ? SqlValue::null() : SqlValue::text(input.priceVersionId),
-       SqlValue::integer(input.actualMicros), SqlValue::text(currency), SqlValue::text("settled"),
+       SqlValue::integer(actualMicros), SqlValue::text(currency), SqlValue::text("settled"),
        SqlValue::null(),
        SqlValue::text(input.billingMetadataJson.empty() ? "{}" : input.billingMetadataJson),
        SqlValue::text(now)});
@@ -350,7 +479,70 @@ void AccountingStore::settle(const SettlementInput& input,
       db_.exec("RELEASE SAVEPOINT session_commit;");
     }
   }
+  // Only now that every settlement write succeeded in this transaction does
+  // the recovery payload go away; a failure above (or a rollback of the
+  // caller's transaction) keeps it for the next recovery tick.
+  deleteRecoveryInTx(db_, input.requestId);
+}
+
+void AccountingStore::markSettlementFailure(const SettlementInput& input) {
+  if (input.requestId.empty()) {
+    throw std::invalid_argument("markSettlementFailure requires a request id");
+  }
+  Transaction txn(db_);
+  int64_t changed = db_.execute(
+      "UPDATE request_records SET status = 'failed', error_category = 'settlement_failed', "
+      "error_message = ?, finished_at = ?, "
+      "finish_reason = COALESCE(NULLIF(?, ''), finish_reason), "
+      "client_status_code = COALESCE(?, client_status_code), "
+      "committed = COALESCE(?, committed), "
+      "upstream_protocol = COALESCE(NULLIF(?, ''), upstream_protocol), "
+      "route_policy_id = COALESCE(NULLIF(?, ''), route_policy_id), "
+      "provider_account_id = COALESCE(NULLIF(?, ''), provider_account_id), "
+      "provider_key_id = COALESCE(NULLIF(?, ''), provider_key_id), "
+      "provider_template_id = COALESCE(NULLIF(?, ''), provider_template_id), "
+      "price_version_id = COALESCE(NULLIF(?, ''), price_version_id) WHERE id = ?",
+      {sanitizeForLog(input.errorMessage, 300).empty()
+           ? SqlValue::null()
+           : SqlValue::text(sanitizeForLog(input.errorMessage, 300)),
+       SqlValue::text(nowIso()),
+       SqlValue::text(input.finishReason),
+       input.clientStatusCode > 0 ? SqlValue::integer(input.clientStatusCode) : SqlValue::null(),
+       input.committed ? SqlValue::integer(1) : SqlValue::null(),
+       SqlValue::text(input.upstreamProtocol), SqlValue::text(input.routePolicyId),
+       SqlValue::text(input.providerAccountId), SqlValue::text(input.providerKeyId),
+       SqlValue::text(input.providerTemplateId), SqlValue::text(input.priceVersionId),
+       SqlValue::text(input.requestId)});
+  if (changed == 0) {
+    throw std::runtime_error("markSettlementFailure: request not found " + input.requestId);
+  }
+  // Persist the complete original SettlementInput so recovery can replay the
+  // exact amount, usage counters and metadata instead of settling at zero.
+  // The upsert preserves the original created_at and bumps attempt_count so
+  // repeated failures of the same request stay observable.
+  std::string payload = dumpJson(settlementToJson(input));
+  std::string now = nowIso();
+  db_.execute(
+      "INSERT INTO request_settlement_recovery(request_id, payload_json, created_at, "
+      "updated_at, attempt_count, last_error) VALUES(?,?,?,?,1,?) "
+      "ON CONFLICT(request_id) DO UPDATE SET payload_json = excluded.payload_json, "
+      "updated_at = excluded.updated_at, attempt_count = attempt_count + 1, "
+      "last_error = excluded.last_error",
+      {SqlValue::text(input.requestId), SqlValue::text(payload), SqlValue::text(now),
+       SqlValue::text(now),
+       SqlValue::text(sanitizeForLog(input.errorMessage, 500))});
+  // The reservation and the settle idempotency keys ("release:"/"charge:")
+  // stay intact so a retry finishes the settlement exactly once. No billing
+  // or charge rows are created here.
   txn.commit();
+}
+
+std::optional<SettlementInput> AccountingStore::findSettlementRecovery(const std::string& requestId) {
+  auto row = db_.queryOne(
+      "SELECT payload_json FROM request_settlement_recovery WHERE request_id = ?",
+      {SqlValue::text(requestId)});
+  if (!row) return std::nullopt;
+  return settlementFromJson(rowText(*row, "payload_json"));
 }
 
 std::optional<BillingRecord> AccountingStore::findBillingByRequest(const std::string& requestId) {
@@ -607,37 +799,119 @@ void AccountingStore::deletePriceVersion(const std::string& id) {
 }
 
 int AccountingStore::recoverPendingRequests() {
-  auto rows = db_.query(
-      "SELECT id, user_id FROM request_records WHERE status IN ('reserved','in_progress')");
+  // Total bounded batch per tick so a backlog (failed settlements and legacy
+  // reserved/in_progress rows together) cannot stall the maintenance loop.
+  constexpr int kRecoveryBatchLimit = 100;
+  int processed = 0;
   int recovered = 0;
-  for (const auto& r : rows) {
-    std::string requestId = rowText(r, "id");
-    Transaction txn(db_);
-    if (findBillingByRequest(requestId)) {
-      txn.commit();
-      continue;
+
+  // Terminal settlements that failed after the request finished. They keep
+  // their reservation and stable settle keys; replaying the persisted
+  // SettlementInput finishes the ledger/billing writes exactly once with the
+  // original amount and usage counters. Only rows with a reservation, no
+  // billing record and no committed charge are retried; a bad row (missing or
+  // corrupt payload, missing reservation) is isolated in try/catch and
+  // records a sanitized last_error so it cannot block the rest of the batch.
+  {
+    constexpr int kFailedBatchLimit = 64;
+    auto failedRows = db_.query(
+        "SELECT r.id, r.error_category FROM request_records r "
+        "WHERE r.error_category = 'settlement_failed' "
+        "AND EXISTS (SELECT 1 FROM wallet_ledger l WHERE l.request_id = r.id "
+        "AND l.type = 'reserve') "
+        "AND NOT EXISTS (SELECT 1 FROM wallet_ledger l WHERE l.request_id = r.id "
+        "AND l.type = 'charge') "
+        "AND NOT EXISTS (SELECT 1 FROM billing_records b WHERE b.request_id = r.id) "
+        "ORDER BY r.created_at ASC, r.id ASC LIMIT ?",
+        {SqlValue::integer(kFailedBatchLimit)});
+    for (const auto& r : failedRows) {
+      if (processed >= kRecoveryBatchLimit) break;
+      processed++;
+      std::string requestId = rowText(r, "id");
+      try {
+        Transaction txn(db_);
+        auto payloadRow = db_.queryOne(
+            "SELECT payload_json FROM request_settlement_recovery WHERE request_id = ?",
+            {SqlValue::text(requestId)});
+        if (!payloadRow) {
+          throw std::runtime_error("settlement recovery payload missing");
+        }
+        SettlementInput si = settlementFromJson(rowText(*payloadRow, "payload_json"));
+        if (si.requestId != requestId) {
+          throw std::runtime_error("settlement recovery payload request mismatch");
+        }
+        // settleInTx runs inside this transaction: it is a no-op if the
+        // billing record was already written and deletes the recovery row
+        // only after all settlement writes succeed.
+        settleInTx(si, nullptr);
+        txn.commit();
+        recovered++;
+      } catch (const std::exception& e) {
+        std::string err = sanitizeForLog(e.what(), 500);
+        logWarn("settlement recovery failed request=" + requestId + " error=" + err);
+        // Leave the request and payload for the next tick; record the
+        // sanitized error so repeated failures stay observable.
+        try {
+          if (db_.transactionDepth() > 0) db_.rollback();
+        } catch (...) {
+        }
+        try {
+          db_.execute(
+              "UPDATE request_settlement_recovery SET attempt_count = attempt_count + 1, "
+              "updated_at = ?, last_error = ? WHERE request_id = ?",
+              {SqlValue::text(nowIso()), SqlValue::text(err), SqlValue::text(requestId)});
+        } catch (const std::exception& recordError) {
+          logWarn("settlement recovery error record failed request=" + requestId +
+                  " error=" + sanitizeForLog(recordError.what(), 200));
+        }
+      }
     }
-    auto reserveEntry = findLedgerByKey("reserve:" + requestId);
-    if (reserveEntry && !findLedgerByKey("release:" + requestId) &&
-        !findLedgerByKey("charge:" + requestId)) {
-      int64_t reservedAmount = -reserveEntry->amountMicros;
-      if (reservedAmount < 0) reservedAmount = 0;
-      insertLedgerInTx(reserveEntry->userId, "release", reservedAmount, "release:" + requestId,
-                       requestId, reserveEntry->currency,
-                       "{\"reason\":\"gateway_restarted\"}");
-    }
-    std::string now = nowIso();
-    db_.execute(
-        "UPDATE request_records SET status='failed', error_category='gateway_restarted', "
-        "error_message='gateway restarted before request settled', finished_at=? WHERE id=?",
-        {SqlValue::text(now), SqlValue::text(requestId)});
-    db_.execute(
-        "UPDATE request_attempts SET status='cancelled', finished_at=? WHERE request_id=? AND "
-        "finished_at IS NULL",
-        {SqlValue::text(now), SqlValue::text(requestId)});
-    txn.commit();
-    recovered++;
   }
+
+  // Legacy gateway-restart recovery for rows left reserved/in_progress by an
+  // unclean shutdown. Shares the same bounded batch and per-row isolation.
+  if (processed < kRecoveryBatchLimit) {
+    auto rows = db_.query(
+        "SELECT id FROM request_records WHERE status IN ('reserved','in_progress') "
+        "ORDER BY created_at ASC, id ASC LIMIT ?",
+        {SqlValue::integer(kRecoveryBatchLimit - processed)});
+    for (const auto& r : rows) {
+      if (processed >= kRecoveryBatchLimit) break;
+      processed++;
+      std::string requestId = rowText(r, "id");
+      try {
+        Transaction txn(db_);
+        if (findBillingByRequest(requestId)) {
+          txn.commit();
+          continue;
+        }
+        auto reserveEntry = findLedgerByKey("reserve:" + requestId);
+        if (reserveEntry && !findLedgerByKey("release:" + requestId) &&
+            !findLedgerByKey("charge:" + requestId)) {
+          int64_t reservedAmount = nonNegativeNegate(reserveEntry->amountMicros);
+          if (reservedAmount < 0) reservedAmount = 0;
+          insertLedgerInTx(reserveEntry->userId, "release", reservedAmount,
+                           "release:" + requestId, requestId, reserveEntry->currency,
+                           "{\"reason\":\"gateway_restarted\"}");
+        }
+        std::string now = nowIso();
+        db_.execute(
+            "UPDATE request_records SET status='failed', error_category='gateway_restarted', "
+            "error_message='gateway restarted before request settled', finished_at=? WHERE id=?",
+            {SqlValue::text(now), SqlValue::text(requestId)});
+        db_.execute(
+            "UPDATE request_attempts SET status='cancelled', finished_at=? WHERE request_id=? "
+            "AND finished_at IS NULL",
+            {SqlValue::text(now), SqlValue::text(requestId)});
+        txn.commit();
+        recovered++;
+      } catch (const std::exception& e) {
+        logWarn("pending request recovery failed request=" + requestId +
+                " error=" + sanitizeForLog(e.what(), 500));
+      }
+    }
+  }
+
   return recovered;
 }
 

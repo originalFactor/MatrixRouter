@@ -76,6 +76,7 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | POST | `/api/provider-accounts` | 创建 `{name, template_ids?, base_urls, models?, model_mapping?, task_config?, config?, weight?, status?}` |
 | GET/PATCH/DELETE | `/api/provider-accounts/{id}` | 查看（含 `keys`、`templates`、`template`）/更新/删除 |
 | POST | `/api/provider-accounts/{id}/tasks` | 入队插件任务，Body `{type:"checkin"|"balance", plugin_id?, idempotency_key?}`；无可用插件返回 404 `plugin_task_unavailable` |
+| GET | `/api/dashboard/overview?include_provider_keys=1` | 管理员专用的供应商密钥监控字段。省略参数时不返回 `provider_keys`。 |
 
 - `template_ids` 按顺序合并。`base_urls` 为有序 HTTP(S) 回退地址，至少一项。
 - `models` 是上游模型 ID 字符串数组。填写后覆盖全池，清空后恢复各密钥的列表。
@@ -134,7 +135,16 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 
 **目录同步**：`POST /api/price-versions/sync-catalog`，Body 可为 `{}` 或 `{"url": "..."}`（缺省取 `accounting.catalog_url`，默认 `https://pi.dev/api/models`）。流程：拉取目录 JSON（provider → `{model_id: {cost:{input,output,cacheRead,cacheWrite}}}`，单位为 USD/百万 token）→ 归一化模型 ID（去掉 bedrock 的 `*.`、区域/厂商前缀如 `us.anthropic.`，去掉 openrouter 的 `*/`、`vendor/`、`~` 前缀）→ 按归一化后的模型名去重（重复价格以排序后首个 provider 为准，其余计入 `duplicates`）→ 按 `model_pattern` 精确匹配 upsert 价格版本（已存在且费率变化则原地更新并递增 `config_version`）。返回 `{ok, source, total_models, created, updated, unchanged, skipped, changes[]}`；抓取/解析失败返回 502 `catalog_fetch_failed`/`catalog_invalid`。该接口在 worker 线程执行阻塞 HTTP，结束后经 Drogon loop 回复。
 
-## 7. 请求、审计与统计
+## 7. 仪表盘概览
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/dashboard/overview` | 返回当前范围的汇总与分桶统计。管理员默认只返回统计字段。 |
+| GET | `/api/dashboard/overview?include_provider_keys=1` | 管理员额外返回规范化的 `provider_keys` 监控字段。省略参数时不返回供应商密钥明细。 |
+
+`provider_keys` 中每项使用 `requests`、`succeeded`、`failed`、`buckets` 等规范字段。前端供应商监控页显式请求 `include_provider_keys=1`。
+
+## 8. 请求、审计与统计
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -149,7 +159,7 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 `stats/summary` 字段：`requests_total`、`requests_succeeded`、`requests_failed`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`user_revenue_micros`、`error_count`。已移除 `provider_cost_micros`。
 `stats/timeseries` 按 15 分钟（96 桶）聚合上列指标，时间戳 UTC；前端每 30 秒轮询。
 
-## 8. 会话与插件任务运维
+## 9. 会话与插件任务运维
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -160,9 +170,10 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | GET | `/api/capability-markers` | 已学习不可用能力标记列表：`{markers:[{id, provider_account_id, provider_name, key_prefix, model, protocol, feature, marked_at, expires_at, probe_until, last_error, expired}]}`；`key_prefix` 已脱敏，不返回密钥或请求正文 |
 | DELETE | `/api/capability-markers/{id}` | 手动清除一条学习标记（写审计 `capability_marker_cleared`，返回 `{deleted:true}`；不存在返回 404） |
 | GET | `/api/plugin-tasks?status=&plugin_id=&limit=` | 插件任务列表 |
+| GET | `/api/plugin-tasks/{id}` | 查询单个插件任务，返回 `id`、`status`、`result`、`last_error` 和终态时间 |
 | POST | `/api/plugin-tasks/{id}/cancel` | 取消 pending/running 任务 |
 
-## 9. 插件
+## 10. 插件
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -177,14 +188,14 @@ API key 格式 `mr_<12 hex>_<40 hex>`，服务端仅存 SHA-256 与展示前缀�
 | POST | `/api/plugins/{id}/config` | 校验 `config_schema` 并保存插件配置 `{config:{...}}` |
 | GET | `/api/plugin-frontends` | 插件前端导航清单 `[{plugin_id, navLabel, navKey, icon, entry_path}]` |
 
-返回每个 allowlist 条目的加载结果（`loaded`、`error`、请求/授权能力位、hook 调用/错误/慢调用计数、熔断状态等）。安装插件支持 `enable/disable`。停用会保持安装记录但不加载，启用会重新加载。卸载已安装插件会删除安装文件和记录。原生插件不能热重载，QuickJS 插件可 `reload`。详见 `docs/features/plugins.md` 与 `docs/features/plugins-quickjs.md`。
+返回每个 allowlist 条目的加载结果（`loaded`、`error`、请求/授权能力位、hook 调用/错误/慢调用计数、熔断状态等）。安装插件支持 `enable/disable`。停用会保持安装记录但不加载，启用会重新加载。卸载已安装插件会删除安装文件和记录。原生插件支持 `unload`，但不能热重载。QuickJS 插件支持 `reload` 和 `unload`。详见 `docs/features/plugins.md` 与 `docs/features/plugins-quickjs.md`。
 
-## 10. 健康检查
+## 11. 健康检查
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/health` | 存活探测，返回服务状态与版本信息 |
 
-## 11. 前端路由
+## 12. 前端路由
 
-Spa 路径：`/login`、`/invite`、`/account`、`/users`、`/providers`、`/routing`、`/pricing`、`/requests`、`/sessions`、`/plugins`、`/audit`、`/playground`。这些路径需与 `backend/src/control/static_routes.cpp` 的 `spaPaths` 保持同步。
+Spa 路径：`/login`、`/invite`、`/account`、`/users`、`/providers`、`/provider-monitor`、`/routing`、`/pricing`、`/requests`、`/sessions`、`/plugins`、`/audit`、`/playground`。插件页面使用 `/plugin/{plugin_id}`。这些路径需与 `backend/src/control/static_routes.cpp` 的 `spaPaths` 保持同步。

@@ -39,6 +39,16 @@ int64_t microsForTokens(int64_t tokens, int64_t ratePerMillionMicros) {
 
 namespace {
 
+int64_t saturatingAdd(int64_t left, int64_t right) {
+  if (right > 0 && left > std::numeric_limits<int64_t>::max() - right) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (right < 0 && left < std::numeric_limits<int64_t>::min() - right) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return left + right;
+}
+
 CostBreakdown computeCost(const UsageTokens& usage, int64_t inputRate, int64_t outputRate,
                           int64_t cacheReadRate, int64_t cacheWriteRate) {
   CostBreakdown b;
@@ -52,7 +62,9 @@ CostBreakdown computeCost(const UsageTokens& usage, int64_t inputRate, int64_t o
   b.outputMicros = microsForTokens(usage.completionTokens, outputRate);
   b.cacheReadMicros = microsForTokens(cacheRead, cacheReadRate);
   b.cacheWriteMicros = microsForTokens(cacheWrite, cacheWriteRate);
-  b.totalMicros = b.inputMicros + b.outputMicros + b.cacheReadMicros + b.cacheWriteMicros;
+  b.totalMicros = saturatingAdd(
+      saturatingAdd(saturatingAdd(b.inputMicros, b.outputMicros), b.cacheReadMicros),
+      b.cacheWriteMicros);
   return b;
 }
 
@@ -74,7 +86,7 @@ int64_t estimateReserveMicros(const PriceVersion& price, int64_t promptTokensEst
   est.promptTokens = std::max<int64_t>(0, promptTokensEstimate);
   est.completionTokens = std::max<int64_t>(0, maxOutputTokensEstimate);
   CostBreakdown b = computeUserCost(est, price);
-  int64_t total = b.totalMicros + std::max<int64_t>(0, floorMicros);
+  int64_t total = saturatingAdd(b.totalMicros, std::max<int64_t>(0, floorMicros));
   return total < 0 ? INT64_MAX : total;
 }
 

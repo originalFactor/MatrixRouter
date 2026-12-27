@@ -302,14 +302,12 @@ export interface DashboardProviderKey {
   prefix?: string | null;
   account_id?: string | null;
   account_name?: string | null;
-  account?: string | null;
   status?: string | null;
   health?: string | null;
   success?: number;
   succeeded?: number;
   failed?: number;
   requests?: number;
-  total_requests?: number;
   balance_micros?: number | null;
   balance_currency?: string | null;
   last_balance_at?: string | null;
@@ -320,12 +318,6 @@ export interface DashboardProviderKey {
   last_error?: string | null;
   error?: string | null;
   buckets?: StatsBucket[];
-  history?: StatsBucket[];
-  totals?: {
-    requests?: number;
-    succeeded?: number;
-    failed?: number;
-  } | null;
   tasks?: {
     checkin?: { status?: string | null; result?: unknown } | null;
     balance?: { status?: string | null; result?: unknown } | null;

@@ -78,10 +78,46 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
             -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=address,undefined"
+            -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DMR_EMBED_FRONTEND=OFF
+      - name: Build ABI header check (ASan + UBSan)
+        run: cmake --build build --target abi_header_test --parallel 2
       - name: Build backend tests (ASan + UBSan)
         run: cmake --build build --target backend_tests --parallel 2
       - name: Run backend tests (ASan + UBSan)
+        run: ctest --test-dir build --output-on-failure
+
+  windows-msvc:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      VCPKG_DISABLE_METRICS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install frontend dependencies and build
+        shell: pwsh
+        run: |
+          npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix frontend run build
+      - name: Setup vcpkg
+        shell: pwsh
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git "$env:GITHUB_WORKSPACE\vcpkg"
+          & "$env:GITHUB_WORKSPACE\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+          & "$env:GITHUB_WORKSPACE\vcpkg\vcpkg.exe" install --triplet x64-windows "--x-install-root=$env:GITHUB_WORKSPACE\vcpkg_installed"
+      - name: Configure and build MSVC x64
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_PREFIX_PATH="$env:GITHUB_WORKSPACE\vcpkg_installed\x64-windows" `
+            -DMR_CCACHE=OFF `
+            -DMR_EMBED_FRONTEND=ON
+          cmake --build build --parallel 2
+      - name: Run CTest
+        shell: pwsh
         run: ctest --test-dir build --output-on-failure
 
   tsan:
@@ -125,7 +161,10 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
             -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=thread" \
-            -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=thread"
+            -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=thread" \
+            -DMR_EMBED_FRONTEND=OFF
+      - name: Build ABI header check (TSan)
+        run: cmake --build build --target abi_header_test --parallel 2
       - name: Build backend tests (TSan)
         run: cmake --build build --target backend_tests --parallel 2
       - name: Run backend tests (TSan)

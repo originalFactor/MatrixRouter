@@ -126,6 +126,19 @@ class AccountingStore {
   void settle(const SettlementInput& input,
               const std::function<void()>& sessionCommit = nullptr);
 
+  // Records that a terminal settlement failed after its reservation was
+  // created. Persists the full original settlement input in
+  // request_settlement_recovery together with the settlement_failed request
+  // state in one transaction, keeps the reservation and the stable settle
+  // idempotency keys untouched, and creates no billing or charge rows.
+  // recoverPendingRequests replays the stored payload. Throws when the
+  // payload cannot be persisted or the request row is missing.
+  void markSettlementFailure(const SettlementInput& input);
+
+  // Stored settlement input for a failed settlement, if a recovery row
+  // exists. Test and maintenance helper.
+  std::optional<SettlementInput> findSettlementRecovery(const std::string& requestId);
+
   std::optional<LedgerEntry> findLedgerByKey(const std::string& idempotencyKey);
   std::optional<LedgerEntry> findLedgerByRequestAndType(const std::string& requestId,
                                                         const std::string& type);
@@ -156,6 +169,12 @@ class AccountingStore {
   // resulting version; `created`/`changed` report which path was taken.
   PriceVersion upsertCatalogPrice(const CatalogModel& model, bool& created, bool& changed);
 
+  // Settles previously failed settlements and releases reservations left by
+  // an unclean shutdown. The total rows processed per invocation is bounded
+  // (legacy pending rows plus failed settlements share one batch). Each row
+  // is isolated in try/catch so one bad row is logged and retried on a later
+  // tick without blocking the remaining rows. Returns the number of requests
+  // resolved.
   int recoverPendingRequests();
 
   std::vector<StatsBucket> queryTimeseries(int64_t fromMs, int64_t toMs, int bucketMinutes);
@@ -166,6 +185,9 @@ class AccountingStore {
                                int64_t amountMicros, const std::string& idempotencyKey,
                                const std::string& requestId, const std::string& currency,
                                const std::string& metadataJson);
+  // Runs inside the caller's transaction; replays the settlement idempotently.
+  void settleInTx(const SettlementInput& input,
+                  const std::function<void()>& sessionCommit);
   SqliteDb& db_;
 };
 

@@ -93,6 +93,7 @@ export const NAV_ITEMS: NavItem[] = [
   { name: "admin-dashboard", labelKey: "nav.adminDashboard", icon: "LayoutDashboard", admin: true, group: "admin" },
   { name: "users", labelKey: "nav.users", icon: "Users", admin: true, group: "admin" },
   { name: "providers", labelKey: "nav.providers", icon: "Server", admin: true, group: "admin" },
+  { name: "provider-monitor", labelKey: "nav.providerMonitor", icon: "Activity", admin: true, group: "admin" },
   { name: "templates", labelKey: "nav.templates", icon: "Layers", admin: true, group: "admin" },
   { name: "routing", labelKey: "nav.routing", icon: "Route", admin: true, group: "admin" },
   { name: "pricing", labelKey: "nav.pricing", icon: "Tags", admin: true, group: "admin" },

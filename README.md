@@ -82,7 +82,7 @@ MatrixRouter 是一个单节点、单实例 AI API 网关（优先支持 Windows
 - **原生插件** — 进程内 C ABI v1 插件，支持可选 SHA-256 校验与同步钩子。
 - **插件间 API** — QuickJS 与原生插件可在双方授予 `plugin_api` 后互相开放 JSON API。QuickJS 调用 `plugin.call(pluginId, method, args)`，原生插件使用 `gw_host_api_v2::plugin_call`，详见 [`docs/features/plugins.md`](docs/features/plugins.md)。
 - **SMTP 与邮箱注册** — 基于 curl-impersonate 的异步 SMTP 发件队列、管理员测试邮件与邮箱验证码注册（默认关闭，支持域名白名单、过期与限流）。
-- **内嵌管理后台** — 在根路径（`/dashboard`）提供的 Vue 3 SPA，包含 24 小时统计图表。桌面端的全局错误提示悬浮在窗口右下角。系统设置、供应商任务和分层配置、模板及路由列表使用手风琴卡片。同组一次可展开一张，再次点击标题可收起。切换卡片会保留当前表单的输入，提交时会展开校验失败的配置项。
+- **内嵌管理后台** — 在根路径（`/dashboard`）提供的 Vue 3 SPA，包含 24 小时统计图表和供应商监控页（按供应商、密钥与 15 分钟分桶查看请求、成功率、延迟和最近错误）。桌面端的全局错误提示悬浮在窗口右下角。系统设置、供应商任务和分层配置、模板及路由列表使用手风琴卡片。同组一次可展开一张，再次点击标题可收起。切换卡片会保留当前表单的输入，提交时会展开校验失败的配置项。
 
 <p align="right">(<a href="#readme-top">返回顶部</a>)</p>
 
@@ -141,7 +141,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish -Version 0.1.0
 powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 ```
 
-`dev` 在存在 `config.json` 时使用它（否则使用 `config.example.json`），并通过 `-AdminPassword` 或 `MATRIXROUTER_ADMIN_PASSWORD` 初始化管理员账号（都未提供时回退到本地开发密码并打印）。开发后端构建产物位于独立的 `.dev/build/`，不会覆盖常规 `build/`。开发构建使用 MSVC `cl.exe`、`sccache` 和 MSVC 增量链接，关闭前端嵌入，因此 Vite 文件变化不会触发前端资源生成或后端全量重编译。运行期间不会自动监控源码，管理员在 Vite dev mode 的管理仪表盘右上角点击“重建并重启”后才会重建并重启后端。添加 `-SkipFrontend` 可跳过 Vite。`publish` 默认运行 CTest 与 e2e；添加 `-SkipTests` 可跳过。
+`dev` 在存在 `config.json` 时使用它（否则使用 `config.example.json`），并通过 `-AdminPassword` 或 `MATRIXROUTER_ADMIN_PASSWORD` 初始化管理员账号（都未提供时回退到本地开发密码并打印）。开发后端构建产物位于独立的 `.dev/build/`，不会覆盖常规 `build/`。开发构建使用 MSVC `cl.exe`，检测到 `sccache` 时启用缓存，并使用 MSVC 增量链接。构建关闭前端嵌入，因此 Vite 文件变化不会触发前端资源生成或后端全量重编译。运行期间不会自动监控源码，管理员在 Vite dev mode 的管理仪表盘右上角点击“重建并重启”后才会重建并重启后端。添加 `-SkipFrontend` 可跳过 Vite。`publish` 默认运行 CTest、e2e 和解压后的发布包 smoke 检查。添加 `-SkipTests` 可跳过这些检查。
 
 `config.example.json` 只保留启动所需设置。网关运行参数在首次启动后保存到 SQLite，由管理员在 **系统设置 → 运行参数** 动态修改，详情见 [`docs/deployment.md`](docs/deployment.md)。
 

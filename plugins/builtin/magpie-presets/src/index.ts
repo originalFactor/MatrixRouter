@@ -1,12 +1,55 @@
 import { createClient, type Transport } from "wafer-ts";
 import { fetch as backendFetch, log, plugin, registerTaskForm } from "matrixrouter";
 
+// QuickJS does not provide the browser URL global used by wafer-ts. Keep the
+// native implementation when available and supply only the fields wafer-ts
+// reads when the plugin runtime has no URL implementation.
+class RuntimeUrl {
+  href: string;
+  protocol: string;
+  host: string;
+  hostname: string;
+  pathname: string;
+
+  constructor(input: string | RuntimeUrl, base?: string | RuntimeUrl) {
+    const raw = String(input instanceof RuntimeUrl ? input.href : input);
+    let value = raw;
+    if (!/^[a-z][a-z\d+.-]*:\/\//i.test(value)) {
+      if (base === undefined) throw new TypeError(`Invalid URL: ${raw}`);
+      const parent = new RuntimeUrl(base);
+      if (value.startsWith("/")) {
+        value = `${parent.protocol}//${parent.host}${value}`;
+      } else {
+        const directory = parent.pathname.slice(0, parent.pathname.lastIndexOf("/") + 1);
+        value = `${parent.protocol}//${parent.host}${directory}${value}`;
+      }
+    }
+    const match = /^([a-z][a-z\d+.-]*):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(value);
+    if (!match || !match[2]) throw new TypeError(`Invalid URL: ${raw}`);
+    this.protocol = `${match[1].toLowerCase()}:`;
+    this.host = match[2];
+    this.hostname = this.host.startsWith("[")
+      ? this.host.slice(1, this.host.indexOf("]"))
+      : this.host.split(":")[0];
+    this.pathname = match[3] || "/";
+    this.href = `${this.protocol}//${this.host}${this.pathname}${match[4] || ""}${match[5] || ""}`;
+  }
+
+  toString() {
+    return this.href;
+  }
+}
+
+const runtimeGlobal = globalThis as unknown as Record<string, unknown>;
+if (typeof runtimeGlobal.URL !== "function") runtimeGlobal.URL = RuntimeUrl;
+
 registerTaskForm("checkin", [
   {
     name: "preset",
     label: "签到 preset",
     type: "enum",
     required: true,
+    secret: false,
     options: [
       { value: "newapi", label: "NewAPI" },
       { value: "agentrouter-account", label: "AgentRouter" },
@@ -26,7 +69,7 @@ registerTaskForm("checkin", [
     ],
   },
   { name: "token", label: "本 API key 的签到凭据" },
-  { name: "telegram_account", label: "Telegram 账号" },
+  { name: "telegram_account", label: "Telegram 账号", secret: false },
 ]);
 
 registerTaskForm("balance", [
@@ -35,6 +78,7 @@ registerTaskForm("balance", [
     label: "余额 preset",
     type: "enum",
     required: true,
+    secret: false,
     options: [
       { value: "openai", label: "OpenAI billing" },
       { value: "sub2api", label: "Sub2API" },
@@ -44,7 +88,7 @@ registerTaskForm("balance", [
     ],
   },
   { name: "token", label: "本 API key 的余额凭据" },
-  { name: "user_id", label: "NewAPI 用户 ID" },
+  { name: "user_id", label: "NewAPI 用户 ID", secret: false },
 ]);
 
 type JsonObject = Record<string, unknown>;
@@ -290,7 +334,7 @@ async function balance(task: Task) {
   if (!base) return failure("余额查询 Base URL 无效");
   if (preset === "openai") return readOpenAiBalance(task, base);
   if (preset === "sub2api") {
-    const result = await request(task, join(base, "usage"));
+    const result = await request(task, join(base, "v1/usage"));
     const value = number(result.payload.remaining);
     if (!result.response.ok || value === null || (object(result.payload).subscription && value < 0))
       return failure("Sub2API usage 接口查询失败", result.response.status, true);

@@ -11,12 +11,25 @@ def main() -> int:
         return 2
     src_dir = pathlib.Path(sys.argv[1])
     out_path = pathlib.Path(sys.argv[2])
+    if not src_dir.is_dir():
+        raise SystemExit(f"migration directory does not exist: {src_dir}")
     files = []
-    for p in sorted(src_dir.glob("*.sql")):
-        m = re.match(r"^(\d+)_(.+)\.sql$", p.name)
-        if not m:
+    versions = set()
+    for p in sorted(src_dir.iterdir()):
+        if not p.is_file():
             continue
-        files.append((int(m.group(1)), m.group(2), p))
+        if p.suffix != ".sql":
+            raise SystemExit(f"migration directory contains non-SQL file: {p.name}")
+        m = re.fullmatch(r"(\d{4})_([A-Za-z0-9][A-Za-z0-9_-]*)\.sql", p.name)
+        if not m:
+            raise SystemExit(f"malformed migration filename: {p.name}")
+        version = int(m.group(1))
+        if version in versions:
+            raise SystemExit(f"duplicate migration version: {version:04d}")
+        versions.add(version)
+        files.append((version, m.group(2), p))
+    if not files:
+        raise SystemExit(f"no migrations found in {src_dir}")
     files.sort(key=lambda x: x[0])
 
     lines = []
@@ -28,6 +41,8 @@ def main() -> int:
     lines.append("  static const std::vector<Migration> migrations = {")
     for version, name, path in files:
         sql = path.read_text(encoding="utf-8")
+        if not sql.strip():
+            raise SystemExit(f"migration {path} is empty")
         if ")MRMIG\"" in sql:
             raise SystemExit(f"migration {path} contains raw string terminator")
         lines.append("    {")

@@ -57,6 +57,35 @@ gw_string stdToGw(const std::string& s) {
   return g;
 }
 
+bool validGwHookResult(const gw_hook_result* result) {
+  return result && (result->abi_version >> 16) == GW_ABI_MAJOR &&
+         GW_STRUCT_HAS_FIELD(result, gw_hook_result, decision);
+}
+
+std::string gwHookErrorCode(const gw_hook_result& result) {
+  return GW_STRUCT_HAS_FIELD(&result, gw_hook_result, error_code)
+             ? gwToStd(result.error_code)
+             : std::string();
+}
+
+std::string gwHookErrorMessage(const gw_hook_result& result) {
+  return GW_STRUCT_HAS_FIELD(&result, gw_hook_result, error_message)
+             ? gwToStd(result.error_message)
+             : std::string();
+}
+
+std::string gwPhaseErrorCode(const gw_phase_result& result) {
+  return GW_STRUCT_HAS_FIELD(&result, gw_phase_result, error_code)
+             ? gwToStd(result.error_code)
+             : std::string();
+}
+
+std::string gwPhaseErrorMessage(const gw_phase_result& result) {
+  return GW_STRUCT_HAS_FIELD(&result, gw_phase_result, error_message)
+             ? gwToStd(result.error_message)
+             : std::string();
+}
+
 int64_t monotonicMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -404,7 +433,7 @@ int32_t nativeHostExtensionGet(void* ctx, const char* extensionId, uint32_t revi
   auto* p = nativeFromCtx(ctx);
   if (!p || !extensionId || !outView) return GW_ERR_INVALID_ARGUMENT;
   if ((outView->abi_version >> 16) != GW_ABI_MAJOR ||
-      outView->struct_size < sizeof(gw_extension_view)) {
+      !GW_STRUCT_HAS_FIELD(outView, gw_extension_view, data)) {
     return GW_ERR_INVALID_ARGUMENT;
   }
   std::string id = extensionId;
@@ -501,18 +530,28 @@ int nativeV2RegisterExtension(void* ctx, const char* extensionId, uint32_t revis
   if (id == GW_EXT_PLUGIN_API_ID) {
     auto* api = static_cast<const gw_plugin_api*>(ops);
     if ((api->abi_version >> 16) != GW_ABI_MAJOR ||
-        api->struct_size < sizeof(gw_plugin_api) || !api->invoke) {
+        !GW_STRUCT_HAS_FIELD(api, gw_plugin_api, invoke) || !api->invoke) {
       return GW_ERR_INVALID_ARGUMENT;
     }
     p->pluginApi = api;
     return GW_OK;
   }
   if (id == GW_EXT_HOOKS_V2_ID) {
-    p->hooksV2 = static_cast<const gw_hooks_v2*>(ops);
+    auto* hooks = static_cast<const gw_hooks_v2*>(ops);
+    if ((hooks->abi_version >> 16) != GW_ABI_MAJOR ||
+        !GW_STRUCT_HAS_FIELD(hooks, gw_hooks_v2, invoke_phase) || !hooks->invoke_phase) {
+      return GW_ERR_INVALID_ARGUMENT;
+    }
+    p->hooksV2 = hooks;
     return GW_OK;
   }
   if (id == GW_EXT_PROVIDER_HOOKS_ID) {
-    p->providerHooks = static_cast<const gw_provider_hooks*>(ops);
+    auto* hooks = static_cast<const gw_provider_hooks*>(ops);
+    if ((hooks->abi_version >> 16) != GW_ABI_MAJOR ||
+        !GW_STRUCT_HAS_FIELD(hooks, gw_provider_hooks, build_request)) {
+      return GW_ERR_INVALID_ARGUMENT;
+    }
+    p->providerHooks = hooks;
     return GW_OK;
   }
   return GW_ERR_INVALID_ARGUMENT;
@@ -544,13 +583,6 @@ int nativeV2RequestContext(void* ctx, char* outBuf, size_t* inoutLen) {
   if (r == "ok") return GW_OK;
   if (r == "too_small") return GW_ERR_TOO_SMALL;
   return GW_ERR_INVALID_ARGUMENT;
-}
-
-int32_t nativeV2KvGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen) {
-  (void)outBuf;
-  auto* p = nativeFromCtx(ctx);
-  if (!p || !key || !inoutLen) return GW_ERR_INVALID_ARGUMENT;
-  return GW_ERR_NOT_FOUND;
 }
 
 // True when a textual IP (as produced by the resolver) is in a private,
@@ -646,16 +678,21 @@ struct NativeExtensionProvider : public ExtensionProvider {
     if (!rt || !rt->loaded) return false;
     switch (phase) {
       case ExtensionPhase::IngressRequest:
-        return rt->hooks && rt->hooks->on_request != nullptr;
+        return GW_STRUCT_HAS_FIELD(rt->hooks, gw_plugin_hooks, on_request) &&
+               rt->hooks->on_request != nullptr;
       case ExtensionPhase::ProviderSelected:
-        return rt->hooks && rt->hooks->on_upstream_select != nullptr;
+        return GW_STRUCT_HAS_FIELD(rt->hooks, gw_plugin_hooks, on_upstream_select) &&
+               rt->hooks->on_upstream_select != nullptr;
       case ExtensionPhase::ResponseChunk:
-        return rt->hooks && rt->hooks->on_response_chunk != nullptr;
+        return GW_STRUCT_HAS_FIELD(rt->hooks, gw_plugin_hooks, on_response_chunk) &&
+               rt->hooks->on_response_chunk != nullptr;
       case ExtensionPhase::Log:
-        return rt->hooks && rt->hooks->on_log != nullptr;
+        return GW_STRUCT_HAS_FIELD(rt->hooks, gw_plugin_hooks, on_log) &&
+               rt->hooks->on_log != nullptr;
       case ExtensionPhase::UpstreamRequest:
       case ExtensionPhase::ResponseComplete:
-        return rt->hooksV2 && rt->hooksV2->invoke_phase != nullptr;
+        return GW_STRUCT_HAS_FIELD(rt->hooksV2, gw_hooks_v2, invoke_phase) &&
+               rt->hooksV2->invoke_phase != nullptr;
     }
     return false;
   }
@@ -854,7 +891,8 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
 
   switch (phase) {
     case ExtensionPhase::IngressRequest: {
-      if (!p.hooks || !p.hooks->on_request) {
+      if (!GW_STRUCT_HAS_FIELD(p.hooks, gw_plugin_hooks, on_request) ||
+          !p.hooks->on_request) {
         t_nativeInvocation = prevInv;
         out.hookFound = false;
         return out;
@@ -879,21 +917,25 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       int32_t rc = p.hooks->on_request(p.instance, &info, &res);
       if (monotonicMs() - startedAt > 50) p.slowCalls.fetch_add(1);
       if (rc != 0) return fail("plugin_error", "plugin " + p.pluginId + " on_request failed");
+      if (!validGwHookResult(&res)) return fail("plugin_error", "invalid on_request result ABI");
       if (res.decision == GW_DECISION_ABORT) {
         out.decision.abort = true;
-        out.decision.errorCode = gwToStd(res.error_code);
+        out.decision.errorCode = gwHookErrorCode(res);
         if (out.decision.errorCode.empty()) out.decision.errorCode = "request_rejected";
-        out.decision.errorMessage = sanitizeForLog(gwToStd(res.error_message), 300);
+        out.decision.errorMessage = sanitizeForLog(gwHookErrorMessage(res), 300);
         if (out.decision.errorMessage.empty())
           out.decision.errorMessage = "Request rejected by plugin";
       }
-      if (res.header_ops && res.header_op_count > 0) {
+      if (GW_STRUCT_HAS_FIELD(&res, gw_hook_result, header_ops) &&
+          GW_STRUCT_HAS_FIELD(&res, gw_hook_result, header_op_count) && res.header_ops &&
+          res.header_op_count > 0) {
         if (res.header_op_count > 32) {
           return fail("plugin_error", "too many plugin header operations");
         }
         for (uint32_t i = 0; i < res.header_op_count; ++i) {
           const gw_header_op& op = res.header_ops[i];
-          if ((op.abi_version >> 16) != GW_ABI_MAJOR || op.struct_size < sizeof(gw_header_op)) {
+          if ((op.abi_version >> 16) != GW_ABI_MAJOR ||
+              !GW_STRUCT_HAS_FIELD(&op, gw_header_op, value)) {
             return fail("plugin_error", "invalid plugin header op ABI");
           }
           std::string name = trim(gwToStd(op.name));
@@ -923,7 +965,8 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       return out;
     }
     case ExtensionPhase::ProviderSelected: {
-      if (!p.hooks || !p.hooks->on_upstream_select) {
+      if (!GW_STRUCT_HAS_FIELD(p.hooks, gw_plugin_hooks, on_upstream_select) ||
+          !p.hooks->on_upstream_select) {
         t_nativeInvocation = prevInv;
         out.hookFound = false;
         return out;
@@ -963,11 +1006,14 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       if (rc != 0) {
         return fail("plugin_error", "plugin " + p.pluginId + " on_upstream_select failed");
       }
+      if (!validGwHookResult(&res)) {
+        return fail("plugin_error", "invalid on_upstream_select result ABI");
+      }
       if (res.decision == GW_DECISION_ABORT) {
         out.decision.abort = true;
-        out.decision.errorCode = gwToStd(res.error_code);
+        out.decision.errorCode = gwHookErrorCode(res);
         if (out.decision.errorCode.empty()) out.decision.errorCode = "upstream_selection_aborted";
-        out.decision.errorMessage = sanitizeForLog(gwToStd(res.error_message), 300);
+        out.decision.errorMessage = sanitizeForLog(gwHookErrorMessage(res), 300);
         if (out.decision.errorMessage.empty())
           out.decision.errorMessage = "Upstream selection rejected by plugin";
       }
@@ -982,7 +1028,8 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       return out;
     }
     case ExtensionPhase::ResponseChunk: {
-      if (!p.hooks || !p.hooks->on_response_chunk) {
+      if (!GW_STRUCT_HAS_FIELD(p.hooks, gw_plugin_hooks, on_response_chunk) ||
+          !p.hooks->on_response_chunk) {
         t_nativeInvocation = prevInv;
         out.hookFound = false;
         return out;
@@ -1009,11 +1056,14 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       if (rc != 0) {
         return fail("plugin_error", "plugin " + p.pluginId + " on_response_chunk failed");
       }
+      if (!validGwHookResult(&res)) {
+        return fail("plugin_error", "invalid on_response_chunk result ABI");
+      }
       if (res.decision == GW_DECISION_ABORT) {
         out.decision.abort = true;
-        out.decision.errorCode = gwToStd(res.error_code);
+        out.decision.errorCode = gwHookErrorCode(res);
         if (out.decision.errorCode.empty()) out.decision.errorCode = "response_aborted";
-        out.decision.errorMessage = sanitizeForLog(gwToStd(res.error_message), 300);
+        out.decision.errorMessage = sanitizeForLog(gwHookErrorMessage(res), 300);
         if (out.decision.errorMessage.empty())
           out.decision.errorMessage = "Response aborted by plugin";
       }
@@ -1021,7 +1071,7 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       return out;
     }
     case ExtensionPhase::Log: {
-      if (!p.hooks || !p.hooks->on_log) {
+      if (!GW_STRUCT_HAS_FIELD(p.hooks, gw_plugin_hooks, on_log) || !p.hooks->on_log) {
         t_nativeInvocation = prevInv;
         out.hookFound = false;
         return out;
@@ -1045,7 +1095,8 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
     }
     case ExtensionPhase::UpstreamRequest:
     case ExtensionPhase::ResponseComplete: {
-      if (!p.hooksV2 || !p.hooksV2->invoke_phase) {
+      if (!GW_STRUCT_HAS_FIELD(p.hooksV2, gw_hooks_v2, invoke_phase) ||
+          !p.hooksV2->invoke_phase) {
         t_nativeInvocation = prevInv;
         out.hookFound = false;
         return out;
@@ -1083,11 +1134,15 @@ ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
       if (rc != 0) {
         return fail("plugin_error", "plugin " + p.pluginId + " invoke_phase failed");
       }
+      if ((pr.abi_version >> 16) != GW_ABI_MAJOR ||
+          !GW_STRUCT_HAS_FIELD(&pr, gw_phase_result, decision)) {
+        return fail("plugin_error", "invalid invoke_phase result ABI");
+      }
       if (pr.decision == GW_DECISION_ABORT) {
         out.decision.abort = true;
-        out.decision.errorCode = gwToStd(pr.error_code);
+        out.decision.errorCode = gwPhaseErrorCode(pr);
         if (out.decision.errorCode.empty()) out.decision.errorCode = "request_rejected";
-        out.decision.errorMessage = sanitizeForLog(gwToStd(pr.error_message), 300);
+        out.decision.errorMessage = sanitizeForLog(gwPhaseErrorMessage(pr), 300);
         if (out.decision.errorMessage.empty())
           out.decision.errorMessage = "Request rejected by plugin";
       }
@@ -1143,7 +1198,9 @@ void NativeExtensionProvider::shutdown() {
   }
   rt->hooks = nullptr;
   rt->hooksV2 = nullptr;
-  if (rt->factory && rt->factory->deinit) rt->factory->deinit();
+  if (GW_STRUCT_HAS_FIELD(rt->factory, gw_factory, deinit) && rt->factory->deinit) {
+    rt->factory->deinit();
+  }
   rt->factory = nullptr;
   if (rt->libHandle) {
 #if defined(_WIN32)
@@ -1478,9 +1535,20 @@ struct PluginManager::Impl {
     size_t size = 64 * 1024;
     std::string buffer(size, '\0');
     int32_t status = GW_ERR_INTERNAL;
+    int64_t startedAt = monotonicMs();
     native->rt->pluginApi->invoke(native->rt->instance, method.c_str(), encoded.c_str(),
                                   buffer.data(), &size, &status);
+    int64_t durationMs = monotonicMs() - startedAt;
+    if (durationMs > 50 && native->rt->logFn) {
+      native->rt->logFn("plugin[" + native->rt->pluginId + "] slow plugin_call " +
+                        std::to_string(durationMs) + "ms");
+    }
     if (status != GW_OK) {
+      native->rt->hookErrors.fetch_add(1);
+      if (native->rt->logFn) {
+        native->rt->logFn("plugin[" + native->rt->pluginId + "] plugin_call failed for " +
+                          sanitizeForLog(method, 128));
+      }
       errorCode = status == GW_ERR_NOT_FOUND ? "api_method_not_found" : "plugin_api_error";
       errorMessage = "native plugin API invocation failed";
       return Json::Value(Json::nullValue);
@@ -1791,14 +1859,15 @@ struct PluginManager::Impl {
       return nullptr;
     }
     if ((factory->abi_version >> 16) != GW_ABI_MAJOR ||
-        factory->struct_size < sizeof(gw_factory) || !factory->get_descriptor ||
-        !factory->create_instance) {
+        !GW_STRUCT_HAS_FIELD(factory, gw_factory, get_descriptor) ||
+        !GW_STRUCT_HAS_FIELD(factory, gw_factory, create_instance) ||
+        !factory->get_descriptor || !factory->create_instance) {
       recordFailure(configId, path, sha, "invalid gw_factory ABI or missing functions");
       return nullptr;
     }
     const gw_plugin_descriptor* desc = factory->get_descriptor();
     if (!desc || (desc->abi_version >> 16) != GW_ABI_MAJOR ||
-        desc->struct_size < sizeof(gw_plugin_descriptor)) {
+        !GW_STRUCT_HAS_FIELD(desc, gw_plugin_descriptor, plugin_id)) {
       recordFailure(configId, path, sha, "invalid plugin descriptor");
       return nullptr;
     }
@@ -1821,7 +1890,9 @@ struct PluginManager::Impl {
         return nullptr;
       }
     }
-    uint32_t requested = desc->requested_capabilities;
+    uint32_t requested = GW_STRUCT_HAS_FIELD(desc, gw_plugin_descriptor, requested_capabilities)
+                             ? desc->requested_capabilities
+                             : 0;
     ExtensionCapabilitySet grantedSet =
         ExtensionCapabilitySet::fromMask(UINT32_MAX, UINT32_MAX);
 
@@ -1834,8 +1905,12 @@ struct PluginManager::Impl {
     NativeRuntime& rt = *provider->rt;
     rt.configId = configId;
     rt.pluginId = pluginId;
-    rt.displayName = gwToStd(desc->display_name);
-    rt.version = gwToStd(desc->plugin_version);
+    rt.displayName = GW_STRUCT_HAS_FIELD(desc, gw_plugin_descriptor, display_name)
+                         ? gwToStd(desc->display_name)
+                         : pluginId;
+    rt.version = GW_STRUCT_HAS_FIELD(desc, gw_plugin_descriptor, plugin_version)
+                     ? gwToStd(desc->plugin_version)
+                     : "0.0.0";
     rt.path = path;
     rt.sha256 = sha;
     rt.factoryId = entry.factory_id;
@@ -1871,7 +1946,6 @@ struct PluginManager::Impl {
     rt.hostApiV2.config_get = nativeHostConfigGet;
     rt.hostApiV2.register_extension = nativeV2RegisterExtension;
     rt.hostApiV2.request_context = nativeV2RequestContext;
-    rt.hostApiV2.kv_perm_get = nativeV2KvGet;
     rt.hostApiV2.plugin_call = nativeHostPluginCall;
     rt.pluginCall = [this, caller = rt.pluginId](const std::string& target,
                                                  const std::string& method,
@@ -1884,23 +1958,27 @@ struct PluginManager::Impl {
     gw_plugin_instance* inst = nullptr;
     rc = factory->create_instance(&rt.hostApi, &cfgGw, &inst);
     if (rc != 0 || !inst) {
-      if (factory->deinit) factory->deinit();
+      if (GW_STRUCT_HAS_FIELD(factory, gw_factory, deinit) && factory->deinit) factory->deinit();
       recordFailure(pluginId, path, sha, "create_instance failed");
       return nullptr;
     }
-    bool hooksOk = inst->hooks && (inst->hooks->abi_version >> 16) == GW_ABI_MAJOR &&
-                   inst->hooks->struct_size >= sizeof(gw_plugin_hooks);
+    bool hooksOk = GW_STRUCT_HAS_FIELD(inst, gw_plugin_instance, hooks) && inst->hooks &&
+                   (inst->hooks->abi_version >> 16) == GW_ABI_MAJOR &&
+                   GW_STRUCT_HAS_FIELD(inst->hooks, gw_plugin_hooks, on_request);
     if ((inst->abi_version >> 16) != GW_ABI_MAJOR ||
-        inst->struct_size < sizeof(gw_plugin_instance) || !inst->destroy ||
+        !GW_STRUCT_HAS_FIELD(inst, gw_plugin_instance, destroy) || !inst->destroy ||
         (!hooksOk && !rt.hooksV2)) {
-      if (inst->destroy) inst->destroy(inst);
-      if (factory->deinit) factory->deinit();
+      if (GW_STRUCT_HAS_FIELD(inst, gw_plugin_instance, destroy) && inst->destroy) {
+        inst->destroy(inst);
+      }
+      if (GW_STRUCT_HAS_FIELD(factory, gw_factory, deinit) && factory->deinit) factory->deinit();
       recordFailure(pluginId, path, sha, "invalid plugin instance or hooks ABI");
       return nullptr;
     }
-    if ((!hooksOk || !inst->hooks->on_request) && !rt.hooksV2) {
+    if ((!hooksOk || !GW_STRUCT_HAS_FIELD(inst->hooks, gw_plugin_hooks, on_request) ||
+         !inst->hooks->on_request) && !rt.hooksV2) {
       inst->destroy(inst);
-      if (factory->deinit) factory->deinit();
+      if (GW_STRUCT_HAS_FIELD(factory, gw_factory, deinit) && factory->deinit) factory->deinit();
       recordFailure(pluginId, path, sha, "required hook on_request is missing");
       return nullptr;
     }
@@ -3760,19 +3838,33 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
   auto box = std::make_shared<ValueBox<TaskBox>>();
   std::string taskType = ctx.taskType;
   Json::Value taskArg = arg;
+  Json::Value nonSecretCredentials(Json::objectValue);
+  const auto taskForms = prov->lifecycleJson()["task_forms"][ctx.taskType];
+  if (taskForms.isArray() && ctx.credentials.isObject()) {
+    for (const auto& field : taskForms) {
+      if (field.isObject() && field["secret"].isBool() && !field["secret"].asBool()) {
+        const auto name = jsonString(field, "name");
+        if (!name.empty() && ctx.credentials[name].isString())
+          nonSecretCredentials[name] = ctx.credentials[name];
+      }
+    }
+  }
   bool ran = prov->worker->run(
-      [prov, authValue, taskArg, taskType, timeoutMs, box, authHosts, credentials = ctx.credentials]() {
+      [prov, authValue, taskArg, taskType, timeoutMs, box, authHosts,
+       credentials = ctx.credentials, nonSecretCredentials]() {
         Json::Value arg = taskArg;
         auto rt = prov->jsRuntime();
         if (!rt) return;
         TaskBox tb;
         if (rt->hasExport("onPluginTask")) {
           tb.ok = rt->callExportWithSecret("onPluginTask", {arg}, authValue, tb.out,
-                                           tb.errCode, tb.errMsg, timeoutMs, authHosts, {}, credentials);
+                                           tb.errCode, tb.errMsg, timeoutMs, authHosts, {}, credentials,
+                                           nonSecretCredentials);
         } else if (rt->hasExport(taskType)) {
           tb.ok = rt->callExportWithSecret(taskType, {arg, prov->lifecycleJson()},
                                            authValue, tb.out, tb.errCode, tb.errMsg,
-                                           timeoutMs, authHosts, {}, credentials);
+                                           timeoutMs, authHosts, {}, credentials,
+                                           nonSecretCredentials);
         } else {
           tb.errCode = "plugin_task_unavailable";
           tb.errMsg = "plugin does not export onPluginTask or checkin/balance";
