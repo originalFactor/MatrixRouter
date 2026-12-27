@@ -691,6 +691,17 @@ void testProtocolConversions() {
   CHECK(chatReq.sampling.temperature.has_value() &&
         std::fabs(*chatReq.sampling.temperature - 0.5) < 1e-9);
 
+  Json::Value extraBody = parseJson(
+      R"({"model":"m","messages":[{"role":"user","content":"hi"}],
+          "prompt_cache_key":"cache-key","service_tier":"priority"})");
+  IRRequest extraReq = parseRequest(Protocol::OpenAIChat, extraBody);
+  Json::Value strictBody = encodeRequest(Protocol::OpenAIChat, extraReq, "m", false, false);
+  CHECK(!strictBody.isMember("prompt_cache_key"));
+  CHECK(!strictBody.isMember("service_tier"));
+  Json::Value permissiveBody = encodeRequest(Protocol::OpenAIChat, extraReq, "m", false, true);
+  CHECK_EQ(jsonString(permissiveBody, "prompt_cache_key"), std::string("cache-key"));
+  CHECK_EQ(jsonString(permissiveBody, "service_tier"), std::string("priority"));
+
   // Semantic validation: n>1 must be rejected explicitly.
   Json::Value badN = parseJson(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"n":2})");
   CHECK_API_ERROR(parseRequest(Protocol::OpenAIChat, badN), "unsupported_parameter");
@@ -919,6 +930,13 @@ void testStoresAndRouter() {
   tpl.modelMappingJson = R"({"alias":"m1"})";
   tpl = providers.createTemplate(tpl);
   CHECK_EQ(tpl.configVersion, 1);
+  auto defaultTpl = providers.getTemplate("default");
+  CHECK(defaultTpl.has_value());
+  defaultTpl->name = "Default edited";
+  defaultTpl->configJson = R"({"timeouts":{"connect_ms":1234}})";
+  const auto updatedDefault = providers.updateTemplate("default", *defaultTpl);
+  CHECK_EQ(updatedDefault.name, std::string("Default edited"));
+  CHECK_EQ(updatedDefault.configVersion, 2);
   ProviderAccount account;
   account.templateId = tpl.id;
   account.name = "acct";

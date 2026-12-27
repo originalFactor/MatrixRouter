@@ -25,14 +25,6 @@ std::string makeAad(const std::string& context) {
   return std::string("matrixrouter|v1|") + context;
 }
 
-std::string randomBytesRaw(size_t n) {
-  std::vector<unsigned char> b(n);
-  if (n > 0 && RAND_bytes(b.data(), static_cast<int>(n)) != 1) {
-    throw CryptoError("random generation failed");
-  }
-  return std::string(reinterpret_cast<const char*>(b.data()), b.size());
-}
-
 } // namespace
 
 std::vector<unsigned char> MasterKey::parseKeyMaterial(const std::string& text) {

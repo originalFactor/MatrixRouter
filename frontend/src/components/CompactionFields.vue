@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { CheckIcon, ChevronsUpDownIcon } from "@lucide/vue";
 import { inheritPlaceholder } from "../lib/providerDefaults";
 import type { JsonObject } from "../types/api";
 import { t } from "../i18n";
@@ -25,11 +26,22 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  ComboboxRoot,
+  ComboboxAnchor,
+  ComboboxInput,
+  ComboboxPortal,
+  ComboboxContent,
+  ComboboxItem,
+  ComboboxEmpty,
+  ComboboxViewport,
+} from "reka-ui";
 
 const props = defineProps<{
   form: CompactionForm;
   inherited?: JsonObject;
   idPrefix?: string;
+  providerOptions?: string[];
 }>();
 
 const errors = computed(() => validateCompaction(props.form));
@@ -59,8 +71,21 @@ const STRING_LABELS: Record<CompactionStringKey, string> = {
 const stringInputKeys: CompactionStringKey[] = [
   "compact_endpoint_path",
   "summary_model",
-  "summary_provider",
 ];
+
+const summaryProviderOptions = computed(() => {
+  const values = ["inherit", ...(props.providerOptions || [])];
+  if (props.form.summary_provider && !values.includes(props.form.summary_provider)) {
+    values.push(props.form.summary_provider);
+  }
+  return values;
+});
+
+function summaryProviderLabel(value: string): string {
+  return value === "inherit"
+    ? inheritPlaceholder(props.inherited?.summary_provider)
+    : value;
+}
 </script>
 
 <template>
@@ -123,6 +148,47 @@ const stringInputKeys: CompactionStringKey[] = [
           v-model="form[key]"
           :placeholder="inheritPlaceholder(inherited?.[key])"
         />
+      </div>
+      <div class="grid gap-1.5">
+        <Label :for="`${prefix}-summary-provider`">{{ t(STRING_LABELS.summary_provider) }}</Label>
+        <ComboboxRoot v-model="form.summary_provider" :open-on-focus="true" :open-on-click="true">
+          <ComboboxAnchor class="relative block">
+            <ComboboxInput
+              :id="`${prefix}-summary-provider`"
+              :display-value="summaryProviderLabel"
+              :placeholder="inheritPlaceholder(inherited?.summary_provider)"
+              autocomplete="off"
+              class="border-input dark:bg-input/30 focus-visible:border-ring focus-visible:ring-ring/50 h-9 w-full rounded-md border bg-transparent px-2.5 py-1 pr-9 text-sm outline-none focus-visible:ring-3"
+            />
+            <ChevronsUpDownIcon class="text-muted-foreground pointer-events-none absolute top-2.5 right-2 size-4" />
+          </ComboboxAnchor>
+          <ComboboxPortal>
+            <ComboboxContent
+              position="popper"
+              :side-offset="4"
+              class="bg-popover text-popover-foreground ring-foreground/10 z-50 max-h-60 min-w-(--reka-combobox-trigger-width) overflow-y-auto rounded-md shadow-md ring-1"
+            >
+              <ComboboxViewport class="p-1">
+                <ComboboxEmpty class="text-muted-foreground px-2 py-1.5 text-sm">
+                  {{ t("common.noResults") }}
+                </ComboboxEmpty>
+                <ComboboxItem
+                  v-for="provider in summaryProviderOptions"
+                  :key="provider"
+                  :value="provider"
+                  :text-value="summaryProviderLabel(provider)"
+                  class="data-highlighted:bg-accent data-highlighted:text-accent-foreground relative flex cursor-default select-none items-center rounded-sm py-1.5 pr-8 pl-2 text-sm outline-none"
+                >
+                  {{ summaryProviderLabel(provider) }}
+                  <CheckIcon
+                    v-if="form.summary_provider === provider"
+                    class="absolute right-2 size-4"
+                  />
+                </ComboboxItem>
+              </ComboboxViewport>
+            </ComboboxContent>
+          </ComboboxPortal>
+        </ComboboxRoot>
       </div>
     </div>
 

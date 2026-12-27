@@ -139,7 +139,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish -Version 0.1.0
 powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 ```
 
-`dev` 在存在 `config.json` 时使用它（否则使用 `config.example.json`），并通过 `-AdminPassword` 或 `MATRIXROUTER_ADMIN_PASSWORD` 初始化管理员账号（都未提供时回退到本地开发密码并打印）。添加 `-SkipFrontend` 可跳过内嵌管理后台构建。`publish` 默认运行 CTest 与 e2e；添加 `-SkipTests` 可跳过。
+`dev` 在存在 `config.json` 时使用它（否则使用 `config.example.json`），并通过 `-AdminPassword` 或 `MATRIXROUTER_ADMIN_PASSWORD` 初始化管理员账号（都未提供时回退到本地开发密码并打印）。开发后端构建产物位于独立的 `.dev/build/`，不会覆盖常规 `build/`。开发构建使用 MSVC `cl.exe`、`sccache` 和 MSVC 增量链接，关闭前端嵌入，因此 Vite 文件变化不会触发前端资源生成或后端全量重编译。运行期间不会自动监控源码，管理员在 Vite dev mode 的管理仪表盘右上角点击“重建并重启”后才会重建并重启后端。添加 `-SkipFrontend` 可跳过 Vite。`publish` 默认运行 CTest 与 e2e；添加 `-SkipTests` 可跳过。
 
 `config.example.json` 只保留启动所需设置。网关运行参数在首次启动后保存到 SQLite，由管理员在 **系统设置 → 运行参数** 动态修改，详情见 [`docs/deployment.md`](docs/deployment.md)。
 
@@ -161,6 +161,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 ## 使用
 
 访问 `http://127.0.0.1:8080/` 查看首页，或打开 `http://127.0.0.1:8080/dashboard` 使用 `admin` 登录。
+在供应商模板、账号或密钥的层级配置中，可通过 `request_passthrough.headers` 和 `request_passthrough.body` 分别透传客户端额外请求头与协议未建模的顶层请求体字段。请求头透传会排除认证、Cookie、连接管理和网关内部头。
 
 1. 在 **模板** 设置公共请求头、超时、重试与完整的上下文压缩参数。在 **供应商** 填写基础 URL，添加密钥并选择协议与认证方式。模型列表填写上游原名。映射选择「替换」时 `/v1/models` 隐藏上游原名，选择「别名」时同时展示两个名称。
 2. 在 **计费定价** 中添加价格版本，并（可选）在 **路由策略** 中配置路由策略。

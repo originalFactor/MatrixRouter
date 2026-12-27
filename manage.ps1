@@ -4,10 +4,10 @@
 
 .DESCRIPTION
     Commands:
-      setup     Verify the Windows toolchain and install workspace dependencies (vcpkg + npm).
+      setup     Verify the Windows MSVC toolchain and install workspace dependencies (vcpkg + npm).
       build     Build frontend and backend into frontend/dist and build/.
       publish   Build frontend and backend, run tests, and create a release zip under dist/.
-      dev       Build frontend and backend, then run the gateway from the repository root.
+      dev       Start Vite and the backend from .dev/build; rebuild and restart manually from the dashboard.
       help      Show usage.
 
 .EXAMPLE
@@ -48,6 +48,63 @@ function Get-NpmCommand {
     $cmd = Get-CommandPath "npm.cmd"
     if ($cmd) { return $cmd }
     return (Get-CommandPath "npm")
+}
+
+function Refresh-ProcessPath {
+    $entries = @(
+        [Environment]::GetEnvironmentVariable("Path", "User"),
+        [Environment]::GetEnvironmentVariable("Path", "Machine")
+    ) | Where-Object { $_ }
+    if ($entries.Count -gt 0) {
+        $env:Path = (($env:Path + ";" + ($entries -join ";")) -split ";" |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } |
+            Select-Object -Unique) -join ";"
+    }
+}
+
+function Find-VsTool {
+    param(
+        [string]$VsInstall,
+        [string]$Name
+    )
+    $candidates = @(
+        (Join-Path $VsInstall "VC\Tools\Llvm\x64\bin\$Name"),
+        (Join-Path $VsInstall "VC\Tools\Llvm\bin\$Name"),
+        (Join-Path $VsInstall "LLVM\bin\$Name")
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return Get-CommandPath $Name
+}
+
+function Find-MsvcCompiler {
+    param([string]$VsInstall)
+    $msvcRoot = Join-Path $VsInstall "VC\Tools\MSVC"
+    if (Test-Path -LiteralPath $msvcRoot -PathType Container) {
+        $candidate = Get-ChildItem -LiteralPath $msvcRoot -Directory |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName "bin\Hostx64\x64\cl.exe" } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+        if ($candidate) { return $candidate }
+    }
+    return Get-CommandPath "cl.exe"
+}
+
+function Find-Sccache {
+    $path = Get-CommandPath "sccache.exe"
+    if ($path) { return $path }
+    $candidates = @(
+        (Join-Path $env:USERPROFILE ".cargo\bin\sccache.exe"),
+        (Join-Path $env:LOCALAPPDATA "sccache\sccache.exe"),
+        "C:\Program Files\sccache\sccache.exe",
+        "C:\ProgramData\chocolatey\bin\sccache.exe"
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return $null
 }
 
 function Get-NodeMajorVersion {
@@ -91,10 +148,11 @@ function Find-Vcpkg {
 }
 
 function Assert-SetupPrerequisites {
+    Refresh-ProcessPath
     $missing = @()
     $vsInstall = Find-VsInstall
     if (-not $vsInstall) {
-        $missing += "Visual Studio Build Tools (MSVC x64 + Windows SDK)"
+        $missing += "Visual Studio Build Tools (MSVC cl.exe x64 + Windows SDK)"
     }
     foreach ($tool in @("cmake", "ninja", "python")) {
         if (-not (Get-CommandPath $tool)) { $missing += $tool }
@@ -113,6 +171,14 @@ function Assert-SetupPrerequisites {
         $missing += "vcpkg (set VCPKG_ROOT or add vcpkg to PATH)"
     }
 
+    $msvcCl = $null
+    if ($vsInstall) {
+        $msvcCl = Find-MsvcCompiler -VsInstall $vsInstall
+    }
+    $sccache = Find-Sccache
+    if (-not $msvcCl) { $missing += "MSVC cl.exe (Visual Studio C++ x64 tools)" }
+    if (-not $sccache) { $missing += "sccache (install it and restart the shell, or add it to PATH)" }
+
     if ($missing.Count -gt 0) {
         throw ("Missing prerequisites:`n  - " + ($missing -join "`n  - "))
     }
@@ -126,7 +192,9 @@ function Assert-SetupPrerequisites {
         }
     }
 
-    Write-Host ("  MSVC:   {0}" -f $vsInstall)
+    Write-Host ("  VS:     {0}" -f $vsInstall)
+    Write-Host ("  cl:     {0}" -f $msvcCl)
+    Write-Host ("  sccache:{0}" -f $sccache)
     Write-Host ("  CMake:  {0}" -f $cmakeLine)
     Write-Host ("  Python: {0}" -f ((& python --version 2>&1 | Select-Object -First 1)))
     Write-Host ("  Node:   {0}" -f (& node --version))
@@ -177,19 +245,60 @@ function Build-Frontend {
 }
 
 function Invoke-BackendBuild {
+    param(
+        [string]$BuildDirectory = (Join-Path $root "build"),
+        [bool]$EmbedFrontend = $true
+    )
+    Refresh-ProcessPath
     $vsInstall = Find-VsInstall
     if (-not $vsInstall) {
         throw "Could not locate Visual Studio Build Tools (vcvars64.bat is required)."
     }
     $vcvars = Join-Path $vsInstall "VC\Auxiliary\Build\vcvars64.bat"
-    $buildDir = Join-Path $root "build"
-    $prefix = Join-Path $root "vcpkg_installed\x64-windows"
+    $msvcCl = Find-MsvcCompiler -VsInstall $vsInstall
+    $sccache = Find-Sccache
+    if (-not $msvcCl) { throw "Could not locate MSVC cl.exe in the Visual Studio C++ tools." }
+    if (-not $sccache) { throw "Could not locate sccache.exe. Add it to PATH or install it under %USERPROFILE%\.cargo\bin." }
 
-    $configure = 'cmake -S "' + $root + '" -B "' + $buildDir + '" -G Ninja -DCMAKE_BUILD_TYPE=Release'
+    $buildDir = $BuildDirectory
+    $prefix = Join-Path $root "vcpkg_installed\x64-windows"
+    $cacheFile = Join-Path $buildDir "CMakeCache.txt"
+    $needsConfigure = -not (Test-Path -LiteralPath (Join-Path $buildDir "build.ninja"))
+    if (Test-Path -LiteralPath $cacheFile) {
+        $cache = Get-Content -LiteralPath $cacheFile -Raw
+        $compilerMatches = $cache -match '(?im)^CMAKE_C_COMPILER:(?:FILEPATH|STRING)=.*[\\/]cl(?:\.exe)?\r?$'
+        $embedValue = if ($EmbedFrontend) { "ON" } else { "OFF" }
+        $embedMatches = $cache -match ('(?im)^MR_EMBED_FRONTEND:BOOL=' + $embedValue + '\r?$')
+        $incrementalMatches = $cache -match '(?im)^MR_INCREMENTAL_LINK:BOOL=ON\r?$'
+        if (-not $compilerMatches -or -not $embedMatches -or -not $incrementalMatches) {
+            Write-Step "Resetting CMake cache for the requested MSVC build mode"
+            Remove-Item -LiteralPath $buildDir -Recurse -Force
+            $needsConfigure = $true
+        }
+    } else {
+        $needsConfigure = $true
+    }
+
+    $parallel = [Environment]::ProcessorCount
+    $embedValue = if ($EmbedFrontend) { "ON" } else { "OFF" }
+    $configure = 'cmake -S "' + $root + '" -B "' + $buildDir + '" -G Ninja' +
+        ' -DCMAKE_BUILD_TYPE=Release' +
+        ' -DCMAKE_EXPORT_COMPILE_COMMANDS=ON' +
+        ' -DCMAKE_UNITY_BUILD=OFF' +
+        ' -DMR_EMBED_FRONTEND=' + $embedValue +
+        ' -DMR_INCREMENTAL_LINK=ON' +
+        ' -DCMAKE_C_COMPILER="' + $msvcCl + '"' +
+        ' -DCMAKE_CXX_COMPILER="' + $msvcCl + '"' +
+        ' -DCMAKE_C_COMPILER_LAUNCHER="' + $sccache + '"' +
+        ' -DCMAKE_CXX_COMPILER_LAUNCHER="' + $sccache + '"'
     if (Test-Path (Join-Path $prefix "share\drogon\DrogonConfig.cmake")) {
         $configure += ' -DCMAKE_PREFIX_PATH="' + $prefix + '"'
     }
-    $batch = 'call "' + $vcvars + '" >nul && ' + $configure + ' && cmake --build "' + $buildDir + '"'
+    $batch = 'set VSLANG=1033 && call "' + $vcvars + '" >nul && '
+    if ($needsConfigure) {
+        $batch += $configure + ' && '
+    }
+    $batch += 'cmake --build "' + $buildDir + '" --parallel ' + $parallel
     & cmd /d /c $batch
     if ($LASTEXITCODE -ne 0) {
         throw "Backend build failed (exit code $LASTEXITCODE)."
@@ -315,8 +424,37 @@ function Resolve-DevConfig {
     throw "No config file found. Pass -Config <path> or create config.json from config.example.json."
 }
 
+function Start-DevGateway {
+    param(
+        [string]$Executable,
+        [string]$ConfigPath
+    )
+    $argumentList = @("--config", ('"' + $ConfigPath + '"'))
+    return Start-Process -FilePath $Executable -ArgumentList $argumentList -WorkingDirectory $root -NoNewWindow -PassThru
+}
+
+function Stop-DevProcess {
+    param([System.Diagnostics.Process]$Process)
+    if ($Process -and -not $Process.HasExited) {
+        & taskkill.exe /PID $Process.Id /T /F 2>$null | Out-Null
+        $Process.WaitForExit(5000)
+    }
+}
+
+function Get-DevControlState {
+    param([string]$ControlPath)
+    if (-not (Test-Path -LiteralPath $ControlPath -PathType Leaf)) { return "" }
+    $item = Get-Item -LiteralPath $ControlPath
+    return "{0}|{1}" -f $item.Length, $item.LastWriteTimeUtc.Ticks
+}
+
 function Invoke-Dev {
     $configPath = Resolve-DevConfig -ConfigPath $Config
+    $devRoot = Join-Path $root ".dev"
+    $devBuildDir = Join-Path $devRoot "build"
+    $devControlPath = Join-Path $devRoot "rebuild-restart.request"
+    New-Item -ItemType Directory -Path $devRoot -Force | Out-Null
+    if (Test-Path -LiteralPath $devControlPath) { Remove-Item -LiteralPath $devControlPath -Force }
 
     $config = $null
     try {
@@ -326,14 +464,20 @@ function Invoke-Dev {
     }
 
     if ($SkipFrontend) {
-        Write-Host "Skipping frontend build (-SkipFrontend)."
+        Write-Host "Skipping Vite dev server (-SkipFrontend)."
     } else {
-        Build-Frontend
+        $npm = Get-NpmCommand
+        if (-not $npm) { throw "npm was not found on PATH. Install Node.js >= 20 or run setup." }
+        $nodeModules = Join-Path $root "frontend\node_modules"
+        if (-not (Test-Path -LiteralPath $nodeModules -PathType Container)) {
+            Write-Step "Installing frontend dependencies for Vite"
+            Install-FrontendDeps
+        }
     }
     Write-Step "Building backend"
-    Invoke-BackendBuild
+    Invoke-BackendBuild -BuildDirectory $devBuildDir -EmbedFrontend:$false
 
-    $exe = Join-Path $root "build\matrixrouter.exe"
+    $exe = Join-Path $devBuildDir "matrixrouter.exe"
     if (-not (Test-Path $exe)) {
         throw "Gateway executable not found: $exe"
     }
@@ -348,6 +492,7 @@ function Invoke-Dev {
     }
 
     $previousPassword = [Environment]::GetEnvironmentVariable($passwordEnvName, "Process")
+    $previousControlPath = [Environment]::GetEnvironmentVariable("MATRIXROUTER_DEV_CONTROL_FILE", "Process")
     $effectivePassword = $AdminPassword
     if (-not $effectivePassword) { $effectivePassword = $previousPassword }
     $usingDefaultPassword = $false
@@ -376,19 +521,82 @@ function Invoke-Dev {
     }
 
     [Environment]::SetEnvironmentVariable($passwordEnvName, $effectivePassword, "Process")
-    $exitCode = 0
-    Push-Location $root
-    try {
-        & $exe --config $configPath
-        $exitCode = $LASTEXITCODE
-    } finally {
-        Pop-Location
-        [Environment]::SetEnvironmentVariable($passwordEnvName, $previousPassword, "Process")
+    [Environment]::SetEnvironmentVariable("MATRIXROUTER_DEV_CONTROL_FILE", $devControlPath, "Process")
+    $frontendProcess = $null
+    $gatewayProcess = $null
+    # PowerShell 7 runs Console.CancelKeyPress on a .NET signal thread that has
+    # no runspace, so a PowerShell scriptblock delegate crashes with
+    # "no runspace available". Use a C# handler registered once per session;
+    # it only flips a static flag, which works on both PowerShell 7 and 5.1.
+    if (-not ([System.Management.Automation.PSTypeName]'MatrixRouterDevSignal').Type) {
+        Add-Type -TypeDefinition @'
+using System;
+public static class MatrixRouterDevSignal {
+  public static volatile bool Stopping;
+  private static ConsoleCancelEventHandler _handler;
+  public static void Reset() { Stopping = false; }
+  public static void Install() {
+    if (_handler == null) {
+      _handler = (s, e) => { e.Cancel = true; Stopping = true; };
+      Console.CancelKeyPress += _handler;
     }
+  }
+  public static void Uninstall() {
+    if (_handler != null) {
+      Console.CancelKeyPress -= _handler;
+      _handler = null;
+    }
+  }
+}
+'@
+    }
+    [MatrixRouterDevSignal]::Reset()
+    [MatrixRouterDevSignal]::Install()
+    try {
+        if (-not $SkipFrontend) {
+            $npm = Get-NpmCommand
+            Write-Step "Starting Vite dev server"
+            $frontendPath = Join-Path $root "frontend"
+            $frontendProcess = Start-Process -FilePath $npm `
+                -ArgumentList @("run", "dev", "--", "--host", "127.0.0.1") `
+                -WorkingDirectory $frontendPath -NoNewWindow -PassThru
+            Write-Host "  Vite:       http://127.0.0.1:5173/"
+        }
 
-    if ($exitCode -ne 0) {
-        Write-Host "Gateway exited with code $exitCode." -ForegroundColor Yellow
-        exit $exitCode
+        Write-Step "Starting gateway"
+        $gatewayProcess = Start-DevGateway -Executable $exe -ConfigPath $configPath
+        $controlState = Get-DevControlState -ControlPath $devControlPath
+        Write-Host "  Use the admin dashboard's Rebuild & restart action to rebuild the backend."
+        Write-Host "  Press Ctrl+C to stop."
+        while (-not [MatrixRouterDevSignal]::Stopping) {
+            Start-Sleep -Milliseconds 500
+            if ($gatewayProcess -and $gatewayProcess.HasExited) {
+                throw "Gateway exited with code $($gatewayProcess.ExitCode)."
+            }
+
+            $newControlState = Get-DevControlState -ControlPath $devControlPath
+            if (-not $newControlState -or $newControlState -eq $controlState) { continue }
+            Remove-Item -LiteralPath $devControlPath -Force -ErrorAction SilentlyContinue
+
+            Write-Step "Manual rebuild requested, rebuilding backend"
+            Stop-DevProcess -Process $gatewayProcess
+            $gatewayProcess = $null
+            try {
+                Invoke-BackendBuild -BuildDirectory $devBuildDir -EmbedFrontend:$false
+                $gatewayProcess = Start-DevGateway -Executable $exe -ConfigPath $configPath
+                Write-Host "Gateway restarted."
+            } catch {
+                Write-Host "Backend rebuild failed: $($_.Exception.Message)" -ForegroundColor Red
+                Write-Host "Fix the error, then use Rebuild & restart again." -ForegroundColor Yellow
+            }
+            $controlState = Get-DevControlState -ControlPath $devControlPath
+        }
+    } finally {
+        [MatrixRouterDevSignal]::Uninstall()
+        Stop-DevProcess -Process $gatewayProcess
+        Stop-DevProcess -Process $frontendProcess
+        [Environment]::SetEnvironmentVariable($passwordEnvName, $previousPassword, "Process")
+        [Environment]::SetEnvironmentVariable("MATRIXROUTER_DEV_CONTROL_FILE", $previousControlPath, "Process")
     }
 }
 
@@ -400,10 +608,10 @@ function Show-Usage {
         "  powershell -ExecutionPolicy Bypass -File .\manage.ps1 <command> [options]",
         "",
         "Commands:",
-        "  setup      Verify the toolchain and install workspace dependencies (vcpkg + npm).",
+        "  setup      Verify the MSVC cl.exe toolchain and install workspace dependencies (vcpkg + npm).",
         "  build      Build frontend and backend into frontend/dist and build/.",
         "  publish    Build frontend/backend, run tests, and create dist/matrixrouter-<version>-win-x64.zip.",
-        "  dev        Build frontend/backend and start the gateway from the repository root.",
+        "  dev        Start Vite and the backend from .dev/build; rebuild and restart manually from the admin dashboard.",
         "  help       Show this help.",
         "",
         "Options:",
@@ -411,7 +619,7 @@ function Show-Usage {
         "  -SkipTests            Skip CTest and e2e during publish.",
         "  -Config <path>        Gateway config for dev (default: config.json, then config.example.json).",
         "  -AdminPassword <pw>   First-admin bootstrap password for dev (default: env or local dev value).",
-        "  -SkipFrontend         Skip the frontend build during build and dev.",
+        "  -SkipFrontend         Skip the frontend dev server during dev and frontend build during build.",
         "",
         "Examples:",
         "  powershell -ExecutionPolicy Bypass -File .\manage.ps1 setup",

@@ -24,7 +24,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 setup
 powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 ```
 
-构建内部等价于执行 `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=<repo>\vcpkg_installed\x64-windows`，再 `cmake --build build`；CMake 配置阶段会把 `frontend/dist` 与 `migrations/*.sql` 重新嵌入。
+构建内部使用 Ninja、MSVC `cl.exe`、可用的 `sccache` 编译缓存和 MSVC 增量链接。正式构建等价于执行 `cmake -S . -B build -G Ninja -DMR_EMBED_FRONTEND=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=<repo>\vcpkg_installed\x64-windows`，再 `cmake --build build`。CMake 配置阶段会把 `frontend/dist` 与 `migrations/*.sql` 重新嵌入。`manage.ps1 dev` 使用独立的 `.dev/build/`，设置 `MR_EMBED_FRONTEND=OFF`，前端由 Vite 提供，因此前端文件变化不会进入后端构建图。
 
 构建同时产出：
 

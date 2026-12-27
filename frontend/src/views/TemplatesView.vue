@@ -79,12 +79,42 @@ const defaults = ref<ProviderDefaults>({});
 const busy = ref(false);
 const tplForm = reactive<TemplateForm>(blankForm());
 
-function summaryText(value: unknown): string {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return "-";
-  const keys = Object.keys(value as Record<string, unknown>);
-  if (!keys.length) return "-";
-  return JSON.stringify(value);
+function summaryItems(
+  value: unknown,
+  fields: Array<[key: string, labelKey: string]>,
+): string[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return [t("providers.tableInherited")];
+  }
+  const record = value as Record<string, unknown>;
+  const items = fields
+    .filter(([key]) => record[key] !== undefined && record[key] !== null && record[key] !== "")
+    .map(([key, labelKey]) => `${t(labelKey)} ${String(record[key])}`);
+  return items.length ? items : [t("providers.tableInherited")];
 }
+
+const timeoutSummaryFields: Array<[string, string]> = [
+  ["connect_ms", "providers.timeout.connect_ms"],
+  ["ttft_ms", "providers.timeout.ttft_ms"],
+  ["idle_ms", "providers.timeout.idle_ms"],
+  ["total_ms", "providers.timeout.total_ms"],
+];
+
+const retrySummaryFields: Array<[string, string]> = [
+  ["max_attempts", "providers.retry.max_attempts"],
+  ["backoff_ms", "providers.retry.backoff_ms"],
+  ["backoff_multiplier", "providers.retry.backoff_multiplier"],
+  ["max_backoff_ms", "providers.retry.max_backoff_ms"],
+];
+
+const compactionSummaryFields: Array<[string, string]> = [
+  ["target_ratio", "providers.targetRatio"],
+  ["max_ratio", "providers.maxRatio"],
+  ["max_items", "providers.compactionMaxItems"],
+  ["max_requests", "providers.maxRequests"],
+  ["timeout_ms", "providers.compactionTimeout"],
+  ["summary_model", "providers.compactionSummaryModel"],
+];
 
 async function load(): Promise<void> {
   try {
@@ -192,11 +222,13 @@ onMounted(load);
         </CardAction>
       </CardHeader>
       <CardContent class="grid gap-4">
-        <div class="rounded-lg border">
+        <div class="overflow-x-auto rounded-lg border">
           <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>{{ t("common.name") }}</TableHead>
+                <TableHead>{{ t("providers.timeoutsLabel") }}</TableHead>
+                <TableHead>{{ t("providers.retryLabel") }}</TableHead>
                 <TableHead>{{ t("providers.compaction") }}</TableHead>
                 <TableHead class="text-right">{{ t("providers.version") }}</TableHead>
                 <TableHead class="text-right"></TableHead>
@@ -218,27 +250,45 @@ onMounted(load);
                     />
                   </div>
                 </TableCell>
-                <TableCell class="max-w-[240px] truncate font-mono text-xs">
-                  {{ summaryText(tpl.compaction) }}
+                <TableCell>
+                  <div class="grid gap-1 text-xs text-muted-foreground">
+                    <span v-for="item in summaryItems(tpl.timeouts, timeoutSummaryFields)" :key="item">
+                      {{ item }}
+                    </span>
+                  </div>
+                </TableCell>
+                <TableCell>
+                  <div class="grid gap-1 text-xs text-muted-foreground">
+                    <span v-for="item in summaryItems(tpl.retry, retrySummaryFields)" :key="item">
+                      {{ item }}
+                    </span>
+                  </div>
+                </TableCell>
+                <TableCell>
+                  <div class="grid gap-1 text-xs text-muted-foreground">
+                    <span v-for="item in summaryItems(tpl.compaction, compactionSummaryFields)" :key="item">
+                      {{ item }}
+                    </span>
+                  </div>
                 </TableCell>
                 <TableCell class="text-right tabular-nums">{{ tpl.config_version }}</TableCell>
                 <TableCell class="text-right">
                   <div class="flex justify-end gap-2">
-                    <template v-if="tpl.id !== 'default'">
-                      <Button variant="outline" size="sm" @click="editTemplate(tpl)">
-                        {{ t("common.edit") }}
-                      </Button>
-                      <Button variant="destructive" size="sm" @click="deleteTemplate(tpl)">
-                        {{ t("common.delete") }}
-                      </Button>
-                    </template>
-                    <span v-else class="text-xs text-muted-foreground">
-                      {{ t("providers.builtin") }}
-                    </span>
+                    <Button variant="outline" size="sm" @click="editTemplate(tpl)">
+                      {{ t("common.edit") }}
+                    </Button>
+                    <Button
+                      v-if="tpl.id !== 'default'"
+                      variant="destructive"
+                      size="sm"
+                      @click="deleteTemplate(tpl)"
+                    >
+                      {{ t("common.delete") }}
+                    </Button>
                   </div>
                 </TableCell>
               </TableRow>
-              <TableEmpty v-if="!templates.length" :colspan="4">
+              <TableEmpty v-if="!templates.length" :colspan="7">
                 {{ t("providers.noTemplates") }}
               </TableEmpty>
             </TableBody>

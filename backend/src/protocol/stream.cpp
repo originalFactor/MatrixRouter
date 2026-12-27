@@ -428,7 +428,6 @@ void StreamDecoder::responsesCloseAllOpen(std::vector<IREvent>& out,
       if (!rawItem.isObject()) continue;
       IRItem parsed = parseResponsesItemJson(rawItem);
       std::string itemId = parsed.id;
-      int outputIndex = -1;
       if (itemId.empty() && rawItem.isMember("call_id") && rawItem["call_id"].isString()) {
         itemId = rawItem["call_id"].asString();
       }

@@ -29,7 +29,9 @@ class MockSmtpServer {
     std::string password = "smtp-pass";
   };
 
-  explicit MockSmtpServer(Options options = {}) : options_(std::move(options)) {
+  MockSmtpServer() : MockSmtpServer(Options{}) {}
+
+  explicit MockSmtpServer(Options options) : options_(std::move(options)) {
     using boost::asio::ip::tcp;
     acceptor_ = std::make_unique<tcp::acceptor>(
         ioc_, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));

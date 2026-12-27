@@ -787,7 +787,8 @@ export interface LayerConfigForm {
   timeouts: TimeoutsForm;
   retry: RetryForm;
   compaction: CompactionForm;
-  present: Record<"headers" | "timeouts" | "retry" | "compaction", boolean>;
+  request_passthrough: { headers: boolean; body: boolean };
+  present: Record<"headers" | "timeouts" | "retry" | "compaction" | "request_passthrough", boolean>;
   unknown: JsonObject;
 }
 
@@ -797,11 +798,13 @@ export function defaultLayerConfigForm(): LayerConfigForm {
     timeouts: defaultTimeoutsForm(),
     retry: defaultRetryForm(),
     compaction: defaultCompactionForm(),
+    request_passthrough: { headers: false, body: false },
     present: {
       headers: false,
       timeouts: false,
       retry: false,
       compaction: false,
+      request_passthrough: false,
     },
     unknown: {},
   };
@@ -854,6 +857,19 @@ export function layerConfigFromJson(value: unknown): LayerConfigForm {
           form.unknown[key] = cloneJson(raw);
         }
         break;
+      case "request_passthrough":
+        if (isPlainObject(raw) &&
+            (raw.headers === undefined || typeof raw.headers === "boolean") &&
+            (raw.body === undefined || typeof raw.body === "boolean")) {
+          form.present.request_passthrough = true;
+          form.request_passthrough = {
+            headers: raw.headers === true,
+            body: raw.body === true,
+          };
+        } else {
+          form.unknown[key] = cloneJson(raw);
+        }
+        break;
       default:
         form.unknown[key] = cloneJson(raw);
         break;
@@ -871,6 +887,12 @@ export function serializeLayerConfig(form: LayerConfigForm): JsonObject {
   include("timeouts", serializeTimeouts(form.timeouts));
   include("retry", serializeRetry(form.retry));
   include("compaction", serializeCompaction(form.compaction));
+  if (form.present.request_passthrough) {
+    out.request_passthrough = {
+      headers: form.request_passthrough.headers,
+      body: form.request_passthrough.body,
+    };
+  }
   return out;
 }
 

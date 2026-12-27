@@ -1639,7 +1639,7 @@ std::string inferReasoningEffort(const IRReasoning& reasoning) {
 }
 
 Json::Value encodeChatRequest(const IRRequest& req, const std::string& upstreamModel,
-                              bool stream) {
+                              bool stream, bool allowUnknownFields) {
   Json::Value out(Json::objectValue);
   out["model"] = upstreamModel;
   Json::Value msgs(Json::arrayValue);
@@ -1879,7 +1879,7 @@ Json::Value encodeChatRequest(const IRRequest& req, const std::string& upstreamM
   }
   if (!req.user.empty()) out["user"] = req.user;
   if (req.metadata.isObject() && !req.metadata.empty()) out["metadata"] = req.metadata;
-  if (req.sourceProtocol == Protocol::OpenAIChat) {
+  if (allowUnknownFields && req.sourceProtocol == Protocol::OpenAIChat) {
     passthroughUnknownFields(
         out, req.raw,
         {"model", "messages", "tools", "functions", "tool_choice", "function_call",
@@ -1947,7 +1947,7 @@ bool responsesPartToJson(const IRPart& part, const std::string& role, Json::Valu
 }
 
 Json::Value encodeResponsesRequest(const IRRequest& req, const std::string& upstreamModel,
-                                   bool stream) {
+                                   bool stream, bool allowUnknownFields) {
   Json::Value out(Json::objectValue);
   out["model"] = upstreamModel;
   if (!req.instructions.empty()) out["instructions"] = req.instructions;
@@ -2192,7 +2192,7 @@ Json::Value encodeResponsesRequest(const IRRequest& req, const std::string& upst
   }
   if (!req.user.empty()) out["user"] = req.user;
   if (req.metadata.isObject() && !req.metadata.empty()) out["metadata"] = req.metadata;
-  if (req.sourceProtocol == Protocol::OpenAIResponses) {
+  if (allowUnknownFields && req.sourceProtocol == Protocol::OpenAIResponses) {
     passthroughUnknownFields(
         out, req.raw,
         {"model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls",
@@ -2297,7 +2297,7 @@ int64_t effortBudget(const std::string& effort) {
 }
 
 Json::Value encodeAnthropicRequest(const IRRequest& req, const std::string& upstreamModel,
-                                   bool stream) {
+                                   bool stream, bool allowUnknownFields) {
   Json::Value out(Json::objectValue);
   out["model"] = upstreamModel;
 
@@ -2639,7 +2639,7 @@ Json::Value encodeAnthropicRequest(const IRRequest& req, const std::string& upst
     out["metadata"] = md;
   }
   out["stream"] = stream;
-  if (req.sourceProtocol == Protocol::AnthropicMessages) {
+  if (allowUnknownFields && req.sourceProtocol == Protocol::AnthropicMessages) {
     passthroughUnknownFields(
         out, req.raw,
         {"model", "max_tokens", "messages", "system", "tools", "tool_choice", "thinking",
@@ -3293,14 +3293,15 @@ IRRequest parseRequest(Protocol protocol, const Json::Value& body) {
 }
 
 Json::Value encodeRequest(Protocol protocol, const IRRequest& req,
-                          const std::string& upstreamModel, bool stream) {
+                          const std::string& upstreamModel, bool stream,
+                          bool allowUnknownFields) {
   switch (protocol) {
     case Protocol::OpenAIChat:
-      return encodeChatRequest(req, upstreamModel, stream);
+      return encodeChatRequest(req, upstreamModel, stream, allowUnknownFields);
     case Protocol::OpenAIResponses:
-      return encodeResponsesRequest(req, upstreamModel, stream);
+      return encodeResponsesRequest(req, upstreamModel, stream, allowUnknownFields);
     case Protocol::AnthropicMessages:
-      return encodeAnthropicRequest(req, upstreamModel, stream);
+      return encodeAnthropicRequest(req, upstreamModel, stream, allowUnknownFields);
   }
   return Json::Value(Json::objectValue);
 }

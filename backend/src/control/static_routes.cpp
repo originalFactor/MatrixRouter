@@ -56,7 +56,7 @@ void serveNotFound(const std::function<void(const drogon::HttpResponsePtr&)>& ca
 }
 
 void redirectToDashboard(const std::function<void(const drogon::HttpResponsePtr&)>& cb) {
-   cb(drogon::HttpResponse::newRedirectionResponse("/dashboard", drogon::k302Found));
+   cb(drogon::HttpResponse::newRedirectionResponse("/admin-dashboard", drogon::k302Found));
  }
 
 void registerHomePage() {
@@ -105,7 +105,7 @@ void registerStaticRoutes() {
   }
 
   const std::vector<std::string> spaPaths = {
-      "/dashboard", "/login",    "/register", "/invite",   "/account",  "/users",   "/providers",
+      "/dashboard", "/admin-dashboard", "/login", "/register", "/invite",   "/account",  "/users",   "/providers",
       "/templates", "/routing",  "/pricing",  "/requests", "/sessions", "/audit",
       "/plugins",   "/plugin",   "/settings", "/playground",
   };

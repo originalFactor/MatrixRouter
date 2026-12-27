@@ -296,6 +296,73 @@ export interface StatsBucket {
   revenue_micros: number;
 }
 
+export interface DashboardProviderKey {
+  id: string;
+  name?: string | null;
+  prefix?: string | null;
+  account_id?: string | null;
+  account_name?: string | null;
+  account?: string | null;
+  status?: string | null;
+  health?: string | null;
+  success?: number;
+  succeeded?: number;
+  failed?: number;
+  requests?: number;
+  total_requests?: number;
+  balance_micros?: number | null;
+  balance_currency?: string | null;
+  last_balance_at?: string | null;
+  last_checkin_at?: string | null;
+  checkin_status?: string | null;
+  cooldown_until?: string | null;
+  consecutive_failures?: number;
+  last_error?: string | null;
+  error?: string | null;
+  buckets?: StatsBucket[];
+  history?: StatsBucket[];
+  totals?: {
+    requests?: number;
+    succeeded?: number;
+    failed?: number;
+  } | null;
+  tasks?: {
+    checkin?: { status?: string | null; result?: unknown } | null;
+    balance?: { status?: string | null; result?: unknown } | null;
+  } | null;
+}
+
+export interface DashboardUserData {
+  id?: string;
+  username?: string;
+  role?: string;
+  status?: string;
+  wallet?: Wallet | null;
+  api_keys?: ApiKey[];
+  summary?: StatsSummary | null;
+}
+
+export interface DashboardCounts {
+  users?: number;
+  active_users?: number;
+  provider_accounts?: number;
+  active_provider_accounts?: number;
+  provider_keys?: number;
+  active_provider_keys?: number;
+  healthy_provider_keys?: number;
+  total_wallet_balance_micros?: number;
+}
+
+export interface DashboardOverview {
+  scope: "admin" | "user" | string;
+  summary?: StatsSummary | null;
+  buckets?: StatsBucket[];
+  user?: DashboardUserData | null;
+  counts?: DashboardCounts | null;
+  provider_keys?: DashboardProviderKey[];
+  generated_at?: string | null;
+}
+
 export interface UserDetail {
   user: UserDetailUser;
   wallet?: Wallet | null;

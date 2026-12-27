@@ -256,6 +256,26 @@ void removeHeaderCaseInsensitive(std::map<std::string, std::string>& headers,
   }
 }
 
+bool requestPassthroughEnabled(const Candidate& cand, const char* field) {
+  Json::Value cfg;
+  if (!tryParseJson(cand.tpl.configJson, cfg) || !cfg.isObject() ||
+      !cfg["request_passthrough"].isObject()) {
+    return true;
+  }
+  const auto& value = cfg["request_passthrough"][field];
+  return !value.isBool() || value.asBool();
+}
+
+bool isClientHeaderSafeToForward(const std::string& name) {
+  const std::string lower = toLower(name);
+  if (lower == "host" || lower == "connection" || lower == "content-length" ||
+      lower == "transfer-encoding" || lower == "authorization" || lower == "x-api-key" ||
+      lower == "cookie" || lower == "proxy-authorization" || lower == "content-type" ||
+      lower == "accept" || startsWith(lower, "x-matrixrouter-")) {
+    return false;
+  }
+  return true;
+}
 bool isValidHeaderField(const std::string& s, bool name) {
   for (unsigned char c : s) {
     if (c == '\r' || c == '\n' || c == '\0') return false;
@@ -1933,7 +1953,8 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
       // WS); learned markers or explicit fallback switch to non-streaming HTTP.
       Json::Value upBody;
       try {
-        upBody = encodeRequest(cand.protocol, effectiveReq, cand.upstreamModel, useStream);
+        upBody = encodeRequest(cand.protocol, effectiveReq, cand.upstreamModel, useStream,
+                               requestPassthroughEnabled(cand, "body"));
       } catch (const ApiError& e) {
         failPreCommit(e.status, e.code, e.what(), e.code);
         return;
@@ -1967,6 +1988,16 @@ void GatewayExecutor::execute(const GatewayRequest& req, const StartStreamFn& st
             }
             setHeaderCaseInsensitive(upHeaders, name, hdrs[name].asString());
           }
+        }
+      }
+      if (requestPassthroughEnabled(cand, "headers")) {
+        for (const auto& kv : req.headers) {
+          if (!isClientHeaderSafeToForward(kv.first) || !isValidHeaderField(kv.first, true) ||
+              !isValidHeaderField(kv.second, false) ||
+              !headerValue(upHeaders, toLower(kv.first)).empty()) {
+            continue;
+          }
+          setHeaderCaseInsensitive(upHeaders, kv.first, kv.second);
         }
       }
       applyPluginHeaders(upHeaders, pluginDecision.headerOps);

@@ -121,6 +121,9 @@ const accountForm = reactive<AccountForm>(blankAccountForm());
 const inherited = computed(() =>
   inheritedConfig(defaults.value, templates.value, accountForm.template_ids),
 );
+const providerOptions = computed(() =>
+  accounts.value.map((account) => account.name).filter((name, index, values) => values.indexOf(name) === index),
+);
 
 interface KeyForm {
   id: string;
@@ -785,6 +788,7 @@ onMounted(async () => {
                 <LayerConfigFields
                   :form="accountForm.config.form"
                   :inherited="inherited"
+                  :provider-options="providerOptions"
                   id-prefix="acct-config"
                 />
               </AdvancedJsonField>

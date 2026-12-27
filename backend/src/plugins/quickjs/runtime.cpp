@@ -34,10 +34,10 @@
 #include <stdexcept>
 
 #include <quickjs.h>
-#include <openssl/aes.h>
+#include <openssl/core_names.h>
+#include <openssl/decoder.h>
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
-#include <openssl/pem.h>
+#include <openssl/param_build.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
 #include <zlib.h>
@@ -50,6 +50,30 @@
 
 namespace mr {
 namespace {
+
+template <typename T, void (*FreeFn)(T*)>
+struct OpenSslDeleter {
+  void operator()(T* p) const noexcept { FreeFn(p); }
+};
+
+// BIO_free returns int; normalize it to the void deleter signature.
+template <typename T>
+void bioFreeVoid(T* p) {
+  BIO_free(p);
+}
+
+using PkeyPtr = std::unique_ptr<EVP_PKEY, OpenSslDeleter<EVP_PKEY, EVP_PKEY_free>>;
+using PkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, OpenSslDeleter<EVP_PKEY_CTX, EVP_PKEY_CTX_free>>;
+using CipherCtxPtr =
+    std::unique_ptr<EVP_CIPHER_CTX, OpenSslDeleter<EVP_CIPHER_CTX, EVP_CIPHER_CTX_free>>;
+using MdCtxPtr = std::unique_ptr<EVP_MD_CTX, OpenSslDeleter<EVP_MD_CTX, EVP_MD_CTX_free>>;
+using BioPtr = std::unique_ptr<BIO, OpenSslDeleter<BIO, bioFreeVoid<BIO>>>;
+using DecoderCtxPtr =
+    std::unique_ptr<OSSL_DECODER_CTX, OpenSslDeleter<OSSL_DECODER_CTX, OSSL_DECODER_CTX_free>>;
+using BnPtr = std::unique_ptr<BIGNUM, OpenSslDeleter<BIGNUM, BN_free>>;
+using ParamPtr = std::unique_ptr<OSSL_PARAM, OpenSslDeleter<OSSL_PARAM, OSSL_PARAM_free>>;
+using ParamBldPtr =
+    std::unique_ptr<OSSL_PARAM_BLD, OpenSslDeleter<OSSL_PARAM_BLD, OSSL_PARAM_BLD_free>>;
 
 std::string toUpperLocal(std::string s) {
   for (char& c : s) {
@@ -306,26 +330,6 @@ JSValue throwCodedError(JSContext* ctx, const std::string& code, const std::stri
   JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, message.c_str()));
   JS_SetPropertyStr(ctx, err, "code", JS_NewString(ctx, code.c_str()));
   return JS_Throw(ctx, err);
-}
-
-// Resolves `value` into a ready-to-return Promise and pumps the settle microtask.
-int32_t resolvedPromise(JSContext* ctx, JSValueConst value) {
-  JSValue resolving[2];
-  JSValue promise = JS_NewPromiseCapability(ctx, resolving);
-  if (JS_IsException(promise)) return 0;
-  JSValue r = JS_Call(ctx, resolving[0], JS_UNDEFINED, 1, &value);
-  JS_FreeValue(ctx, r);
-  JS_FreeValue(ctx, resolving[0]);
-  JS_FreeValue(ctx, resolving[1]);
-  JSContext* pctx = nullptr;
-  for (int i = 0; i < 64; ++i) {
-    if (JS_PromiseState(ctx, promise) != JS_PROMISE_PENDING) break;
-    if (JS_ExecutePendingJob(JS_GetRuntime(ctx), &pctx) <= 0) break;
-  }
-  int32_t tag = 0;
-  // Return the promise value by out-param (cannot return JSValue from helper
-  // in all builds); callers use makeResolvedPromise below.
-  return tag;
 }
 
 JSValue makeResolvedPromise(JSContext* ctx, JSValueConst value) {
@@ -815,7 +819,7 @@ bool addZombie(const std::shared_ptr<PluginJsRuntime>& rt) {
   auto& list = zombieList();
   // Drop entries that already finalized (owner was reaped on another path).
   for (auto it = list.begin(); it != list.end();) {
-    if (!*it || it->get() != rt.get() && (*it)->finalized() && (*it).use_count() == 1) {
+    if (!*it || (it->get() != rt.get() && (*it)->finalized() && (*it).use_count() == 1)) {
       it = list.erase(it);
     } else {
       ++it;
@@ -1471,14 +1475,21 @@ JSValue cryptoHmacFn(JSContext* ctx, int argc, JSValueConst* argv, const EVP_MD*
   if (!JS_IsUndefined(err)) return err;
   err = cryptoBytesArg(ctx, argv[1], data);
   if (!JS_IsUndefined(err)) return err;
+  const int mdSize = EVP_MD_get_size(md);
+  if (mdSize <= 0 || mdSize > EVP_MAX_MD_SIZE) {
+    return throwCodedError(ctx, "crypto_error", "HMAC failed");
+  }
+  PkeyPtr macKey(EVP_PKEY_new_mac_key(EVP_PKEY_HMAC, nullptr,
+                                      reinterpret_cast<const unsigned char*>(key.data()),
+                                      static_cast<int>(key.size())));
+  MdCtxPtr mdCtx(EVP_MD_CTX_new());
   unsigned char output[EVP_MAX_MD_SIZE];
-  unsigned int outputLen = 0;
-  unsigned char* result = HMAC(md,
-                               reinterpret_cast<const unsigned char*>(key.data()),
-                               static_cast<int>(key.size()),
-                               reinterpret_cast<const unsigned char*>(data.data()),
-                               data.size(), output, &outputLen);
-  if (!result) return throwCodedError(ctx, "crypto_error", "HMAC failed");
+  size_t outputLen = sizeof(output);
+  const bool ok = macKey && mdCtx &&
+                  EVP_DigestSignInit(mdCtx.get(), nullptr, md, nullptr, macKey.get()) == 1 &&
+                  EVP_DigestSignUpdate(mdCtx.get(), data.data(), data.size()) == 1 &&
+                  EVP_DigestSignFinal(mdCtx.get(), output, &outputLen) == 1;
+  if (!ok) return throwCodedError(ctx, "crypto_error", "HMAC failed");
   return JS_NewUint8ArrayCopy(ctx, output, outputLen);
 }
 JSValue jsHmacSha1Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -1489,6 +1500,27 @@ JSValue jsHmacSha256Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
 }
 JSValue jsHmacSha512Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   return cryptoHmacFn(ctx, argc, argv, EVP_sha512());
+}
+
+// Runs one block through an EVP block cipher context that was initialised with
+// padding disabled; output is always exactly one block.
+bool aesEncryptBlock(EVP_CIPHER_CTX* cipherCtx, const unsigned char* block, unsigned char* out) {
+  int outLen = 0;
+  return EVP_EncryptUpdate(cipherCtx, out, &outLen, block, 16) == 1 && outLen == 16;
+}
+
+// Picks the AES-ECB cipher matching a 16/24/32-byte key.
+const EVP_CIPHER* aesEcbCipherFor(size_t keyBytes) {
+  switch (keyBytes) {
+    case 16:
+      return EVP_aes_128_ecb();
+    case 24:
+      return EVP_aes_192_ecb();
+    case 32:
+      return EVP_aes_256_ecb();
+    default:
+      return nullptr;
+  }
 }
 
 JSValue jsAesCtrFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -1503,9 +1535,12 @@ JSValue jsAesCtrFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   if ((key.size() != 16 && key.size() != 24 && key.size() != 32) || iv.size() != 16) {
     return throwCodedError(ctx, "invalid_argument", "AES-CTR requires a 16, 24, or 32-byte key and 16-byte iv");
   }
-  AES_KEY aes{};
-  if (AES_set_encrypt_key(reinterpret_cast<const unsigned char*>(key.data()),
-                          static_cast<int>(key.size() * 8), &aes) != 0) {
+  CipherCtxPtr cipherCtx(EVP_CIPHER_CTX_new());
+  if (!cipherCtx ||
+      EVP_EncryptInit_ex2(cipherCtx.get(), aesEcbCipherFor(key.size()), nullptr, nullptr, nullptr) != 1 ||
+      EVP_CIPHER_CTX_set_padding(cipherCtx.get(), 0) != 1 ||
+      EVP_EncryptInit_ex2(cipherCtx.get(), nullptr, reinterpret_cast<const unsigned char*>(key.data()),
+                          nullptr, nullptr) != 1) {
     return throwCodedError(ctx, "crypto_error", "AES key setup failed");
   }
   std::vector<unsigned char> out(data.size());
@@ -1513,7 +1548,9 @@ JSValue jsAesCtrFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   std::memcpy(counter.data(), iv.data(), counter.size());
   for (size_t off = 0; off < data.size();) {
     unsigned char stream[16];
-    AES_encrypt(counter.data(), stream, &aes);
+    if (!aesEncryptBlock(cipherCtx.get(), counter.data(), stream)) {
+      return throwCodedError(ctx, "crypto_error", "AES encryption failed");
+    }
     const size_t count = std::min<size_t>(16, data.size() - off);
     for (size_t i = 0; i < count; ++i) {
       out[off + i] = static_cast<unsigned char>(data[off + i]) ^ stream[i];
@@ -1535,24 +1572,36 @@ JSValue jsAesIgeFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, b
   if (!JS_IsUndefined(err)) return err;
   err = cryptoBytesArg(ctx, argv[2], iv);
   if (!JS_IsUndefined(err)) return err;
-  if (key.size() != 32 || iv.size() != 32 || data.size() % AES_BLOCK_SIZE != 0) {
+  if (key.size() != 32 || iv.size() != 32 || data.size() % 16 != 0) {
     return throwCodedError(ctx, "invalid_argument", "AES-IGE requires a 32-byte key/iv and block-aligned data");
   }
-  AES_KEY aes{};
-  if ((decrypt ? AES_set_decrypt_key : AES_set_encrypt_key)(
-          reinterpret_cast<const unsigned char*>(key.data()), 256, &aes) != 0) {
+  CipherCtxPtr cipherCtx(EVP_CIPHER_CTX_new());
+  const int cipherDir = decrypt ? 0 : 1;
+  if (!cipherCtx ||
+      EVP_CipherInit_ex2(cipherCtx.get(), EVP_aes_256_ecb(), nullptr, nullptr, cipherDir,
+                         nullptr) != 1 ||
+      EVP_CIPHER_CTX_set_padding(cipherCtx.get(), 0) != 1 ||
+      EVP_CipherInit_ex2(cipherCtx.get(), nullptr,
+                         reinterpret_cast<const unsigned char*>(key.data()), nullptr, cipherDir,
+                         nullptr) != 1) {
     return throwCodedError(ctx, "crypto_error", "AES key setup failed");
   }
   std::vector<unsigned char> out(data.size());
   unsigned char ivLocal[32];
   std::memcpy(ivLocal, iv.data(), sizeof(ivLocal));
   const unsigned char* in = reinterpret_cast<const unsigned char*>(data.data());
-  for (size_t off = 0; off < data.size(); off += AES_BLOCK_SIZE) {
+  for (size_t off = 0; off < data.size(); off += 16) {
     unsigned char block[16];
     for (size_t i = 0; i < 16; ++i) block[i] = in[off + i] ^ ivLocal[i];
     unsigned char crypt[16];
-    if (decrypt) AES_decrypt(block, crypt, &aes);
-    else AES_encrypt(block, crypt, &aes);
+    int outLen = 0;
+    const bool blockOk =
+        (decrypt ? EVP_DecryptUpdate(cipherCtx.get(), crypt, &outLen, block, 16)
+                 : EVP_EncryptUpdate(cipherCtx.get(), crypt, &outLen, block, 16)) == 1 &&
+        outLen == 16;
+    if (!blockOk) {
+      return throwCodedError(ctx, "crypto_error", "AES encryption failed");
+    }
     for (size_t i = 0; i < 16; ++i) out[off + i] = crypt[i] ^ ivLocal[16 + i];
     if (decrypt) {
       std::memcpy(ivLocal, in + off, 16);
@@ -1645,78 +1694,110 @@ JSValue jsPbkdf2Sha512Fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
   return promise;
 }
 
+PkeyPtr rsaPublicKeyFromPem(const std::string& pem) {
+  if (pem.empty()) return nullptr;
+  BioPtr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+  if (!bio) return nullptr;
+  // Accept SubjectPublicKeyInfo ("BEGIN PUBLIC KEY") and PKCS#1 RSAPublicKey
+  // ("BEGIN RSA PUBLIC KEY") through the provider-backed decoder.
+  for (const char* inputStruct : {"SubjectPublicKeyInfo", "RSAPublicKey"}) {
+    EVP_PKEY* raw = nullptr;
+    DecoderCtxPtr ctx(OSSL_DECODER_CTX_new_for_pkey(&raw, "PEM", inputStruct, "RSA",
+                                                    EVP_PKEY_PUBLIC_KEY, nullptr, nullptr));
+    if (!ctx) continue;
+    const int rc = OSSL_DECODER_from_bio(ctx.get(), bio.get());
+    if (rc == 1 && raw) return PkeyPtr(raw);
+    if (raw) EVP_PKEY_free(raw);
+    BIO_reset(bio.get());
+  }
+  return nullptr;
+}
+
+PkeyPtr rsaPublicKeyFromModulusExponent(const std::string& modulus, const std::string& exponent) {
+  BnPtr n(BN_bin2bn(reinterpret_cast<const unsigned char*>(modulus.data()),
+                    static_cast<int>(modulus.size()), nullptr));
+  BnPtr e(BN_bin2bn(reinterpret_cast<const unsigned char*>(exponent.data()),
+                    static_cast<int>(exponent.size()), nullptr));
+  if (!n || !e) return nullptr;
+  ParamBldPtr bld(OSSL_PARAM_BLD_new());
+  if (!bld) return nullptr;
+  if (OSSL_PARAM_BLD_push_BN(bld.get(), OSSL_PKEY_PARAM_RSA_N, n.get()) != 1 ||
+      OSSL_PARAM_BLD_push_BN(bld.get(), OSSL_PKEY_PARAM_RSA_E, e.get()) != 1) {
+    return nullptr;
+  }
+  ParamPtr params(OSSL_PARAM_BLD_to_param(bld.get()));
+  if (!params) return nullptr;
+  PkeyCtxPtr keyCtx(EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr));
+  if (!keyCtx || EVP_PKEY_fromdata_init(keyCtx.get()) != 1) return nullptr;
+  EVP_PKEY* raw = nullptr;
+  if (EVP_PKEY_fromdata(keyCtx.get(), &raw, EVP_PKEY_PUBLIC_KEY, params.get()) != 1 || !raw) {
+    return nullptr;
+  }
+  return PkeyPtr(raw);
+}
+
+PkeyPtr rsaPublicKeyFromArg(JSContext* ctx, JSValueConst value) {
+  if (JS_IsObject(value) && !JS_IsNull(value)) {
+    JSValue mv = JS_GetPropertyStr(ctx, value, "modulus");
+    JSValue ev = JS_GetPropertyStr(ctx, value, "exponent");
+    std::string modulus, exponent;
+    const bool ok = bytesOfJsValue(ctx, mv, modulus) && bytesOfJsValue(ctx, ev, exponent);
+    JS_FreeValue(ctx, mv);
+    JS_FreeValue(ctx, ev);
+    if (ok && !modulus.empty() && !exponent.empty()) {
+      return rsaPublicKeyFromModulusExponent(modulus, exponent);
+    }
+    return nullptr;
+  }
+  return rsaPublicKeyFromPem(jsToStd(ctx, value));
+}
+
 JSValue jsRsaEncryptFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   if (argc < 2) return throwCodedError(ctx, "invalid_argument", "rsaEncrypt requires data and PEM key");
-  std::string data, pem;
+  std::string data;
   JSValue err = cryptoBytesArg(ctx, argv[0], data);
   if (!JS_IsUndefined(err)) return err;
-  RSA* rsa = nullptr;
-  if (JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
-    JSValue mv = JS_GetPropertyStr(ctx, argv[1], "modulus");
-    JSValue ev = JS_GetPropertyStr(ctx, argv[1], "exponent");
-    std::string modulus, exponent;
-    bool ok = bytesOfJsValue(ctx, mv, modulus) && bytesOfJsValue(ctx, ev, exponent);
-    JS_FreeValue(ctx, mv); JS_FreeValue(ctx, ev);
-    if (ok && !modulus.empty() && !exponent.empty()) {
-      rsa = RSA_new();
-      BIGNUM* n = BN_bin2bn(reinterpret_cast<const unsigned char*>(modulus.data()),
-                            static_cast<int>(modulus.size()), nullptr);
-      BIGNUM* e = BN_bin2bn(reinterpret_cast<const unsigned char*>(exponent.data()),
-                            static_cast<int>(exponent.size()), nullptr);
-      if (!rsa || !n || !e || RSA_set0_key(rsa, n, e, nullptr) != 1) {
-        if (rsa) RSA_free(rsa); else { BN_free(n); BN_free(e); }
-        rsa = nullptr;
-      }
-    }
-  } else {
-    pem = jsToStd(ctx, argv[1]);
-    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
-    rsa = bio ? PEM_read_bio_RSA_PUBKEY(bio, nullptr, nullptr, nullptr) : nullptr;
-    if (!rsa && bio) {
-      BIO_reset(bio);
-      rsa = PEM_read_bio_RSAPublicKey(bio, nullptr, nullptr, nullptr);
-    }
-    if (bio) BIO_free(bio);
-  }
+  PkeyPtr pkey = rsaPublicKeyFromArg(ctx, argv[1]);
   /* The Telegram key format is an RSA public modulus/exponent pair. */
-  if (!rsa) return throwCodedError(ctx, "invalid_argument", "invalid RSA public key");
-  int max = RSA_size(rsa) - 11;
-  if (static_cast<int>(data.size()) > max) {
-    RSA_free(rsa);
+  if (!pkey) return throwCodedError(ctx, "invalid_argument", "invalid RSA public key");
+  const int keySize = EVP_PKEY_get_size(pkey.get());
+  const int max = keySize - RSA_PKCS1_PADDING_SIZE;
+  if (keySize <= 0 || static_cast<int>(data.size()) > max) {
     return throwCodedError(ctx, "invalid_argument", "RSA input is too large");
   }
-  std::vector<unsigned char> out(static_cast<size_t>(RSA_size(rsa)));
-  int n = RSA_public_encrypt(static_cast<int>(data.size()),
-                             reinterpret_cast<const unsigned char*>(data.data()), out.data(), rsa,
-                             RSA_PKCS1_PADDING);
-  RSA_free(rsa);
-  if (n <= 0) return throwCodedError(ctx, "crypto_error", "RSA encryption failed");
-  return JS_NewUint8ArrayCopy(ctx, out.data(), static_cast<size_t>(n));
+  PkeyCtxPtr pctx(EVP_PKEY_CTX_new_from_pkey(nullptr, pkey.get(), nullptr));
+  if (!pctx) return throwCodedError(ctx, "crypto_error", "RSA encryption failed");
+  std::vector<unsigned char> out(static_cast<size_t>(keySize));
+  size_t outLen = out.size();
+  if (EVP_PKEY_encrypt_init(pctx.get()) != 1 ||
+      EVP_PKEY_CTX_set_rsa_padding(pctx.get(), RSA_PKCS1_PADDING) != 1 ||
+      EVP_PKEY_encrypt(pctx.get(), out.data(), &outLen,
+                       reinterpret_cast<const unsigned char*>(data.data()), data.size()) != 1) {
+    return throwCodedError(ctx, "crypto_error", "RSA encryption failed");
+  }
+  return JS_NewUint8ArrayCopy(ctx, out.data(), outLen);
 }
 
 JSValue jsRsaPublicKeyFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   if (argc < 1) return throwCodedError(ctx, "invalid_argument", "rsaPublicKey requires a PEM key");
   const std::string pem = jsToStd(ctx, argv[0]);
-  BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
-  RSA* rsa = bio ? PEM_read_bio_RSA_PUBKEY(bio, nullptr, nullptr, nullptr) : nullptr;
-  if (!rsa && bio) {
-    BIO_reset(bio);
-    rsa = PEM_read_bio_RSAPublicKey(bio, nullptr, nullptr, nullptr);
-  }
-  if (bio) BIO_free(bio);
-  if (!rsa) return throwCodedError(ctx, "invalid_argument", "invalid RSA public key");
-  const BIGNUM* modulus = nullptr;
-  const BIGNUM* exponent = nullptr;
-  RSA_get0_key(rsa, &modulus, &exponent, nullptr);
-  if (!modulus || !exponent) {
-    RSA_free(rsa);
+  PkeyPtr pkey = rsaPublicKeyFromPem(pem);
+  if (!pkey) return throwCodedError(ctx, "invalid_argument", "invalid RSA public key");
+  BIGNUM* modulus = nullptr;
+  BIGNUM* exponent = nullptr;
+  if (EVP_PKEY_get_bn_param(pkey.get(), OSSL_PKEY_PARAM_RSA_N, &modulus) != 1 ||
+      EVP_PKEY_get_bn_param(pkey.get(), OSSL_PKEY_PARAM_RSA_E, &exponent) != 1 ||
+      !modulus || !exponent) {
+    BN_free(modulus);
+    BN_free(exponent);
     return throwCodedError(ctx, "invalid_argument", "RSA public key has no modulus or exponent");
   }
-  std::vector<unsigned char> n(static_cast<size_t>(BN_num_bytes(modulus)));
-  std::vector<unsigned char> e(static_cast<size_t>(BN_num_bytes(exponent)));
-  BN_bn2bin(modulus, n.data());
-  BN_bn2bin(exponent, e.data());
-  RSA_free(rsa);
+  BnPtr modulusPtr(modulus);
+  BnPtr exponentPtr(exponent);
+  std::vector<unsigned char> n(static_cast<size_t>(BN_num_bytes(modulusPtr.get())));
+  std::vector<unsigned char> e(static_cast<size_t>(BN_num_bytes(exponentPtr.get())));
+  BN_bn2bin(modulusPtr.get(), n.data());
+  BN_bn2bin(exponentPtr.get(), e.data());
   JSValue result = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, result, "modulus", JS_NewUint8ArrayCopy(ctx, n.data(), n.size()));
   JS_SetPropertyStr(ctx, result, "exponent", JS_NewUint8ArrayCopy(ctx, e.data(), e.size()));
@@ -1776,10 +1857,6 @@ JSValue jsGunzipFn(JSContext* ctx, JSValueConst thisV, int argc, JSValueConst* a
 }
 
 static JSClassID kJsSocketClassId = 0;
-
-std::string socketErrorMessage(const boost::system::error_code& ec) {
-  return ec ? ec.message() : std::string("socket closed");
-}
 
 JsSocketState* socketFromThis(JSContext* ctx, JSValueConst thisV) {
   if (!JS_IsObject(thisV) || kJsSocketClassId == 0) return nullptr;
@@ -2283,7 +2360,6 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   // union: A bound to a.com and B bound to b.com cannot both be sent to
   // b.com, and B's http grant cannot relax A's https-only default).
   std::vector<SecretBindingView> secretBindings;
-  bool hasSecretRef = false;
   int timeoutMs = impl->services.defaultFetchTimeoutMs;
   if (argc > 1 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
     JSValue mv = JS_GetPropertyStr(ctx, argv[1], "method");
@@ -2314,7 +2390,6 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
             if (wasRef) {
               value = secretValue;
               if (errCode != "secret_not_found") {
-                hasSecretRef = true;
                 for (auto& b : sb) secretBindings.push_back(std::move(b));
               }
             }
@@ -2345,7 +2420,6 @@ JSValue jsFetchFn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
             return throwCodedError(ctx, errCode, errMsg);
           }
           body = secretValue;
-          hasSecretRef = true;
           for (auto& b : sb) secretBindings.push_back(std::move(b));
         } else if (!bytesOfJsValue(ctx, bv, body)) {
           body = dumpJson(jsToJson(ctx, bv));
@@ -4999,7 +5073,6 @@ PluginJsWorker::RunOutcome PluginJsWorker::runOutcome(
   int64_t waitUntil = start + timeoutMs + 500;
   int64_t hardLimit = start + static_cast<int64_t>(timeoutMs) * 4 + 500;
   uint64_t lastProgress = 0;
-  int64_t lastProgressAt = start;
   for (;;) {
     if (done->load()) {
       if (dropped->load()) {
@@ -5026,7 +5099,6 @@ PluginJsWorker::RunOutcome PluginJsWorker::runOutcome(
         // heartbeat counter is advanced only when JS work actually executed.
         if (p != lastProgress) {
           lastProgress = p;
-          lastProgressAt = now;
           extend = true;
         }
       }

@@ -92,6 +92,7 @@ describe("layer config round-trip", () => {
       timeouts: { connect_ms: 100, weird_timeout: 2 },
       retry: { max_attempts: 3 },
       compaction: { max_items: 50, summary_provider: "", custom_c: 1 },
+      request_passthrough: { headers: true, body: false },
       extra: { deep: [1, 2] },
       emptyObj: {},
     };
@@ -104,6 +105,14 @@ describe("layer config round-trip", () => {
       model_mapping: { alias: "target" },
     });
     expect(layerConfigCodec.serialize(legacy)).toEqual({});
+  });
+
+  it("round-trips separate request passthrough switches", () => {
+    const form = layerConfigCodec.parse({ request_passthrough: { headers: true, body: false } });
+    expect(form.request_passthrough).toEqual({ headers: true, body: false });
+    expect(layerConfigCodec.serialize(form)).toEqual({
+      request_passthrough: { headers: true, body: false },
+    });
   });
 
   it("validates malformed header rows", () => {

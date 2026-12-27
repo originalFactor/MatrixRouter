@@ -35,7 +35,8 @@ IRRequest parseRequest(Protocol protocol, const Json::Value& body);
 // Encode an IR request for an upstream protocol. The gateway always streams
 // from upstream; `stream` controls the upstream request flag.
 Json::Value encodeRequest(Protocol protocol, const IRRequest& req,
-                          const std::string& upstreamModel, bool stream);
+                          const std::string& upstreamModel, bool stream,
+                          bool allowUnknownFields = true);
 
 // Parse a non-streaming upstream response body into IR (used when a provider
 // ignores stream=true and returns a plain JSON body).

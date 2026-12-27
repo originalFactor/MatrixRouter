@@ -119,15 +119,6 @@ bool containsHeaderBreak(const std::string& s) {
   return false;
 }
 
-std::string joinNames(const std::vector<std::string>& v) {
-  std::string out;
-  for (size_t i = 0; i < v.size(); ++i) {
-    if (i) out += ",";
-    out += v[i];
-  }
-  return out;
-}
-
 struct PluginSemver {
   int major = 0;
   int minor = 0;
@@ -556,6 +547,7 @@ int nativeV2RequestContext(void* ctx, char* outBuf, size_t* inoutLen) {
 }
 
 int32_t nativeV2KvGet(void* ctx, const char* key, char* outBuf, size_t* inoutLen) {
+  (void)outBuf;
   auto* p = nativeFromCtx(ctx);
   if (!p || !key || !inoutLen) return GW_ERR_INVALID_ARGUMENT;
   return GW_ERR_NOT_FOUND;
@@ -636,50 +628,6 @@ bool isPrivateIpString(const std::string& ip) {
   return true;
 }
 
-// Best-effort DNS check: true if the host resolves to any loopback/private/
-// link-local/reserved address. Literal private spellings (decimal/hex/octal,
-// IPv4-mapped IPv6) are also recognised here.
-bool hostResolvesToPrivate(const std::string& host) {
-  std::string h = host;
-  if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
-    h = h.substr(1, h.size() - 2);
-  }
-  auto privateAddr = [](const sockaddr* sa) -> bool {
-    if (!sa) return false;
-    char buf[INET6_ADDRSTRLEN] = {0};
-    if (sa->sa_family == AF_INET) {
-      const auto* in = reinterpret_cast<const sockaddr_in*>(sa);
-      if (!inet_ntop(AF_INET, &in->sin_addr, buf, sizeof(buf))) return true;
-      return isPrivateIpString(buf);
-    }
-    if (sa->sa_family == AF_INET6) {
-      const auto* in6 = reinterpret_cast<const sockaddr_in6*>(sa);
-      if (!inet_ntop(AF_INET6, &in6->sin6_addr, buf, sizeof(buf))) return true;
-      return isPrivateIpString(buf);
-    }
-    return false;
-  };
-  // Literal IPs: pass AI_NUMERICHOST first (no DNS needed).
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  addrinfo* res = nullptr;
-  if (getaddrinfo(h.c_str(), nullptr, &hints, &res) != 0 || !res) {
-    // Fall back to numeric-only parsing for non-standard IPv4 spellings.
-    hints.ai_flags = AI_NUMERICHOST;
-    if (getaddrinfo(h.c_str(), nullptr, &hints, &res) != 0 || !res) return false;
-  }
-  bool priv = false;
-  for (addrinfo* r = res; r; r = r->ai_next) {
-    if (privateAddr(r->ai_addr)) {
-      priv = true;
-      break;
-    }
-  }
-  freeaddrinfo(res);
-  return priv;
-}
-
 // ---------------------------------------------------------------------------
 // ExtensionProvider: native adapter
 // ---------------------------------------------------------------------------
@@ -715,7 +663,6 @@ struct NativeExtensionProvider : public ExtensionProvider {
   ExtensionInvokeResult invoke(ExtensionPhase phase, ExtensionCall& call) override;
   void shutdown() override;
   Json::Value runtimeJson() const override;
-  void noteFailure(const std::string& code, const std::string& msg);
 };
 
 // ---------------------------------------------------------------------------
@@ -844,8 +791,6 @@ struct JsExtensionProvider : public ExtensionProvider,
     if (fetchThread.joinable()) fetchThread.join();
   }
 
-  void notifyTimer() {}
-
   bool hasHook(ExtensionPhase phase) const override {
     auto rt = jsRuntime();
     if (!rt || !loaded.load() || stopping.load()) return false;
@@ -871,10 +816,6 @@ bool isPrivateOrReservedIpText(const std::string& ip) { return isPrivateIpString
 // ---------------------------------------------------------------------------
 // NativeExtensionProvider methods
 // ---------------------------------------------------------------------------
-void NativeExtensionProvider::noteFailure(const std::string& code, const std::string& msg) {
-  breaker.recordError(errorBudget, errorWindowSeconds, breakerSeconds, monotonicMs(), code + ": " + msg);
-}
-
 ExtensionInvokeResult NativeExtensionProvider::invoke(ExtensionPhase phase,
                                                       ExtensionCall& call) {
   ExtensionInvokeResult out;
@@ -2117,10 +2058,6 @@ struct PluginManager::Impl {
         for (const auto& a : adminList) {
           if (!a.isString()) continue;
           std::string as = toLower(stripDot(a.asString()));
-          bool identical = false;
-          for (const auto* m : { &pkg.netAllowlist }) {
-            (void)m;
-          }
           for (const auto& m : pkg.netAllowlist) {
             if (!m.isString()) continue;
             std::string ms = toLower(stripDot(m.asString()));
@@ -2174,6 +2111,7 @@ struct PluginManager::Impl {
     svc.routeRateLimitPerMinute = cfg.plugins.route_rate_limit_per_minute;
     svc.routeMaxBodyBytes = cfg.plugins.route_max_body_bytes;
     svc.log = [pluginId = pkg.id, l = log](int level, const std::string& msg) {
+      (void)level;
       if (l) l("plugin[" + pluginId + "] js: " + msg);
     };
     svc.kv = kvStore;
@@ -2206,7 +2144,6 @@ struct PluginManager::Impl {
                                              std::string& code, std::string& message) {
       return callPluginApi(caller, target, method, args, timeoutMs, code, message);
     };
-    svc.notifyTimer = []() {};
     provider->services = std::move(services);
 
     auto runtime = std::make_shared<PluginJsRuntime>(*provider->services, pkg);
@@ -2522,15 +2459,14 @@ struct PluginManager::Impl {
           if (pkg.failPolicy.size()) entry.fail_policy = pkg.failPolicy;
           if (pkg.hasPriority) entry.priority = pkg.priority;
         }
-        int jsCount = 0;
         { std::shared_lock<std::shared_mutex> check(mutex);
           jsCount = static_cast<int>(jsProviders.size()); }
-        auto prov = loadQuickJs(entry, id, path, jsCount);
-        if (prov) {
+        auto newProv = loadQuickJs(entry, id, path, jsCount);
+        if (newProv) {
           std::unique_lock<std::shared_mutex> commit(mutex);
           std::string error;
-          if (commitJsProviderLocked(prov, "", error)) rebuildOrdered();
-          else prov->shutdown();
+          if (commitJsProviderLocked(newProv, "", error)) rebuildOrdered();
+          else newProv->shutdown();
         }
       } else {
         auto prov = loadNative(entry, id, path);
@@ -3522,7 +3458,7 @@ PluginRouteResult PluginManager::dispatchRoute(const PluginRouteRequest& request
       routeTimeout);
   RouteBox routeResult;
   {
-    std::lock_guard<std::mutex> lock(box->mtx);
+    std::lock_guard<std::mutex> boxLock(box->mtx);
     routeResult = box->value;
   }
   bool ok = routeResult.ok;
@@ -3702,7 +3638,7 @@ bool PluginManager::invokeProviderDefFn(const std::string& pluginId, int defInde
         timeout);
     DefBox defResult;
     {
-      std::lock_guard<std::mutex> lock(box->mtx);
+      std::lock_guard<std::mutex> boxLock(box->mtx);
       defResult = box->value;
     }
     out = defResult.out;
@@ -3848,7 +3784,7 @@ PluginTaskOutcome PluginManager::runPluginTask(const PluginTaskContext& ctx) {
       timeoutMs + 1000);
   TaskBox taskResult;
   {
-    std::lock_guard<std::mutex> lock(box->mtx);
+    std::lock_guard<std::mutex> boxLock(box->mtx);
     taskResult = box->value;
   }
   bool ok = taskResult.ok;
@@ -3970,7 +3906,7 @@ void PluginManager::runDueTimers() {
     }, 50);
     std::vector<PluginJsRuntime::DueTimer> due;
     {
-      std::lock_guard<std::mutex> lock(dueBox->mtx);
+      std::lock_guard<std::mutex> boxLock(dueBox->mtx);
       due = dueBox->value;
     }
     int timerTimeout = impl_->cfg.plugins.js_timeout_ms + 500;
@@ -3986,7 +3922,7 @@ void PluginManager::runDueTimers() {
       }, timerTimeout);
       std::string err;
       {
-        std::lock_guard<std::mutex> lock(errBox->mtx);
+        std::lock_guard<std::mutex> boxLock(errBox->mtx);
         err = errBox->value;
       }
       if (err == "timer_overlap" && impl_->log) {

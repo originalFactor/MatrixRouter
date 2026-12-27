@@ -75,7 +75,6 @@ class RegistrationService {
 
  private:
   RegistrationRateLimiter limiter_;
-  SqliteDb& db_;
   IdentityStore& identity_;
   EmailVerificationStore& codes_;
   MasterKey& masterKey_;

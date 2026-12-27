@@ -25,7 +25,7 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 # Ninja build incremental and makes clean rebuilds cache-friendly without
 # changing the toolchain. `-DMR_CCACHE=OFF` opts out.
 option(MR_CCACHE "Use ccache or sccache when available" ON)
-if(MR_CCACHE AND NOT MSVC)
+if(MR_CCACHE)
   find_program(MR_CCACHE_PROGRAM ccache)
   if(NOT MR_CCACHE_PROGRAM)
     find_program(MR_CCACHE_PROGRAM sccache)
@@ -59,23 +59,34 @@ set(QJS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${QJS_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/quickjs-ng" EXCLUDE_FROM_ALL)
 
+option(MR_EMBED_FRONTEND "Embed the built frontend into the gateway" ON)
+option(MR_INCREMENTAL_LINK "Enable MSVC incremental linking" OFF)
+if(MSVC AND MR_INCREMENTAL_LINK)
+  add_link_options(/DEBUG /INCREMENTAL /OPT:NOREF /OPT:NOICF)
+endif()
+
 set(FRONTEND_DIST "${CMAKE_SOURCE_DIR}/frontend/dist")
 set(GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
-set(GENERATED_FRONTEND "${GENERATED_DIR}/frontend_embedded.cpp")
 set(GENERATED_MIGRATIONS "${GENERATED_DIR}/migrations_embedded.cpp")
 file(MAKE_DIRECTORY "${GENERATED_DIR}")
-file(GLOB_RECURSE FRONTEND_ASSET_FILES CONFIGURE_DEPENDS "${FRONTEND_DIST}/*")
 file(GLOB MIGRATION_FILES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/migrations/*.sql")
 
-add_custom_command(
-  OUTPUT "${GENERATED_FRONTEND}"
-  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/gen_frontend.py"
-          "${FRONTEND_DIST}" "${GENERATED_FRONTEND}"
-  DEPENDS
-    "${CMAKE_SOURCE_DIR}/scripts/gen_frontend.py"
-    ${FRONTEND_ASSET_FILES}
-  COMMENT "Generating embedded frontend assets"
-)
+set(EMBEDDED_ASSET_SOURCES "")
+if(MR_EMBED_FRONTEND)
+  set(GENERATED_FRONTEND "${GENERATED_DIR}/frontend_embedded.cpp")
+  file(GLOB_RECURSE FRONTEND_ASSET_FILES CONFIGURE_DEPENDS "${FRONTEND_DIST}/*")
+
+  add_custom_command(
+    OUTPUT "${GENERATED_FRONTEND}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/gen_frontend.py"
+            "${FRONTEND_DIST}" "${GENERATED_FRONTEND}"
+    DEPENDS
+      "${CMAKE_SOURCE_DIR}/scripts/gen_frontend.py"
+      ${FRONTEND_ASSET_FILES}
+    COMMENT "Generating embedded frontend assets"
+  )
+  list(APPEND EMBEDDED_ASSET_SOURCES "${GENERATED_FRONTEND}")
+endif()
 
 add_custom_command(
   OUTPUT "${GENERATED_MIGRATIONS}"
@@ -87,19 +98,23 @@ add_custom_command(
   COMMENT "Generating embedded migrations"
 )
 
-add_custom_target(generated_assets
-  DEPENDS "${GENERATED_FRONTEND}" "${GENERATED_MIGRATIONS}"
-)
+if(MR_EMBED_FRONTEND)
+  add_custom_target(generated_assets
+    DEPENDS "${GENERATED_FRONTEND}" "${GENERATED_MIGRATIONS}"
+  )
+endif()
 
 file(GLOB_RECURSE BACKEND_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/backend/src/*.cpp")
 list(FILTER BACKEND_SOURCES EXCLUDE REGEX "/backend/src/main\\.cpp$")
 
 add_library(matrixrouter_core OBJECT
   ${BACKEND_SOURCES}
-  ${GENERATED_FRONTEND}
+  ${EMBEDDED_ASSET_SOURCES}
   ${GENERATED_MIGRATIONS}
 )
-add_dependencies(matrixrouter_core generated_assets)
+if(MR_EMBED_FRONTEND)
+  add_dependencies(matrixrouter_core generated_assets)
+endif()
 
 target_include_directories(matrixrouter_core PUBLIC
   "${CMAKE_SOURCE_DIR}/backend/include"
@@ -125,6 +140,10 @@ add_executable(matrixrouter
   "${CMAKE_SOURCE_DIR}/backend/src/main.cpp"
 )
 target_link_libraries(matrixrouter PRIVATE matrixrouter_core)
+
+if(MR_EMBED_FRONTEND)
+  target_compile_definitions(matrixrouter_core PRIVATE MR_EMBED_FRONTEND=1)
+endif()
 
 if(MSVC)
   target_compile_options(matrixrouter_core PRIVATE /W3)

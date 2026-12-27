@@ -1,7 +1,8 @@
 # Build outputs
 /build/
 /dist/
-/cmake-build-*/
+/.dev/build/
+/cmake-build-/
 /vcpkg_installed/
 
 # Plugin packaging artifacts

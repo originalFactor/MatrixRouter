@@ -88,8 +88,9 @@ export function isAdmin(): boolean {
 export const PLUGIN_NAVS = reactive<PluginNav[]>([]);
 
 export const NAV_ITEMS: NavItem[] = [
-  { name: "dashboard", labelKey: "nav.dashboard", icon: "LayoutDashboard", admin: true, group: "user" },
+  { name: "dashboard", labelKey: "nav.dashboard", icon: "LayoutDashboard", admin: false, group: "user" },
   { name: "account", labelKey: "nav.account", icon: "UserCircle", admin: false, group: "user" },
+  { name: "admin-dashboard", labelKey: "nav.adminDashboard", icon: "LayoutDashboard", admin: true, group: "admin" },
   { name: "users", labelKey: "nav.users", icon: "Users", admin: true, group: "admin" },
   { name: "providers", labelKey: "nav.providers", icon: "Server", admin: true, group: "admin" },
   { name: "templates", labelKey: "nav.templates", icon: "Layers", admin: true, group: "admin" },

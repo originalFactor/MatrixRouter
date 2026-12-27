@@ -129,7 +129,7 @@ powershell -ExecutionPolicy Bypass -File .\manage.ps1 publish -Version 0.1.0
 powershell -ExecutionPolicy Bypass -File .\manage.ps1 build
 ```
 
-`dev` uses `config.json` when present (otherwise `config.example.json`) and bootstraps the admin account with `-AdminPassword` or `MATRIXROUTER_ADMIN_PASSWORD` (falling back to a local development password that it prints). Add `-SkipFrontend` to skip the embedded admin build. `publish` runs CTest and e2e by default; add `-SkipTests` to skip them.
+`dev` uses `config.json` when present (otherwise `config.example.json`) and bootstraps the admin account with `-AdminPassword` or `MATRIXROUTER_ADMIN_PASSWORD` (falling back to a local development password that it prints). Backend dev artifacts go under the isolated `.dev/build/` directory, leaving the regular `build/` untouched. Development builds use MSVC `cl.exe` with `sccache` and MSVC incremental linking, and disable embedded frontend assets, so Vite file changes do not trigger frontend asset generation or a full backend rebuild. Source changes are not watched automatically. In Vite dev mode, an administrator can use the “Rebuild & restart” action in the upper-right of the management dashboard to rebuild and restart the backend. Add `-SkipFrontend` to skip Vite. `publish` runs CTest and e2e by default; add `-SkipTests` to skip.
 
 `config.example.json` keeps only startup settings. After the first start, gateway runtime parameters are stored in SQLite and can be changed by an administrator under **Settings → Runtime parameters**. See [`docs/deployment.md`](docs/deployment.md) for details.
 
@@ -147,6 +147,7 @@ Extract the zip, set `MATRIXROUTER_ADMIN_PASSWORD`, then run:
 ## Usage
 
 Open `http://127.0.0.1:8080/` for the homepage, or `http://127.0.0.1:8080/dashboard` and sign in as `admin`.
+At the template, account or key layer, `request_passthrough.headers` and `request_passthrough.body` independently forward extra client headers and unmodeled top-level request fields. Header forwarding excludes authentication, cookies, connection-management headers and MatrixRouter internal headers.
 
 1. Configure shared headers, timeouts, retries and all context compaction settings in **Templates**. In **Providers**, enter base URLs and add keys with their protocols and authentication. List upstream IDs in the model list. For mappings, **Replace** hides the upstream name in `/v1/models` and **Alias** lists both names.
 2. Add a price version in **Pricing** and (optionally) a routing policy in **Routing**.

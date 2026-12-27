@@ -75,13 +75,12 @@ void RegistrationRateLimiter::reset() {
   lastSweepMs_ = 0;
 }
 
-RegistrationService::RegistrationService(SqliteDb& db, IdentityStore& identity,
+RegistrationService::RegistrationService(SqliteDb&, IdentityStore& identity,
                                          EmailVerificationStore& codes, MasterKey& masterKey,
                                          AuditStore& audit, ConfigProvider configProvider,
                                          MailDispatch mailDispatch, std::string defaultCurrency,
                                          Clock clock, CodeGenerator codeGenerator)
-    : db_(db),
-      identity_(identity),
+    : identity_(identity),
       codes_(codes),
       masterKey_(masterKey),
       audit_(audit),

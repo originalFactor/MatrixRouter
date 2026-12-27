@@ -107,6 +107,15 @@ void validateLayerConfig(const Json::Value& cfg) {
   checkObj("timeouts");
   checkObj("retry");
   checkObj("compaction");
+  checkObj("request_passthrough");
+  if (cfg["request_passthrough"].isObject()) {
+    for (const char* k : {"headers", "body"}) {
+      if (cfg["request_passthrough"].isMember(k) && !cfg["request_passthrough"][k].isBool()) {
+        throw ApiError(400, "invalid_argument",
+                       std::string("request_passthrough.") + k + " must be a boolean");
+      }
+    }
+  }
   if (cfg["timeouts"].isObject()) {
     for (const char* k : {"connect_ms", "ttft_ms", "idle_ms", "total_ms"}) {
       if (cfg["timeouts"].isMember(k) &&
@@ -695,9 +704,6 @@ ProviderTemplate ProviderStore::createTemplate(ProviderTemplate t) {
 }
 
 ProviderTemplate ProviderStore::updateTemplate(const std::string& id, ProviderTemplate t) {
-  if (id == "default") {
-    throw ApiError(400, "default_template_immutable", "Default provider template cannot be modified");
-  }
   validateTemplate(t, protocolValidator);
   Transaction txn(db_);
   auto existing = getTemplate(id);

@@ -4,6 +4,10 @@
 #include <cstdio>
 #include <mutex>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include "matrixrouter/core/util.h"
 
 namespace mr {
@@ -28,6 +32,13 @@ void setLogLevel(const std::string& level) {
 
 void logLine(const char* level, const std::string& message) {
   if (rank(level) < g_level.load()) return;
+#ifdef _WIN32
+  static const bool consoleEncodingConfigured = [] {
+    SetConsoleOutputCP(CP_UTF8);
+    return true;
+  }();
+  (void)consoleEncodingConfigured;
+#endif
   std::lock_guard<std::mutex> lock(g_logMutex);
   std::string ts = nowIso();
   std::fprintf(stderr, "%s [%s] %s\n", ts.c_str(), level, message.c_str());

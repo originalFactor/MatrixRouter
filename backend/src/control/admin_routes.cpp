@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <fstream>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -2164,6 +2166,344 @@ void registerAdminRoutingPricingRoutes() {
 
 void registerAdminInspectionRoutes() {
   drogon::app().registerHandler(
+      "/api/dashboard/overview",
+      [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireUser(req, reply);
+        if (!actor) return;
+
+        AppState& state = appState();
+        const int requestedHours = queryInt(req, "range_hours", 24);
+        const int hours = requestedHours <= 24 ? 24 : requestedHours <= 24 * 7 ? 24 * 7 : 24 * 30;
+        const int bucketMinutes = hours == 24 ? 30 : 24 * 60;
+        const int64_t generatedMs = nowMs();
+        const int64_t fromMs = generatedMs - static_cast<int64_t>(hours) * 3600 * 1000;
+        const int64_t bucketMs = static_cast<int64_t>(bucketMinutes) * 60 * 1000;
+        const int64_t alignedFromMs = (fromMs / bucketMs) * bucketMs;
+        const std::string fromIso = isoFromMs(alignedFromMs);
+        const std::string toIso = isoFromMs(generatedMs);
+
+        auto makeBuckets = [&]() {
+          std::vector<Json::Value> out;
+          for (int64_t t = alignedFromMs; t < generatedMs; t += bucketMs) {
+            Json::Value b(Json::objectValue);
+            b["start"] = isoFromMs(t);
+            b["requests"] = Json::Int64(0);
+            b["succeeded"] = Json::Int64(0);
+            b["failed"] = Json::Int64(0);
+            b["cancelled"] = Json::Int64(0);
+            b["partial"] = Json::Int64(0);
+            b["prompt_tokens"] = Json::Int64(0);
+            b["completion_tokens"] = Json::Int64(0);
+            b["total_tokens"] = Json::Int64(0);
+            b["revenue_micros"] = Json::Int64(0);
+            out.push_back(std::move(b));
+          }
+          return out;
+        };
+        auto bucketIndex = [&](int64_t bucketStart) -> size_t {
+          if (bucketStart < alignedFromMs) return std::numeric_limits<size_t>::max();
+          const int64_t index = (bucketStart - alignedFromMs) / bucketMs;
+          const size_t count = static_cast<size_t>((generatedMs - alignedFromMs + bucketMs - 1) / bucketMs);
+          return index < 0 || static_cast<size_t>(index) >= count
+                     ? std::numeric_limits<size_t>::max()
+                     : static_cast<size_t>(index);
+        };
+        auto statsForUser = [&](const std::string& userId) {
+          Json::Value result(Json::objectValue);
+          auto reqRow = state.db->queryOne(
+              "SELECT COUNT(*) AS total, "
+              "SUM(CASE WHEN status='succeeded' THEN 1 ELSE 0 END) AS succeeded, "
+              "SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed, "
+              "SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) AS cancelled, "
+              "SUM(CASE WHEN status='partial' THEN 1 ELSE 0 END) AS partial "
+              "FROM request_records WHERE user_id = ? AND created_at >= ? AND created_at < ?",
+              {SqlValue::text(userId), SqlValue::text(fromIso), SqlValue::text(toIso)});
+          result["from"] = fromIso;
+          result["to"] = toIso;
+          result["requests"] = reqRow ? Json::Int64(rowInt(*reqRow, "total")) : Json::Int64(0);
+          result["succeeded"] = reqRow ? Json::Int64(rowInt(*reqRow, "succeeded")) : Json::Int64(0);
+          result["failed"] = reqRow ? Json::Int64(rowInt(*reqRow, "failed")) : Json::Int64(0);
+          result["cancelled"] = reqRow ? Json::Int64(rowInt(*reqRow, "cancelled")) : Json::Int64(0);
+          result["partial"] = reqRow ? Json::Int64(rowInt(*reqRow, "partial")) : Json::Int64(0);
+
+          auto usageRow = state.db->queryOne(
+              "SELECT COALESCE(SUM(u.prompt_tokens),0) AS p, "
+              "COALESCE(SUM(u.completion_tokens),0) AS c, COALESCE(SUM(u.total_tokens),0) AS t "
+              "FROM usage_records u JOIN request_records r ON r.id = u.request_id "
+              "WHERE r.user_id = ? AND u.created_at >= ? AND u.created_at < ?",
+              {SqlValue::text(userId), SqlValue::text(fromIso), SqlValue::text(toIso)});
+          result["prompt_tokens"] = usageRow ? Json::Int64(rowInt(*usageRow, "p")) : Json::Int64(0);
+          result["completion_tokens"] = usageRow ? Json::Int64(rowInt(*usageRow, "c")) : Json::Int64(0);
+          result["total_tokens"] = usageRow ? Json::Int64(rowInt(*usageRow, "t")) : Json::Int64(0);
+
+          auto billingRow = state.db->queryOne(
+              "SELECT COALESCE(SUM(amount_micros),0) AS revenue FROM billing_records "
+              "WHERE user_id = ? AND created_at >= ? AND created_at < ? AND status='settled'",
+              {SqlValue::text(userId), SqlValue::text(fromIso), SqlValue::text(toIso)});
+          result["revenue_micros"] = billingRow ? Json::Int64(rowInt(*billingRow, "revenue")) : Json::Int64(0);
+
+          auto buckets = makeBuckets();
+          const int64_t bucketSeconds = static_cast<int64_t>(bucketMinutes) * 60;
+          auto requestRows = state.db->query(
+              "SELECT (CAST(strftime('%s', created_at) AS INTEGER) / ?) * ? AS bucket, "
+              "COUNT(*) AS total, SUM(CASE WHEN status='succeeded' THEN 1 ELSE 0 END) AS succeeded, "
+              "SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed, "
+              "SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) AS cancelled, "
+              "SUM(CASE WHEN status='partial' THEN 1 ELSE 0 END) AS partial "
+              "FROM request_records WHERE user_id = ? AND created_at >= ? AND created_at < ? GROUP BY bucket",
+              {SqlValue::integer(bucketSeconds), SqlValue::integer(bucketSeconds), SqlValue::text(userId),
+               SqlValue::text(fromIso), SqlValue::text(toIso)});
+          for (const auto& row : requestRows) {
+            size_t i = bucketIndex(rowInt(row, "bucket") * 1000);
+            if (i == std::numeric_limits<size_t>::max()) continue;
+            buckets[i]["requests"] = Json::Int64(rowInt(row, "total"));
+            buckets[i]["succeeded"] = Json::Int64(rowInt(row, "succeeded"));
+            buckets[i]["failed"] = Json::Int64(rowInt(row, "failed"));
+            buckets[i]["cancelled"] = Json::Int64(rowInt(row, "cancelled"));
+            buckets[i]["partial"] = Json::Int64(rowInt(row, "partial"));
+          }
+          auto usageRows = state.db->query(
+              "SELECT (CAST(strftime('%s', u.created_at) AS INTEGER) / ?) * ? AS bucket, "
+              "SUM(u.prompt_tokens) AS p, SUM(u.completion_tokens) AS c, SUM(u.total_tokens) AS t "
+              "FROM usage_records u JOIN request_records r ON r.id = u.request_id "
+              "WHERE r.user_id = ? AND u.created_at >= ? AND u.created_at < ? GROUP BY bucket",
+              {SqlValue::integer(bucketSeconds), SqlValue::integer(bucketSeconds), SqlValue::text(userId),
+               SqlValue::text(fromIso), SqlValue::text(toIso)});
+          for (const auto& row : usageRows) {
+            size_t i = bucketIndex(rowInt(row, "bucket") * 1000);
+            if (i == std::numeric_limits<size_t>::max()) continue;
+            buckets[i]["prompt_tokens"] = Json::Int64(rowInt(row, "p"));
+            buckets[i]["completion_tokens"] = Json::Int64(rowInt(row, "c"));
+            buckets[i]["total_tokens"] = Json::Int64(rowInt(row, "t"));
+          }
+          auto billingRows = state.db->query(
+              "SELECT (CAST(strftime('%s', created_at) AS INTEGER) / ?) * ? AS bucket, "
+              "SUM(amount_micros) AS revenue FROM billing_records "
+              "WHERE user_id = ? AND created_at >= ? AND created_at < ? AND status='settled' GROUP BY bucket",
+              {SqlValue::integer(bucketSeconds), SqlValue::integer(bucketSeconds), SqlValue::text(userId),
+               SqlValue::text(fromIso), SqlValue::text(toIso)});
+          for (const auto& row : billingRows) {
+            size_t i = bucketIndex(rowInt(row, "bucket") * 1000);
+            if (i == std::numeric_limits<size_t>::max()) continue;
+            buckets[i]["revenue_micros"] = Json::Int64(rowInt(row, "revenue"));
+          }
+          Json::Value bucketArray(Json::arrayValue);
+          for (auto& bucket : buckets) bucketArray.append(std::move(bucket));
+          result["buckets"] = bucketArray;
+          return result;
+        };
+
+        Json::Value out(Json::objectValue);
+        out["generated_at"] = isoFromMs(generatedMs);
+        out["range_hours"] = hours;
+        out["bucket_minutes"] = bucketMinutes;
+        const bool managementView = actor->role == "admin" && queryStr(req, "scope") != "user";
+        if (managementView) {
+          out["scope"] = "admin";
+          out["summary"] = state.accounting->querySummary(fromMs, generatedMs);
+          Json::Value buckets(Json::arrayValue);
+          for (const auto& b : state.accounting->queryTimeseries(fromMs, generatedMs, bucketMinutes)) {
+            Json::Value j(Json::objectValue);
+            j["start"] = b.bucketStart;
+            j["requests"] = Json::Int64(b.requests);
+            j["succeeded"] = Json::Int64(b.succeeded);
+            j["failed"] = Json::Int64(b.failed);
+            j["cancelled"] = Json::Int64(b.cancelled);
+            j["partial"] = Json::Int64(b.partial);
+            j["prompt_tokens"] = Json::Int64(b.promptTokens);
+            j["completion_tokens"] = Json::Int64(b.completionTokens);
+            j["total_tokens"] = Json::Int64(b.totalTokens);
+            j["revenue_micros"] = Json::Int64(b.revenueMicros);
+            buckets.append(j);
+          }
+          out["buckets"] = buckets;
+
+          Json::Value counts(Json::objectValue);
+          auto count = [&](const std::string& sql, const SqlParams& params = SqlParams()) -> int64_t {
+            auto row = state.db->queryOne(sql, params);
+            return row ? rowInt(*row, "count") : 0;
+          };
+          counts["users"] = Json::Int64(count("SELECT COUNT(*) AS count FROM users"));
+          counts["active_users"] = Json::Int64(count(
+              "SELECT COUNT(*) AS count FROM users WHERE status = ?", {SqlValue::text("active")}));
+          counts["provider_accounts"] = Json::Int64(count("SELECT COUNT(*) AS count FROM provider_accounts"));
+          counts["active_provider_accounts"] = Json::Int64(count(
+              "SELECT COUNT(*) AS count FROM provider_accounts WHERE status = ?", {SqlValue::text("active")}));
+          counts["provider_keys"] = Json::Int64(count("SELECT COUNT(*) AS count FROM provider_keys"));
+          counts["active_provider_keys"] = Json::Int64(count(
+              "SELECT COUNT(*) AS count FROM provider_keys WHERE status = ?", {SqlValue::text("active")}));
+          counts["healthy_provider_keys"] = Json::Int64(count(
+              "SELECT COUNT(*) AS count FROM provider_keys WHERE status = ? "
+              "AND (cooldown_until IS NULL OR cooldown_until = '' OR cooldown_until <= ?) "
+              "AND consecutive_failures = 0",
+              {SqlValue::text("active"), SqlValue::text(toIso)}));
+          auto walletTotal = state.db->queryOne(
+              "SELECT COALESCE(SUM(balance_micros),0) AS balance FROM wallet_accounts");
+          counts["total_wallet_balance_micros"] = Json::Int64(walletTotal ? rowInt(*walletTotal, "balance") : 0);
+          out["counts"] = counts;
+
+          std::map<std::string, ProviderAccount> accounts;
+          for (const auto& account : state.providers->listAccounts()) accounts.emplace(account.id, account);
+          std::map<std::string, std::map<std::string, Json::Value>> latestTasks;
+          for (const auto& row : state.db->query(
+                   "SELECT id, task_type, status, payload_json, result_json, last_error, updated_at, completed_at "
+                   "FROM plugin_task WHERE task_type IN (?,?) ORDER BY updated_at DESC, id DESC LIMIT 5000",
+                   {SqlValue::text("checkin"), SqlValue::text("balance")})) {
+            Json::Value payload;
+            if (!tryParseJson(rowText(row, "payload_json", "{}"), payload) || !payload.isObject()) continue;
+            std::string keyId = jsonString(payload, "provider_key_id");
+            if (keyId.empty()) keyId = jsonString(payload, "key_id");
+            if (keyId.empty() || latestTasks[keyId].count(rowText(row, "task_type"))) continue;
+            Json::Value task(Json::objectValue);
+            task["id"] = rowText(row, "id");
+            task["task_type"] = rowText(row, "task_type");
+            task["status"] = rowText(row, "status");
+            task["updated_at"] = rowText(row, "updated_at");
+            if (!rowText(row, "completed_at").empty()) task["completed_at"] = rowText(row, "completed_at");
+            Json::Value result;
+            Json::Value safeResult(Json::objectValue);
+            if (tryParseJson(rowText(row, "result_json"), result) && result.isObject()) {
+              for (const char* field : {"balance_micros", "currency", "checked_in", "outcome", "message", "error"}) {
+                if (result.isMember(field) && (result[field].isString() || result[field].isBool() || result[field].isIntegral())) {
+                  task[field] = result[field];
+                  safeResult[field] = result[field];
+                }
+              }
+            }
+            task["result"] = safeResult;
+            if (!rowText(row, "last_error").empty()) task["error"] = rowText(row, "last_error");
+            latestTasks[keyId][rowText(row, "task_type")] = task;
+          }
+
+          Json::Value providerKeys(Json::arrayValue);
+          const int64_t bucketSeconds = static_cast<int64_t>(bucketMinutes) * 60;
+          for (const auto& key : state.providers->listAllKeys()) {
+            Json::Value card(Json::objectValue);
+            card["id"] = key.id;
+            card["account_id"] = key.accountId;
+            card["name"] = key.name;
+            card["prefix"] = key.keyPrefix;
+            card["status"] = key.status;
+            card["cooldown_until"] = key.cooldownUntil.empty() ? Json::Value(Json::nullValue) : Json::Value(key.cooldownUntil);
+            card["consecutive_failures"] = key.consecutiveFailures;
+            card["last_error"] = key.lastError;
+            bool cooldown = !key.cooldownUntil.empty() && key.cooldownUntil > toIso;
+            card["health"] = (key.status == "active" && !cooldown && key.consecutiveFailures == 0) ? "healthy" : "unhealthy";
+            auto account = accounts.find(key.accountId);
+            if (account != accounts.end()) {
+              card["account_name"] = account->second.name;
+              card["balance_micros"] = account->second.balanceMicros ? Json::Int64(*account->second.balanceMicros) : Json::Value(Json::nullValue);
+              card["balance_currency"] = account->second.balanceCurrency.empty() ? Json::Value(Json::nullValue) : Json::Value(account->second.balanceCurrency);
+              card["last_balance_at"] = account->second.lastBalanceAt.empty() ? Json::Value(Json::nullValue) : Json::Value(account->second.lastBalanceAt);
+              card["last_checkin_at"] = account->second.lastCheckinAt.empty() ? Json::Value(Json::nullValue) : Json::Value(account->second.lastCheckinAt);
+            } else {
+              card["account_name"] = Json::Value(Json::nullValue);
+              card["balance_micros"] = Json::Value(Json::nullValue);
+              card["balance_currency"] = Json::Value(Json::nullValue);
+              card["last_balance_at"] = Json::Value(Json::nullValue);
+              card["last_checkin_at"] = Json::Value(Json::nullValue);
+            }
+            Json::Value tasks(Json::objectValue);
+            for (const char* type : {"checkin", "balance"}) {
+              auto it = latestTasks[key.id].find(type);
+              tasks[type] = it == latestTasks[key.id].end() ? Json::Value(Json::nullValue) : it->second;
+            }
+            card["tasks"] = tasks;
+            const auto applyTaskHealth = [&](const char* type, const char* timeField,
+                                             const char* balanceField, const char* currencyField) {
+              const Json::Value& task = tasks[type];
+              if (!task.isObject()) return;
+              const std::string completedAt = jsonString(task, "completed_at");
+              const std::string updatedAt = jsonString(task, "updated_at");
+              if (std::string(type) == "checkin") {
+                card["checkin_status"] = task.get("status", Json::Value(Json::nullValue));
+                if (task["checked_in"].isBool() && task["checked_in"].asBool()) {
+                  card[timeField] = completedAt.empty() ? updatedAt : completedAt;
+                }
+              } else if (task[balanceField].isNumeric()) {
+                card[balanceField] = task[balanceField].asInt64();
+                if (task[currencyField].isString()) card[currencyField] = task[currencyField];
+                card[timeField] = completedAt.empty() ? updatedAt : completedAt;
+              }
+            };
+            applyTaskHealth("checkin", "last_checkin_at", "balance_micros", "balance_currency");
+            applyTaskHealth("balance", "last_balance_at", "balance_micros", "balance_currency");
+            if (!card.isMember("checkin_status")) card["checkin_status"] = Json::Value(Json::nullValue);
+
+            auto history = makeBuckets();
+            auto rows = state.db->query(
+                "SELECT (CAST(strftime('%s', started_at) AS INTEGER) / ?) * ? AS bucket, "
+                "COUNT(*) AS total, SUM(CASE WHEN status='succeeded' THEN 1 ELSE 0 END) AS succeeded, "
+                "SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed "
+                "FROM request_attempts WHERE provider_key_id = ? AND started_at >= ? AND started_at < ? GROUP BY bucket",
+              {SqlValue::integer(bucketSeconds), SqlValue::integer(bucketSeconds), SqlValue::text(key.id),
+               SqlValue::text(fromIso), SqlValue::text(toIso)});
+            int64_t totalRequests = 0;
+            int64_t totalSucceeded = 0;
+            int64_t totalFailed = 0;
+            for (const auto& row : rows) {
+              size_t i = bucketIndex(rowInt(row, "bucket") * 1000);
+              if (i == std::numeric_limits<size_t>::max()) continue;
+              const int64_t total = rowInt(row, "total");
+              const int64_t succeeded = rowInt(row, "succeeded");
+              const int64_t failed = rowInt(row, "failed");
+              history[i]["succeeded"] = Json::Int64(succeeded);
+              history[i]["failed"] = Json::Int64(failed);
+              totalRequests += total;
+              totalSucceeded += succeeded;
+              totalFailed += failed;
+            }
+            Json::Value historyArray(Json::arrayValue);
+            for (auto& bucket : history) historyArray.append(std::move(bucket));
+            card["history"] = historyArray;
+            card["buckets"] = historyArray;
+            card["succeeded"] = Json::Int64(totalSucceeded);
+            card["failed"] = Json::Int64(totalFailed);
+            card["total_requests"] = Json::Int64(totalRequests);
+            Json::Value totals(Json::objectValue);
+            totals["requests"] = Json::Int64(totalRequests);
+            totals["succeeded"] = Json::Int64(totalSucceeded);
+            totals["failed"] = Json::Int64(totalFailed);
+            card["totals"] = totals;
+            providerKeys.append(card);
+          }
+          out["provider_keys"] = providerKeys;
+        } else {
+          out["scope"] = "user";
+          Json::Value stats = statsForUser(actor->id);
+          Json::Value userSummary = stats;
+          userSummary.removeMember("buckets");
+          out["summary"] = userSummary;
+          out["buckets"] = stats["buckets"];
+          Json::Value user(Json::objectValue);
+          user["id"] = actor->id;
+          user["username"] = actor->username;
+          user["email"] = actor->email;
+          user["role"] = actor->role;
+          user["status"] = actor->status;
+          user["wallet"] = walletJson(state.accounting->getWallet(actor->id));
+          Json::Value keys(Json::arrayValue);
+          for (const auto& credential : state.identity->listCredentials(actor->id)) keys.append(credentialJson(credential));
+          user["api_keys"] = keys;
+          Json::Value counts(Json::objectValue);
+          counts["request_count"] = stats["requests"];
+          auto usageCount = state.db->queryOne(
+              "SELECT COUNT(*) AS count FROM usage_records u JOIN request_records r ON r.id = u.request_id WHERE r.user_id = ?",
+              {SqlValue::text(actor->id)});
+          counts["usage_count"] = Json::Int64(usageCount ? rowInt(*usageCount, "count") : 0);
+          auto sessionCount = state.db->queryOne("SELECT COUNT(*) AS count FROM sessions WHERE user_id = ?", {SqlValue::text(actor->id)});
+          counts["session_count"] = Json::Int64(sessionCount ? rowInt(*sessionCount, "count") : 0);
+          counts["api_key_count"] = Json::Int64(static_cast<int64_t>(keys.size()));
+          user["counts"] = counts;
+          user["summary"] = userSummary;
+          out["user"] = user;
+        }
+        reply(jsonResponse(200, out));
+      },
+      {drogon::Get});
+
+  drogon::app().registerHandler(
       "/api/requests",
       [](const drogon::HttpRequestPtr& req, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
         HttpCallback reply = std::move(cb);
@@ -3074,6 +3414,36 @@ void registerAdminSettingsRoutes() {
         }
       },
       {drogon::Delete});
+  drogon::app().registerHandler(
+      "/api/dev/rebuild-restart",
+      [](const drogon::HttpRequestPtr& req,
+         std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+        HttpCallback reply = std::move(cb);
+        auto actor = requireAdmin(req, reply);
+        if (!actor) return;
+        try {
+          const char* controlPath = std::getenv("MATRIXROUTER_DEV_CONTROL_FILE");
+          if (!controlPath || std::string(controlPath).empty()) {
+            reply(errorResponse(404, "dev_control_unavailable", "Dev rebuild control is unavailable"));
+            return;
+          }
+          std::filesystem::path path(controlPath);
+          if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+          std::ofstream marker(path, std::ios::trunc);
+          if (!marker) {
+            reply(errorResponse(503, "dev_control_unavailable", "Could not create the dev rebuild request"));
+            return;
+          }
+          marker << nowIso();
+          marker.close();
+          Json::Value out(Json::objectValue);
+          out["accepted"] = true;
+          reply(jsonResponse(202, out));
+        } catch (const std::exception&) {
+          reply(errorResponse(500, "internal_error", "Could not request a dev rebuild"));
+        }
+      },
+      {drogon::Post});
 }
 
 } // namespace

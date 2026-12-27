@@ -357,7 +357,9 @@ void prepareTaskConfig(AppState& state, ProviderAccount& account,
         }
       }
       const auto& fields = forms[type][plugin]["fields"];
-      if (!same || !input.empty() || fields.isArray()) validateCredentials(fields, values);
+      // Account-level credentials are optional when each provider key supplies its own
+      // credentials. Validate them whenever any account-level value is present.
+      if (!values.empty()) validateCredentials(fields, values);
       action["_binding"] = same && input.empty() && prior["_binding"].isString()
                                ? prior["_binding"].asString() : newId();
       action["_sealed"] = state.masterKey->encrypt(dumpJson(values), context);

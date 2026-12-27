@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import ConfigMenu from "@/components/ConfigMenu.vue";
 import ConfigSection from "@/components/ConfigSection.vue";
-import { ListIcon, TimerIcon, RepeatIcon, ShrinkIcon } from "@lucide/vue";
+import { ListIcon, TimerIcon, RepeatIcon, ShrinkIcon, ShieldCheckIcon } from "@lucide/vue";
 import type { ProviderDefaults } from "../types/api";
 import { computed } from "vue";
 import { t } from "../i18n";
@@ -15,11 +15,13 @@ import CompactionFields from "./CompactionFields.vue";
 import KeyValueEditor from "./KeyValueEditor.vue";
 import RetryFields from "./RetryFields.vue";
 import TimeoutsFields from "./TimeoutsFields.vue";
+import { Checkbox } from "@/components/ui/checkbox";
 
 const props = defineProps<{
   form: LayerConfigForm;
   inherited: ProviderDefaults;
   idPrefix?: string;
+  providerOptions?: string[];
 }>();
 
 const errors = computed(() => validateLayerConfig(props.form));
@@ -74,12 +76,40 @@ const extraTopLevel = computed(() => Object.keys(props.form.unknown).length);
     </ConfigSection>
 
     <ConfigSection
+      value="request-passthrough"
+      :icon="ShieldCheckIcon"
+      :title="t('providers.layer.requestPassthrough')"
+    >
+      <div class="grid gap-3">
+        <label class="flex items-center gap-2 text-sm">
+          <Checkbox
+            v-model:checked="form.request_passthrough.headers"
+            @update:checked="form.present.request_passthrough = true"
+          />
+          <span>{{ t('providers.layer.requestHeaders') }}</span>
+        </label>
+        <label class="flex items-center gap-2 text-sm">
+          <Checkbox
+            v-model:checked="form.request_passthrough.body"
+            @update:checked="form.present.request_passthrough = true"
+          />
+          <span>{{ t('providers.layer.requestBody') }}</span>
+        </label>
+      </div>
+    </ConfigSection>
+
+    <ConfigSection
       value="compaction"
       :icon="ShrinkIcon"
       :title="t('providers.layer.compaction')"
       :invalid="invalidSections.has('compaction')"
     >
-      <CompactionFields :inherited="inherited.compaction" :form="form.compaction" :id-prefix="`${prefix}-compaction`" />
+      <CompactionFields
+        :inherited="inherited.compaction"
+        :form="form.compaction"
+        :id-prefix="`${prefix}-compaction`"
+        :provider-options="providerOptions"
+      />
     </ConfigSection>
   </ConfigMenu>
 </template>

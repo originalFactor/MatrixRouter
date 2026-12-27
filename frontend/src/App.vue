@@ -22,6 +22,7 @@ const asyncView = (loader: () => Promise<Component>) => defineAsyncComponent(loa
 
 const VIEW_LOADERS: Record<string, () => Promise<Component>> = {
   dashboard: () => import("./views/DashboardView.vue"),
+  "admin-dashboard": () => import("./views/AdminDashboardView.vue"),
   users: () => import("./views/UsersView.vue"),
   providers: () => import("./views/ProvidersView.vue"),
   templates: () => import("./views/TemplatesView.vue"),
@@ -55,7 +56,7 @@ const effectiveRoute = computed(() => {
   if (!store.user) return "dashboard";
   if (route.value === "plugin-frame" && admin.value) return "plugin-frame";
   if (routeAllowed(route.value)) return route.value;
-  return admin.value ? "dashboard" : "account";
+  return admin.value ? "admin-dashboard" : "dashboard";
 });
 const currentView = computed(() => VIEWS[effectiveRoute.value] || VIEWS.dashboard);
 const activeLabel = computed(() => {
@@ -80,7 +81,7 @@ function onMobileNavigate(item: { name: string; path?: string }): void {
 async function onLoggedIn(user: User): Promise<void> {
   store.user = user;
   await loadPluginFrontends();
-  navigate(isAdmin() ? "/dashboard" : "/account");
+  navigate(isAdmin() ? "/admin-dashboard" : "/dashboard");
 }
 
 async function logout() {
@@ -118,10 +119,10 @@ onMounted(async () => {
   store.ready = true;
   if (store.user) {
     if (route.value === "login" || route.value === "invite" || route.value === "register") {
-      navigate(isAdmin() ? "/dashboard" : "/account");
+      navigate(isAdmin() ? "/admin-dashboard" : "/dashboard");
     } else {
       const allowed = routeAllowed(route.value);
-      const fallback = isAdmin() ? "dashboard" : "account";
+      const fallback = isAdmin() ? "admin-dashboard" : "dashboard";
       if (!allowed) navigate(`/${fallback}`);
     }
   }

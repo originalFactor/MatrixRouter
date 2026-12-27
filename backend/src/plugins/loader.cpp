@@ -45,14 +45,6 @@ bool isSafeRelativePath(const std::string& rel) {
   return true;
 }
 
-std::string readFileBinary(const fs::path& p) {
-  std::ifstream in(p, std::ios::binary);
-  if (!in) return std::string();
-  std::stringstream ss;
-  ss << in.rdbuf();
-  return ss.str();
-}
-
 constexpr uint64_t kMaxSingleFileBytes = 64ULL * 1024 * 1024;
 
 bool readFileStrict(const fs::path& p, std::string& out) {
